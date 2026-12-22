@@ -599,7 +599,11 @@ impl Desk {
         }
         var held: List<Shared<Chunk>?> = []
         if not is_made_of_parts(kind) {
-            for (cx, cz) in if kind == PATCHES { own_chunks(x, z) } else { chunks_of(x, z) } { held.push(self.chunks.find(key(CHUNK, d, cx, cz))) }
+            let quiet = self.is_quiet(k)
+            for (cx, cz) in if kind == PATCHES { own_chunks(x, z) } else { chunks_of(x, z) } {
+                let c = key(CHUNK, d, cx, cz)
+                held.push(if quiet { self.chunks.peek(c) } else { self.chunks.find(c) })
+            }
         }
         let want = match kind {
             TILE => Want.Tile,
@@ -621,6 +625,7 @@ impl Desk {
         self.notes.extend(made.notes)
         let k = self.running.remove(made.id) else { return out }
         let (kind, d, x, z) = unkey(k)
+        let quiet = self.is_quiet(k)
         // What's kept is copied here, on the one thread that keeps things. Among all that a reader makes and
         // lets go of, each would hold on to a page of memory of its own. A patch's chunks aren't, as it's the only thing
         // made of them, and an overview takes a thousand.
@@ -628,7 +633,7 @@ impl Desk {
             for (cx, cz, c) in made.chunks {
                 let own_copy = Shared(c.value.copy())
                 let weight = own_copy.value.weight()
-                self.chunks.insert(key(CHUNK, d, cx, cz), own_copy, weight)
+                if quiet { self.chunks.renew(key(CHUNK, d, cx, cz), own_copy, weight) } else { self.chunks.insert(key(CHUNK, d, cx, cz), own_copy, weight) }
             }
         }
         let t = self.tasks.remove(k) else { return out }
@@ -646,7 +651,8 @@ impl Desk {
         for (which, part) in made.parts {
             let part_key = key(PART + u64(which), d, x, z)
             if torn { continue }
-            self.parts[which - 1].insert(part_key, Shared(part.value.copy()), part.value.len() + 120)
+            let copied = Shared(part.value.copy())
+            if quiet { self.parts[which - 1].renew(part_key, copied, part.value.len() + 120) } else { self.parts[which - 1].insert(part_key, copied, part.value.len() + 120) }
             if stale { self.old.insert(part_key) } else { self.old.remove(part_key) }
         }
         for (parent, slot, which) in t.part_of {
@@ -695,13 +701,24 @@ impl Desk {
         let answer = Shared(Answer { body: made.body.copy(), raw: made.raw, mark: mark, timing: made.timing })
         let weight = answer.value.body.len() + 300
         // What's made ahead, or again, never pushes out what someone has asked for since.
-        if t.askers.is_empty() { self.answers.insert_unasked(k, answer.copy(), weight) } else { self.answers.insert(k, answer.copy(), weight) }
+        if quiet { self.answers.renew(k, answer.copy(), weight) } else if t.askers.is_empty() { self.answers.insert_unasked(k, answer.copy(), weight) } else { self.answers.insert(k, answer.copy(), weight) }
         self.share_room()
         if stale or t.dated { self.old.insert(k) } else { self.old.remove(k) }
         if kind == MOBS { self.made_at.insert(k, unsafe { Instant.now() }) }
         for asker in t.askers { out.push((asker, Reply.Ready(answer.copy()))) }
         return out
     }
+
+    // Whether something's only made to see if it's changed. That mustn't alter what's kept, nor for how long: a tile
+    // that comes back to memory, or stays there longer, because its chunks were saved says where someone's digging.
+    fn is_quiet(self, k: u64) -> bool {
+        if let t = self.tasks.find(k) {
+            // What it's a part of may be wanted.
+            return t.askers.is_empty() and (t.by.is_empty() or t.by == BEHIND) and not t.part_of.any(|p| not self.is_quiet(p.0))
+        }
+        return false
+    }
+
 
     // Remembers what an answer is now, and if it's not what it was, that it's to be fetched again.
     fn compare(mut self, k: u64, mark: u64, d: usize, x: i32, z: i32) {

@@ -50,6 +50,11 @@ fn main() ! Error {
     if spots.len() < 16 { fail "this region has too little rock to try this on" }
     let url = "http://127.0.0.1:{a[5]}"
     var bad = 0
+    // This packs a chunk otherwise than the game does, which takes longer to read. So all of them are saved by it first.
+    for t in spots {
+        let at = hidden(area, table, far, t.0, t.1)!
+        try save_chunk(folder, at.0 >> 4, at.2 >> 4, try read_chunk(folder, at.0 >> 4, at.2 >> 4))
+    }
 
     bad += try untouched(a, world, folder, area, table, far, spots, url)
 

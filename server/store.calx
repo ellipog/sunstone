@@ -55,6 +55,22 @@ impl<T: Send> Store<T> {
         return none
     }
 
+    /// What's kept by this number, without that counting as a use of it.
+    pub fn peek(self, key: u64) -> Shared<T>? {
+        if let h = self.held.find(key) { return some(h.value.copy()) }
+        return none
+    }
+
+    /// Puts something newer in the place of what's kept by this number, which stays as old as it was. Does nothing
+    /// if none is, so that being made again never brings anything back.
+    pub fn renew(mut self, key: u64, value: own Shared<T>, weight: usize) {
+        if let h = mut self.held.find(key) {
+            self.total = self.total - h.weight + weight
+            h.value = value
+            h.weight = weight
+        }
+    }
+
     pub fn insert(mut self, key: u64, value: own Shared<T>, weight: usize) {
         self.clock += 1
         let now = self.clock

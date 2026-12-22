@@ -29,6 +29,8 @@ fn main() ! Error {
     var tabs: List<Page> = []
     for (name, x, z) in places {
         var p = try chrome.page(900, 600)
+        // Lava, fire and water move, and would be somewhere else in each picture.
+        _ = try p.call("Emulation.setEmulatedMedia", String("\{\"features\":[\{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"\}]\}"))
         try p.open("http://{name}.localhost:{s.port}/#{x}/66/{z}/34/20/38/12")
         tabs.push(p)
     }

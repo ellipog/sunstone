@@ -268,14 +268,10 @@ impl Volume {
                     lowest = lowest.min(h)
                 }
             }
-            if held.value.surface.len > 0 {
-                for k in 0usize..256 { top = top.max(base + held.value.height(held.value.surface, k)) }
-            } else {
-                // Without one, it's as high as its highest section with anything in it.
-                for s in held.value.sections {
-                    for k in s.states.from..s.states.from + s.states.len {
-                        if states.kinds[usize(held.value.ids[k])] & AIR == 0 { top = top.max(s.y * 16 + 16) }
-                    }
+            // It's as high as its highest section with anything in it, whatever its heightmaps say.
+            for s in held.value.sections {
+                for k in s.states.from..s.states.from + s.states.len {
+                    if states.kinds[usize(held.value.ids[k])] & AIR == 0 { top = top.max(s.y * 16 + 16) }
                 }
             }
         }
@@ -848,6 +844,9 @@ impl Volume {
             }
             self.shown.rows.push(u32.wrap(self.shown.kinds.len() - before))
         }
+        // No higher than what's sent: how high it was looked through says what else its chunks have listed.
+        while self.shown.rows.len() > 1 and self.shown.rows[self.shown.rows.len() - 1] == 0 { _ = self.shown.rows.pop() }
+        self.shown.high = self.shown.rows.len()
         for id in self.shown.palette { self.places[usize(id)] = 65535 }
     }
 

@@ -71,7 +71,11 @@ fn add_chunk(p: mut Patch, c: Chunk, states: States, x0: usize, z0: usize) -> bo
     // Without heightmaps, as the game's own upgrade leaves a chunk, each column is gone down from the top.
     let mapped = c.surface.len > 0 and c.blocking.len > 0 and c.floor.len > 0
     var high = 0
-    for s in c.sections { high = high.max(s.y * 16 + 16 - c.bottom) }
+    for s in c.sections {
+        for k in s.states.from..s.states.from + s.states.len {
+            if states.kinds[usize(c.ids[k])] & AIR == 0 { high = high.max(s.y * 16 + 16 - c.bottom) }
+        }
+    }
     // Where each section is in the list, by how far it is above the lowest.
     var places: [usize; MOST_SECTIONS] = [NO_SECTION; MOST_SECTIONS]
     for (i, s) in c.sections.enumerate() {
@@ -83,9 +87,9 @@ fn add_chunk(p: mut Patch, c: Chunk, states: States, x0: usize, z0: usize) -> bo
             let i = z * 16 + x
             // Snow lies on the ground without stopping anyone, and shows. Grass and flowers don't stop
             // anyone either, and what's under them is what shows.
-            var h = if mapped { c.height(c.surface, i) } else { high }
+            var h = high
             var id = block_at(c, places, x, h - 1, z)
-            while not mapped and h > 1 and states.kinds[usize(id)] & AIR != 0 {
+            while h > 1 and states.kinds[usize(id)] & AIR != 0 {
                 h -= 1
                 id = block_at(c, places, x, h - 1, z)
             }
