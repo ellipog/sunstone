@@ -86,6 +86,9 @@ pub struct Answer {
     pub mark: u64
     /// What it took, for the page to show.
     pub timing: String
+    // For a coarser tile, the mark of each tile's summaries it was made of, in the order of its parts, or 0 for one
+    // that wasn't known. It says for certain whether it shows what's there now.
+    made_of: List<u64>
 }
 
 /// What to tell whoever asked.
@@ -123,6 +126,10 @@ struct Task {
     // How many of its parts are still to come, and the ones that have.
     missing: usize
     parts: List<Shared<List<u8>>?>
+    // The same for its answer's `made_of`.
+    made_of: List<u64>
+    // Whether it's to be made whoever has stopped wanting it, to see if something has changed.
+    checks: bool
     // The tasks that wait for this one's parts: which, where it goes in it, and which kind of part.
     part_of: List<(u64, usize, usize)>
     asked: Instant
@@ -263,14 +270,15 @@ impl Desk {
         let kind = if overview { OVERVIEW } else { u64(level) }
         let k = key(kind, d, x, z)
         if let a = self.answers.find(k) {
-            let rests = (overview or kind == MOBS) and self.is_resting(k)
+            // Mobs are asked for again and again, so those that rest are looked at the next time.
+            let rests = kind == MOBS and self.is_resting(k)
             if self.old.contains(k) and not rests { self.asked_old.insert(k) }
             // One that was made before anyone asked is someone's from now on, so they're told when it changes.
             if kind != MOBS and self.sent.get(k) == none { self.sent.set(k, a.value.mark) }
             return some(Reply.Kept(a))
         }
         if not self.has_region(d, kind, x, z) {
-            return some(Reply.Ready(Shared(Answer { body: [], raw: 0, mark: 0, timing: String() })))
+            return some(Reply.Ready(Shared(Answer { body: [], raw: 0, mark: 0, timing: String(), made_of: [] })))
         }
         if self.failed.contains(k) { return some(Reply.Failed) }
         self.look_ahead(d, kind, x, z)
@@ -300,7 +308,15 @@ impl Desk {
                 }
                 if self.tasks.contains(u) { waits = true }
             }
-            if not waits { self.old.remove(k) }
+            if waits { return }
+            var is_behind = false
+            if let a = self.answers.peek(k) { is_behind = self.has_changed_under(k, a.value.made_of) }
+            if is_behind { self.remake(k) } else { self.old.remove(k) }
+            return
+        }
+        if k >> 56 == OVERVIEW and self.is_resting(k) {
+            // Whoever has the old one is told once it's been made again, and may not ask before that.
+            self.make_again(k, OVERVIEW_REST)
             return
         }
         if self.tasks.contains(k) {
@@ -308,15 +324,13 @@ impl Desk {
         } else {
             self.add_task(k, BEHIND)
         }
+        self.tasks[k].checks = true
     }
 
     // Makes a kept coarser tile again, before anything that's only being looked at.
     fn remake(mut self, k: u64) {
-        if let t = mut self.tasks.find(k) {
-            // It's being made of what was there before.
-            if t.started or t.missing > 0 { t.again = true }
-            return
-        }
+        // If it's being made of what was there before, that's seen once it's done.
+        if self.tasks.contains(k) { return }
         self.insert_task(k, String())
         self.gather(k)
         if self.tasks[k].missing == 0 { self.ready.push_last(k) }
@@ -391,7 +405,7 @@ impl Desk {
         } else {
             return
         }
-        if self.old.contains(k) and self.sent.get(k) != none {
+        if self.tasks[k].checks or (self.old.contains(k) and self.sent.get(k) != none) {
             // It was to be looked at anyway, to see whether it's changed.
             self.tasks[k].by = String()
             self.line_up(String(), k)
@@ -446,7 +460,7 @@ impl Desk {
     fn insert_task(mut self, k: u64, by: String) {
         let (kind, d, x, z) = unkey(k)
         self.tasks.insert(k, Task {
-            kind: kind, d: d, x: x, z: z, by: by.copy(), askers: [], started: false, again: false, dated: false, torn: false, missing: 0, parts: [], part_of: [],
+            kind: kind, d: d, x: x, z: z, by: by.copy(), askers: [], started: false, again: false, dated: false, torn: false, missing: 0, parts: [], made_of: [], checks: false, part_of: [],
             asked: unsafe { Instant.now() },
         })
     }
@@ -535,17 +549,20 @@ impl Desk {
         // for has only parts that are as good as new. A coarser tile needn't, as it's made again once one of them
         // turns out to look different.
         let is_patient = is_nobody(by) and overview
+        let quiet = self.is_quiet(k)
         var has_old = false
+        var made_of: List<u64> = []
         var parts: List<Shared<List<u8>>?> = []
         var missing: usize = 0
         for pz in top..top + across {
             for px in left..left + across {
                 let slot = parts.len()
                 parts.push(none)
+                if not overview { made_of.push(self.mark_now(d, px, pz) ?? 0) }
                 if not self.places[d].regions.contains((px >> 3, pz >> 3)) { continue }
                 let part = key(PART + u64(which), d, px, pz)
                 let is_old = self.old.contains(part)
-                if let known = self.parts[which - 1].find(part) {
+                if let known = if quiet { self.parts[which - 1].peek(part) } else { self.parts[which - 1].find(part) } {
                     if not is_old or not is_patient {
                         if not known.value.is_empty() { parts[slot] = some(known) }
                         if is_old { has_old = true }
@@ -571,6 +588,7 @@ impl Desk {
             }
         }
         self.tasks[k].parts = parts
+        self.tasks[k].made_of = made_of
         self.tasks[k].missing = missing
         if has_old and overview { self.tasks[k].again = true }
         if has_old and not overview { self.tasks[k].dated = true }
@@ -639,13 +657,12 @@ impl Desk {
         let t = self.tasks.remove(k) else { return out }
         let torn = made.torn or t.torn
         let stale = torn or made.late or t.again
-        if is_coarse(kind) {
-            if torn { self.make_again(k, AGAIN) } else if t.again { self.remake(k) }
-            if not t.again or torn { self.telling.remove(k) }
-        } else if stale and kind != MOBS {
-            self.make_again(k, AGAIN)
-        }
+        if torn or (stale and kind != MOBS and not is_coarse(kind)) { self.make_again(k, AGAIN) }
+        if torn or made.failed { self.telling.remove(k) }
         if made.failed { self.failed.insert(k) }
+        // What fails leaves a hole, as if there were nothing.
+        var marks: u64 = 0
+        if kind == TILE or kind == SUMMARY { marks = if made.failed { mark_of_nothing() } else { mark_of_parts(made.parts) } }
 
         // What it's part of can go on, once this was the last it waited for.
         for (which, part) in made.parts {
@@ -660,6 +677,7 @@ impl Desk {
                 for (w, part) in made.parts {
                     if w == which and not part.value.is_empty() { p.parts[slot] = some(part.copy()) }
                 }
+                if slot < p.made_of.len() { p.made_of[slot] = marks }
                 if torn { p.torn = true }
                 if stale and p.kind == OVERVIEW { p.again = true }
                 if stale and p.kind != OVERVIEW { p.dated = true }
@@ -676,19 +694,19 @@ impl Desk {
                 }
             }
         }
-        if kind == TILE or kind == SUMMARY {
-            if not torn and not made.failed {
-                var marks: u64 = 0
-                for (which, part) in made.parts {
-                    if which != PATCH { marks = marks.wrapping_mul(31) ^ mark_of(part.value) }
-                }
+        if (kind == TILE or kind == SUMMARY) and not torn {
+            if made.failed {
+                // Nobody's told of a mistake, but what's over it is made with the hole, and again once that's gone.
+                self.sent.set(key(SUMMARY, d, x, z), marks)
+                self.look_over(d, x, z, marks, false)
+            } else {
                 self.compare(key(SUMMARY, d, x, z), marks, d, x, z)
             }
         }
         if kind == SUMMARY or kind == PATCHES { return out }
 
         if torn or made.failed {
-            let last = self.answers.find(k)
+            let last = if quiet { self.answers.peek(k) } else { self.answers.find(k) }
             for asker in t.askers { out.push((asker, if let a = last { Reply.Ready(a.copy()) } else if made.failed { Reply.Failed } else { Reply.Later })) }
             return out
         }
@@ -698,15 +716,53 @@ impl Desk {
         if kind == OVERVIEW and self.sent.get(k) != some(mark) { self.made_at.insert(k, unsafe { Instant.now() }) }
         // One nobody has isn't remembered, so that a client can't fill the memory with what isn't there.
         if kind != MOBS and (not t.askers.is_empty() or self.sent.get(k) != none) { self.compare(k, mark, d, x, z) }
-        let answer = Shared(Answer { body: made.body.copy(), raw: made.raw, mark: mark, timing: made.timing })
-        let weight = answer.value.body.len() + 300
+        let answer = Shared(Answer { body: made.body.copy(), raw: made.raw, mark: mark, timing: made.timing, made_of: t.made_of.copy() })
+        let weight = answer.value.body.len() + t.made_of.len() * 8 + 300
         // What's made ahead, or again, never pushes out what someone has asked for since.
         if quiet { self.answers.renew(k, answer.copy(), weight) } else if t.askers.is_empty() { self.answers.insert_unasked(k, answer.copy(), weight) } else { self.answers.insert(k, answer.copy(), weight) }
         self.share_room()
         if stale or t.dated { self.old.insert(k) } else { self.old.remove(k) }
         if kind == MOBS { self.made_at.insert(k, unsafe { Instant.now() }) }
+        if is_coarse(kind) {
+            // Something under it may have changed since its parts were gathered, however long it waited to be made.
+            if self.answers.contains(k) and self.has_changed_under(k, t.made_of) { self.remake(k) } else { self.telling.remove(k) }
+        }
         for asker in t.askers { out.push((asker, Reply.Ready(answer.copy()))) }
         return out
+    }
+
+    // The mark of a tile's summaries as they are now, as far as anyone has looked.
+    fn mark_now(self, d: usize, x: i32, z: i32) -> u64? {
+        if not self.places[d].regions.contains((x >> 3, z >> 3)) { return some(mark_of_nothing()) }
+        return self.sent.get(key(SUMMARY, d, x, z))
+    }
+
+    // Whether a coarser tile that was made of these would be made of others now.
+    fn has_changed_under(self, k: u64, made_of: List<u64>) -> bool {
+        let (kind, d, x, z) = unkey(k)
+        let across = i32.wrap(parts_across(usize.wrap(kind)))
+        for (slot, mark) in made_of.enumerate() {
+            let i = i32.wrap(slot)
+            if let now = self.mark_now(d, x * (across - 2) - 1 + i % across, z * (across - 2) - 1 + i / across) {
+                if now != mark { return true }
+            }
+        }
+        return false
+    }
+
+    // Has the coarser tiles over a tile made again that were made of something else than its summaries as they are now.
+    // `shows` if that's to be told, which waits for them then.
+    fn look_over(mut self, d: usize, x: i32, z: i32, mark: u64, shows: bool) {
+        for over in self.kept_over(d, x, z) {
+            let (kind, _, ox, oz) = unkey(over)
+            let across = i32.wrap(parts_across(usize.wrap(kind)))
+            let slot = usize.wrap((z - oz * (across - 2) + 1) * across + x - ox * (across - 2) + 1)
+            var is_same = false
+            if let a = self.answers.peek(over) { is_same = slot < a.value.made_of.len() and a.value.made_of[slot] == mark }
+            if is_same { continue }
+            if shows { self.telling.insert(over) }
+            self.remake(over)
+        }
     }
 
     // Whether something's only made to see if it's changed. That mustn't alter what's kept, nor for how long: a tile
@@ -725,10 +781,8 @@ impl Desk {
         let (kind, _, _, _) = unkey(k)
         self.unchecked.remove(k)
         let known = self.sent.get(k)
-        // Its mark was let go of long ago, so whatever's kept over it may be of something else.
-        if known == none and kind == SUMMARY {
-            for over in self.kept_over(d, x, z) { self.remake(over) }
-        }
+        self.sent.set(k, mark)
+        if kind == SUMMARY { self.look_over(d, x, z, mark, known != none and known != some(mark)) }
         if let was = known {
             if was != mark {
                 let now = unsafe { Instant.now() }
@@ -737,12 +791,6 @@ impl Desk {
                 } else if kind == TILE or kind == SUMMARY {
                     // The page works out for itself which coarser tiles are over a tile.
                     self.places[d].tiles.insert((x, z), now)
-                    if kind == SUMMARY {
-                        for over in self.kept_over(d, x, z) {
-                            self.telling.insert(over)
-                            self.remake(over)
-                        }
-                    }
                 } else if is_coarse(kind) {
                     // As a rule the tile that changed under it is still to be told, and it's told with that. If
                     // not, one that's under it stands for it.
@@ -751,7 +799,6 @@ impl Desk {
                 }
             }
         }
-        self.sent.set(k, mark)
     }
 
     // Whether a tile under a coarser one, or beside it, is still to be told of.
@@ -843,7 +890,8 @@ impl Desk {
         self.failed.remove(k)
         if self.answers.contains(k) { self.old.insert(k) }
         if let t = mut self.tasks.find(k) {
-            if t.started or t.missing > 0 {
+            // One that has its parts already, and only waits to be made, is as much out of date as one that's being made.
+            if t.started or t.missing > 0 or not t.parts.is_empty() {
                 if is_coarse(k >> 56) { t.dated = true } else { t.again = true }
             }
         }
@@ -852,11 +900,15 @@ impl Desk {
     // Makes something again, to see whether what's sent has changed. A save alone isn't told to anyone:
     // it would say where someone is busy underground.
     fn check(mut self, k: u64) {
+        let (kind, d, x, z) = unkey(k)
         if not self.listening {
             self.unchecked.insert(k)
+            // Whoever asks for something over it has it looked at first.
+            if kind == TILE or kind == SUMMARY {
+                for over in self.kept_over(d, x, z) { self.old.insert(over) }
+            }
             return
         }
-        let (kind, _, _, _) = unkey(k)
         if is_coarse(kind) {
             self.remake(k)
             return
@@ -866,6 +918,7 @@ impl Desk {
             return
         }
         if not self.tasks.contains(k) { self.add_task(k, String()) } else if self.tasks[k].by == AHEAD { self.bring_forward(k, String()) }
+        self.tasks[k].checks = true
     }
 
     fn make_again(mut self, k: u64, wait: u64) {
@@ -896,7 +949,14 @@ impl Desk {
         self.later.retain(|l| now.nanos_since(l.0) < l.1)
         for k in due {
             // Without anyone listening it's made when it's next asked for.
-            if self.sent.get(k) != none { self.check(k) }
+            if self.sent.get(k) != none {
+                self.check(k)
+                continue
+            }
+            // A tile nobody has may still be a part of something that's kept.
+            let (kind, d, x, z) = unkey(k)
+            let summary = key(SUMMARY, d, x, z)
+            if (kind == TILE or kind == SUMMARY) and (self.sent.get(summary) != none or not self.kept_over(d, x, z).is_empty()) { self.check(summary) }
         }
         // A mistake that hits a great many isn't worth remembering one by one.
         if self.failed.len() > REMEMBERED { self.failed.clear() }
@@ -962,6 +1022,22 @@ pub fn network_of(address: String) -> String {
 // Whether a line is of what's made without anyone waiting for it.
 fn is_nobody(by: String) -> bool {
     return by.is_empty() or by == AHEAD or by == BEHIND
+}
+
+// A mark for a tile's summaries, all of them together. The patch of its overview isn't one of them.
+fn mark_of_parts(parts: List<(usize, Shared<List<u8>>)>) -> u64 {
+    var marks: u64 = 0
+    for (which, part) in parts {
+        if which != PATCH { marks = marks.wrapping_mul(31) ^ mark_of(part.value) }
+    }
+    return marks
+}
+
+// The same for a tile with nothing there.
+fn mark_of_nothing() -> u64 {
+    var marks: u64 = 0
+    for _ in 1..COARSEST + 1 { marks = marks.wrapping_mul(31) ^ mark_of([]) }
+    return marks
 }
 
 // Whether it's a tile of one of the coarser levels.

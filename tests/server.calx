@@ -3,14 +3,16 @@
 ///     calx test tests/server.calx
 module tests.server
 
-import std.fs.{make_dir_all, read as read_file, read_part, remove_dir_all, temp_dir, write, write_parts, write_text}
+import std.fs.{make_dir_all, read as read_file, read_part, remove_dir_all, remove_file, temp_dir, write, write_parts, write_text}
 import std.nbt.{Tag}
 import std.nbt.region.{RegionFile}
+import std.random.{Random}
 import std.thread
 import std.thread.{Task}
+import std.time.{Instant}
 import std.zip.{Writer}
 import server.chunk.{Chunk, Memo}
-import server.desk.{Desk, MEMORY, MOBS, Reply, network_of, to_keep}
+import server.desk.{Changes, Desk, MEMORY, MOBS, Reply, network_of, to_keep}
 import server.dimensions.{Dimension, find_dimensions, name_of, open_packs, region_at}
 import server.jar.{Jar}
 import server.levels.{COARSEST, summaries}
@@ -804,6 +806,72 @@ fn what_was_made_ahead_is_told_of_once_someone_has_it() {
     remove_dir_all(world)!
 }
 
+// What a reader was given for a job, which says how long it takes: what's asked for, and how many of its chunks are
+// known already.
+fn effort(j: Job) -> String {
+    let what = match j.want {
+        Tile => String("tile"),
+        Summary => String("summary"),
+        Patch => String("patch"),
+        Level(l) => "level {l}",
+        Overview => String("overview"),
+        Mobs => String("mobs"),
+    }
+    return "{what} {j.x} {j.z} with {j.chunks.count(|c| c != none)} chunks"
+}
+
+@test
+fn nobody_can_tell_hidden_saves_by_what_is_kept() {
+    let world = temp_dir()!
+    make_dir_all("{world}/region")!
+    for at in [(-1, -1), (0, -1), (-1, 0), (0, 0)] { write_text("{world}/region/r.{at.0}.{at.1}.mca", "")! }
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    for listening in [false, true] {
+        // Two desks with little room, asked for the same things. The game saves under one of them all the while, and
+        // nothing that shows ever changes.
+        var still = Desk.new([d.copy()], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 3 << 20)
+        var dug = Desk.new([d.copy()], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 3 << 20)
+        if listening {
+            still.listen()
+            dug.listen()
+        }
+        var r = Random.new(5)
+        var kept: usize = 0
+        var made: usize = 0
+        for i in 0u32..1500 {
+            for _ in 0..r.below(3) {
+                let (x, z) = (i32.wrap(r.range(-8, 8)), i32.wrap(r.range(-8, 8)))
+                dug.hear(News.Saved { dimension: 0, x: x >> 3, z: z >> 3, chunks: [u16.wrap((z & 7) * 4 * 32 + 33 + (x & 7) * 4)], fresh: false, gone: false })
+            }
+            still.tick()
+            dug.tick()
+            while let j = still.next() { _ = still.done(pretend(j)) }
+            while let j = dug.next() { _ = dug.done(pretend(j)) }
+            // Places near each other for a while, and then others, as when someone looks around.
+            let (level, overview, x, z) = anything(mut r)
+            let a = still.ask(0, level, overview, x, z, i, "someone")
+            let b = dug.ask(0, level, overview, x, z, i, "someone")
+            assert((a == none) == (b == none), "ask {i}, {level} {overview} {x} {z}, is kept by one of them alone")
+            if a != none { kept += 1 }
+            var of_one: List<String> = []
+            var of_other: List<String> = []
+            while let j = still.next() {
+                of_one.push(effort(j))
+                _ = still.done(pretend(j))
+            }
+            while let j = dug.next() {
+                of_other.push(effort(j))
+                _ = dug.done(pretend(j))
+            }
+            made += of_one.len()
+            assert(of_one == of_other, "ask {i}, {level} {overview} {x} {z}, took {of_one} and {of_other}")
+        }
+        // Enough of both, or this would say nothing.
+        assert(kept > 100 and made > 1000, "{kept} kept and {made} made")
+    }
+    remove_dir_all(world)!
+}
+
 @test
 fn what_is_made_ahead_never_pushes_out_what_someone_asked_for() {
     var s: Store<List<u8>> = Store.new(1000)
@@ -814,6 +882,371 @@ fn what_is_made_ahead_never_pushes_out_what_someone_asked_for() {
     s.insert_unasked(0, Shared(List<u8>()), 100)
     for k in 200u64..206 { s.insert(k, Shared(List<u8>()), 100) }
     assert(not s.contains(0) and s.contains(205))
+}
+
+/// How many storms at once.
+const STORMS: u64 = 12
+
+// A world that's only numbers, so what's right is always known: one for each tile, and which regions have a file.
+struct Numbers {
+    folder: String
+    tiles: Map<(i32, i32), u32>
+    there: Set<(i32, i32)>
+    // What's changed on the disk that the watcher hasn't told of yet.
+    news: List<News>
+    // The jobs that readers have, each with what it read if it's read that already.
+    held: List<(Job, List<u8>?)>
+    // What clients wait for, and may let go of.
+    waiting: List<(u32, usize, bool, i32, i32)>
+    next: u32
+    // What someone has on their screen, until they're told that it's changed.
+    seen: Map<(usize, bool, i32, i32), List<u8>>
+}
+
+impl Numbers {
+    fn at(self, x: i32, z: i32) -> List<u8> {
+        if not self.there.contains((x >> 3, z >> 3)) { return [] }
+        let n = self.tiles.get((x, z)) ?? 0
+        return [1, u8.wrap(n), u8.wrap(n >> 8), u8.wrap(n >> 16)]
+    }
+
+    // What the answer to something must be. A coarser one is all its parts, side by side.
+    fn right(self, level: usize, overview: bool, x: i32, z: i32) -> List<u8> {
+        if level == 0 and not overview { return self.at(x, z) }
+        let across = if overview { 8 } else { (1i32 << u32.wrap(level)) + 2 }
+        let (left, top) = if overview { (x * 8, z * 8) } else { (x * (across - 2) - 1, z * (across - 2) - 1) }
+        var all: List<Shared<List<u8>>?> = []
+        for pz in top..top + across {
+            for px in left..left + across {
+                let part = self.at(px, pz)
+                all.push(if part.is_empty() { none } else { some(Shared(part)) })
+            }
+        }
+        return beside(all, overview)
+    }
+}
+
+// What a reader makes of a job. `tile` is what the tile was when it was read.
+fn make(j: Job, tile: List<u8>, torn: bool, late: bool) -> Done {
+    var done = Done { id: j.id, body: [], raw: 0, timing: String(), took: 0, chunks: [], parts: [], late: false, torn: false, failed: false, notes: [] }
+    if is_part_of_coarser(j.want) {
+        done.torn = torn
+        done.late = late
+        if torn { return done }
+        for which in 1usize..5 {
+            if (which < 4 and j.want != Want.Patch) or (which == 4 and (j.patch or j.want == Want.Patch)) { done.parts.push((which, Shared(tile.copy()))) }
+        }
+        if j.want == Want.Tile { done.body = tile.copy() }
+    } else {
+        done.body = beside(j.parts, j.want == Want.Overview)
+    }
+    done.raw = done.body.len()
+    return done
+}
+
+fn is_part_of_coarser(want: Want) -> bool {
+    return want == Want.Tile or want == Want.Summary or want == Want.Patch
+}
+
+// The parts side by side, or nothing if there are none but those along the edge, which are its neighbours'.
+fn beside(parts: List<Shared<List<u8>>?>, overview: bool) -> List<u8> {
+    var across: usize = 1
+    while across * across < parts.len() { across += 1 }
+    var out: List<u8> = []
+    var inside = false
+    for (i, p) in parts.enumerate() {
+        let (x, z) = (i % across, i / across)
+        if let some_part = p {
+            out.extend(some_part.value)
+            if overview or (x > 0 and z > 0 and x < across - 1 and z < across - 1) { inside = true }
+        } else {
+            out.push(0)
+        }
+    }
+    return if inside { out } else { List<u8>() }
+}
+
+// What there is to ask for in and around four regions.
+fn anything(r: mut Random) -> (usize, bool, i32, i32) {
+    let near = |n: i64, l: u32| i32.wrap(n) >> l
+    let (x, z) = (r.range(-9, 9), r.range(-9, 9))
+    return match r.below(8) {
+        0 | 1 => (0, false, near(x, 0), near(z, 0)),
+        2 | 3 => (1, false, near(x, 1), near(z, 1)),
+        4 => (2, false, near(x, 2), near(z, 2)),
+        5 | 6 => (3, false, near(x, 3), near(z, 3)),
+        _ => (0, true, near(x, 3), near(z, 3)),
+    }
+}
+
+// Everyone who's told of a tile asks again for it, and for what's over it or beside that, if it's on their screen.
+fn tell(desk: mut Desk, w: mut Numbers, c: Changes) {
+    var again: List<(usize, bool, i32, i32)> = []
+    for (x, z) in c.tiles {
+        for level in 0usize..4 {
+            let l = u32.wrap(level)
+            for i in 0..9 { again.push((level, false, (x + i % 3 - 1) >> l, (z + i / 3 - 1) >> l)) }
+        }
+    }
+    for (x, z) in c.regions { again.push((0, true, x, z)) }
+    for (level, overview, x, z) in again {
+        if w.seen.remove((level, overview, x, z)) != none { put_on_screen(mut desk, mut w, level, overview, x, z, "someone", false) }
+    }
+}
+
+// Someone asks for something, and has it on their screen once it comes.
+fn put_on_screen(desk: mut Desk, w: mut Numbers, level: usize, overview: bool, x: i32, z: i32, client: String, in_order: bool) {
+    w.next += 1
+    if let reply = desk.ask(0, level, overview, x, z, w.next, client, in_order) {
+        if let body = body_of(reply) { w.seen.insert((level, overview, x, z), body) }
+    } else {
+        w.waiting.push((w.next, level, overview, x, z))
+    }
+}
+
+// What's on someone's screen and isn't so, though nobody told them.
+fn untold(w: Numbers) -> List<String> {
+    var out: List<String> = []
+    for (k, body) in w.seen {
+        let (level, overview, x, z) = k
+        if body != w.right(level, overview, x, z) { out.push("{if overview { String("overview") } else { "level {level}" }} {x} {z}") }
+    }
+    return out
+}
+
+fn finish(desk: mut Desk, w: mut Numbers, i: usize, torn: bool, late: bool) {
+    let (j, known) = w.held.remove(i)
+    var now = known ?? w.at(j.x, j.z)
+    // One that's late is an older version, which stands in while the game is saving.
+    if late and not now.is_empty() { now = [1, 77, 0, 0] }
+    for (asker, r) in desk.done(make(j, now, torn, late)) {
+        let i_asked = w.waiting.position(|q| q.0 == asker) else continue
+        let (_, level, overview, x, z) = w.waiting.remove(i_asked)
+        if let body = body_of(r) { w.seen.insert((level, overview, x, z), body) }
+    }
+}
+
+// One thing that happens in a storm.
+fn gust(desk: mut Desk, w: mut Numbers, r: mut Random) {
+    match r.below(20) {
+        0 | 1 | 2 | 3 => {
+            let (level, overview, x, z) = anything(mut r)
+            put_on_screen(mut desk, mut w, level, overview, x, z, "{r.below(3)}", r.coin())
+        },
+        4 | 5 => {
+            // Someone hangs up.
+            if not w.waiting.is_empty() {
+                let (id, level, overview, x, z) = w.waiting.remove(r.index(w.waiting.len()))
+                desk.forget(0, level, overview, x, z, id)
+            }
+        },
+        6 | 7 => {
+            let (x, z) = (i32.wrap(r.range(-8, 8)), i32.wrap(r.range(-8, 8)))
+            // Few numbers, so that a tile is often what it was before. Half the saves change nothing that shows.
+            if r.coin() { w.tiles.insert((x, z), r.next_u32() % 3) }
+            if w.there.contains((x >> 3, z >> 3)) {
+                w.news.push(News.Saved { dimension: 0, x: x >> 3, z: z >> 3, chunks: [u16.wrap((z & 7) * 4 * 32 + 33 + (x & 7) * 4)], fresh: false, gone: false })
+            }
+        },
+        8 => {
+            // A region's file goes away, or comes back.
+            if r.below(4) == 0 {
+                let at = (i32.wrap(r.range(-1, 1)), i32.wrap(r.range(-1, 1)))
+                toggle(mut w, at)
+            }
+        },
+        9 | 10 | 11 => {
+            if not w.news.is_empty() { desk.hear(w.news.remove(0)) }
+        },
+        12 | 13 | 14 => {
+            if desk.busy() < 5 {
+                if let j = desk.next() {
+                    let now = w.at(j.x, j.z)
+                    w.held.push((j, if r.coin() { some(now) } else { none }))
+                }
+            }
+        },
+        15 | 16 | 17 => {
+            if not w.held.is_empty() {
+                let i = r.index(w.held.len())
+                finish(mut desk, mut w, i, r.below(12) == 0, r.below(12) == 0)
+            }
+        },
+        18 => desk.tick(),
+        _ => {
+            if let c = desk.changes() { tell(mut desk, mut w, c) }
+            if r.below(10) == 0 {
+                if desk.listening { desk.listening = false } else { desk.listen() }
+            }
+        },
+    }
+}
+
+fn toggle(w: mut Numbers, at: (i32, i32)) {
+    let file = "{w.folder}/r.{at.0}.{at.1}.mca"
+    var all: List<u16> = []
+    for i in 0u16..1024 { all.push(i) }
+    if w.there.contains(at) {
+        w.there.remove(at)
+        remove_file(file)!
+        w.news.push(News.Saved { dimension: 0, x: at.0, z: at.1, chunks: all, fresh: false, gone: true })
+    } else {
+        w.there.insert(at)
+        write_text(file, "")!
+        w.news.push(News.Saved { dimension: 0, x: at.0, z: at.1, chunks: all, fresh: true, gone: false })
+    }
+}
+
+fn body_of(r: Reply) -> List<u8>? {
+    return match r {
+        Ready(a) => some(a.value.body.copy()),
+        Kept(a) => some(a.value.body.copy()),
+        _ => none,
+    }
+}
+
+// A desk over four regions of nothing in particular, with room for so many bytes, in a new folder.
+fn desk_of_numbers(world: String, room: usize) -> Desk {
+    make_dir_all("{world}/region")!
+    for at in [(-1, -1), (0, -1), (-1, 0), (0, 0)] { write_text("{world}/region/r.{at.0}.{at.1}.mca", "")! }
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    return Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], room)
+}
+
+// The chunk at 1, 1 is saved, which only the tile at 0, 0 shows.
+fn saved_there() -> News {
+    return News.Saved { dimension: 0, x: 0, z: 0, chunks: [33], fresh: false, gone: false }
+}
+
+@test
+fn a_change_is_looked_at_though_someone_else_hangs_up() {
+    let world = temp_dir()!
+    var desk = desk_of_numbers(world, 100000)
+    desk.listen()
+    // One has the tile at 0, 0 on their screen, and then so much else is asked for that it isn't kept.
+    for x in 0..5 {
+        _ = desk.ask(0, 0, false, x, 0, 1, "one")
+        while let j = desk.next() { _ = desk.done(pretend(j)) }
+    }
+    desk.hear(saved_there())
+    // Before it's been looked at again, another asks for it too, and changes their mind.
+    assert(desk.ask(0, 0, false, 0, 0, 2, "two") == none, "it was still kept")
+    desk.forget(0, 0, false, 0, 0, 2)
+    var is_made = false
+    while let j = desk.next() {
+        if j.want == Want.Tile and j.x == 0 and j.z == 0 { is_made = true }
+        _ = desk.done(pretend(j))
+    }
+    assert(is_made, "nobody looks whether it's changed, so the first is never told")
+    remove_dir_all(world)!
+}
+
+@test
+fn a_coarse_tile_is_right_after_a_read_that_failed_while_nobody_listened() {
+    let world = temp_dir()!
+    var desk = desk_of_numbers(world, 1 << 26)
+    let before: List<u8> = [1, 1, 1, 1]
+    let after: List<u8> = [1, 2, 2, 2]
+    assert(desk.ask(0, 1, false, 0, 0, 1, "one") == none)
+    while let j = desk.next() { _ = desk.done(make(j, before, false, false)) }
+    desk.hear(saved_there())
+    // The first look comes while the game is writing it.
+    _ = desk.ask(0, 1, false, 0, 0, 2, "one")
+    desk.tick()
+    while let j = desk.next() { _ = desk.done(make(j, before, true, false)) }
+    _ = desk.ask(0, 1, false, 0, 0, 3, "one")
+    desk.tick()
+    unsafe { thread.sleep(1100000000) }
+    var body: List<u8> = []
+    for i in 0u32..4 {
+        desk.tick()
+        while let j = desk.next() {
+            let now = if j.x == 0 and j.z == 0 { after.copy() } else { before.copy() }
+            _ = desk.done(make(j, now, false, false))
+        }
+        if let r = desk.ask(0, 1, false, 0, 0, 4 + i, "one") { body = body_of(r) ?? List<u8>() }
+    }
+    assert(body.count(|b| b == 2) == 3, "it's still made of what was there before")
+    remove_dir_all(world)!
+}
+
+@test
+fn all_is_right_again_once_a_storm_is_over() {
+    var desks: List<Desk> = []
+    var worlds: List<Numbers> = []
+    for seed in 0u64..STORMS {
+        var r = Random.new(seed + 1)
+        let world = temp_dir()!
+        make_dir_all("{world}/region")!
+        var w = Numbers { folder: "{world}/region", tiles: Map(), there: Set(), news: [], held: [], waiting: [], next: 0, seen: Map() }
+        for at in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+            w.there.insert(at)
+            write_text("{world}/region/r.{at.0}.{at.1}.mca", "")!
+        }
+        let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+        // Half of them have so little room that answers are let go of all the time.
+        var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], if seed % 2 == 0 { 1 << 26 } else { 60000 })
+        for _ in 0..4000 { gust(mut desk, mut w, mut r) }
+        for at in [(-1, -1), (0, -1), (-1, 0), (0, 0)] { if not w.there.contains(at) { toggle(mut w, at) } }
+        for n in w.news { desk.hear(n) }
+        w.news.clear()
+        while not w.held.is_empty() { finish(mut desk, mut w, 0, false, false) }
+        desks.push(desk)
+        worlds.push(w)
+    }
+    // Someone listens and nobody asks, as when a page is only looked at. An overview may be some ten seconds late, and what
+    // couldn't be read is tried again after one.
+    var quiet: List<String> = []
+    let from = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(from) < 16.0 {
+        quiet.clear()
+        for i in 0..desks.len() {
+            if not desks[i].listening { desks[i].listen() }
+            desks[i].tick()
+            while let j = desks[i].next() {
+                worlds[i].held.push((j, none))
+                finish(mut desks[i], mut worlds[i], 0, false, false)
+            }
+            if let c = desks[i].changes() { tell(mut desks[i], mut worlds[i], c) }
+            for one in untold(worlds[i]) { quiet.push("storm {i}: {one}") }
+        }
+        if quiet.is_empty() { break }
+        unsafe { thread.sleep(200000000) }
+    }
+    // Then everyone goes on asking, as those who look about do.
+    var wrong: List<String> = []
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(start) < 8.0 {
+        wrong.clear()
+        for i in 0..desks.len() {
+            for (level, overview, reach) in [(0usize, false, 9), (1, false, 5), (2, false, 3), (3, false, 2), (0, true, 1)] {
+                for z in -reach..reach {
+                    for x in -reach..reach {
+                        var reply = desks[i].ask(0, level, overview, x, z, 7, "someone")
+                        while reply == none {
+                            let j = desks[i].next() else break
+                            let now = worlds[i].at(j.x, j.z)
+                            for (asker, r) in desks[i].done(make(j, now, false, false)) {
+                                if asker == 7 { reply = some(r.copy()) }
+                            }
+                        }
+                        let got = if let r = reply { body_of(r) } else { none }
+                        if got != some(worlds[i].right(level, overview, x, z)) { wrong.push("storm {i}: {if overview { String("overview") } else { "level {level}" }} {x} {z}") }
+                    }
+                }
+            }
+            desks[i].tick()
+            while let j = desks[i].next() {
+                let now = worlds[i].at(j.x, j.z)
+                _ = desks[i].done(make(j, now, false, false))
+            }
+        }
+        if wrong.is_empty() { break }
+        unsafe { thread.sleep(100000000) }
+    }
+    for w in worlds { remove_dir_all(w.folder.trim_suffix("/region").copy())! }
+    let never = "{quiet.len()} on a screen that nobody was told of: {quiet[..quiet.len().min(12)].join(", ")}"
+    assert(quiet.is_empty() and wrong.is_empty(), "{never}. {wrong.len()} still wrong, {wrong.count(|w| w.contains("overview"))} of them overviews and {wrong.count(|w| w.contains("level 0"))} near tiles: {wrong[..wrong.len().min(12)].join(", ")}")
 }
 
 // Something as big as what a reader makes of a job on a real world, without reading one.
