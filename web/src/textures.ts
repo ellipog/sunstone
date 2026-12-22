@@ -20,6 +20,8 @@ export interface Textures {
   size: number;
   layers: number;
   moving: Moving[];
+  /** The average colour of each layer, four bytes each. */
+  averages: Uint8Array;
 }
 
 /** Bytes the textures take on the graphics card. */
@@ -48,7 +50,8 @@ export function upload(gl: WebGL2RenderingContext, file: ArrayBuffer): Textures 
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  return { texture, size, layers, moving: [] };
+  // The last size is a pixel for each.
+  return { texture, size, layers, moving: [], averages: new Uint8Array(file.slice(at - layers * 4, at)) };
 }
 
 /** Takes in the frames of the textures that move. Until then each shows its first. */

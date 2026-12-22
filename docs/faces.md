@@ -55,6 +55,8 @@ Everything a tile needs is in its own memory. So workers need not agree on anyth
 
 Four corners and a look. A corner has its place in 64ths of a cell, 10 bits each way from 4 cells before its own, then its place on the texture in eighths of a pixel and which of the side's shades it takes.
 
+A block that's no whole cube, such as a path or a slab, leaves out the walls that the one beside it covers. The server only leaves out what a whole cube hides. Two of the same block cover each other's walls even if their texture has holes, and otherwise only a solid wall covers another. Across a tile's border nobody's asked, so there the wall stays.
+
 ## Groups
 
 Faces are kept by pass, and in each pass by the way they look: north, west, up, east, south, down. What can be seen from above and one corner lies in one or two stretches, so the rest is never sent. Each pass ends with its quads. Leaves have groups of their own, and so have the sides between two leaves.

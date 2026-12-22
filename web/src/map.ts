@@ -1,7 +1,11 @@
 // The map: what's loaded, what's drawn, and where it's looked at from.
 import { FLUID, plainName, SOLID } from "./look";
 import { keyOf, Land, type LandLimits } from "./land";
-import { clamp, dot, inView, looking, type Mat4, mix, multiply, orthographic, perspective, smooth, unit, type Vec3, cross } from "./math";
+import { clamp, dot, inView, looking, type Mat4, mix, multiply, orthographic, perspective, smooth, undo, unit, type Vec3, cross } from "./math";
+import { Darkroom, type Lens } from "./darkroom";
+import { HIGH } from "./rays/grid";
+import { AROUND, Tracer } from "./rays/tracer";
+import { type Look, lookOf, USUAL } from "./looks";
 import { FaceStore, type Kept } from "./faces/store";
 import { Blocks, tablesOf } from "./ready";
 import {
@@ -36,6 +40,17 @@ export interface View {
   far: number;
   turn: number;
   tilt: number;
+}
+
+/** Where someone who walks about in the world looks from. */
+export interface Eyes {
+  at: Vec3;
+  turn: number;
+  /** How far down they look, in radians, or up if it's less than 0. */
+  tilt: number;
+  /** How much they see up and down, in radians, and from how near on. */
+  field: number;
+  near: number;
 }
 
 export interface Found {
@@ -223,7 +238,9 @@ interface Drawn {
   edges: number;
 }
 
-const FOV = 0.82;
+export const FOV = 0.82;
+/** What stands for the view's distance while someone walks: how far off there are sharp shadows, and such. */
+const STROLL = 64;
 /** Pixels a block is wide at one block's distance, in a window 900 high. */
 const SPREAD = 900 / (2 * Math.tan(FOV / 2));
 /** How many milliseconds ahead of a moving view its tiles are asked for. */
@@ -290,6 +307,21 @@ export class SunMap {
   private strain = 1;
   /** Colours each level its own, to see where they change. */
   marks = false;
+  /**
+   * Who walks about, while someone does. It's asked before each frame where they are after so many
+   * milliseconds, and whether they moved. The map's own view goes along with them.
+   */
+  walker: ((gone: number) => { eyes: Eyes; moved: boolean }) | null = null;
+  private eyes: Eyes | null = null;
+  private darkroom!: Darkroom;
+  /** What sends rays, once a look has asked for it, and how many blocks its cells are wide. */
+  private tracer: Tracer | null = null;
+  private grain = 1;
+  /** Whether the graphics card can trace rays. */
+  readonly traces: boolean;
+  private looks: Look = lookOf(null);
+  /** The look that's chosen, until its shaders are compiled. */
+  private nextLook: Look | null = null;
 
   private readonly dimensions: Dimension[];
   private readonly numbered: boolean;
@@ -390,6 +422,7 @@ export class SunMap {
     this.numbered = world.dimensions !== undefined && world.dimensions.length > 0;
     this.dimensions = this.numbered ? world.dimensions! : [{ id: "minecraft:overworld", name: "Overworld", sky: true, regions: world.regions }];
     this.chosen = this.fit = suits(gl);
+    this.traces = Tracer.fits(gl);
     this.view = { x: world.spawn[0], y: world.spawn[1], z: world.spawn[2], far: 190, turn: -0.62, tilt: 0.62 };
     this.goal = { ...this.view };
     this.last = { ...this.view };
@@ -508,6 +541,57 @@ export class SunMap {
     this.shadowed = on;
     this.cast = null;
     this.wake();
+  }
+
+  /** The look that's on, by its id in looks.ts. A new one shows once its shaders are compiled, and the old one until then. */
+  get look(): string {
+    return (this.nextLook ?? this.looks).id;
+  }
+
+  set look(id: string) {
+    const look = this.traces || !lookOf(id).traced ? lookOf(id) : lookOf(null);
+    this.nextLook = look === this.looks ? null : look;
+    this.wake();
+  }
+
+  private readonly turned = new Map<string, number[]>();
+
+  /** What a look's knobs are at, in the order it has them. */
+  knobs(id: string): number[] {
+    return this.turned.get(id) ?? (lookOf(id).knobs ?? []).map((k) => k.usual);
+  }
+
+  /** Turns one of a look's knobs, each from 0 to 1. */
+  turnKnob(id: string, n: number, to: number) {
+    const all = [...this.knobs(id)];
+    if (n >= all.length || !Number.isFinite(to)) return;
+    all[n] = clamp(to, 0, 1);
+    this.turned.set(id, all);
+    this.wake();
+  }
+
+  /**
+   * A small picture of the view as another look has it, `wide` pixels across, or `null` while it
+   * can't be made: until its shaders are compiled, or while the view is on its way elsewhere.
+   */
+  preview(id: string, wide: number): ImageData | null {
+    const look = lookOf(id);
+    if (!this.built || this.lost || this.leaving || !this.isReady(look)) return null;
+    const high = Math.max(1, Math.round((wide * this.canvas.clientHeight) / Math.max(1, this.canvas.clientWidth)));
+    this.draw(performance.now(), this.light(), false, { look, wide, high });
+    return this.darkroom.read("small", look);
+  }
+
+  /** Lets go of what the small pictures needed. */
+  noPreviews() {
+    this.darkroom.leave("small");
+    this.tracer?.leave("small");
+  }
+
+  private isReady(look: Look): boolean {
+    if (!look.traced) return this.darkroom.ready(look);
+    this.tracer ??= new Tracer(this.gl);
+    return this.tracer.ready && this.blocks !== null && this.textures !== null;
   }
 
   /**
@@ -662,6 +746,40 @@ export class SunMap {
     return this.goal;
   }
 
+  /** The state of the block at a place, 0 if nothing was sent there, or `null` where single blocks aren't in. */
+  blockAt(x: number, y: number, z: number): number | null {
+    const n = this.nodeAt(Math.floor(x / TILE), Math.floor(z / TILE));
+    return n?.tile && n.level === 0 ? blockAt(n.tile, x - n.x * TILE, y, z - n.z * TILE) : null;
+  }
+
+  /** The state of the top block at a place, or 0 if it isn't known. */
+  topAt(x: number, z: number): number {
+    return this.land.topAt(x, z);
+  }
+
+  /** Whether there's anything to see in a column: not where the game has made none of it, and not in plain rock. */
+  opens(x: number, z: number): boolean {
+    return this.there.has(keyOf(Math.floor(x / REGION), Math.floor(z / REGION))) && this.land.isOpen(x, z);
+  }
+
+  /** Whether the dimension has a roof over it. */
+  get covered(): boolean {
+    return this.roofed();
+  }
+
+  /** Where the map is seen from now, as someone standing there would see it. */
+  get stand(): Eyes {
+    const { eye, forward } = this;
+    const tilt = -Math.asin(clamp(forward[1], -1, 1));
+    return this.eyes ?? { at: [...eye], turn: this.view.turn, tilt, field: FOV, near: 0.15 };
+  }
+
+  /** Where the map would be seen from with another view. */
+  standAt(v: View): Eyes {
+    const { eye, forward } = this.camera(v, null);
+    return { at: eye, turn: v.turn, tilt: -Math.asin(clamp(forward[1], -1, 1)), field: FOV, near: 0.15 };
+  }
+
   turnBy(turn: number, tilt: number) {
     this.goal = this.sound({ ...this.goal, turn: this.goal.turn + turn, tilt: this.goal.tilt + tilt }, this.goal);
     this.wake();
@@ -736,7 +854,7 @@ export class SunMap {
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
     const up = cross(this.right, this.forward);
-    const t = Math.tan(FOV / 2);
+    const t = Math.tan(this.field / 2);
     const x = ((px / w) * 2 - 1) * t * (w / h);
     const y = (1 - (py / h) * 2) * t;
     return unit([0, 1, 2].map((k) => this.forward[k] + this.right[k] * x + up[k] * y) as Vec3);
@@ -854,8 +972,14 @@ export class SunMap {
     return land;
   }
 
+  private get field(): number {
+    return this.eyes?.field ?? FOV;
+  }
+
   private build() {
     const { gl } = this;
+    this.darkroom = new Darkroom(gl);
+    this.tracer = null;
     this.faces = new FaceStore(gl);
     const read = (vertex: string, fragment: string) => link(gl, this.faces.shader(vertex), fragment, (made) => this.faces.ready(made));
     const block = (pass: "SOLID" | "FADING" | "CUT" | "WATER") => read(BLOCK_VERTEX, blockFragment(pass));
@@ -918,6 +1042,11 @@ export class SunMap {
   // Whether the dimension has a roof, so that it's cut open to look into.
   private roofed(): boolean {
     return !this.dimensions[this.at].sky && this.dimensions[this.at].id !== "minecraft:the_end";
+  }
+
+  // Whether it's cut open now. It isn't for someone inside, who sees the roof over them.
+  private cut(): boolean {
+    return this.roofed() && !this.eyes;
   }
 
   private landOf(dimension: number): { path: (x: number, z: number) => string; level: number } {
@@ -1043,7 +1172,7 @@ export class SunMap {
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
     const off = Math.max(n.off, 12);
-    const wide = (n.wide * h) / (2 * Math.tan(FOV / 2) * off);
+    const wide = (n.wide * h) / (2 * Math.tan(this.field / 2) * off);
     const slope = clamp((s.eye[1] - s.middle[1]) / off, 0.12, 1);
     const pixels = Math.min(wide * wide * slope, w * h);
     const aside = Math.hypot(n.across - this.focus.x, n.down - this.focus.y);
@@ -1288,7 +1417,7 @@ export class SunMap {
       z: clamp(g.z + s[1] * AHEAD, this.bounds[1], this.bounds[3]),
       far: clamp(g.far * Math.exp(clamp(s[2] * AHEAD, -1.2, 1.2)), NEAREST, FARTHEST),
       turn: g.turn + clamp(s[3] * AHEAD, -0.8, 0.8),
-      tilt: clamp(g.tilt + s[4] * AHEAD, 0.12, STEEPEST),
+      tilt: clamp(g.tilt + s[4] * AHEAD, this.eyes ? -STEEPEST : 0.12, STEEPEST),
     };
     const near = Math.hypot(to.x - v.x, to.z - v.z) < v.far * 0.03 && Math.abs(Math.log(to.far / v.far)) < 0.04 && Math.abs(to.turn - v.turn) < 0.04 && Math.abs(to.tilt - v.tilt) < 0.04;
     return near ? null : this.camera(to);
@@ -1621,8 +1750,14 @@ export class SunMap {
 
     if (this.leaving && now - this.leaving.from > 200) this.cross(this.leaving.to);
     if (now > this.focus.until) this.focus.x = this.focus.y = 0;
-    const moving = this.move(gone);
-    this.look(this.leaving?.view ?? this.view);
+    const moving = this.walker && !this.leaving ? this.follow(gone) : this.move(gone);
+    this.aim(this.leaving?.view ?? this.view);
+    if (this.nextLook && this.isReady(this.nextLook)) {
+      this.looks = this.nextLook;
+      this.nextLook = null;
+      if (!this.looks.passes.length && !this.looks.traced) this.darkroom.leave("page");
+      if (!this.looks.traced) this.tracer?.leave("page");
+    }
     // As many tiles as fit in a part of the frame: a small one while the view moves, so it stays smooth.
     const until = performance.now() + (moving ? 5 : 14);
     while (this.textures && this.arrived.length && performance.now() < until) this.take(this.arrived.shift()!);
@@ -1661,7 +1796,8 @@ export class SunMap {
 
     // Another frame at once while something moves, one now and then for water, or none at all.
     const veiled = this.leaving !== null || now - this.arriving < 400;
-    const busy = this.castLater || !this.built || moving || alive || veiled || this.fading || (this.textures !== null && this.arrived.length > 0) || this.land.busy || this.nextLand !== null || (shade !== null && this.land.left > 0);
+    const gathers = this.looks.traced === true && (this.tracer?.busy("page") ?? true);
+    const busy = this.castLater || !this.built || this.nextLook !== null || gathers || moving || alive || veiled || this.fading || (this.textures !== null && this.arrived.length > 0) || this.land.busy || this.nextLand !== null || (shade !== null && this.land.left > 0);
     this.followed = busy;
     if (busy) this.wake();
     else {
@@ -1675,6 +1811,7 @@ export class SunMap {
   private pause(now: number): number {
     let wait = 60000;
     if (this.ripples()) wait = 1000 / this.settings.ripples;
+    if (this.looks.moves && !still.matches) wait = 1000 / Math.max(this.looks.style?.wind ? 30 : 20, this.settings.ripples);
     if (this.strain < 1) wait = Math.min(wait, 500);
     if (this.tally.waiting || this.land.waiting) wait = Math.min(wait, 80);
     let again = this.land.again;
@@ -1774,7 +1911,30 @@ export class SunMap {
     this.wake();
   }
 
+  // Goes along with who walks about. After a rest the time since the last frame says nothing.
+  private follow(gone: number): boolean {
+    const { eyes, moved } = this.walker!(this.followed ? gone : Math.min(gone, 17));
+    // They may have gone back up just now.
+    if (!this.walker) return true;
+    this.eyes = eyes;
+    const [x, y, z] = eyes.at;
+    this.view = { x, y, z, far: STROLL, turn: eyes.turn, tilt: eyes.tilt };
+    this.goal = { ...this.view };
+    this.least = 0;
+    this.unsettled = false;
+    return moved;
+  }
+
+  /** Has the map looked at from a view again, once nobody walks about any more. */
+  comeBack(v: View) {
+    this.walker = null;
+    this.eyes = null;
+    this.jump(v);
+    Object.assign(this.last, this.goal);
+  }
+
   private move(gone: number): boolean {
+    this.eyes = null;
     const ease = 1 - Math.exp(-gone / 70);
     const v = this.view;
     const g = this.goal;
@@ -1818,7 +1978,17 @@ export class SunMap {
   }
 
   // Where the eye is for a view, and what it sees from there.
-  private camera(v: View): Sight {
+  private camera(v: View, eyes = this.eyes): Sight {
+    const wide = this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight) || 1;
+    if (eyes) {
+      const c = Math.cos(v.tilt);
+      const forward: Vec3 = [Math.sin(v.turn) * c, -Math.sin(v.tilt), -Math.cos(v.turn) * c];
+      const right: Vec3 = [Math.cos(v.turn), 0, Math.sin(v.turn)];
+      const eye: Vec3 = [v.x, v.y, v.z];
+      const matrix = multiply(perspective(eyes.field, wide, eyes.near, this.haze()[1] * 1.3 + 200), looking(forward, right));
+      // What's looked at is a bit ahead and at their feet, so the ground before them is the finest.
+      return { forward, right, eye, matrix, middle: [v.x + Math.sin(v.turn) * 8, v.y - 1.6, v.z - Math.cos(v.turn) * 8], away: 8 };
+    }
     const tilt = this.roofed() ? Math.max(v.tilt, this.least) : v.tilt;
     const c = Math.cos(tilt);
     const forward: Vec3 = [Math.sin(v.turn) * c, -Math.sin(tilt), -Math.cos(v.turn) * c];
@@ -1829,13 +1999,12 @@ export class SunMap {
     if (under !== null && this.roofed()) under = Math.max(under, this.land.rockAt(eye[0], eye[2]) + 1);
     if (under !== null) eye[1] = Math.max(eye[1], under + 2.5);
     const near = clamp(Math.min(v.far * 0.05, (eye[1] - (under ?? v.y)) * 0.35), 0.15, 60);
-    const wide = this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight);
-    const matrix = multiply(perspective(FOV, wide || 1, near, this.haze()[1] * 1.3 + v.far * 2), looking(forward, right));
+    const matrix = multiply(perspective(FOV, wide, near, this.haze()[1] * 1.3 + v.far * 2), looking(forward, right));
     return { forward, right, eye, matrix, middle: [v.x, v.y, v.z], away: v.far };
   }
 
   // Puts the eye where the view says, and sizes the canvas for it.
-  private look(v: View) {
+  private aim(v: View) {
     this.sight = this.camera(v);
     ({ forward: this.forward, right: this.right, eye: this.eye, matrix: this.matrix } = this.sight);
     const ratio = Math.min(devicePixelRatio || 1, this.settings.ratio) * (this.eased > 2 ? 0.7 : this.eased > 0 ? 0.85 : 1);
@@ -1857,8 +2026,13 @@ export class SunMap {
     return lightOf(this.dimensions[this.at], this.hour);
   }
 
-  private draw(now: number, light: Daylight, alive: boolean) {
+  // Draws the view on the page, or as a small picture with another look on.
+  private draw(now: number, plain: Daylight, alive: boolean, small?: { look: Look; wide: number; high: number }) {
     const { gl, programs: p } = this;
+    let look = small?.look ?? this.looks;
+    // After the graphics card was lost, rays wait for all they need to be back.
+    if (look.traced && !this.isReady(look)) look = lookOf(null);
+    const light = look.light?.(plain) ?? plain;
     const view = this.leaving?.view ?? this.view;
     const seconds = (now / 1000) % 6283.185;
     const query = this.clock && this.timing.length < 6 ? gl.createQuery() : null;
@@ -1869,12 +2043,16 @@ export class SunMap {
     }
     this.bindShared();
     this.faces.reset();
-    const shadow = this.castShadows(light, view, now, alive);
-    this.tell(light, view, shadow, seconds);
+    const shadow = look.shadows === false ? null : this.castShadows(light, view, now, alive);
+    const around = look.traced ? this.gridAround(view, small !== undefined) : 0;
+    this.tell(light, view, shadow, seconds, look, around);
 
-    const w = this.canvas.width;
-    const h = this.canvas.height;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const w = small?.wide ?? this.canvas.width;
+    const h = small?.high ?? this.canvas.height;
+    // A look that does something to the whole picture has it drawn aside first.
+    const aside = small ? "small" : look.passes.length || look.traced ? "page" : null;
+    const target = aside ? this.darkroom.begin(aside, w, h) : null;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
     gl.viewport(0, 0, w, h);
     this.plain();
     gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -1882,7 +2060,7 @@ export class SunMap {
     const seen = this.drawn.filter((d) => this.inSight(this.matrix, d.node)).sort((a, b) => a.node.off - b.node.off);
     this.faces.hide(seen.map(({ node: n, whole }) => ({
       kept: n.held!.kept, whole,
-      at: { x: n.x * n.wide - this.eye[0], y: n.tile!.floor - this.eye[1], z: n.z * n.wide - this.eye[2], cell: n.cell, solid: this.roofed() ? NO_GROUND : n.held!.solid },
+      at: { x: n.x * n.wide - this.eye[0], y: n.tile!.floor - this.eye[1], z: n.z * n.wide - this.eye[2], cell: n.cell, solid: this.roofed() || this.isUnder() ? NO_GROUND : n.held!.solid },
     })), this.matrix, this.eye[1]);
     this.tally.seen = 0;
     this.tally.levels = [0, 0, 0, 0];
@@ -1893,13 +2071,14 @@ export class SunMap {
     const whole = seen.filter((d) => d.whole);
     const partly = seen.filter((d) => !d.whole);
     // Where the world is cut open, solid blocks may be cut through as well.
-    this.drawPass(this.roofed() ? p.fading : p.solid, whole, 0);
+    this.drawPass(this.cut() ? p.fading : p.solid, whole, 0);
     this.drawPass(p.fading, partly, 0);
     // From far off the depth can't always tell flames, vines and the like from the block behind them,
-    // so what's cut out counts as a hair nearer.
+    // so what's cut out counts as a hair nearer. It's the same hair from any side: one that grew with how
+    // steeply a wall is seen would pull it out through the seam between the blocks before it.
     gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
     gl.enable(gl.POLYGON_OFFSET_FILL);
-    gl.polygonOffset(-1, -2);
+    gl.polygonOffset(0, -2);
     this.drawPass(p.cut, seen, 1);
     gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
@@ -1915,7 +2094,7 @@ export class SunMap {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     // The sky, behind everything.
-    const t = Math.tan(FOV / 2);
+    const t = Math.tan(this.field / 2);
     const up = cross(this.right, this.forward);
     gl.useProgram(p.sky.program);
     gl.uniform3fv(p.sky.at.uForward, this.forward);
@@ -1933,33 +2112,101 @@ export class SunMap {
         this.plain();
         this.bindShared();
       }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
       gl.viewport(0, 0, w, h);
     }
 
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    // Water leaves nothing of how solid the picture is, which is how a look finds it.
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ZERO);
     seen.reverse();
+    // A stair or a slab in water has its walls right where the water ends. The water lies a hair behind, as
+    // in the game, or the two would flicker.
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(0, 16);
     this.drawPass(p.water, seen, 2);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
 
-    const veil = this.leaving ? smooth(0, 180, now - this.leaving.from) : 1 - smooth(0, 350, now - this.arriving);
-    if (veil > 0) {
+    const cover = (color: Vec3, much: number) => {
       gl.disable(gl.DEPTH_TEST);
       gl.bindVertexArray(this.bare);
       gl.useProgram(p.veil.program);
-      gl.uniform4f(p.veil.at.uVeil, light.horizon[0], light.horizon[1], light.horizon[2], veil);
+      gl.uniform4f(p.veil.at.uVeil, ...color, much);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-    }
+    };
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    const wet = this.inFluid();
+    if (wet === "water") cover([0.05, 0.2, 0.42].map((v) => v * mix(1, 0.4, light.night)) as Vec3, 0.55);
+    else if (wet === "lava") cover([0.85, 0.26, 0.02], 0.85);
+    const veil = this.leaving ? smooth(0, 180, now - this.leaving.from) : 1 - smooth(0, 350, now - this.arriving);
+    if (veil > 0) cover(light.horizon, veil);
     gl.disable(gl.BLEND);
+    if (aside) {
+      gl.bindVertexArray(this.bare);
+      this.bindShared();
+      const pixels = w / Math.max(1, small ? 420 : this.canvas.clientWidth);
+      const lens: Lens = {
+        fromScreen: undo(this.matrix), pixels, angle: (2 * Math.tan(this.field / 2)) / h, walking: this.eyes !== null,
+        focus: this.eyes ? 7 : view.far, knobs: this.knobs(look.id),
+      };
+      const out = small && (look.passes.length || look.traced) ? this.darkroom.small("small") : null;
+      if (look.traced) {
+        this.darkroom.resolve(aside);
+        this.tracer!.draw({
+          name: aside, wide: w, high: h, matrix: this.matrix, eye: this.eye, shadow: shadow && this.depth, rays: small ? 24 : 1, moves: !still.matches, out,
+          state: [this.at, ...light.toSun, ...light.sun, this.cast?.things, this.shadowed, around].join(),
+        }, lens);
+      } else this.darkroom.finish(aside, look, lens, out);
+    }
     gl.bindVertexArray(null);
     if (query) {
       gl.endQuery(this.clock!.TIME_ELAPSED_EXT);
       this.timing.push(query);
     }
 
-    const canvas = w * h * (4 + 4 * 8);
-    const card = canvas + this.faces.bytes + this.indexed * 24 + (this.textures ? sizeOf(this.textures) : 0) + this.land.bytes + (this.nextLand?.bytes ?? 0) + this.depthSize ** 2 * 4;
+    const canvas = this.canvas.width * this.canvas.height * (4 + 4 * 8);
+    const card = canvas + this.darkroom.bytes + (this.tracer?.bytes ?? 0) + this.faces.bytes + this.indexed * 24 + (this.textures ? sizeOf(this.textures) : 0) + this.land.bytes + (this.nextLand?.bytes ?? 0) + this.depthSize ** 2 * 4;
     this.tally.card = card / 1048576;
+  }
+
+  // Has the blocks around the view's middle ready for rays, and says how far from it they go: not at all
+  // once the view's so far off that what they'd do couldn't be seen.
+  private gridAround(view: View, small: boolean): number {
+    const { blocks, tracer } = this;
+    if (!blocks || !tracer || !this.textures) return 0;
+    const steps = [150, 320, 640];
+    const wants = this.eyes ? 0 : steps.findIndex((s, i) => view.far < s * (this.grain > 1 << i ? 0.88 : 1));
+    if (wants < 0) return 0;
+    this.grain = 1 << wants;
+    const { land } = this;
+    if (!small) tracer.follow([view.x, view.y, view.z], this.grain, {
+      blocks,
+      square: (tx, tz) => {
+        const n = this.nodeAt(tx, tz);
+        return n?.tile ? { tile: n.tile, cell: n.cell, x: n.x * n.wide, z: n.z * n.wide, serial: n.held!.serial } : null;
+      },
+      ground: (x, z) => land.height(x, z), topAt: (x, z) => land.topAt(x, z), biomeAt: (x, z) => land.biomeAt(x, z),
+    }, this.textures.averages, this.followed ? 4 : 10);
+    return AROUND * this.grain;
+  }
+
+  // Whether who walks about is under ground, where the hills around them hide nothing.
+  private isUnder(): boolean {
+    if (!this.eyes) return false;
+    const h = this.ground(this.eyes.at[0], this.eyes.at[2]);
+    return h !== null && this.eyes.at[1] < h + 1;
+  }
+
+  // What someone's eyes are under the surface of, if they are.
+  private inFluid(): "water" | "lava" | null {
+    if (!this.eyes || !this.blocks) return null;
+    const [x, y, z] = this.eyes.at.map(Math.floor);
+    const id = this.blockAt(x, y, z);
+    if (!id) return null;
+    const { name, props } = this.blocks.get(id);
+    const wet = name === "minecraft:lava" ? "lava" : (this.blocks.flags[id] ?? 0) & FLUID || props.waterlogged === "true" ? "water" : null;
+    // The top of it is an eighth of a block down, if there's nothing of it over it.
+    return wet && (this.eyes.at[1] - y < 0.875 || this.blockAt(x, y + 1, z) === id) ? wet : null;
   }
 
   // The state everything solid is drawn in.
@@ -1992,7 +2239,7 @@ export class SunMap {
   }
 
   // Tells every program about the view and the light at once.
-  private tell(light: Daylight, view: View, shadow: { matrix: Mat4; texel: number } | null, seconds: number) {
+  private tell(light: Daylight, view: View, shadow: { matrix: Mat4; texel: number } | null, seconds: number, look: Look, around: number) {
     const s = this.sceneData;
     const wrap = (v: number) => v - Math.floor(v / 16384) * 16384;
     s.set(this.matrix, 0);
@@ -2003,10 +2250,13 @@ export class SunMap {
     s.set([...light.horizon, this.land.level], 44);
     s.set([...light.zenith, this.eye[1]], 48);
     s.set([...this.haze(), view.x - this.eye[0], view.z - this.eye[2]], 52);
-    s.set([wrap(this.eye[0]), wrap(this.eye[2]), seconds, this.shadowed && light.hasSun ? 1 : 0], 56);
+    s.set([wrap(this.eye[0]), wrap(this.eye[2]), seconds, this.shadowed && light.hasSun && look.shadows !== false ? 1 : 0], 56);
     s.set([...light.base, Math.min(this.limits()[0] * 0.8, 700)], 60);
 
-    s.set([shadow?.texel ?? 0, smooth(380, 620, view.far), SEA, this.dimensions[this.at].id === "minecraft:the_end" ? 1 : this.roofed() ? 2 : 0, this.marks ? 1 : 0, ...this.shadowAt], 64);
+    s.set([shadow?.texel ?? 0, smooth(380, 620, view.far), SEA, this.dimensions[this.at].id === "minecraft:the_end" ? 1 : this.cut() ? 2 : this.roofed() ? 3 : 0, this.marks ? 1 : 0, ...this.shadowAt], 64);
+    const style = { ...USUAL, ...look.style };
+    const level = this.tracer && around ? this.tracer.grid.low[1] + (HIGH * this.grain) / 2 - this.eye[1] : 0;
+    s.set([style.mirror, still.matches ? 0 : style.wind, around, level], 72);
     this.gl.bindBuffer(this.gl.UNIFORM_BUFFER, this.scene);
     this.gl.bufferSubData(this.gl.UNIFORM_BUFFER, 0, s);
   }
@@ -2045,7 +2295,7 @@ export class SunMap {
     gl.uniform1f(p.at.uInto, 1);
     gl.uniform4fv(p.at.uUnder, NONE_OVER);
     // Where a block is six pixels wide, leaves have no holes any more.
-    const leaves = this.canvas.height / (2 * Math.tan(FOV / 2)) / 6;
+    const leaves = this.canvas.height / (2 * Math.tan(this.field / 2)) / 6;
     for (const { node: n, whole } of list) {
       const [x, y, z] = [n.x * n.wide - eye[0], n.tile!.floor - eye[1], n.z * n.wide - eye[2]];
       // The ways a side can look and still be seen: from where the eye is, or from where the light is.
@@ -2089,7 +2339,9 @@ export class SunMap {
     // The steps are whole pixels of the map, so shadows' edges don't crawl as the view slides.
     const texel = (half * 2) / size;
     const step = Math.round(size / 12) * texel;
-    const middle: Vec3 = [view.x, view.y, view.z];
+    // Someone walking has them mostly before them.
+    const before = this.eyes ? reach * 0.6 : 0;
+    const middle: Vec3 = [view.x + Math.sin(view.turn) * before, view.y, view.z - Math.cos(view.turn) * before];
     const upward = cross(right, forward);
     const across = Math.round(dot(middle, right) / step) * step;
     const over = Math.round(dot(middle, upward) / step) * step;

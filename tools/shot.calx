@@ -77,6 +77,8 @@ fn main() ! Error {
     _ = try page.call("Emulation.setFocusEmulationEnabled", String("\{\"enabled\":true\}"))
     let phone = (i32.parse(a[0]) ?? 0) < 600
     _ = try page.call("Emulation.setDeviceMetricsOverride", "\{\"width\":{a[0]},\"height\":{a[1]},\"deviceScaleFactor\":{if phone { 2 } else { 1 }},\"mobile\":{phone}\}")
+    // So the page takes it for a phone too, with fingers and no mouse.
+    if phone { _ = try page.call("Emulation.setTouchEmulationEnabled", String("\{\"enabled\":true,\"maxTouchPoints\":5\}")) }
     var i: usize = 2
     while i + 1 < a.len() {
         let (address, script) = a[i].split_once(" ;; ") ?? (a[i].copy(), String())

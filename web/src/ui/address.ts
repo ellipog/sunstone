@@ -5,6 +5,7 @@ import { clamp } from "../math";
 import { DEGREE, type Dimension, dimensionNow, OVERWORLD, type TheMap } from "./page";
 
 export interface Spot {
+  /** A distance of 0 means someone standing there, with `y` as high as their eyes. */
   view: Partial<View>;
   time?: number;
   dimension: string;
@@ -20,14 +21,15 @@ export function readAddress(): Spot | null {
   const n = parts.slice(0, 7).map(Number);
   if (n.length < 6 || n.some((v) => !Number.isFinite(v))) return null;
   const id = parts.slice(7).join("/");
+  const walks = n[3] === 0;
   return {
     view: {
       x: clamp(n[0], -EDGE, EDGE),
       y: clamp(n[1], -HIGHEST, HIGHEST),
       z: clamp(n[2], -EDGE, EDGE),
-      far: clamp(n[3], NEAREST, FARTHEST),
+      far: walks ? 0 : clamp(n[3], NEAREST, FARTHEST),
       turn: (n[4] % 360) * DEGREE,
-      tilt: clamp(n[5], 7, 89.9) * DEGREE,
+      tilt: clamp(n[5], walks ? -88 : 7, walks ? 88 : 89.9) * DEGREE,
     },
     time: n.length > 6 ? clamp(n[6], 0, 24) : undefined,
     dimension: id ? (id.includes(":") ? id : `minecraft:${id}`) : OVERWORLD,
@@ -36,7 +38,9 @@ export function readAddress(): Spot | null {
 
 export function writeAddress(v: View, time: number, dimension: Dimension): string {
   const turn = (((v.turn / DEGREE) % 360) + 360) % 360;
-  const parts = [v.x.toFixed(0), v.y.toFixed(0), v.z.toFixed(0), v.far.toFixed(0), turn.toFixed(0), (v.tilt / DEGREE).toFixed(0), time.toFixed(1)];
+  // Someone who stands somewhere stands there to a tenth of a block, or they'd be in a wall.
+  const fine = v.far === 0 ? 1 : 0;
+  const parts = [v.x.toFixed(fine), v.y.toFixed(fine), v.z.toFixed(fine), v.far.toFixed(0), turn.toFixed(0), (v.tilt / DEGREE).toFixed(0), time.toFixed(1)];
   if (dimension.id !== OVERWORLD) parts.push(dimension.id.replace(/^minecraft:/, ""));
   return `#${parts.join("/")}`;
 }
@@ -49,7 +53,7 @@ export function keepAddress(map: TheMap): () => boolean {
   let shown = location.hash;
   let last = "";
   return () => {
-    const now = writeAddress(map.heading, map.time, dimensionNow(map));
+    const now = writeAddress(map.walker ? { ...map.heading, far: 0 } : map.heading, map.time, dimensionNow(map));
     if (now === last && now !== shown) {
       history.replaceState(null, "", now);
       shown = now;

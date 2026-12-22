@@ -27,6 +27,32 @@ Then open http://127.0.0.1:8123. Only this machine can reach it.
 | A block's name and a link to it | Click it, or press Enter for the one in the middle |
 | Go somewhere | Type x and z over the coordinates |
 
+### Player mode
+
+**Player mode** lets you down to the ground, to walk about as a player does.
+
+| | Keys and mouse | Phone |
+| --- | --- | --- |
+| Walk | W A S D, W twice to run | Left thumb, pushed all the way to run |
+| Look about | Mouse, or the arrow keys | Right thumb |
+| Jump | Space | The button. Blocks in the way are jumped by themselves |
+| Fly | Space twice, then Space and Shift for up and down, and scroll for how fast | The button twice |
+| Sneak | Shift | |
+| Go back | Esc, twice if the mouse is caught | Back to the map |
+
+You're stopped by what stops a player, but doors don't. You can't go further into a cave than the map shows, since nothing past there has left the server.
+
+### Shaders
+
+| | |
+| --- | --- |
+| Standard | Soft light and sharp shadows |
+| Classic | As the game draws it, without shadows |
+| Toy | The world as a model on a table. How much is blurred, how large the sharp part is, where it lies and how strong the colours are can be changed |
+| Ray traced | Light that comes off other blocks, lamps that throw shadows, stained glass that colours the light, mirrors in water, ice and metal, sunbeams, clouds, and leaves in the wind |
+
+Ray traced sends rays through the blocks within about 94 blocks of the middle of the view, or up to 376 from further up, and lights the rest as Standard does. The picture gets cleaner for the first two or three seconds after you stop. It needs a graphics card that can draw to pictures brighter than white, and isn't offered without one. On an M-series Mac it took about 15 ms a frame at 1440 × 900, where Standard took about 10.
+
 ## Options
 
 | Option | What it does | Without it |
@@ -82,7 +108,7 @@ On the machine:
 ## The parts
 
 - `server/`: reads chunks and serves tiles, in Calx.
-- `web/`: the page, in TypeScript and WebGL 2, with no libraries.
+- `web/`: the page, in TypeScript and WebGL 2, with no libraries. `web/src/walk.ts` is how someone walks, `web/src/looks.ts` the shaders to choose from, and `web/src/rays/` the ray traced one. `bun test` in it tests the walking.
 - `data/blocks.json`: the game's block states, and which sides of each are closed, written from Calcite's own tables by `tools/blocktable/`.
 - `tools/`: measuring, checking and taking pictures.
 - `tests/`: the server's own tests, and those for what's hidden.

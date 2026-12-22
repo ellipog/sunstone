@@ -62,7 +62,7 @@ body {
   touch-action: manipulation;
 }
 #place, #notice { --br: var(--cut); background-image: linear-gradient(315deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
-#hint, #more, #buttons, #pick { --tr: var(--cut); background-image: linear-gradient(225deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
+#hint, #more, #looks, #buttons, #pick, #resume { --tr: var(--cut); background-image: linear-gradient(225deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
 
 /* Buttons, fields and choices. */
 button, input, summary { font: inherit; color: inherit; }
@@ -118,8 +118,13 @@ button:not(.strong, [aria-expanded="true"]):active { background-color: var(--fac
 /* How it's shown. */
 #controls { position: fixed; left: var(--left); bottom: var(--bottom); display: grid; gap: 8px; justify-items: start; pointer-events: none; }
 #controls > * { pointer-events: auto; }
-#buttons { display: flex; }
-#show-more { padding-right: 22px; }
+#buttons { display: flex; flex-direction: row-reverse; }
+.bar { display: flex; }
+#modes { box-shadow: inset -1.5px 0 0 var(--facet); }
+#buttons > .bar:first-child { padding-right: 8px; }
+#walk { display: flex; align-items: center; gap: 8px; }
+#walk svg { flex: none; margin: 0; stroke-width: 1.75; }
+#walk rect { fill: currentColor; stroke: none; }
 #closer, #further { width: 44px; }
 #above { display: grid; place-items: center; }
 #above span { grid-area: 1 / 1; }
@@ -146,9 +151,56 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
 #speed dt { color: var(--ink-soft); }
 #speed dd { font-weight: 600; font-variant-numeric: tabular-nums; }
 
+/* The looks: a small picture of the view in each. */
+#looks { background-color: var(--spar); width: 320px; padding: 16px 16px 8px; max-height: calc(100dvh - var(--top) - var(--bottom) - var(--press) - 8px); overflow-y: auto; }
+#look-list { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 10px; }
+#look-list label { position: relative; display: grid; gap: 4px; cursor: pointer; }
+#look-list input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+#look-list canvas { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; background: var(--facet); display: block; }
+#look-list label:hover canvas { outline: 2px solid var(--line); outline-offset: 2px; }
+#look-list label:has(:checked) canvas { outline: 3px solid var(--ink); outline-offset: 2px; }
+#look-list label:has(:checked) span { font-weight: 700; }
+#look-list label:has(:focus-visible) canvas { outline: 3px solid var(--ink); outline-offset: 4px; }
+#knobs { margin: 12px -16px 0; padding: 8px 16px 0; border-top: 1.5px solid var(--facet); }
+#knobs .row { min-height: 40px; }
+#knobs .row > :first-child { flex: 0 0 84px; }
+#knobs input { flex: 1; min-width: 0; accent-color: var(--ink); height: var(--press); cursor: pointer; }
+#knobs button { margin-left: -12px; }
+
+/* Player mode. What's for looking from above goes away, and what's left keeps clear of the thumbs. */
+#aim, #pads, #stick { display: none; }
+.walking #aim { display: block; position: fixed; left: 50%; top: 50%; width: 20px; height: 20px; translate: -50% -50%; pointer-events: none; mix-blend-mode: difference; background: linear-gradient(#ddd, #ddd) center / 2px 100% no-repeat, linear-gradient(#ddd, #ddd) center / 100% 2px no-repeat; }
+.walking #map { cursor: default; }
+.walking #hint, .walking #goto, .walking #dimensions, .walking #buttons > .bar:first-child { display: none; }
+.walking #modes { box-shadow: none; padding-right: 10px; }
+.walking #modes button { flex: none; }
+.walking #dial { pointer-events: none; }
+.walking #light .way { display: none; }
+#walk-note { position: fixed; left: 50%; bottom: calc(var(--bottom) + 72px); translate: -50% 0; padding: 9px 16px; white-space: nowrap; pointer-events: none; }
+#resume { position: fixed; left: 50%; top: calc(50% + 26px); translate: -50% 0; padding: 16px 18px 14px; width: min(310px, calc(100vw - 32px)); }
+#resume button { width: 100%; }
+#resume dl { display: grid; gap: 6px; margin-top: 14px; }
+#resume dl div { display: grid; grid-template-columns: 78px 1fr; }
+#resume dt { font-weight: 700; }
+#resume dd { color: var(--ink-soft); }
+@media (pointer: coarse) {
+  .walking #where { display: none; }
+  .walking #controls { top: var(--top); right: var(--right); bottom: auto; left: auto; justify-items: end; display: flex; flex-direction: column-reverse; align-items: flex-end; justify-content: flex-end; }
+  .walking #dial { display: none; }
+  .walking #stick { display: block; position: fixed; left: 0; top: 0; pointer-events: none; }
+  #stick::before, #stick-knob { content: ""; position: absolute; clip-path: polygon(29% 0, 71% 0, 100% 29%, 100% 71%, 71% 100%, 29% 100%, 0 71%, 0 29%); }
+  #stick::before { left: -62px; top: -62px; width: 124px; height: 124px; background: rgb(233 241 243 / 0.32); }
+  #stick-knob { left: -28px; top: -28px; width: 56px; height: 56px; background: var(--spar-clear); }
+  .walking #pads { display: grid; gap: 12px; position: fixed; right: calc(var(--right) + 8px); bottom: calc(var(--bottom) + 16px); }
+  #pads button { width: 68px; height: 68px; background: var(--spar-clear); clip-path: polygon(29% 0, 71% 0, 100% 29%, 100% 71%, 71% 100%, 29% 100%, 0 71%, 0 29%); user-select: none; -webkit-user-select: none; touch-action: none; }
+  #pads svg { width: 24px; height: 24px; }
+  #sink { visibility: hidden; }
+  .flying #sink { visibility: visible; }
+}
+
 /* The three ways to move. */
 #hint { display: flex; align-items: flex-start; padding: 8px 16px 8px 14px; }
-.more #hint { display: none; }
+.more #hint, .looking #hint { display: none; }
 #hint ul { list-style: none; padding: 0; }
 #hint li { display: flex; align-items: center; gap: 10px; min-height: 30px; }
 #hint b { font-weight: 500; }
@@ -224,6 +276,12 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
   #at { font-size: 16px; }
   #clock { font-size: 18px; }
   .no-sky #clock { font-size: 14px; }
+  /* Two rows, beside the stone. */
+  #buttons { flex-direction: column-reverse; }
+  #buttons > .bar:first-child { padding-right: 0; }
+  #modes { box-shadow: inset 0 -1.5px 0 var(--facet); }
+  #modes button { flex: 1; justify-content: center; }
+  #modes #show-looks { padding-right: 18px; }
   #buttons button { padding: 0 8px; }
   #buttons #show-more { padding-right: 12px; }
   #buttons #closer, #buttons #further { width: 40px; min-width: 40px; padding: 0; }
@@ -233,12 +291,19 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
 
 /* On a phone the open panel takes the width, and the stone makes room for it. */
 @media (max-width: 620px) {
-  #more { width: calc(100vw - var(--left) - var(--right)); }
-  .more #dial { visibility: hidden; }
+  #more, #looks { width: calc(100vw - var(--left) - var(--right)); }
+  .more #dial, .looking #dial { visibility: hidden; }
+  /* What's being changed must be seen, so only its own slider stays while it slides. */
+  #looks { transition: background-color 0.15s; }
+  #look-list, #knobs, #knobs > * { transition: opacity 0.15s; }
+  #looks.sliding { background: none; }
+  #looks.sliding #knobs { border-color: transparent; }
+  #looks.sliding #look-list, #looks.sliding #knobs > :not(.sliding) { opacity: 0; }
+  #looks.sliding .row.sliding { background: var(--spar-clear); margin: 0 -10px; padding: 0 10px; }
 }
 
 /* On a phone on its side the panel needs the height too. */
-@media (max-height: 520px) { .more #where { visibility: hidden; } }
+@media (max-height: 520px) { .more #where, .looking #where { visibility: hidden; } }
 
 /* The narrowest phones. The last of them zoom with two fingers only. */
 @media (max-width: 384px) {

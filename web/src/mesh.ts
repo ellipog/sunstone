@@ -29,6 +29,8 @@ interface Part {
   glow: boolean;
   /** Which of the biome's colours it takes: a place in `KINDS`, or 0 for none. */
   tint: number;
+  /** Where on its cell's side it lies, if it's no cube's but right on it, so that what's beside it may hide it. */
+  wall: Wall | null;
 }
 
 const KINDS: (keyof BiomeColors | "")[] = ["", "grass", "foliage", "dry", "water"];
@@ -62,7 +64,14 @@ interface Known {
   color: number;
   /** Above level 0: the part each side has. */
   far: (Part | null)[] | null;
+  /** For each side, how much of it something solid covers in every look it can have. */
+  walls: Wall[][] | null;
+  /** The same with those that have holes. */
+  alike: Wall[][] | null;
 }
+
+/** A part of a cell's side: from where to where, across it both ways. */
+type Wall = [number, number, number, number];
 
 // The blocks the game moves off the middle of their place, by up to a quarter of a block sideways,
 // and those it also lowers. The shaders work out how far from where they are.
@@ -180,11 +189,11 @@ export class Mesher {
   }
 
   // The part with this in it, which many states can share.
-  private part(group: number, cube: boolean, words: number[], cull: number, side: number, glow: boolean, tint: number): Part {
+  private part(group: number, cube: boolean, words: number[], cull: number, side: number, glow: boolean, tint: number, wall: Wall | null = null): Part {
     const key = `${group},${cull},${side},${glow},${tint},${words}`;
     let made = this.parts.get(key);
     if (!made) {
-      made = { id: this.parts.size, group, cube, words: Uint32Array.from(words), bit: cull < 0 ? 0 : 1 << cull, side, cull, glow, tint };
+      made = { id: this.parts.size, group, cube, words: Uint32Array.from(words), bit: cull < 0 ? 0 : 1 << cull, side, cull, glow, tint, wall };
       this.parts.set(key, made);
       if (made.id >= this.slots.length) {
         const more = new Int32Array(this.slots.length * 2).fill(-1);
@@ -224,6 +233,8 @@ export class Mesher {
       tint: typeof tint === "string" ? KINDS.indexOf(tint) : 0,
       color: typeof tint === "string" ? WHITE : packed(tint),
       far: null,
+      walls: null,
+      alike: null,
     };
     const sway = !SWAY.test(name) ? 0 : /_dripstone$|_spike$/.test(name) ? 1 : 2;
     const sink = !SINKS.test(name) ? 0 : name.endsWith("dripleaf") ? 1 : 2;
@@ -274,7 +285,8 @@ export class Mesher {
         words[8] |= TWIN;
         words.push(...cornersOf(twin), (flags(twin) | moved) >>> 0, color(twin));
       }
-      out.push(this.part(ODD[q.pass], false, words, q.cull, q.cull >= 0 ? q.cull : q.dir, q.glow, tint(q)));
+      // One that's seen from behind too shows from inside its own block, whatever's beside it.
+      out.push(this.part(ODD[q.pass], false, words, q.cull, q.cull >= 0 ? q.cull : q.dir, q.glow, tint(q), twin ? null : wallOf(q, q.cull)));
     }
     return out;
   }
@@ -404,6 +416,7 @@ export class Mesher {
         for (let i = 0; i < parts.length; i++) {
           const part = parts[i];
           if (part.bit !== 0 && !(mask & part.bit)) continue;
+          if (part.wall !== null && this.isBehind(work, kind, part, x, y, z)) continue;
           let lit = solid ? sides[part.side] : own;
           if (glow || part.glow) lit |= part.glow ? 15 : Math.max(lit & 15, glow);
           let slot = slots[part.id];
@@ -419,6 +432,20 @@ export class Mesher {
       pile.layer(this.areaOf);
     }
     return { low: low === Infinity ? 0 : low, top };
+  }
+
+  // Whether the block beside a side covers all of it. The server only leaves out what a whole cube hides, so
+  // paths, slabs and the like beside each other would each keep a wall that shows through the seam between them.
+  // Two of the same block hide each other's even if their texture has holes somewhere, as a path's does.
+  private isBehind(work: Work, own: Known, part: Part, x: number, y: number, z: number): boolean {
+    const step = STEP[part.cull];
+    const b = this.at(work, x + step[0], y + step[1], z + step[2]);
+    if (b < 0) return false;
+    const kind = work.known[work.tile.kinds[b]];
+    kind.walls ??= wallsOf(kind.baked, false);
+    kind.alike ??= wallsOf(kind.baked, true);
+    const [a0, a1, b0, b1] = part.wall!;
+    return (kind === own ? kind.alike : kind.walls)[part.cull ^ 1].some((w) => w[0] <= a0 && w[1] >= a1 && w[2] <= b0 && w[3] >= b1);
   }
 
   private leafAt(work: Work, x: number, y: number, z: number): boolean {
@@ -721,6 +748,29 @@ export class Mesher {
 
 /** How high calm water is in its cell, in steps. */
 const CALM = 56;
+
+// Where on its cell's side a quad lies, if it lies right on it, in whole steps.
+function wallOf(q: Quad, side: number): Wall | null {
+  if (side < 0 || q.dir !== side) return null;
+  const [a, b] = ACROSS[side];
+  const k = 3 - a - b;
+  const out: Wall = [Infinity, -Infinity, Infinity, -Infinity];
+  for (let i = 0; i < 4; i++) {
+    if (Math.abs(q.at[i * 3 + k] - (side & 1)) > 1e-4) return null;
+    const [u, v] = [Math.round(q.at[i * 3 + a] * STEPS), Math.round(q.at[i * 3 + b] * STEPS)];
+    out[0] = Math.min(out[0], u);
+    out[1] = Math.max(out[1], u);
+    out[2] = Math.min(out[2], v);
+    out[3] = Math.max(out[3], v);
+  }
+  return out;
+}
+
+// What of each side a state's solid quads cover, or all of them, whichever of its looks a block has.
+function wallsOf(baked: Baked, holes: boolean): Wall[][] {
+  const all = baked.map((quads) => [0, 1, 2, 3, 4, 5].map((side) => quads.filter((q) => holes || q.pass === OPAQUE).map((q) => wallOf(q, side)).filter((w) => w !== null)));
+  return [0, 1, 2, 3, 4, 5].map((side) => all[0][side].filter((w) => all.every((look) => look[side].some((o) => o.every((v, i) => v === w[i])))));
+}
 
 function isWhole(q: Quad): boolean {
   let least = 0;

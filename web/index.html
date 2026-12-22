@@ -100,12 +100,41 @@
     </details>
   </section>
 
+  <section id="looks" class="slab" data-name="looks.group" hidden>
+    <div id="look-list" role="radiogroup" data-name="looks.group"></div>
+    <div id="knobs" hidden></div>
+  </section>
+
   <div id="buttons" class="slab" role="group" data-name="view.group">
+    <div class="bar">
     <button id="closer" type="button" data-name="view.closer" data-title="view.closer"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M2 8h12"/></svg></button>
     <button id="further" type="button" data-name="view.further" data-title="view.further"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12"/></svg></button>
     <button id="above" type="button"><span data-say="view.above"></span><span data-say="view.side"></span></button>
     <button id="show-more" type="button" aria-expanded="false" aria-controls="more" data-say="view.more"></button>
+    </div>
+    <div class="bar" id="modes">
+    <button id="walk" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.500v3M8 6v5M4.500 7.500h7M8 11l-2.500 3.500M8 11l2.500 3.500"/><rect x="6.500" y="1.500" width="3" height="3"/></svg><span id="walk-label" data-say="walk.enter"></span></button>
+    <button id="show-looks" type="button" aria-expanded="false" aria-controls="looks" data-say="looks.open"></button>
+    </div>
   </div>
+</div>
+
+<div id="aim" aria-hidden="true"></div>
+<p id="walk-note" class="slab" role="status" hidden></p>
+<div id="resume" class="slab" hidden>
+  <button id="resume-go" type="button" class="strong" data-say="walk.go"></button>
+  <dl>
+    <div><dt data-say="walk.walkKeys"></dt><dd data-say="walk.walkDoes"></dd></div>
+    <div><dt data-say="walk.jumpKeys"></dt><dd data-say="walk.jumpDoes"></dd></div>
+    <div><dt data-say="walk.sinkKeys"></dt><dd data-say="walk.sinkDoes"></dd></div>
+    <div><dt data-say="walk.pressKeys"></dt><dd data-say="walk.pressDoes"></dd></div>
+    <div><dt data-say="walk.leaveKeys"></dt><dd data-say="walk.leaveDoes"></dd></div>
+  </dl>
+</div>
+<div id="stick" aria-hidden="true" hidden><div id="stick-knob"></div></div>
+<div id="pads">
+  <button id="jump" type="button" data-name="walk.jump"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 10l5-5 5 5"/></svg></button>
+  <button id="sink" type="button" data-name="walk.sink"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6l5 5 5-5"/></svg></button>
 </div>
 
 <div id="dial" role="group" data-name="stone.group">

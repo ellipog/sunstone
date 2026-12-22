@@ -19,7 +19,7 @@ const EDGE = 8;
 export class Card {
   private readonly box = $("pick");
   private readonly mark = $<SVGPathElement>("mark-line");
-  private readonly slabs = ["place", "notice", "buttons", "more", "hint", "dial"].map((id) => $(id));
+  private readonly slabs = ["place", "notice", "buttons", "more", "looks", "hint", "dial"].map((id) => $(id));
   private taken: Box[] = [];
   private size = [0, 0];
   private side = 0;
@@ -136,7 +136,8 @@ export class Card {
   private async copy() {
     const f = this.found;
     if (!f) return;
-    const hash = writeAddress({ ...this.map.heading, x: f.x, y: f.y, z: f.z }, this.map.time, dimensionNow(this.map));
+    const { heading } = this.map;
+    const hash = writeAddress({ ...heading, x: f.x, y: f.y, z: f.z, tilt: Math.max(heading.tilt, 0.45) }, this.map.time, dimensionNow(this.map));
     const button = $("pick-copy");
     try {
       await navigator.clipboard.writeText(location.href.split("#")[0] + hash);

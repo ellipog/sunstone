@@ -1,5 +1,6 @@
 // The shaders. Every place in them is relative to the camera, so far from 0, 0 is as steady as near.
-import { FACE_LOOK, FACE_OUT, FACES } from "./faces/shader";
+import { MORE } from "./faces/layout";
+import { FACE_LOOK, FACE_OUT, FACES, LEAFY, QUADS } from "./faces/shader";
 
 /** The texture unit each sampler reads from, the same in every program. A layer's own go on 0 and on 8 to 12. */
 export const UNITS = {
@@ -11,9 +12,9 @@ export const UNITS = {
 export const FIRST_FAR = 64;
 
 /** How many numbers the scene's block of uniforms holds. */
-export const SCENE_SIZE = 16 * 2 + 10 * 4;
+export const SCENE_SIZE = 16 * 2 + 11 * 4;
 
-const HEAD = `#version 300 es
+export const HEAD = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -47,6 +48,8 @@ layout(std140) uniform Scene {
                           // under a roof, where the world is cut open: see cutAt
   highp vec4 uMarks;      // whether each level has a colour of its own, to see where they change. Then
                           // where on the shadow map the view's middle is, and how much larger it is than its reach
+  highp vec4 uStyle;      // the look that's on, see looks.ts: how much water mirrors, how much plants move in the
+                          // wind, and how far around the view's middle light is left for the rays, or 0
 };
 `;
 
@@ -71,6 +74,8 @@ float rockAt(vec2 at) {
 }
 bool isVoid() { return uVoid > 0.5 && uVoid < 1.5; }
 bool isCut() { return uVoid > 1.5; }
+// Whether it's looked at from inside, where nothing is cut away.
+bool isInside() { return uVoid > 2.5; }
 const vec3 ROCK = vec3(0.150, 0.098, 0.102);
 const float FIRST_FAR = ${FIRST_FAR}.0;
 vec3 smaller(vec3 p) { return vec3(p.xy, p.z - FIRST_FAR); }
@@ -83,6 +88,12 @@ const vec3 NORMAL[6] = vec3[6](vec3(0,-1,0), vec3(0,1,0), vec3(0,0,-1), vec3(0,0
 float level(float l) { return l / (4.0 - 3.0 * l); }
 // A pattern to fade by: of each patch of pixels, the share under a value is that value.
 float dither() { return fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))); }
+// Where rays work out the light, a colour is left as it is, without any on it. They do around the view's
+// middle, and towards the edge of that the two ways share the pixels between them.
+vec3 litAt = vec3(1e9);
+float outward(vec3 at) { return max(max(abs(at.x - uFog.z), abs(at.z - uFog.w)), abs(at.y - uStyle.w) * 1.516); }
+bool isNear(vec3 at) { return uStyle.z > 0.0 && outward(at) < uStyle.z; }
+bool isBare(vec3 at) { return uStyle.z > 0.0 && dither() >= smoothstep(uStyle.z * 0.8, uStyle.z, outward(at)); }
 // One horizon for the sky, the fog and what water mirrors: warm towards a low sun, cooler away from it.
 vec3 horizon(vec3 look) {
   vec2 a = normalize(look.xz + vec2(1e-5));
@@ -93,6 +104,7 @@ vec3 horizon(vec3 look) {
 vec3 skyAt(vec3 look) { return mix(horizon(look), uZenith, smoothstep(-0.02, 0.42, look.y)); }
 // The light on something: how it faces, its sky and lamp light, how open it is, and how much sun reaches it.
 vec3 lit(vec3 color, vec3 normal, float face, float sky, float glow, float open, float sun) {
+  if (isBare(litAt)) return color;
   sky = max(sky, uLeastSky);
   float direct = max(dot(normal, uSun), 0.0) * sun * smoothstep(0.25, 0.75, sky);
   vec3 around = uSkyColor * level(sky) * face + uBase;
@@ -119,12 +131,12 @@ vec3 surface(vec3 color, vec3 at, float sun, float sky, out float edge) {
   edge = pow(1.0 - up, 4.0);
   vec3 r = reflect(look, n);
   r.y = abs(r.y);
-  color = mix(color, skyAt(r) * max(sky, uLeastSky), edge * 0.72);
+  color = mix(color, skyAt(r) * max(sky, uLeastSky), edge * 0.72 * uStyle.x);
   // Water mirrors little of what's straight above it, so the sun is a path towards the horizon, not a blob below.
   vec3 middle = normalize(uSun - look);
   float mirror = 0.03 + 0.97 * pow(1.0 - max(dot(middle, -look), 0.0), 5.0);
   float shine = pow(max(dot(n, middle), 0.0), mix(180.0, 900.0, calm)) * mix(5.0, 26.0, calm);
-  return color + uSunColor * min(shine * mirror, 1.6) * sun * uHasSun;
+  return color + uSunColor * min(shine * mirror, 1.6) * sun * uHasSun * uStyle.x;
 }
 // What lies over the places nobody has been to.
 vec3 mist(vec3 at) {
@@ -144,6 +156,7 @@ vec3 finish(vec3 color, vec3 at, float edge) {
     float n = texture(uNoise, w / 71.0).b * 0.6 + texture(uNoise, w / 19.0).b * 0.4;
     color = mix(mist(at), color, smoothstep(0.8, 1.75, edge - n * 0.75));
   }
+  if (isBare(at)) return color;
   float far = length(at.xz - uFog.zw);
   if (isCut()) {
     // Lava from far off has darker crust and brighter streams, where its own pattern is too fine to see.
@@ -251,10 +264,23 @@ out vec3 vAt;
 out float vShade;
 out float vEdge;
 flat out vec2 vLight;
+// How far the wind moves a leaf or a plant. It goes by the place alone, so what touches moves together.
+vec3 blown(vec3 at) {
+  vec3 w = at + vec3(uPlace.x, uEyeHeight, uPlace.y);
+  float t = uPlace.z;
+  float gust = 0.6 + 0.4 * sin(dot(w.xz, vec2(0.071, 0.053)) + t * 0.7);
+  return vec3(sin(dot(w, vec3(0.9, 0.7, 0.5)) + t * 1.9), 0.4 * sin(dot(w, vec3(0.6, 0.4, 1.1)) + t * 2.3), cos(dot(w, vec3(0.5, 0.8, 0.9)) + t * 1.6)) * gust * uStyle.y;
+}
 void main() {
   readCorner(vec3(0.0));
   handOn();
   vAt = place(fAt * 64.0, int(fLook.x >> 11) & 63);
+  if (uStyle.y > 0.0 && uCell < 1.5) {
+    uint kind = aPart.y >> 8;
+    if ((kind & ${LEAFY}u) != 0u) vAt += blown(vAt) * 0.045;
+    // A plant stands where it does, and more of it moves the higher up it is.
+    else if ((kind & ${QUADS}u) != 0u && ((fLook.x >> ${MORE}) & 3u) != 0u) vAt += blown(vAt) * vec3(0.11, 0.0, 0.11) * fract(min(fAt.y, 4000.0) + 0.001);
+  }
   // A joined face goes a hair over its edges, so no light shows between it and the smaller ones beside it.
   vAt += fOut * length(vAt) * 2e-5;
 
@@ -296,6 +322,7 @@ export const HIGHEST = "2100.0";
 // over what it lights.
 const PLANED = `
 bool planed(vec3 at, bool glows) {
+  if (isInside()) return false;
   vec3 p = pictureAt(at.xz);
   if (p.z < 0.0) return false;
   float h = p.z >= FIRST_FAR ? texelFetch(uFarHeights, ivec3(p.xy * 128.0, p.z - FIRST_FAR), 0).r : texelFetch(uHeights, ivec3(p.xy * 512.0, p.z), 0).r;
@@ -354,6 +381,7 @@ void main() {
   vec3 p = pictureAt(vAt.xz - normal.xz * 0.5 * uCell);
   if (p.z < 0.0) discard;
   vec3 c = p.z >= FIRST_FAR ? textureLod(uFarColors, smaller(p), 0.0).rgb : textureLod(uColors, p, log2(uCell)).rgb;
+  litAt = vAt;
   vec3 color = lit(c, normal, 0.86, 1.0, 0.0, 0.92, overLand(vAt, normal, uCell));
   oColor = vec4(marked(finish(color, vAt, vEdge), uCell), 1.0);
 }`;
@@ -398,6 +426,7 @@ void main() {
 #ifdef WATER
   if (t.a < 0.02) discard;
 #endif
+  litAt = vAt;
   int d = vFlags & 7;
   vec3 normal = NORMAL[d];
   float face = (vFlags & 8) != 0 ? FACE[d] : 1.0;
@@ -424,6 +453,11 @@ void main() {
     float edge = 0.0;
     if (d == 1) color = surface(color, vAt, sun, sky, edge);
     alpha = max(mix(0.62, 0.96, edge), closed);
+    // Rays show what's in it and on it, so it has little colour of its own.
+    if (isBare(vAt)) {
+      color *= 0.62;
+      alpha = max(0.36, closed * 0.9);
+    }
     oColor = vec4(marked(finish(color, vAt, vEdge), uCell), alpha);
     return;
   }
@@ -584,7 +618,8 @@ ${steps ? `
   vPlace = patch_.xy + at.xz;
   vFront = vPlace;
 `}
-  vShown = gone ? 0.0 : patch_.z;
+  // Looked at from inside, rock isn't cut open, so blocks take its place as they do anywhere.
+  vShown = gone && !isInside() ? 0.0 : patch_.z;
   vAt = at + vec3(patch_.x, -uEyeHeight, patch_.y) + uOrigin;
   vEdge = explored(vAt);
   gl_Position = uToScreen * vec4(vAt, 1.0);
@@ -613,7 +648,7 @@ void main() {
   vec4 c = texture(uColors, uv);
   // Rock stays whatever blocks are drawn there, since no tile has any of it.
   bool rock = isCut() && c.a > 0.125;
-  if (vShown > 0.0 && !rock && dither() < vShown) discard;
+  if (vShown > 0.0 && (!rock || isInside()) && dither() < vShown) discard;
   if (isVoid() && c.a > 0.12 && (vFace == 1 || vFace == 7)) discard;
   float water = uVoid > 0.5 ? 0.0 : smoothstep(0.1, 0.45, c.a);
 
@@ -647,6 +682,7 @@ void main() {
       sun = 1.0 - smoothstep(-0.1, 0.9, over);
     }
   }
+  litAt = vAt;
   vec3 color = lit(c.rgb, normal, face, 1.0, 0.0, mix(open, 1.0, water), sun);
   if (rock) {
     // Cut through, it's one quiet surface with a lighter rim along the rooms in it.
@@ -669,7 +705,8 @@ void main() {
   }
   float edge;
   if (water > 0.0) color = mix(color, surface(color, vAt, sun, 1.0, edge), water);
-  oColor = vec4(marked(finish(color, vAt, vEdge), 9.0), 1.0);
+  // How solid it is says where water is, for the looks that mirror things in it. The page doesn't show it.
+  oColor = vec4(marked(finish(color, vAt, vEdge), 9.0), 1.0 - water);
 
 }`;
 

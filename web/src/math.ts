@@ -48,6 +48,24 @@ export const unit = (a: Vec3): Vec3 => {
   return [a[0] / l, a[1] / l, a[2] / l];
 };
 
+/** The matrix that undoes another. */
+export function undo(m: Mat4): Mat4 {
+  const out = new Float32Array(16);
+  // Each pair of rows' and columns' own part, which the rest are made of.
+  const a = [0, 1, 2, 3].map((r) => [0, 1, 2, 3].map((c) => m[c * 4 + r]));
+  const s = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]].map(([i, j]) => a[0][i] * a[1][j] - a[1][i] * a[0][j]);
+  const t = [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]].map(([i, j]) => a[2][i] * a[3][j] - a[3][i] * a[2][j]);
+  const whole = s[0] * t[5] - s[1] * t[4] + s[2] * t[3] + s[3] * t[2] - s[4] * t[1] + s[5] * t[0];
+  const rows = [
+    [a[1][1] * t[5] - a[1][2] * t[4] + a[1][3] * t[3], -a[0][1] * t[5] + a[0][2] * t[4] - a[0][3] * t[3], a[3][1] * s[5] - a[3][2] * s[4] + a[3][3] * s[3], -a[2][1] * s[5] + a[2][2] * s[4] - a[2][3] * s[3]],
+    [-a[1][0] * t[5] + a[1][2] * t[2] - a[1][3] * t[1], a[0][0] * t[5] - a[0][2] * t[2] + a[0][3] * t[1], -a[3][0] * s[5] + a[3][2] * s[2] - a[3][3] * s[1], a[2][0] * s[5] - a[2][2] * s[2] + a[2][3] * s[1]],
+    [a[1][0] * t[4] - a[1][1] * t[2] + a[1][3] * t[0], -a[0][0] * t[4] + a[0][1] * t[2] - a[0][3] * t[0], a[3][0] * s[4] - a[3][1] * s[2] + a[3][3] * s[0], -a[2][0] * s[4] + a[2][1] * s[2] - a[2][3] * s[0]],
+    [-a[1][0] * t[3] + a[1][1] * t[1] - a[1][2] * t[0], a[0][0] * t[3] - a[0][1] * t[1] + a[0][2] * t[0], -a[3][0] * s[3] + a[3][1] * s[1] - a[3][2] * s[0], a[2][0] * s[3] - a[2][1] * s[1] + a[2][2] * s[0]],
+  ];
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) out[c * 4 + r] = rows[r][c] / (whole || 1);
+  return out;
+}
+
 /** Looks along `forward` from the origin, with `right` to the right. */
 export function looking(forward: Vec3, right: Vec3): Mat4 {
   const up = cross(right, forward);

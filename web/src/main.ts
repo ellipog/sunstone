@@ -8,8 +8,10 @@ import { fly, land } from "./ui/flight";
 import { keys, pointers } from "./ui/gestures";
 import { Hint } from "./ui/hint";
 import { Loading } from "./ui/loading";
+import { Looks } from "./ui/looks";
 import { $, calm, dimensions, HOME, type TheMap } from "./ui/page";
 import { Place } from "./ui/place";
+import { PlayerMode } from "./ui/player";
 import { Server } from "./ui/server";
 import { Stone } from "./ui/stone";
 import { Controls } from "./ui/view";
@@ -32,7 +34,15 @@ async function begin() {
   const hint = new Hint();
   const card = new Card(map);
   const place = new Place(map, stone, () => card.close());
-  const controls = new Controls(map, hint);
+  // One panel at a time: on a phone each takes all there is.
+  const controls: Controls = new Controls(map, hint, () => looks.show(false));
+  const looks: Looks = new Looks(map, () => controls.show(false));
+  const player = new PlayerMode(map);
+  player.onpress = (x, y) => card.show(map.find(x, y));
+  player.onchange = () => {
+    card.close();
+    controls.show(false);
+  };
   stone.onnorth = () => {
     fly(map, { turn: 0 });
     hint.did("turn");
@@ -43,8 +53,14 @@ async function begin() {
   };
 
   const go = (to: NonNullable<ReturnType<typeof readAddress>>) => {
+    player.drop();
     place.enter(dimensions(map).findIndex((d) => d.id === to.dimension));
-    map.jump(to.view);
+    // Someone who's to stand there is let down once there's something to stand on.
+    map.jump(to.view.far === 0 ? { ...to.view, far: 40, tilt: HOME.tilt } : to.view);
+    if (to.view.far === 0 && !document.body.classList.contains("loading")) stand(to);
+  };
+  const stand = ({ view }: NonNullable<ReturnType<typeof readAddress>>) => {
+    player.enter({ eye: [view.x!, view.y!, view.z!], turn: view.turn!, tilt: view.tilt! });
   };
   addEventListener("hashchange", () => {
     const to = readAddress();
@@ -65,6 +81,7 @@ async function begin() {
     telling = 0;
     place.tell();
     controls.tell();
+    looks.tell();
     server?.watch();
     if (!document.body.classList.contains("loading") && address()) telling = window.setTimeout(tell, 250);
   };
@@ -90,7 +107,10 @@ async function begin() {
   // Nothing on the map can be pressed before it's there to see.
   pointers(map, hint, (x, y) => {
     // On a phone the open panel covers half the map, so a press beside it only closes it.
-    if (controls.open && innerWidth <= 620) controls.show(false);
+    if ((controls.open || looks.open) && innerWidth <= 620) {
+      controls.show(false);
+      looks.show(false);
+    }
     else card.show(map.find(x, y));
   });
   keys(map, hint);
@@ -103,7 +123,10 @@ async function begin() {
     if (e.key !== "Escape") return;
     if (card.open) card.close();
     else if (controls.open) controls.show(false);
+    else if (looks.open) looks.show(false);
+    else player.leave();
   });
+  if (start?.view.far === 0) stand(start);
   await stone.filled();
   stone.open(map);
   hint.open();

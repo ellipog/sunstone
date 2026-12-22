@@ -14,7 +14,7 @@ export class Controls {
   private readonly reach = $<HTMLInputElement>("reach");
   private readonly shadows = $<HTMLInputElement>("shadows");
 
-  constructor(private readonly map: TheMap, hint: Hint) {
+  constructor(private readonly map: TheMap, hint: Hint, private readonly opened: () => void) {
     $("closer").addEventListener("click", () => this.zoom(0.6, hint));
     $("further").addEventListener("click", () => this.zoom(1 / 0.6, hint));
     $("above").addEventListener("click", () => fly(map, { tilt: this.fromAbove ? 0.62 : STRAIGHT_DOWN }));
@@ -46,6 +46,7 @@ export class Controls {
     this.panel.hidden = !on;
     this.opener.setAttribute("aria-expanded", String(on));
     document.body.classList.toggle("more", on);
+    if (on) this.opened();
     if (on) this.read();
     else if (inside) this.opener.focus();
   }

@@ -697,6 +697,12 @@ export class Land {
     return (at(0, 0) * (1 - wx) + at(1, 0) * wx) * (1 - wz) + (at(0, 1) * (1 - wx) + at(1, 1) * wx) * wz;
   }
 
+  /** Whether a column is there, and more than rock as far as anyone's told. Until its region has come, it's taken to be. */
+  isOpen(x: number, z: number): boolean {
+    const r = this.region(x, z);
+    return !r || r.ground.heights[this.column(r, x, z)] > ROCKY;
+  }
+
   /** The state of the top block at a place, and its biome. Both need a height there. */
   topAt(x: number, z: number): number {
     const r = this.region(x, z);

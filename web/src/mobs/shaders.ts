@@ -74,6 +74,7 @@ ${TEXEL}
 void main() {
   vec4 t = texel();
   if (t.a < uLeast) discard;
+  litAt = vAt;
   vec3 color = t.rgb * vTint;
   if (vLook.z < 0.75) {
     vec3 normal = normalize(vNormal + vec3(0.0, 1e-5, 0.0));
@@ -122,6 +123,7 @@ flat in vec2 vLight;
 out vec4 oColor;
 ${LIGHT}
 void main() {
+  litAt = vAt;
   if (vColor.a < 1.0 && dither() >= vColor.a) discard;
   oColor = vec4(fogged(lit(vColor.rgb, vec3(0.0, 1.0, 0.0), 0.85, vLight.x, vLight.y, 1.0, 0.7), vAt), 1.0);
 }`;

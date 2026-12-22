@@ -74,7 +74,7 @@ layout(std140) uniform Draws { Draw uDraws[${TILES}]; };
 ${TURNING}
 
 vec3 fAt;            // where the corner is, in cells
-vec3 fOut;           // the way out from the middle of a joined face, for closing the seams beside it
+vec3 fOut;           // the way out from the middle of a joined face or a quad, for closing the seams beside it
 vec2 fUv;
 uvec2 fLook;
 uint fJoined;        // how many more cells it goes over each way, and how it's turned
@@ -179,6 +179,8 @@ void readCorner(vec3 sun) {
   }
   uvec2 corner = texel(from + k);
   fAt = vec3(cell) + stepsOf(corner.x) + move;
+  // It goes a hair over its edges too, as joined faces do, so nothing shows between it and the next one.
+  fOut = sign(stepsOf(corner.x) - stepsOf(texel(from + ((k + 2) & 3)).x));
   fUv = vec2(float(corner.y & 255u), float((corner.y >> 8) & 255u)) / 128.0;
 }
 

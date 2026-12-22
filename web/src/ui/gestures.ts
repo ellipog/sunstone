@@ -20,6 +20,8 @@ export function pointers(map: TheMap, hint: Hint, press: (x: number, y: number) 
 
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("pointerdown", (e) => {
+    // Whoever walks about has their own ways, in player.ts.
+    if (map.walker) return;
     land();
     hint.using(e.pointerType === "touch");
     canvas.setPointerCapture(e.pointerId);
@@ -75,6 +77,7 @@ export function pointers(map: TheMap, hint: Hint, press: (x: number, y: number) 
   let rolled = 0;
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
+    if (map.walker) return;
     land();
     const lines = e.deltaMode === 1 ? 16 : 1;
     // A pinch on a trackpad comes as a wheel with ctrl held, in much smaller steps.
@@ -93,6 +96,7 @@ export function keys(map: TheMap, hint: Hint) {
   const held = new Set<string>();
   addEventListener("keydown", (e) => {
     const k = e.key.toLowerCase();
+    if (map.walker) return held.clear();
     if (e.metaKey || e.ctrlKey || e.altKey || !(MOVES.has(k) || TURNS.has(k) || ZOOMS.has(k))) return;
     // What has a use for the key itself, such as a field, a slider or a choice, keeps it.
     if ((e.target as Element).closest?.("input, summary, [role=slider]")) return;

@@ -14,6 +14,7 @@ Sunstone is a 3D map of a Minecraft world in the browser. A small Calx server re
 - **Nothing is loaded from other sites.** Fonts, scripts and textures all come from the server.
 - **No Mojang files in the repo.** Textures and models are read from the client jar at start.
 - The server listens on 127.0.0.1 only.
+- **A walker goes no further than the map knows.** In a cave they stop a step before the last blocks that are sent. That's for looks, not for safety: what isn't sent can't be seen from anywhere.
 
 ## Where things are
 
@@ -26,6 +27,8 @@ Sunstone is a 3D map of a Minecraft world in the browser. A small Calx server re
 | Hidden blocks | `tests/hidden/` |
 | Edge cases | `tests/edges/` |
 | Page | `web/index.html`, `web/style.css`, `web/src/main.ts`, `web/src/ui/` |
+| Looks | `web/src/looks.ts`, `web/src/darkroom.ts`, `web/src/rays/` |
+| Player mode | `web/src/walk.ts`, `web/src/ui/player.ts`, `web/tests/` |
 | Mobs | `server/mobs.calx`, `server/shapes.calx`, `web/src/mobs/`, `tools/mobs/` |
 | Used by all the others | `web/src/tile.ts`, `web/package.json`, `docs/`, `data/`, `tools/blocktable/`, `tools/shot.calx`, `tools/profile.calx`, `tools/zoo.calx`, `README.md` |
 
@@ -122,6 +125,34 @@ Mobs, and things such as armor stands, paintings and boats, are read from the wo
 - **Shapes come from the client jar.** Models aren't data in the game: its code builds them. The server works them out from the jar's classes at start, so no shape is kept in the repo and a new version's or a mod's mobs can work too.
 
 A world on disk has no live players. Until the map runs inside a server, `--pretend N` makes up N players who walk about on the surface, so there's something to see. `/world.json` then has `"pretend": true`, and the page says they're made up. `/events` sends them a few times a second as `players`, with `[{ "id": 1, "name": "Pretend 1", "dimension": 0, "at": [0, 64, 0], "turn": 0, "head": 0, "tilt": 0, "skin": "wide/steve", "pose": "standing" }]`. A real player's rules will be the same as a mob's, and one who sneaks, is invisible, spectates or has vanished is never sent.
+
+## Looks
+
+A look is an entry in `LOOKS` in `web/src/looks.ts`. It can do four things, each on its own:
+
+- **Change the light**, with `light`, which gets the hour's light and gives back another.
+- **Change how things take it**, with `style`, which every shader reads as `uStyle`.
+- **Go over the whole picture**, with `passes`. Each is a fragment shader's `main`, and gets the picture, the scene, its depth and all of `LIGHT` and `SHADOW`. The scene is drawn aside for that (`darkroom.ts`), so a look without passes costs nothing more than Standard.
+- **Have rays work out the light**, with `traced`. The shaders then leave colours bare near the middle of the view, and `web/src/rays/` lights them.
+
+`knobs` are what anyone can change about it, at most four, from 0 to 1. A new look needs its name in `words.ts`, and nothing else.
+
+How solid a pixel of the scene is says where water is: 0 there, and 1 anywhere else.
+
+### Rays
+
+- **`grid.ts` keeps the blocks around the view in a 3D texture**, 256 × 128 × 256 cells of 1, 2 or 4 blocks. A cell has its colour and what it does to light. It's filled from the same tiles that are drawn, so it can't show more than they do. It goes round in a circle as the view moves, so only what's new is filled.
+- **`GATHER` sends rays for the light that isn't the sun's**: one for the sky and what's around, one more from what it hits, and one to a lamp. It does so for about half a million pixels a frame, and adds up to 160 frames.
+- **`SMOOTH` evens it out**, less the more frames there are in it.
+- **`LIGHTEN` puts that and the sun's light on every pixel.** The sun's shadows come from the shadow map, so mobs and fences have theirs. A pixel on an edge has the colours of both sides in it, so it then takes some of the light on each, or every other one would be too bright or too dark.
+- **`SHADE` adds mirrors, air and clouds.** Mirrors show the last frame where what they hit is on the screen, and the grid's colours where it isn't.
+- **`DEVELOP` makes a picture of it**, with glow, and as bright as eyes that have got used to it would see it.
+
+## Player mode
+
+`SunMap.walker` is asked before each frame where someone's eyes are, and the map's own view goes along. `Walker` in `walk.ts` knows nothing of the map: it's given `Ground`, so it's tested on ground made up for it. What stops someone comes from the shape a block is drawn with, so blocks from packs and mods work too.
+
+In a link, a distance of 0 means someone standing there, with `y` as high as their eyes.
 
 ## Layers
 
