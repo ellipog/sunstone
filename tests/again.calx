@@ -1,0 +1,80 @@
+/// Looks at a view of 500 tiles on a real server and world, waits a minute, and looks again. All of it must still be
+/// there, since coming back to a place is what a map is for. In between, the far view is made ahead and somebody
+/// else looks around elsewhere, as on any day.
+///
+///     calx run --release tests/again.calx -- SERVER CLIENT.jar WORLD PORT [SECONDS]
+///
+/// It starts SERVER by itself, with the memory it uses unless it's told. What it counts is what the server says it
+/// still had, and not how long that took, so it can run on a busy machine.
+module tests.again
+
+import std.env.{args}
+import std.http.{Response, get}
+import std.process.{Command, Stdio, exit}
+import std.thread
+import std.time.{Instant}
+
+// The addresses of all the page asks for in a view around a tile: `reach` tiles each way, coarser ones and overviews
+// further out, and the mobs nearby.
+fn view(x: i32, z: i32, reach: i32) -> List<String> {
+    var out: List<String> = []
+    for (path, r, shift) in [("tile/0/0", reach, 0u32), ("tile/0/1", 3, 1), ("tile/0/2", 2, 2), ("tile/0/3", 2, 3), ("entities/0", 4, 0), ("overview/0", 3, 3)] {
+        for dz in -r..r + 1 {
+            for dx in -r..r + 1 { out.push("{path}/{(x >> shift) + dx}/{(z >> shift) + dz}") }
+        }
+    }
+    return out
+}
+
+fn header(res: Response, name: str) -> String {
+    for h in res.headers {
+        if h.name.to_lower_root() == name { return h.value.copy() }
+    }
+    return String()
+}
+
+// Asks for all of them, eight at a time, and gives how many there were to show and how many of those the server had.
+fn look(url: String, paths: List<String>) -> (usize, usize) ! Error {
+    var some_there: usize = 0
+    var kept: usize = 0
+    var next: usize = 0
+    while next < paths.len() {
+        let now = paths[next..(next + 8).min(paths.len())].map(|p| get("{url}/{p}", [], 60000, 1 << 26))
+        next += now.len()
+        for r in now {
+            var waiting = r
+            let res = try waiting.wait()
+            if res.status == 204 { continue }
+            if res.status != 200 { fail "the server answered {res.status}" }
+            some_there += 1
+            if header(res, "server-timing").starts_with("kept") { kept += 1 }
+        }
+    }
+    return (some_there, kept)
+}
+
+fn main() ! Error {
+    let a = args()
+    let seconds = if a.len() > 4 { f64.parse(a[4]) ?? 60.0 } else { 60.0 }
+    let url = "http://127.0.0.1:{a[3]}"
+    var child = try Command.new(a[0].copy()).args([a[2].copy(), "--jar", a[1].copy(), "--port", a[3].copy(), "--timings"]).stdout(Stdio.Null).ends_with_this().spawn()
+    for _ in 0..100 {
+        unsafe { thread.sleep(100000000) }
+        var r = get("{url}/world.json", [], 1000, 1 << 20)
+        if let ok(_) = r.wait() { break }
+    }
+    let here = view(2, 12, 11)
+    let (n, _) = try look(url, here)
+    let start = unsafe { Instant.now() }
+    _ = try look(url, view(-14, -14, 6))
+    _ = try look(url, view(18, -9, 6))
+    while unsafe { Instant.now() }.secs_since(start) < seconds { unsafe { thread.sleep(200000000) } }
+    let (_, kept) = try look(url, here)
+    child.kill()
+    _ = child.wait()
+    println("{kept} of {n} were still there after {seconds:.0} s")
+    if n < 500 or kept < n {
+        println("FAILS: a view must still be there when someone comes back to it")
+        exit(1)
+    }
+}

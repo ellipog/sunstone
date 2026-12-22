@@ -1,0 +1,217 @@
+// Checks what `/events` says while a world is being saved. A change that shows has to be announced, once.
+// One that doesn't show mustn't be, or anyone could watch where people dig, build and live underground.
+//
+//     calx run --release tests/hidden/events.calx -- SERVER CLIENT.jar BLOCKS.json WORLD NEW_FOLDER PORT
+//
+// It copies one region of WORLD, which is only read, and changes the copy. Everything that mustn't show is
+// changed at once, each in a tile of its own, so an event says what gave it away.
+import std.env.{args}
+import std.fs.{copy, exists, make_dir_all}
+import std.http.sse.{Event, EventSource, connect}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+import std.process.{exit}
+import std.thread
+import std.time.{Instant}
+import area.{read_area, read_table, steps}
+import edit.{hidden, light_up, lower_ground, put_blocks, read_chunk, save_chunk, surface}
+import scene.{serve}
+import tiles.{ask}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[4].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let folder = "{world}/dimensions/minecraft/overworld/region"
+    let nether = "{world}/dimensions/minecraft/the_nether/region"
+    let mobs = "{world}/dimensions/minecraft/overworld/entities"
+    for f in [folder.copy(), nether.copy(), mobs.copy()] { try make_dir_all(f) }
+    let from = "{a[3]}/dimensions/minecraft/overworld"
+    try copy("{from}/region/r.0.0.mca", "{folder}/r.0.0.mca")
+    try copy("{from}/region/r.0.0.mca", "{nether}/r.0.0.mca")
+    if exists("{from}/entities/r.0.0.mca") { try copy("{from}/entities/r.0.0.mca", "{mobs}/r.0.0.mca") }
+    try copy("{a[3]}/level.dat", "{world}/level.dat")
+    let area = try read_area(folder, table, 0, 0, 32)
+    let far = steps(area, table)
+
+    // Which tiles have bare ground in the middle, and which have solid rock deep down. Each is used once.
+    var dry: List<(i32, i32)> = []
+    var rock: List<(i32, i32)> = []
+    for i in 0..64 {
+        let t = (i % 8, i / 8)
+        if dry.len() < 4 and surface(area, table, t.0, t.1) != none { dry.push(t) } else if hidden(area, table, far, t.0, t.1) != none { rock.push(t) }
+    }
+    if dry.len() < 4 or rock.len() < 7 { fail "this region has too little land to try this on" }
+
+    // Before the server starts, a carpet goes on the ground in one tile, to be dug under later.
+    let rug = surface(area, table, dry[2].0, dry[2].1)!
+    var carpeted = try read_chunk(folder, rug.0 >> 4, rug.2 >> 4)
+    put_blocks(mut carpeted, [(rug.0, rug.1, rug.2)], "red_carpet")
+    try save_chunk(folder, rug.0 >> 4, rug.2 >> 4, carpeted)
+    unsafe { thread.sleep(3000000000) }
+
+    var child = try serve(a[0], a[1], world, a[5])
+    let url = "http://127.0.0.1:{a[5]}"
+    // Somebody looks at every tile but one, as a page would.
+    for i in 0..64 { if (i % 8, i / 8) != rock[4] { _ = try ask("{url}/tile/{i % 8}/{i / 8}") } }
+    _ = try ask("{url}/overview/0/0")
+    for l in 1..4 { _ = try ask("{url}/tile/0/{l}/0/0") }
+    for i in 0..64 { _ = try ask("{url}/entities/0/{i % 8}/{i / 8}") }
+    var stream = match connect("{url}/events") {
+        ok(s) => s,
+        err(e) => {
+            println("this server has no events: {e}")
+            child.kill()
+            exit(2)
+        }
+    }
+    var bad = 0
+    var ids: List<String> = []
+
+    // First a change that shows, to know the server is watching and how long it takes.
+    let one = surface(area, table, dry[0].0, dry[0].1)!
+    let start = unsafe { Instant.now() }
+    try put(folder, one, "gold_block")
+    let first = try listen(mut stream, 30.0, true)
+    let took = unsafe { Instant.now() }.secs_since(start)
+    if first.is_empty() {
+        println("  FAILS a block changed on the ground in tile {dry[0].0} {dry[0].1}, and nothing was said for 30 seconds")
+        child.kill()
+        exit(1)
+    }
+    println("  a block changed on the ground: said after {took:.1} s")
+    // The rest of what it says about that. The overview's turn may come later than the tile's.
+    var all = first.copy()
+    let more = try listen(mut stream, 12.0, false)
+    for e in more { all.push(e.copy()) }
+    bad += judge(all, dry[0], mut ids)
+
+    // Now everything that doesn't show.
+    let deep = hidden(area, table, far, rock[0].0, rock[0].1)!
+    try put(folder, deep, "diamond_block")
+    let dug = hidden(area, table, far, rock[1].0, rock[1].1)!
+    var lit = try read_chunk(folder, dug.0 >> 4, dug.2 >> 4)
+    put_blocks(mut lit, [dug], "glowstone")
+    light_up(mut lit, -4, -1)
+    try save_chunk(folder, dug.0 >> 4, dug.2 >> 4, lit)
+    let (lx, lz) = (rock[2].0 * 4 + 1, rock[2].1 * 4 + 1)
+    var lived = try read_chunk(folder, lx, lz)
+    _ = lived.insert("InhabitedTime", Tag.Long(123456))
+    _ = lived.insert("block_entities", Tag.List([]))
+    try save_chunk(folder, lx, lz, lived)
+    let (sx, sz) = (rock[3].0 * 4 + 1, rock[3].1 * 4 + 1)
+    try save_chunk(folder, sx, sz, try read_chunk(folder, sx, sz))
+    // A shaft of 40 under the carpet, with the game's own maps of the ground going down it.
+    var holed = try read_chunk(folder, rug.0 >> 4, rug.2 >> 4)
+    var shaft: List<(i32, i32, i32)> = []
+    for k in 1..=40 { shaft.push((rug.0, rug.1 - k, rug.2)) }
+    put_blocks(mut holed, shaft, "air")
+    lower_ground(mut holed, rug.0, rug.2, rug.1 - 40)
+    try save_chunk(folder, rug.0 >> 4, rug.2 >> 4, holed)
+    let unseen = hidden(area, table, far, rock[4].0, rock[4].1)!
+    try put(folder, unseen, "diamond_block")
+    // The Nether is off, so not even its ground counts.
+    try put(nether, surface(area, table, dry[3].0, dry[3].1)!, "gold_block")
+    try cave_mob(mobs, hidden(area, table, far, rock[5].0, rock[5].1)!)
+    let names: List<((i32, i32), String)> = [
+        (rock[0], "a block changed deep down"), (rock[1], "a light was put deep down"), (rock[2], "a chunk was lived in"), (rock[3], "a chunk was saved again as it was"),
+        (dry[2], "a shaft was dug under a carpet"), (rock[4], "a block changed deep down, in a tile nobody asked for"), (dry[3], "a block changed in the Nether, which is off"), (rock[5], "a mob moved into solid rock"),
+    ]
+    let wait = (took * 4.0).max(12.0)
+    let loose = try listen(mut stream, wait, false)
+    for e in loose {
+        bad += 1
+        println("  FAILS something hidden was announced: {e.event} {e.data}")
+        let of_tiles = "{(if let ok(j) = parse(e.data) { j } else { Json.Null }).get("tiles") ?? Json.Null}"
+        for (at, what) in names { if of_tiles.contains("[{at.0},{at.1}]") { println("            {at.0} {at.1} is where {what}") } }
+        ids.push(e.id.copy())
+    }
+    if loose.is_empty() { println("  ok    {names.len()} changes that don't show, and nothing said for {wait:.0} s") }
+
+    // And one more that shows, which has to come alone and right after the first by its number.
+    try put(folder, surface(area, table, dry[1].0, dry[1].1)!, "gold_block")
+    let last = try listen(mut stream, wait, false)
+    bad += judge(last, dry[1], mut ids)
+    println("  the events' numbers: {ids.join(", ")}")
+    var was: i64? = none
+    for id in ids {
+        let n = i64.parse(id[(id.find_last("-") ?? 0) + (if id.contains("-") { 1usize } else { 0usize })..])
+        if let w = was {
+            if let k = n {
+                if k > w + 1 {
+                    println("  FAILS the numbers skip from {w} to {k}, which tells how much happened that wasn't said")
+                    bad += 1
+                }
+            }
+        }
+        was = n
+    }
+    stream.close()
+    child.kill()
+    _ = child.wait()
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+// The events that come in the next `secs` seconds, or up to the first one.
+fn listen(stream: mut EventSource, secs: f64, one: bool) -> List<Event> ! Error {
+    var out: List<Event> = []
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(start) < secs {
+        if not (try stream.ready()) {
+            unsafe { thread.sleep(50000000) }
+            continue
+        }
+        let e = (try stream.next()) else { break }
+        out.push(e)
+        if one { break }
+    }
+    return out
+}
+
+// Whether what was said of a change that shows is its tile once and its region once, and nothing else. They
+// may come in one event or in two.
+fn judge(said: List<Event>, tile: (i32, i32), ids: mut List<String>) -> i32 {
+    var bad = 0
+    var tiles = 0
+    var regions = 0
+    for e in said {
+        ids.push(e.id.copy())
+        let data = if let ok(j) = parse(e.data) { j } else { Json.Null }
+        let t = "{data.get("tiles") ?? Json.Null}"
+        let r = "{data.get("regions") ?? Json.Null}"
+        if t == "[[{tile.0},{tile.1}]]" { tiles += 1 }
+        if r == "[[0,0]]" { regions += 1 }
+        let strange = e.event != "tiles" or (t != "[]" and t != "[[{tile.0},{tile.1}]]") or (r != "[]" and r != "[[0,0]]") or (t == "[]" and r == "[]")
+        if strange or (data.get("dimension") ?? Json.Null).as_i64() != some(0) {
+            println("  FAILS a block changed on the ground in tile {tile.0} {tile.1}, and this was said: {e.event} {e.data}")
+            bad += 1
+        }
+    }
+    if tiles != 1 or regions != 1 {
+        println("  FAILS a block changed on the ground in tile {tile.0} {tile.1}, and the tile was said {tiles} times and its region {regions}")
+        bad += 1
+    } else if bad == 0 { println("  ok    a block changed on the ground in tile {tile.0} {tile.1}, and it was said once{if said.len() > 1 { ", in {said.len()} events" } else { String() }}") }
+    return bad
+}
+
+fn put(folder: String, at: (i32, i32, i32), name: str) ! Error {
+    var root = try read_chunk(folder, at.0 >> 4, at.2 >> 4)
+    put_blocks(mut root, [at], name)
+    try save_chunk(folder, at.0 >> 4, at.2 >> 4, root)
+}
+
+// Saves a zombie in the entities' file, in the rock at a place.
+fn cave_mob(folder: String, at: (i32, i32, i32)) ! Error {
+    var mob = Tag.Compound(LinkedMap())
+    _ = mob.insert("id", Tag.String("minecraft:zombie"))
+    _ = mob.insert("Pos", Tag.List([Tag.Double(f64(at.0) + 0.5), Tag.Double(f64(at.1)), Tag.Double(f64(at.2) + 0.5)]))
+    _ = mob.insert("Rotation", Tag.List([Tag.Float(0.0), Tag.Float(0.0)]))
+    _ = mob.insert("UUID", Tag.IntArray([1, 2, 3, 4]))
+    var root = Tag.Compound(LinkedMap())
+    _ = root.insert("Position", Tag.IntArray([at.0 >> 4, at.2 >> 4]))
+    _ = root.insert("DataVersion", Tag.Int(5141))
+    _ = root.insert("Entities", Tag.List([mob]))
+    try save_chunk(folder, at.0 >> 4, at.2 >> 4, root)
+}

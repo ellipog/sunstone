@@ -1,0 +1,528 @@
+// Worlds with something odd about them, each on a server of its own. The server must never stop, must show
+// what it can, and must say what it can't.
+//
+//     calx run --release tests/edges/worlds.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT [TEST]...
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all, read, remove_file, rename, set_mode, write, write_parts, write_text}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.process.{exit}
+import std.thread
+import look.{Names, Seen, heights, look, read_names}
+import make.{OVERWORLD, age, compound, land, level, pack, put}
+import run.{Setup, Site, said, start}
+
+const TESTS: [str; 21] = [
+    "nothing", "no-level", "empty", "empty-pretend", "one-chunk", "border", "void", "tall", "short", "low", "end-only", "names", "old", "nether-top", "torn", "strange", "biomes", "unknown", "far-heights", "leaves", "files",
+]
+
+struct Check {
+    s: Setup
+    names: Names
+    out: String
+    name: String
+    found: usize
+    // Whether the world has nothing the server can show, so there's no dimension to ask about.
+    bare: bool
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT, and may take the names of tests" }
+    let out = try absolute(a[3])
+    try make_dir_all(out)
+    var c = Check { s: Setup { server: try absolute(a[0]), jar: a[1].copy(), port: a[4].copy() }, names: try read_names(a[2]), out: out.copy(), name: String(), found: 0, bare: false }
+    for name in TESTS {
+        if a.len() > 5 and not a[5..].contains(name) { continue }
+        c.name = String(name)
+        c.bare = name == "empty" or name == "old"
+        let before = c.found
+        if exists("{out}/{name}") { fail "{out}/{name} is there already; name a new folder" }
+        try c.test(name)
+        if c.found == before { println("ok    {name}") }
+    }
+    if c.found > 0 { exit(1) }
+}
+
+impl Check {
+    fn want(mut self, fine: bool, what: String) {
+        if fine { return }
+        self.found += 1
+        println("FOUND {self.name}: {what}")
+    }
+
+    fn world(self) -> String {
+        return "{self.out}/{self.name}"
+    }
+
+    fn log(self) -> String {
+        return "{self.out}/{self.name}.log"
+    }
+
+    // Writes chunks into the Overworld, saved long ago, with a level.dat.
+    fn make(self, chunks: List<(i32, i32, Tag)>, x: i32 = 32, z: i32 = 32) ! Error {
+        try level(self.world(), self.name, x, 64, z)
+        try put("{self.world()}/{OVERWORLD}", chunks)
+        try age("{self.world()}/{OVERWORLD}")
+    }
+
+    fn up(mut self, more: List<String> = []) -> Site? ! Error {
+        let got = try start(self.s, self.world(), self.log(), more)
+        let why = last_words(said(self.log()))
+        self.want(got != none, "the server stopped at the start: {why}")
+        return got
+    }
+
+    // What's in a tile, which must be one.
+    fn tile(mut self, site: Site, path: String) -> Seen {
+        let got = site.ask(path)
+        if let s = look(got.body, self.names) { return s }
+        self.want(false, "{path} answered {got.status}, not a tile")
+        return Seen { blocks: Map(), count: 0, low: 0, top: 0 }
+    }
+
+    // Asks for all kinds of things around a tile, and says if the server didn't live through it.
+    fn all_of(mut self, site: Site, x: i32, z: i32, d: i32 = 0) {
+        for p in ["/tile/{d}/{x}/{z}", "/tile/{d}/1/{x >> 1}/{z >> 1}", "/tile/{d}/2/{x >> 2}/{z >> 2}", "/tile/{d}/3/{x >> 3}/{z >> 3}", "/overview/{d}/{x >> 3}/{z >> 3}", "/entities/{d}/{x}/{z}"] {
+            let got = site.ask(p)
+            let none_there = d == 0 and got.status == 404 and self.bare
+            self.want(got.status == 200 or got.status == 204 or none_there, "{p} answered {got.status}")
+        }
+    }
+
+    fn done(mut self, site: own Site) {
+        self.want(site.alive(), "the server stopped: {last_words(site.said())}")
+        site.stop()
+    }
+
+    fn test(mut self, name: str) ! Error {
+        match name {
+            "nothing" => try self.nothing(),
+            "no-level" => try self.no_level(),
+            "empty" => {
+                try self.make([])
+                try make_dir_all("{self.world()}/{OVERWORLD}")
+                let site = (try self.up()) else { return }
+                self.want(site.text("/world.json").contains("\"dimensions\":[]"), "world.json is {site.text("/world.json")}")
+                self.all_of(site, 0, 0)
+                self.done(site)
+            },
+            "empty-pretend" => {
+                try self.make([])
+                try make_dir_all("{self.world()}/{OVERWORLD}")
+                let site = (try self.up(["--pretend", "2"])) else { return }
+                self.done(site)
+            },
+            "one-chunk" => {
+                try self.make(land().square(101, 77, 1), 1620, 1240)
+                let site = (try self.up()) else { return }
+                let t = self.tile(site, "/tile/25/19")
+                self.want(t.has("grass_block") == 256, "one chunk of grass shows as {t.said()}")
+                self.all_of(site, 25, 19)
+                self.done(site)
+            },
+            "border" => try self.border(),
+            "void" => {
+                var l = land()
+                l.ground = -100
+                try self.make(l.square(0, 0, 8))
+                let site = (try self.up()) else { return }
+                let t = self.tile(site, "/tile/0/0")
+                self.want(t.count == 0, "a void shows {t.said()}")
+                self.all_of(site, 0, 0)
+                self.done(site)
+            },
+            "tall" => try self.height(-2032, 4064, 1500),
+            "short" => try self.height(0, 128, 63),
+            "low" => try self.height(-64, 64, -20),
+            "end-only" => {
+                var l = land()
+                l.low = 0
+                l.high = 256
+                l.top = "end_stone"
+                try level(self.world(), "The end", 0, 64, 0)
+                try put("{self.world()}/dimensions/minecraft/the_end/region", l.square(0, 0, 8))
+                try age("{self.world()}/dimensions/minecraft/the_end/region")
+                let site = (try self.up(["--pretend", "2"])) else { return }
+                self.want(site.ask("/tile/0/0").status == 204, "/tile/0/0 means the Overworld, and there is none")
+                let t = self.tile(site, "/tile/0/0/0")
+                self.want(t.has("end_stone") == 4096, "the End shows {t.said()}")
+                self.all_of(site, 0, 0)
+                self.done(site)
+            },
+            "names" => try self.names_of_worlds(),
+            "old" => try self.old(),
+            "nether-top" => try self.nether_top(),
+            "torn" => try self.torn(),
+            "strange" => try self.strange(),
+            "biomes" => {
+                // Names too long for the byte that says how long they are, beside short ones.
+                var chunks: List<(i32, i32, Tag)> = []
+                for (x, z, _) in land().square(0, 0, 8) {
+                    var l = land()
+                    l.biome = if x % 4 == 0 and z % 4 == 0 { "mod:{"d".repeat(252)}" } else { "mod:place_{x % 4}_{z % 4}" }
+                    chunks.push((x, z, l.chunk(x, z)))
+                }
+                try self.make(chunks)
+                let site = (try self.up()) else { return }
+                self.all_of(site, 0, 0)
+                self.done(site)
+            },
+            "unknown" => try self.unknown(),
+            "far-heights" => {
+                // A chunk that says it starts much lower than the one beside it.
+                var l = land()
+                var chunks = l.square(0, 0, 8)
+                l.low = -16384
+                l.high = 384
+                l.ground = -16300
+                var odd = l.chunk(1, 1)
+                _ = odd.insert("sections", Tag.List([]))
+                chunks.push((1, 1, odd))
+                try self.make(chunks)
+                let site = (try self.up()) else { return }
+                let before = site.memory()
+                _ = site.ask("/tile/0/0")
+                let after = site.memory()
+                self.want(after < before + 300, "one chunk with an odd yPos takes the server from {before} to {after} MB")
+                self.done(site)
+            },
+            "leaves" => try self.leaves(),
+            _ => try self.files(),
+        }
+    }
+
+    fn nothing(mut self) ! Error {
+        let w = self.world()
+        for (kind, words) in [("missing", "no folder"), ("bare", "region"), ("file", "folder")] {
+            let at = "{w}-{kind}"
+            if kind == "bare" { try make_dir_all(at) } else if kind == "file" { try write_text(at, "not a world") }
+            var got = try start(self.s, at, "{at}.log")
+            let what = said("{at}.log")
+            self.want(got == none, "{kind}: it started on nothing")
+            self.want(what.contains(words) and not what.contains("panic"), "{kind}: it says {what}")
+            if let site = mut got { site.stop() }
+        }
+    }
+
+    // Far from 0, 0, with nothing to say where the spawn is.
+    fn no_level(mut self) ! Error {
+        try make_dir_all(self.world())
+        try put("{self.world()}/region", land().square(3200, -6400, 4))
+        let site = (try self.up()) else { return }
+        let json = try parse(site.text("/world.json"))
+        let x = (json.pointer("/spawn/0") ?? Json.Null).as_i64() ?? 0
+        let z = (json.pointer("/spawn/2") ?? Json.Null).as_i64() ?? 0
+        self.want((x - 51200).abs() < 1000 and (z + 102400).abs() < 1000, "without a level.dat the map opens at {x}, {z}, and the only land is at 51200, -102400")
+        self.done(site)
+    }
+
+    fn border(mut self) ! Error {
+        // The last chunk inside the world's border, and the first on the other side.
+        var chunks = land().square(1874992, 1874992, 8)
+        chunks.extend(land().square(-1875000, -1875000, 8))
+        try self.make(chunks, 29999900, 29999900)
+        let site = (try self.up()) else { return }
+        for at in [468748, 468749, -468750, -468749] {
+            let t = self.tile(site, "/tile/{at}/{at}")
+            self.want(t.has("grass_block") == 4096, "tile {at}, {at} at the border shows {t.said()}")
+            self.all_of(site, at, at)
+        }
+        let (low, top, n) = heights(site.ask("/overview/58593/58593").body)
+        self.want(low == 63 and top == 63 and n == 16384, "the overview at the border has {n} columns from y {low} to {top}")
+        self.done(site)
+    }
+
+    fn height(mut self, low: i32, high: i32, ground: i32) ! Error {
+        var l = land()
+        l.low = low
+        l.high = high
+        l.ground = ground
+        try self.make(l.square(0, 0, 8))
+        let site = (try self.up()) else { return }
+        let got = site.ask("/tile/0/0")
+        let s = look(got.body, self.names) ?? Seen { blocks: Map(), count: 0, low: 0, top: 0 }
+        self.want(s.has("grass_block") == 4096 and s.top == ground, "grass at y {ground} in a world from {low} to {low + high - 1} answers {got.status} and shows {s.said()}")
+        let (a, b, n) = heights(site.ask("/overview/0/0").body)
+        self.want(a == ground and b == ground and n == 16384, "its overview has {n} columns from y {a} to {b}")
+        self.want(not site.said().contains("can't be read"), "it says: {last_words(site.said())}")
+        self.all_of(site, 0, 0)
+        println("      {self.name}: {site.memory()} MB")
+        self.done(site)
+    }
+
+    fn names_of_worlds(mut self) ! Error {
+        let all: List<String> = ["x".repeat(20000), String("مرحبا \"world\" \\ </script><b>"), String("\u{202e}drawkcab\u{0}\n\t\u{7f}"), String("🌍é漢字"), String("")]
+        for (i, name) in all.enumerate() {
+            let world = "{self.world()}/{i}"
+            try level(world, name, 0, 64, 0)
+            try put("{world}/{OVERWORLD}", land().square(0, 0, 1))
+            let got = try start(self.s, world, "{world}.log")
+            let site = got else {
+                self.want(false, "world {i} doesn't start: {said("{world}.log")}")
+                continue
+            }
+            match parse(site.text("/world.json")) {
+                ok(j) => self.want((j.get("name") ?? Json.Null).as_str() == some(name.copy()), "name {i} comes back as {j.get("name") ?? Json.Null}"),
+                err(e) => self.want(false, "name {i} breaks world.json: {e}"),
+            }
+            self.done(site)
+        }
+    }
+
+    // Chunks from before 1.18, which it can't read. The owner has to be told, or the map is only empty.
+    fn old(mut self) ! Error {
+        var chunks: List<(i32, i32, Tag)> = []
+        for (x, z, _) in land().square(0, 0, 4) {
+            var inner = compound()
+            _ = inner.insert("xPos", Tag.Int(x))
+            _ = inner.insert("zPos", Tag.Int(z))
+            _ = inner.insert("Status", Tag.String("full"))
+            _ = inner.insert("Sections", Tag.List([]))
+            var root = compound()
+            _ = root.insert("DataVersion", Tag.Int(2586))
+            _ = root.insert("Level", inner)
+            chunks.push((x, z, root))
+        }
+        try self.make(chunks)
+        let site = (try self.up()) else { return }
+        self.all_of(site, 0, 0)
+        let what = site.said()
+        self.want(what.contains("1.18") or what.contains("older") or what.contains("version"), "a world from 1.16 gives an empty map, and all the owner is told is: {what}")
+        self.done(site)
+    }
+
+    // A hole in the Nether's roof, with a block at its edge in the topmost layer.
+    fn nether_top(mut self) ! Error {
+        var l = land()
+        try self.make(l.square(0, 0, 8))
+        l.low = 0
+        l.high = 256
+        l.ground = 30
+        l.top = "netherrack"
+        for x in 4..12 { l.edits.push((x, 127, 4, "bedrock")) }
+        let folder = "{self.world()}/dimensions/minecraft/the_nether/region"
+        try put(folder, l.square(0, 0, 8))
+        try age(folder)
+        let site = (try self.up(["--show-nether"])) else { return }
+        self.all_of(site, 0, 0, 1)
+        self.done(site)
+    }
+
+    // Good chunks with bad ones between them. The good ones must show, and the bad ones leave holes.
+    fn torn(mut self) ! Error {
+        try self.make(land().square(0, 0, 32))
+        let file = "{self.world()}/{OVERWORLD}/r.0.0.mca"
+        let all = try read(file)
+        // One bad chunk in the corner of each tile along the first row.
+        var parts: List<(u64, List<u8>)> = []
+        let zeros: List<u8> = [0; 4096]
+        var noise: List<u8> = []
+        for i in 0..4000 { noise.push(u8.wrap(i * 7919 % 251)) }
+        let changes: List<(u64, List<u8>)> = [
+            (0, zeros), (5, noise), (0, [0, 0, 0, 0]), (0, [255, 255, 255, 255]), (0, [127, 255, 255, 255]), (4, [9]), (4, [127]), (4, [130]),
+            (0, [0, 0, 0, 1]), (0, [0, 0, 0, 40]), (4, [1]), (4, [3]), (4, [4]), (4, [0]), (4, [255]), (0, [0, 0, 16, 0]),
+        ]
+        for (i, change) in changes.enumerate() { parts.push((u64(place(all, i % 8 * 4 + i / 8 * 128)) + change.0, change.1.copy())) }
+        // One that starts past the end of the file, one in the header itself, and one with no length.
+        parts.push((1024, [0, 255, 255, 1]))
+        parts.push((1040, [0, 0, 1, 1]))
+        parts.push((1056, [0, 0, 9, 0]))
+        try write_parts(file, parts, false)
+        let site = (try self.up()) else { return }
+        for z in 0..3 {
+            for x in 0..8 {
+                let bad = z < 2 or x < 3
+                let t = self.tile(site, "/tile/{x}/{z}")
+                self.want(t.has("grass_block") == if bad { 3840 } else { 4096 }, "tile {x}, {z} {if bad { "with a bad chunk in it" } else { "with only good chunks" }} shows {t.said()}")
+                self.all_of(site, x, z)
+            }
+        }
+        // The file ends in the middle of its header, and then isn't there at all.
+        try write(file, all[..3000])
+        self.all_of(site, 1, 1)
+        self.done(site)
+    }
+
+    // Chunks that are whole, but say things that can't be.
+    fn strange(mut self) ! Error {
+        let good = land().chunk(0, 0)
+        var made: List<(i32, i32, Tag)> = []
+        let kinds = 24
+        for k in 0..kinds {
+            let (x, z) = (k % 8 * 4, k / 8 * 4)
+            for (cx, cz, c) in land().square(x, z, 4) {
+                if cx == x and cz == z { made.push((cx, cz, odd_chunk(good, k, x, z))) } else { made.push((cx, cz, c.copy())) }
+            }
+        }
+        try self.make(made)
+        let site = (try self.up()) else { return }
+        for k in 0..kinds {
+            let (x, z) = (k % 8, k / 8)
+            let t = self.tile(site, "/tile/{x}/{z}")
+            self.want(t.has("grass_block") >= 3840, "chunk {k} spoils the chunks beside it: {t.said()}")
+            self.all_of(site, x, z)
+            if not site.alive() {
+                self.want(false, "chunk {k} stops the server")
+                break
+            }
+        }
+        self.done(site)
+    }
+
+    // Blocks from mods, and known ones with properties nobody knows.
+    fn unknown(mut self) ! Error {
+        var l = land()
+        l.edits.push((3, 64, 3, "mod:marble_{"x".repeat(300)} shape=round"))
+        l.edits.push((5, 64, 5, "oak_stairs facing=sideways,half=middle,colour=red"))
+        l.edits.push((7, 64, 7, "stone lit=true"))
+        l.edits.push((9, 64, 9, "Not A Name!"))
+        try self.make(l.square(0, 0, 8))
+        let site = (try self.up()) else { return }
+        let t = self.tile(site, "/tile/0/0")
+        self.want(t.has("oak_stairs") == 16 and t.has("stone") >= 16, "known blocks with odd properties show as {t.said()}")
+        // The ground under a block it doesn't know doesn't show, and neither does the block.
+        self.want(t.has("grass_block") == 4096 - 64, "the ground shows as {t.said()}")
+        self.all_of(site, 0, 0)
+        self.want(site.said().contains("mod:marble"), "the owner isn't told of a block it doesn't know: {site.said()}")
+        self.done(site)
+    }
+
+    // No heightmaps, no biomes, and half-made chunks beside finished ones.
+    fn leaves(mut self) ! Error {
+        var l = land()
+        l.maps = false
+        l.biomes = false
+        var chunks = l.square(0, 0, 8)
+        for (x, z, c) in land().square(8, 0, 8) {
+            var half = c.copy()
+            _ = half.insert("status", Tag.String(if (x + z) % 2 == 0 { "minecraft:full" } else { "minecraft:features" }))
+            chunks.push((x, z, half))
+        }
+        try self.make(chunks)
+        let site = (try self.up()) else { return }
+        let t = self.tile(site, "/tile/0/0")
+        self.want(t.has("grass_block") == 4096 and t.low == 63, "without heightmaps it shows {t.said()}")
+        let u = self.tile(site, "/tile/2/0")
+        self.want(u.has("grass_block") == 2048 and u.low == 63, "a chessboard of finished chunks shows {u.said()}")
+        self.all_of(site, 0, 0)
+        self.all_of(site, 2, 0)
+        self.done(site)
+    }
+
+    // Files that go, come back, can't be read, or have odd names, while the server runs.
+    fn files(mut self) ! Error {
+        try self.make(land().square(0, 0, 32))
+        let folder = "{self.world()}/{OVERWORLD}"
+        let file = "{folder}/r.0.0.mca"
+        for odd in ["r.99999999999.0.mca", "r.2147483647.2147483647.mca", "r.0.mca", "r.x.y.mca", "r.1.0.mca", "r.0.0.mca.bak", "r.-2147483648.0.mca", "c.0.0.mcc"] { try write(  "{folder}/{odd}", []) }
+        try make_dir_all("{folder}/r.2.2.mca")
+        let site = (try self.up()) else { return }
+        self.all_of(site, 0, 0)
+        self.want(site.text("/world.json").contains("\"regions\":[[0,0]]"), "the regions with nothing in them are told of: {site.text("/world.json")}")
+        try set_mode(file, 0)
+        self.want([200, 503].contains(site.ask("/tile/5/5").status), "a file that can't be read answers {site.ask("/tile/5/5").status}")
+        try set_mode(file, 0o644)
+        unsafe { thread.sleep(1500000000) }
+        self.want(site.ask("/tile/5/5").status == 200, "once it can be read again it answers {site.ask("/tile/5/5").status}")
+        try rename(file, "{file}.away")
+        unsafe { thread.sleep(2500000000) }
+        self.want(site.ask("/tile/6/6").status == 204, "once its file is gone a tile answers {site.ask("/tile/6/6").status}")
+        self.want(not site.text("/world.json").contains("[0,0]"), "a region that's gone is still told of")
+        try rename("{file}.away", file)
+        unsafe { thread.sleep(2500000000) }
+        self.want(site.ask("/tile/6/6").status == 200, "once its file is back a tile answers {site.ask("/tile/6/6").status}")
+        // The big ones land in odd places when they're saved to.
+        try put(folder, land().square(-32, 0, 2))
+        var region = try RegionFile.open("{folder}/r.2147483647.2147483647.mca")
+        try region.write(31, 31, land().chunk(31, 31))
+        try region.close()
+        unsafe { thread.sleep(2500000000) }
+        self.want(site.text("/world.json").contains("[-1,0]"), "a new region isn't told of: {site.text("/world.json")}")
+        self.all_of(site, 0, 0)
+        try rename(self.world(), "{self.world()}-moved")
+        unsafe { thread.sleep(1500000000) }
+        _ = site.ask("/tile/1/1")
+        try rename("{self.world()}-moved", self.world())
+        unsafe { thread.sleep(1500000000) }
+        self.want(site.ask("/tile/2/2").status == 200, "after the world's folder was gone for a moment a tile answers {site.ask("/tile/2/2").status}")
+        try remove_file("{folder}/r.2147483647.2147483647.mca")
+        self.done(site)
+    }
+}
+
+// A chunk that's odd in one way, by its number.
+fn odd_chunk(good: Tag, k: i32, x: i32, z: i32) -> Tag {
+    var c = good.copy()
+    _ = c.insert("xPos", Tag.Int(x))
+    _ = c.insert("zPos", Tag.Int(z))
+    var sections: List<Tag> = []
+    if let Tag.List(all) = c.get("sections") ?? Tag.End { sections = all.copy() }
+    // The section with the ground in it, y 48 to 63.
+    var s = sections[7].copy()
+    var states = s.get("block_states") ?? compound()
+    let ones: List<i64> = [-1; 256]
+    match k {
+        // More palette entries than its longs have room for, and fewer.
+        0 => _ = states.insert("palette", Tag.List(many(300))),
+        1 => _ = states.insert("palette", Tag.List([Tag.String("minecraft:stone")])),
+        2 => _ = states.insert("palette", Tag.List([])),
+        3 => _ = states.insert("palette", Tag.List(many(5000))),
+        4 => _ = states.insert("data", Tag.LongArray(ones)),
+        5 => _ = states.insert("data", Tag.LongArray([])),
+        6 => _ = states.insert("data", Tag.LongArray([1, 2, 3])),
+        7 => _ = states.remove("data"),
+        8 => _ = states.remove("palette"),
+        9 => _ = states.insert("palette", Tag.String("stone")),
+        10 => _ = states.insert("palette", Tag.List([Tag.Int(3), Tag.List([]), compound(), Tag.String("")])),
+        11 => _ = s.insert("Y", Tag.Byte(127)),
+        12 => _ = s.insert("Y", Tag.Int(2147483647)),
+        13 => _ = s.insert("Y", Tag.Byte(-128)),
+        14 => _ = s.insert("SkyLight", Tag.ByteArray([0; 7])),
+        15 => _ = s.insert("SkyLight", Tag.ByteArray([])),
+        _ => {},
+    }
+    if k < 11 { _ = s.insert("block_states", states) }
+    sections[7] = s
+    match k {
+        16 => { for y in 0..24 { sections.push(sections[usize.wrap(y)].copy()) } },
+        17 => sections = [Tag.Int(1), Tag.Int(2)],
+        18 => sections = [],
+        19 => { for y in 0..5000 { sections.push(sections[usize.wrap(y % 24)].copy()) } },
+        20 => _ = c.insert("Heightmaps", Tag.Int(4)),
+        21 => {
+            var maps = compound()
+            for name in ["WORLD_SURFACE", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR"] { _ = maps.insert(String(name), Tag.LongArray(pack([511; 256], 9))) }
+            _ = c.insert("Heightmaps", maps)
+        },
+        22 => {
+            var maps = compound()
+            for name in ["WORLD_SURFACE", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR"] { _ = maps.insert(String(name), Tag.LongArray([0; 37])) }
+            _ = c.insert("Heightmaps", maps)
+        },
+        23 => _ = c.insert("yPos", Tag.Int(100)),
+        _ => {},
+    }
+    _ = c.insert("sections", Tag.List(sections))
+    return c
+}
+
+fn last_words(log: String) -> String {
+    for (i, l) in log.lines().enumerate() {
+        if l.contains("panic") { return log.lines()[i..].join(" ") }
+    }
+    let all = log.lines()
+    return if all.is_empty() { String("nothing") } else { all[all.len() - 1].copy() }
+}
+
+// Where the chunk at place `i` of a region starts in its file.
+fn place(b: List<u8>, i: usize) -> usize {
+    return (usize(b[i * 4]) * 65536 + usize(b[i * 4 + 1]) * 256 + usize(b[i * 4 + 2])) * 4096
+}
+
+fn many(n: i32) -> List<Tag> {
+    var out: List<Tag> = []
+    for i in 0..n { out.push(Tag.String("minecraft:stone_{i}")) }
+    return out
+}

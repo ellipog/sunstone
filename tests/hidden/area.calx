@@ -1,0 +1,390 @@
+// A square of a world read whole from its region files, and what the rule in docs/contract.md lets a
+// player see of it. Written from the contract alone, in the plainest way, to check the server against.
+import std.fs.{read_text, exists}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+
+pub const AIR: u8 = 0
+pub const CLEAR: u8 = 1
+pub const SOLID: u8 = 2
+/// A block the table doesn't know, and a place with no finished chunk. Both count as solid.
+pub const UNKNOWN: u16 = 65535
+pub const NOTHING: u16 = 65534
+pub const FLOOR: i32 = -64
+pub const HIGH: usize = 384
+/// How far the rule sees, in steps, and how far this follows a cave past that, to say how deep it was.
+pub const LIMIT: u8 = 12
+pub const FOLLOW: u8 = 40
+pub const NEVER: u8 = 255
+/// The directions sides are numbered by: down, up, north, south, west, east.
+pub const DOWN: usize = 0
+pub const UP: usize = 1
+
+pub struct Prop {
+    pub name: String
+    pub stride: u32
+    pub values: List<String>
+}
+
+pub struct Block {
+    pub first: u32
+    /// The state it has when nothing is said of its properties.
+    pub usual: u32
+    pub props: List<Prop>
+}
+
+pub struct Table {
+    pub blocks: Map<String, Block>
+    /// What each state number is: AIR, CLEAR or SOLID, for all 65,536.
+    pub kinds: List<u8>
+    /// Whether each state is water or lava, or holds some.
+    pub wet: List<bool>
+    /// How much light each state gives off.
+    pub glows: List<u8>
+    /// Which sides of each state are closed, a bit each from the lowest. Every side is, for what isn't known.
+    pub closes: List<u8>
+    /// Which sides of each state are covered whole, so that there's not even a strip to see past it.
+    pub covers: List<u8>
+    /// Whether the table says so itself. If it doesn't yet, a closed side counts as covered.
+    pub has_covers: bool
+    pub names: List<String>
+}
+
+pub fn read_table(path: String) -> Table ! Error {
+    let json = try parse(try read_text(path).context("reading {path}") ?? String())
+    var t = Table { blocks: Map(), kinds: [SOLID; 65536], wet: [false; 65536], glows: [0; 65536], closes: [63; 65536], covers: [63; 65536], has_covers: false, names: [] }
+    let Json.Array(flags) = json.get("flags") ?? Json.Null else { fail "{path} has no flags" }
+    for (i, f) in flags.enumerate() {
+        let n = f.as_i64() ?? 0
+        t.kinds[i] = if n & 1 != 0 { AIR } else if n & 4 != 0 { SOLID } else { CLEAR }
+        t.wet[i] = n & 2 != 0
+        t.glows[i] = u8.wrap(n >> 4)
+    }
+    let Json.Array(closes) = json.get("closes") ?? Json.Null else { fail "{path} doesn't say which sides are closed" }
+    if closes.len() != flags.len() { fail "{path} has {flags.len()} states and {closes.len()} sets of closed sides" }
+    for (i, c) in closes.enumerate() {
+        t.closes[i] = u8.wrap(c.as_i64() ?? 63)
+        t.covers[i] = t.closes[i]
+    }
+    if let Json.Array(covers) = json.get("covers") ?? Json.Null {
+        if covers.len() != flags.len() { fail "{path} has {flags.len()} states and {covers.len()} sets of covered sides" }
+        for (i, c) in covers.enumerate() { t.covers[i] = u8.wrap(c.as_i64() ?? 63) }
+        t.has_covers = true
+    }
+    let Json.Array(blocks) = json.get("blocks") ?? Json.Null else { fail "{path} has no blocks" }
+    for (i, b) in blocks.enumerate() {
+        let name = (b.at(0) ?? Json.Null).as_str() ?? String()
+        let first = number(b, 1)
+        var props: List<Prop> = []
+        if let Json.Array(list) = b.at(3) ?? Json.Null {
+            for p in list {
+                var values: List<String> = []
+                if let Json.Array(vs) = p.at(2) ?? Json.Null {
+                    for v in vs { values.push(v.as_str() ?? String()) }
+                }
+                props.push(Prop { name: (p.at(0) ?? Json.Null).as_str() ?? String(), stride: number(p, 1), values: values })
+            }
+        }
+        let end = if i + 1 < blocks.len() { usize(number(blocks[i + 1], 1)) } else { flags.len() }
+        while t.names.len() < end { t.names.push(name.copy()) }
+        t.blocks.insert(name, Block { first: first, usual: number(b, 2), props: props })
+    }
+    return t
+}
+
+fn number(of: Json, i: usize) -> u32 {
+    return u32.wrap((of.at(i) ?? Json.Null).as_i64() ?? 0)
+}
+
+impl Table {
+    /// Whether a state covers its side in direction `d` whole.
+    pub fn covered(self, id: u16, d: usize) -> bool {
+        return (u32(self.covers[usize(id)]) >> u32.wrap(d)) & 1 == 1
+    }
+
+    /// Whether a state closes its side in direction `d`.
+    pub fn shut(self, id: u16, d: usize) -> bool {
+        return (u32(self.closes[usize(id)]) >> u32.wrap(d)) & 1 == 1
+    }
+
+    pub fn name(self, id: u16) -> String {
+        if id == UNKNOWN { return "an unknown block" }
+        if id == NOTHING { return "no chunk" }
+        let i = usize(id)
+        return if i < self.names.len() { self.names[i].copy() } else { "state {id}" }
+    }
+
+    /// The state number of a palette entry: a name alone, or a name with properties. A property that
+    /// isn't given has its usual value.
+    pub fn state(self, entry: Tag) -> u16 {
+        let name = entry.as_str() ?? (entry.get("id") ?? entry.get("Name") ?? Tag.End).as_str() ?? String()
+        let held = entry.get("properties") ?? entry.get("Properties") ?? Tag.End
+        let b = self.blocks.find(name) else { return UNKNOWN }
+        var id = b.first
+        for p in b.props {
+            let said = (held.get(p.name) ?? Tag.End).as_str() ?? String()
+            let usual = usize((b.usual - b.first) / p.stride) % p.values.len()
+            let i = p.values.position(|v| v == said) ?? usual
+            id += p.stride * u32.wrap(i)
+        }
+        return u16.wrap(id)
+    }
+}
+
+pub struct Area {
+    /// The first chunk, how many chunks a side has, and how many blocks.
+    pub cx: i32
+    pub cz: i32
+    pub chunks: usize
+    pub side: usize
+    pub ids: List<u16>
+    pub there: List<bool>
+}
+
+struct Loaded {
+    ids: List<u16>
+    there: bool
+    failed: String
+}
+
+fn load(folder: String, table: Table, x: i32, z: i32) -> Loaded ! Error {
+    var out = Loaded { ids: [], there: false, failed: String() }
+    let path = "{folder}/r.{x >> 5}.{z >> 5}.mca"
+    if not exists(path) { return out }
+    // Closed at once: a whole area's worth left open is more files than the system allows.
+    var region = try RegionFile.open_read(path)
+    let found = try region.read(x, z)
+    try region.close()
+    let root = found else { return out }
+    let status = (root.get("status") ?? root.get("Status") ?? Tag.End).as_str() ?? String()
+    if status != "minecraft:full" and status != "full" { return out }
+    let Tag.List(sections) = root.get("sections") ?? Tag.End else { return out }
+    out.there = true
+    out.ids = [0u16; 98304]
+    for s in sections {
+        let y = (s.get("Y") ?? Tag.End).as_int() ?? -100
+        if y < -4 or y > 19 { continue }
+        let base = usize.wrap(y + 4) * 4096
+        let held = s.get("block_states") else { continue }
+        let Tag.List(palette) = held.get("palette") ?? Tag.End else { continue }
+        let states: List<u16> = palette.map(|e| table.state(e))
+        if states.is_empty() { continue }
+        let data = held.get("data") ?? Tag.End
+        if let Tag.LongArray(longs) = data {
+            var bits: u32 = 4
+            while (1usize << bits) < states.len() { bits += 1 }
+            let each = usize(64 / bits)
+            for i in 0usize..4096 {
+                let word = u64.wrap(longs[i / each])
+                let k = usize.wrap((word >> (u32.wrap(i % each) * bits)) & ((1u64 << bits) - 1))
+                out.ids[base + i] = states[k]
+            }
+        } else {
+            for i in 0usize..4096 { out.ids[base + i] = states[0] }
+        }
+    }
+    return out
+}
+
+/// Reads `chunks` × `chunks` chunks from chunk `cx`, `cz`.
+pub fn read_area(folder: String, table: Table, cx: i32, cz: i32, chunks: usize) -> Area ! Error {
+    let side = chunks * 16
+    var a = Area { cx: cx, cz: cz, chunks: chunks, side: side, ids: [NOTHING; side * side * HIGH], there: [false; chunks * chunks] }
+    for row in 0usize..chunks {
+        var line: List<Loaded> = []
+        for _ in 0usize..chunks { line.push(Loaded { ids: [], there: false, failed: String() }) }
+        parallel for i in 0usize..chunks {
+            match load(folder, table, cx + i32.wrap(i), cz + i32.wrap(row)) {
+                ok(l) => { line[i] = l }
+                err(e) => { line[i].failed = "{e}" }
+            }
+        }
+        for (i, l) in line.enumerate() {
+            if not l.failed.is_empty() { println("  chunk {cx + i32.wrap(i)} {cz + i32.wrap(row)} can't be read: {l.failed}") }
+            if not l.there { continue }
+            a.there[row * chunks + i] = true
+            for y in 0usize..HIGH {
+                for z in 0usize..16 {
+                    let to = (y * side + row * 16 + z) * side + i * 16
+                    let from = (y * 16 + z) * 16
+                    for x in 0usize..16 { a.ids[to + x] = l.ids[from + x] }
+                }
+            }
+        }
+    }
+    return a
+}
+
+/// Whether a step passes from place `i` to `n`, the one beside it in direction `d`: neither closes the
+/// side they share. Directions come in pairs, so the other way round is `d ^ 1`.
+pub fn passes(a: Area, table: Table, i: usize, n: usize, d: usize) -> bool {
+    return not table.shut(a.ids[i], d) and not table.shut(a.ids[n], d ^ 1)
+}
+
+/// How many steps each place is from one open to the sky, up to FOLLOW, and NEVER past that and for one
+/// nothing gets into. The sky comes down through each place that closes neither its top nor its bottom.
+pub fn steps(a: Area, table: Table) -> List<u8> {
+    let layer = a.side * a.side
+    var far: List<u8> = [NEVER; a.ids.len()]
+    for column in 0usize..layer {
+        var y = HIGH
+        while y > 0 {
+            let i = (y - 1) * layer + column
+            if table.shut(a.ids[i], UP) { break }
+            far[i] = 0
+            if table.shut(a.ids[i], DOWN) { break }
+            y -= 1
+        }
+    }
+    // Only the places beside something not reached yet can lead on, so only those are kept.
+    var edge: List<u32> = []
+    for i in 0usize..far.len() {
+        if far[i] == 0 and leads_on(a, table, far, i) { edge.push(u32.wrap(i)) }
+    }
+    for step in 0u8..FOLLOW {
+        var next: List<u32> = []
+        for at in edge {
+            for d in 0usize..6 {
+                let n = beside(a.side, usize(at), d) else { continue }
+                if far[n] != NEVER or not passes(a, table, usize(at), n, d) { continue }
+                far[n] = step + 1
+                next.push(u32.wrap(n))
+            }
+        }
+        edge = next
+    }
+    return far
+}
+
+fn leads_on(a: Area, table: Table, far: List<u8>, i: usize) -> bool {
+    for d in 0usize..6 {
+        let n = beside(a.side, i, d) else { continue }
+        if far[n] == NEVER and passes(a, table, i, n, d) { return true }
+    }
+    return false
+}
+
+/// The place next to `i` in a direction (down, up, north, south, west, east), or none past the edge.
+pub fn beside(side: usize, i: usize, d: usize) -> usize? {
+    let layer = side * side
+    let x = i % side
+    let z = i / side % side
+    let y = i / layer
+    if d == 0 { return if y > 0 { some(i - layer) } else { none } }
+    if d == 1 { return if y + 1 < HIGH { some(i + layer) } else { none } }
+    if d == 2 { return if z > 0 { some(i - side) } else { none } }
+    if d == 3 { return if z + 1 < side { some(i + side) } else { none } }
+    if d == 4 { return if x > 0 { some(i - 1) } else { none } }
+    return if x + 1 < side { some(i + 1) } else { none }
+}
+
+/// Whether a block has to be sent, whether it may be, and how many steps away it is.
+pub struct Look {
+    pub shows: bool
+    pub may: bool
+    pub steps: u8
+}
+
+/// A block shows if it stands in a place within the limit, or if such a place looks at a side it closes. A
+/// place doesn't look through a side its own block covers whole, so what's under a carpet doesn't show.
+///
+/// If its own block closes that side but leaves a strip, as a chest does, whatever is right behind it may
+/// show, and nothing past that. So the place behind counts as seen even with only air in it.
+pub fn look_at(a: Area, table: Table, far: List<u8>, i: usize) -> Look {
+    if far[i] <= LIMIT { return Look { shows: true, may: true, steps: far[i] } }
+    var least = NEVER
+    var strip = NEVER
+    // The top of the world is open to the sky even where a block closes it.
+    if i / (a.side * a.side) == HIGH - 1 and table.shut(a.ids[i], UP) { least = 0 }
+    for d in 0usize..6 {
+        let n = beside(a.side, i, d) else { continue }
+        if far[n] == NEVER or table.covered(a.ids[n], d ^ 1) { continue }
+        if table.shut(a.ids[i], d) { least = least.min(far[n]) } else if table.shut(a.ids[n], d ^ 1) { strip = strip.min(far[n]) }
+    }
+    if least <= LIMIT { return Look { shows: true, may: true, steps: least + 1 } }
+    if strip <= LIMIT { return Look { shows: false, may: true, steps: strip + 1 } }
+    let near = if least == NEVER { NEVER } else { least + 1 }
+    return Look { shows: false, may: false, steps: far[i].min(near) }
+}
+
+/// The most block light each place could have from the glowing blocks that show, falling by one a step
+/// through anything but a full cube. With `only_open`, it goes through places within the limit alone.
+pub fn glow_of(a: Area, table: Table, far: List<u8>, only_open: bool) -> List<u8> {
+    var lamp: List<u8> = [0; a.ids.len()]
+    var levels: List<List<u32>> = []
+    for _ in 0..16 { levels.push([]) }
+    for i in 0usize..lamp.len() {
+        let g = table.glows[usize(a.ids[i])]
+        if g == 0 { continue }
+        let l = look_at(a, table, far, i)
+        if not (l.shows or (l.may and not only_open)) { continue }
+        lamp[i] = g
+        levels[usize(g)].push(u32.wrap(i))
+    }
+    for down in 0usize..14 {
+        let l = 15 - down
+        var at: usize = 0
+        while at < levels[l].len() {
+            let i = usize(levels[l][at])
+            at += 1
+            if usize(lamp[i]) != l { continue }
+            for d in 0usize..6 {
+                let n = beside(a.side, i, d) else { continue }
+                if usize(lamp[n]) >= l - 1 or table.kinds[usize(a.ids[n])] == SOLID { continue }
+                // What closes every side and glows, as lava does, gives its light from all of them.
+                let whole = table.closes[usize(a.ids[i])] == 63 and not table.shut(a.ids[n], d ^ 1)
+                if only_open and (far[n] > LIMIT or not (whole or passes(a, table, i, n, d))) { continue }
+                lamp[n] = u8.wrap(l - 1)
+                levels[l - 1].push(u32.wrap(n))
+            }
+        }
+    }
+    return lamp
+}
+
+/// The most sky light each place within the limit could have from the sky by way of others within it: 15
+/// where the sky comes down, and one less for each step from there. Closed sides don't count, as the game
+/// lets daylight through some of what the rule stops, such as a shut trapdoor. What gets to a place through
+/// one that doesn't show is more than this, and so tells of it.
+pub fn sky_of(a: Area, table: Table, far: List<u8>) -> List<u8> {
+    let layer = a.side * a.side
+    var day: List<u8> = [0; far.len()]
+    var levels: List<List<u32>> = []
+    for _ in 0..16 { levels.push([]) }
+    for i in 0usize..far.len() {
+        if far[i] != 0 { continue }
+        day[i] = 15
+        // Straight down, daylight stays as bright, through what the rule stops too.
+        var under = i
+        while under >= layer and far[under - layer] != 0 and far[under - layer] <= LIMIT and table.kinds[usize(a.ids[under - layer])] != SOLID {
+            under -= layer
+            day[under] = 15
+            levels[15].push(u32.wrap(under))
+        }
+        for d in 2usize..6 {
+            let n = beside(a.side, i, d) else { continue }
+            if far[n] != 0 and far[n] <= LIMIT {
+                levels[15].push(u32.wrap(i))
+                break
+            }
+        }
+        if i + layer < far.len() and far[i + layer] != 0 { levels[15].push(u32.wrap(i)) }
+    }
+    for down in 0usize..14 {
+        let l = 15 - down
+        var at: usize = 0
+        while at < levels[l].len() {
+            let i = usize(levels[l][at])
+            at += 1
+            if usize(day[i]) != l { continue }
+            for d in 0usize..6 {
+                let n = beside(a.side, i, d) else { continue }
+                if usize(day[n]) >= l - 1 or far[n] > LIMIT or table.kinds[usize(a.ids[n])] == SOLID { continue }
+                day[n] = u8.wrap(l - 1)
+                levels[l - 1].push(u32.wrap(n))
+            }
+        }
+    }
+    return day
+}

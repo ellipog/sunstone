@@ -1,0 +1,102 @@
+// Checks that nothing opens when a chunk's heightmaps lie, or in a world that's lower or higher than usual.
+// Two worlds that look the same and differ in what's hidden have to give the same bytes, as in traps.calx:
+// under a hill, a carpet, a shut trapdoor, grass and lava, for each way heights can be wrong and each height.
+//
+//     calx run --release tests/hidden/heights.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT
+import std.env.{args}
+import std.fs.{exists}
+import std.process.{exit}
+import area.{read_table}
+import scene.{How, LIES, Scene, flat, serve, write_world}
+import tiles.{ask, read_tile, unpack}
+
+/// How many sections up or down each world of another height is moved.
+const LIFTS: [i32; 6] = [-60, -12, 7, 40, 96, 100]
+const HIDDEN: [str; 5] = ["diamond_block", "gold_block", "emerald_block", "lapis_block", "chest"]
+
+// What there is to hide, all in the four chunks in the middle of the first tile, which are written as `how`.
+fn land(n: usize, on: bool, how: usize?, lift: i32) -> Scene {
+    // Far enough apart that no two share a coarse tile or its edge, nor an overview.
+    var s = flat("land", i32.wrap(n % 5) * 8, i32.wrap(n / 5) * 8)
+    s.lift = lift
+    if let h = how { for c in [9usize, 10, 17, 18] { s.hows[c] = How.Lies(h) } }
+    // A hill with a hall in it, partly over the ground around.
+    s.fill(17, 31, 64, 120, 17, 31, "stone_bricks")
+    if on {
+        s.fill(19, 29, 58, 75, 19, 29, "air")
+        s.put(20, 58, 20, "diamond_block")
+        s.put(22, 70, 22, "glowstone")
+        s.put(24, 58, 24, "chest")
+    }
+    // Shafts under a carpet, a trapdoor and lava, and a room under the grass.
+    for (x, z, cap, what) in [(36, 20, "red_carpet", "gold_block"), (40, 20, "spruce_trapdoor half=top,open=false", "emerald_block"), (44, 20, "lava", "lapis_block")] {
+        if on {
+            s.fill(x, x, 0, 62, z, z, "ladder facing=north")
+            s.put(x, 0, z, what)
+        }
+        s.put(x, 63, z, cap)
+    }
+    if on {
+        s.fill(34, 44, 56, 62, 34, 44, "air")
+        s.put(36, 56, 36, "diamond_block")
+    }
+    // And something high in the air that has to show, with what's under it.
+    s.fill(36, 40, 150, 150, 26, 30, "polished_andesite")
+    return s
+}
+
+fn answers(server: String, jar: String, world: String, port: String, count: usize) -> List<List<u8>> ! Error {
+    var child = try serve(server, jar, world, port)
+    var out: List<List<u8>> = []
+    for n in 0usize..count {
+        let (tx, tz) = (i32.wrap(n % 5) * 8, i32.wrap(n / 5) * 8)
+        for path in ["tile/{tx}/{tz}", "tile/{tx + 1}/{tz}", "tile/{tx}/{tz + 1}", "tile/0/1/{tx / 2}/{tz / 2}", "tile/0/2/{tx / 4}/{tz / 4}", "tile/0/3/{tx / 8}/{tz / 8}", "overview/{tx / 8}/{tz / 8}"] {
+            let res = try ask("http://127.0.0.1:{port}/{path}")
+            if res.status != 200 and res.status != 204 { fail "/{path} gave {res.status}" }
+            out.push(if res.status == 200 { try unpack(res.body) } else { [] })
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    return out
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let folder = a[3].copy()
+    if exists(folder) { fail "{folder} is there already; name a new folder, as this never overwrites one" }
+    var names: List<String> = [String("true heights")]
+    for l in LIES { names.push("heights that are {l}") }
+    for l in LIFTS { names.push("a world from y {(l - 4) * 16} to {(l + 20) * 16}") }
+    for on in [false, true] {
+        var scenes: List<Scene> = []
+        for n in 0usize..names.len() {
+            let lying: usize? = if n > 0 and n <= LIES.len() { some(n - 1) } else { none }
+            scenes.push(land(n, on, lying, if n > LIES.len() { LIFTS[n - LIES.len() - 1] } else { 0 }))
+        }
+        try write_world(scenes, "{folder}/{if on { "on" } else { "off" }}", table)
+    }
+    let off = try answers(a[0], a[1], "{folder}/off", a[4], names.len())
+    let on = try answers(a[0], a[1], "{folder}/on", a[4], names.len())
+    var bad = 0
+    for (n, name) in names.enumerate() {
+        var said: List<String> = []
+        var held = Set<String>()
+        for i in 0usize..7 {
+            let p = on[n * 7 + i].copy()
+            if p != off[n * 7 + i] { said.push("{["the tile", "the one east", "the one south", "level 1", "level 2", "level 3", "the overview"][i]} isn't the same") }
+            if p.is_empty() and i == 6 { said.push("there's no overview") }
+            if p.is_empty() or i > 0 { continue }
+            for b in (try read_tile(p, table.kinds)).blocks { held.insert(table.name(b.id).trim_prefix("minecraft:")) }
+        }
+        for h in HIDDEN { if held.contains(h) { said.push("{h} was sent") } }
+        let leaks = said.len()
+        for m in ["stone_bricks", "grass_block", "polished_andesite", "red_carpet"] { if not held.contains(m) { said.push("no {m}, which shows") } }
+        if leaks > 0 { bad += 1 }
+        println("  {if leaks > 0 { "FAILS" } else if said.is_empty() { "ok   " } else { "note " }} {name}{if said.is_empty() { String() } else { ": {said.join("; ")}" }}")
+    }
+    println("{bad} problems")
+
+    if bad > 0 { exit(1) }
+}

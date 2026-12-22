@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Block check</title>
+<!--
+Lists the block states that have no quads or a texture that is not there. Build it next to the page, open
+it from a running server, and call report(), hashes() or biomes():
+
+    cd web && bun build ../tools/blocks/check.ts --outdir dist --target browser --format iife
+    cp ../tools/blocks/check.html dist/
+    ./shot 800 600 'http://127.0.0.1:8131/check.html ;; report()' check.png
+-->
+<script src="/check.js"></script>

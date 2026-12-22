@@ -1,0 +1,597 @@
+/// A chunk, taken straight from its NBT's bytes: its blocks, light, heightmaps and biomes, still packed
+/// as they're saved. The rest of what a chunk holds, such as what's in its chests, is passed over and
+/// never kept.
+module server.chunk
+
+import std.bytes.{i32_be, u16_be, u64_be}
+import std.nbt.{decode_any}
+import server.states.{States, UNKNOWN, name_of}
+
+// NBT's kinds of tags.
+const BYTE: u8 = 1
+const INT: u8 = 3
+const BYTES: u8 = 7
+const STRING: u8 = 8
+const LIST: u8 = 9
+const COMPOUND: u8 = 10
+const LONGS: u8 = 12
+
+/// How deep lists and compounds may be in each other, as in the game.
+const DEEPEST: usize = 512
+/// The lowest and the highest section a world may have, as the game's own limits on its height say.
+const LOWEST: i32 = -127
+const HIGHEST: i32 = 126
+/// The longest name of a biome that's kept, since a tile says how long each is in one byte.
+const LONGEST: usize = 255
+/// How many bytes a section's light takes, two blocks to a byte.
+pub const LIGHT: usize = 2048
+
+/// Part of one of a chunk's lists: where it starts, and how long it is.
+pub struct Span {
+    pub from: usize
+    pub len: usize
+}
+
+/// 16 × 16 × 16 blocks of a chunk. Each part is a place in the chunk's lists, and is empty if the
+/// section doesn't have it.
+pub struct Section {
+    pub y: i32
+    /// The states it holds, in `ids`, and each block's index among them, in `longs`. One state alone
+    /// has no indexes.
+    pub states: Span
+    pub blocks: Span
+    /// Its light, in `light`.
+    pub sky: Span
+    pub glow: Span
+    /// The biomes it holds, in `biome_ids`, and the index of each 4 × 4 × 4 blocks, in `longs`.
+    pub biomes: Span
+    pub biome_cells: Span
+}
+
+pub struct Chunk {
+    /// Where the region file's header said it was, and when it was saved, in seconds since 1970. A
+    /// chunk saved again has another of one or both.
+    pub place: u32
+    pub saved: u32
+    /// Whether it had been saved long enough before it was read that a later save must have another time.
+    pub settled: bool
+    /// Whether it's generated in full and could be read. A chunk that isn't counts as solid.
+    pub there: bool
+    /// The height of its lowest block.
+    pub bottom: i32
+    pub sections: List<Section>
+    pub ids: List<u16>
+    pub longs: List<u64>
+    pub light: List<u8>
+    pub biome_ids: List<u8>
+    pub biome_names: List<String>
+    /// The heightmaps, in `longs`.
+    pub surface: Span
+    pub blocking: Span
+    pub no_leaves: Span
+    pub floor: Span
+    /// How many bits each value of those takes, which goes by how high the world is, and how many are in a long.
+    pub map_bits: u32
+    pub map_each: usize
+}
+
+/// Why a chunk's bytes couldn't be used.
+pub enum Trouble {
+    /// They end too soon, or aren't NBT, or a part isn't as long as it must be.
+    Broken(str)
+    /// They're another chunk's, which has been saved where this one was.
+    Other
+}
+
+/// The palette entries a thread has met, by a hash of their bytes, so each is looked up by name once.
+pub struct Memo {
+    known: Map<u64, u16>
+    /// The names of blocks the table doesn't have, each once.
+    pub unknown: List<String>
+    /// Whether it's met a chunk from before 1.18.
+    pub old: bool
+}
+
+impl Memo {
+    pub fn new() -> Memo {
+        return Memo { known: Map(), unknown: [], old: false }
+    }
+}
+
+const NONE: Span = Span { from: 0, len: 0 }
+
+impl Chunk {
+    /// A chunk with nothing in it, for one that isn't finished, or can't be read.
+    pub fn nothing() -> Chunk {
+        return Chunk {
+            place: 0, saved: 0, settled: true, there: false, bottom: 0, sections: [], ids: [], longs: [], light: [],
+            biome_ids: [], biome_names: [], surface: NONE, blocking: NONE, no_leaves: NONE, floor: NONE, map_bits: 9, map_each: 7,
+        }
+    }
+
+    /// About how much memory it takes, in bytes.
+    pub fn weight(self) -> usize {
+        return 512 + self.sections.capacity() * 112 + self.ids.capacity() * 2 + self.longs.capacity() * 8 + self.light.capacity() + self.biome_ids.capacity() + self.biome_names.len() * 64
+    }
+
+    /// Value `i` of a heightmap: how far above the chunk's lowest block the first free block is.
+    pub fn height(self, map: Span, i: usize) -> i32 {
+        return i32.wrap((self.longs[map.from + i / self.map_each] >> (u32.wrap(i % self.map_each) * self.map_bits)) & ((1u64 << self.map_bits) - 1))
+    }
+
+    /// The state of the block at `x`, `y`, `z` in a section, unpacked alone.
+    pub fn block(self, s: Section, x: usize, y: usize, z: usize) -> u16 {
+        if s.states.len == 0 { return 0 }
+        var k: usize = 0
+        if s.blocks.len > 0 {
+            let bits = bits_for(s.states.len, 4)
+            let each = 64 / usize(bits)
+            let i = (y * 16 + z) * 16 + x
+            k = usize.wrap((self.longs[s.blocks.from + i / each] >> (u32.wrap(i % each) * bits)) & ((1u64 << bits) - 1))
+        }
+        return if k < s.states.len { self.ids[s.states.from + k] } else { UNKNOWN }
+    }
+
+    /// The biome of the cell of 4 × 4 × 4 blocks at `x`, `y`, `z` in a section, by its place in
+    /// `biome_names`, if the section says.
+    pub fn biome(self, s: Section, x: usize, y: usize, z: usize) -> u8? {
+        if s.biomes.len == 0 { return none }
+        var k: usize = 0
+        if s.biome_cells.len > 0 {
+            let bits = bits_for(s.biomes.len, 1)
+            let each = 64 / usize(bits)
+            let i = (y * 4 + z) * 4 + x
+            k = usize.wrap((self.longs[s.biome_cells.from + i / each] >> (u32.wrap(i % each) * bits)) & ((1u64 << bits) - 1))
+        }
+        if k >= s.biomes.len { return none }
+        return some(self.biome_ids[s.biomes.from + k])
+    }
+}
+
+/// How many bits each of `n` palette entries' indexes takes, and no fewer than `least`.
+pub fn bits_for(n: usize, least: u32) -> u32 {
+    var bits = least
+    while (1usize << bits) < n { bits += 1 }
+    return bits
+}
+
+// How many bits each of a heightmap's 256 values takes, by how many longs it is and how many blocks high the world
+// is, or 0 for one that's no heightmap. 11 bits and 12 take as many longs, so only then does the height tell.
+fn bits_of_map(longs: usize, high: i32) -> u32 {
+    if longs == longs_for(256, 11) { return if high < 2048 { 11 } else { 12 } }
+    for bits in 1u32..11 {
+        if longs == longs_for(256, bits) { return bits }
+    }
+    return 0
+}
+
+// Finds how wide the heightmaps' values are. Without one that can be relied on, each column is gone down from the
+// top instead, which takes longer and gives the same.
+fn check_maps(c: mut Chunk) {
+    c.sections.retain(|s| s.y >= LOWEST and s.y <= HIGHEST)
+    var (low, high) = (i32.MAX, i32.MIN)
+    for s in c.sections {
+        if s.states.len == 0 { continue }
+        low = low.min(s.y)
+        high = high.max(s.y)
+    }
+    var longs: usize = 0
+    var alike = true
+    for map in [c.surface, c.blocking, c.no_leaves, c.floor] {
+        if map.len == 0 { continue }
+        if longs != 0 and map.len != longs { alike = false }
+        longs = map.len
+    }
+    // The game saves every section from the lowest up, so a chunk that says it starts elsewhere is wrong.
+    if low != i32.MAX and low * 16 == c.bottom and alike {
+        let bits = bits_of_map(longs, (high + 1) * 16 - c.bottom)
+        if bits != 0 {
+            c.map_bits = bits
+            c.map_each = 64 / usize(bits)
+            return
+        }
+    }
+    if low != i32.MAX { c.bottom = low * 16 } else { c.bottom = c.bottom.max(LOWEST * 16).min(HIGHEST * 16) }
+    c.surface = NONE
+    c.blocking = NONE
+    c.no_leaves = NONE
+    c.floor = NONE
+}
+
+/// How many longs `n` indexes of `bits` bits take. An index never spans two longs.
+pub fn longs_for(n: usize, bits: u32) -> usize {
+    let each = 64 / usize(bits)
+    return (n + each - 1) / each
+}
+
+/// Whether the chunk in `b`, its NBT, is generated in full, in the shape chunks have had since 1.18.
+pub fn is_finished(b: List<u8>) -> bool {
+    return match look_for_status(b) {
+        ok(finished) => finished,
+        err(_) => false,
+    }
+}
+
+fn look_for_status(b: List<u8>) -> bool ! Trouble {
+    var at: usize = 1
+    _ = try name(b, mut at)
+    loop {
+        try need(b, at, 1)
+        let kind = b[at]
+        at += 1
+        if kind == 0 { return false }
+        let key = try name(b, mut at)
+        if kind == STRING and (is(b, key, "status") or is(b, key, "Status")) {
+            let said = try name(b, mut at)
+            return is(b, said, "minecraft:full") or is(b, said, "full")
+        }
+        try skip(b, mut at, kind, 0)
+    }
+}
+
+/// Whether the chunk in `b`, its NBT, was saved before 1.18, when all of it was a level further in.
+pub fn is_old(b: List<u8>) -> bool {
+    return match look_for_level(b) {
+        ok(found) => found,
+        err(_) => false,
+    }
+}
+
+fn look_for_level(b: List<u8>) -> bool ! Trouble {
+    var at: usize = 1
+    _ = try name(b, mut at)
+    loop {
+        try need(b, at, 1)
+        let kind = b[at]
+        at += 1
+        if kind == 0 { return false }
+        if is(b, try name(b, mut at), "Level") and kind == COMPOUND { return true }
+        try skip(b, mut at, kind, 0)
+    }
+}
+
+/// The chunk in `b`, its NBT, which should be the one at `x`, `z`. One that isn't generated in full
+/// comes back with nothing in it.
+pub fn read_chunk(b: List<u8>, states: States, memo: mut Memo, x: i32, z: i32) -> Chunk ! Trouble {
+    var c = Chunk.nothing()
+    c.bottom = -64
+    var at: usize = 0
+    try need(b, at, 1)
+    if b[0] != COMPOUND { fail Trouble.Broken("it isn't a compound") }
+    at = 1
+    _ = try name(b, mut at)
+    var full = false
+    var found_old = false
+    var whole = false
+    loop {
+        try need(b, at, 1)
+        let kind = b[at]
+        at += 1
+        if kind == 0 { break }
+        let key = try name(b, mut at)
+        if kind == LIST and is(b, key, "sections") {
+            try read_sections(b, mut at, states, mut memo, mut c)
+            whole = true
+        } else if kind == COMPOUND and is(b, key, "Heightmaps") {
+            try read_heightmaps(b, mut at, mut c)
+        } else if kind == COMPOUND and is(b, key, "Level") {
+            found_old = true
+            try skip(b, mut at, kind, 0)
+        } else if kind == INT and is(b, key, "yPos") {
+            c.bottom = (try int(b, mut at)).max(-4096).min(4096) * 16
+        } else if kind == INT and is(b, key, "xPos") {
+            if (try int(b, mut at)) != x { fail Trouble.Other }
+        } else if kind == INT and is(b, key, "zPos") {
+            if (try int(b, mut at)) != z { fail Trouble.Other }
+        } else if kind == STRING and (is(b, key, "status") or is(b, key, "Status")) {
+            let said = try name(b, mut at)
+            full = is(b, said, "minecraft:full") or is(b, said, "full")
+            if not full { return Chunk.nothing() }
+        } else {
+            try skip(b, mut at, kind, 0)
+        }
+    }
+    // One saved before 1.18 keeps all of it a level further in, in another shape.
+    if found_old { memo.old = true }
+    if not full or not whole { return Chunk.nothing() }
+    c.there = true
+    check_maps(mut c)
+    // It may be kept for a long time, so what its lists had room for beyond what's in them is let go.
+    c.ids = c.ids.copy()
+    c.longs = c.longs.copy()
+    c.light = c.light.copy()
+    return c
+}
+
+fn read_heightmaps(b: List<u8>, at: mut usize, c: mut Chunk) ! Trouble {
+    loop {
+        try need(b, at, 1)
+        let kind = b[at]
+        at += 1
+        if kind == 0 { return }
+        let key = try name(b, mut at)
+        if kind != LONGS {
+            try skip(b, mut at, kind, 1)
+            continue
+        }
+        if is(b, key, "WORLD_SURFACE") {
+            c.surface = try heightmap(b, mut at, mut c.longs)
+        } else if is(b, key, "MOTION_BLOCKING") {
+            c.blocking = try heightmap(b, mut at, mut c.longs)
+        } else if is(b, key, "MOTION_BLOCKING_NO_LEAVES") {
+            c.no_leaves = try heightmap(b, mut at, mut c.longs)
+        } else if is(b, key, "OCEAN_FLOOR") {
+            c.floor = try heightmap(b, mut at, mut c.longs)
+        } else {
+            try skip(b, mut at, kind, 1)
+        }
+    }
+}
+
+fn heightmap(b: List<u8>, at: mut usize, longs: mut List<u64>) -> Span ! Trouble {
+    return try take_longs(b, mut at, mut longs)
+}
+
+fn read_sections(b: List<u8>, at: mut usize, states: States, memo: mut Memo, c: mut Chunk) ! Trouble {
+    let (kind, n) = try list_head(b, mut at)
+    if n == 0 { return }
+    if kind != COMPOUND { fail Trouble.Broken("its sections aren't compounds") }
+    c.sections.reserve(n.min(64))
+    for _ in 0..n {
+        var s = Section { y: 0, states: NONE, blocks: NONE, sky: NONE, glow: NONE, biomes: NONE, biome_cells: NONE }
+        loop {
+            try need(b, at, 1)
+            let k = b[at]
+            at += 1
+            if k == 0 { break }
+            let key = try name(b, mut at)
+            if k == BYTE and is(b, key, "Y") {
+                try need(b, at, 1)
+                s.y = i32(i8.wrap(b[at]))
+                at += 1
+            } else if k == INT and is(b, key, "Y") {
+                s.y = (try int(b, mut at)).max(-4096).min(4096)
+            } else if k == BYTES and is(b, key, "SkyLight") {
+                s.sky = try take_light(b, mut at, mut c.light)
+            } else if k == BYTES and is(b, key, "BlockLight") {
+                s.glow = try take_light(b, mut at, mut c.light)
+            } else if k == COMPOUND and is(b, key, "block_states") {
+                try read_blocks(b, mut at, states, mut memo, mut c, mut s)
+            } else if k == COMPOUND and is(b, key, "biomes") {
+                try read_biomes(b, mut at, mut c, mut s)
+            } else {
+                try skip(b, mut at, k, 2)
+            }
+        }
+        c.sections.push(s)
+    }
+}
+
+fn read_blocks(b: List<u8>, at: mut usize, states: States, memo: mut Memo, c: mut Chunk, s: mut Section) ! Trouble {
+    loop {
+        try need(b, at, 1)
+        let kind = b[at]
+        at += 1
+        if kind == 0 { break }
+        let key = try name(b, mut at)
+        if kind == LIST and is(b, key, "palette") {
+            let (entry, n) = try list_head(b, mut at)
+            if n > 4096 { fail Trouble.Broken("a section has more kinds of blocks than blocks") }
+            let from = c.ids.len()
+            for _ in 0..n {
+                let start = at
+                try skip(b, mut at, entry, 4)
+                c.ids.push(state_of(b, start, at, entry, states, mut memo))
+            }
+            s.states = Span { from: from, len: n }
+        } else if kind == LONGS and is(b, key, "data") {
+            s.blocks = try take_longs(b, mut at, mut c.longs)
+        } else {
+            try skip(b, mut at, kind, 3)
+        }
+    }
+    if s.states.len > 0 and s.blocks.len > 0 and s.blocks.len < longs_for(4096, bits_for(s.states.len, 4)) { fail Trouble.Broken("a section's blocks are cut short") }
+}
+
+// The state of the palette entry in `from..to`, whose kind of tag is `kind`.
+fn state_of(b: List<u8>, from: usize, to: usize, kind: u8, states: States, memo: mut Memo) -> u16 {
+    let key = hash(b, from, to, u64(kind))
+    if let id = memo.known.get(key) { return id }
+    var alone: List<u8> = [kind]
+    alone.extend(b[from..to])
+    var at: usize = 0
+    var id = UNKNOWN
+    if let ok(entry) = decode_any(alone, mut at) {
+        id = states.of(entry)
+        if id == UNKNOWN {
+            let named = name_of(entry)
+            if memo.unknown.len() < 1000 and not memo.unknown.contains(named) { memo.unknown.push(named) }
+        }
+    }
+    // A world has a few thousand kinds of entries at most, so more is something broken.
+    if memo.known.len() >= 65536 { memo.known.clear() }
+    memo.known.insert(key, id)
+    return id
+}
+
+fn read_biomes(b: List<u8>, at: mut usize, c: mut Chunk, s: mut Section) ! Trouble {
+    loop {
+        try need(b, at, 1)
+        let kind = b[at]
+        at += 1
+        if kind == 0 { break }
+        let key = try name(b, mut at)
+        if kind == LIST and is(b, key, "palette") {
+            let (entry, n) = try list_head(b, mut at)
+            if n > 64 { fail Trouble.Broken("a section has more biomes than it has room for") }
+            let from = c.biome_ids.len()
+            for _ in 0..n {
+                if entry != STRING { fail Trouble.Broken("a biome isn't a name") }
+                c.biome_ids.push(biome_id(b, try name(b, mut at), mut c.biome_names))
+            }
+            s.biomes = Span { from: from, len: n }
+        } else if kind == LONGS and is(b, key, "data") {
+            s.biome_cells = try take_longs(b, mut at, mut c.longs)
+        } else {
+            try skip(b, mut at, kind, 3)
+        }
+    }
+    if s.biomes.len > 0 and s.biome_cells.len > 0 and s.biome_cells.len < longs_for(64, bits_for(s.biomes.len, 1)) { fail Trouble.Broken("a section's biomes are cut short") }
+}
+
+fn biome_id(b: List<u8>, said: Span, names: mut List<String>) -> u8 {
+    // Cut where a letter ends, as one can take more than a byte.
+    var at = Span { from: said.from, len: said.len.min(LONGEST) }
+    while at.len < said.len and at.len > 0 and b[at.from + at.len] & 0xC0 == 0x80 { at.len -= 1 }
+    for i in 0..names.len() {
+        if names[i].len() == at.len {
+            var same = true
+            for k in 0..at.len {
+                if names[i].byte_at(k) != b[at.from + k] {
+                    same = false
+                    break
+                }
+            }
+            if same { return u8.wrap(i) }
+        }
+    }
+    if names.len() == 255 { return 0 }
+    names.push(String.from_utf8(b[at.from..at.from + at.len]) ?? String("minecraft:plains"))
+    return u8.wrap(names.len() - 1)
+}
+
+// Reading NBT. Each of these moves `at` past what it read, and fails rather than read past the end.
+
+fn need(b: List<u8>, at: usize, n: usize) ! Trouble {
+    if at > b.len() or b.len() - at < n { fail Trouble.Broken("its NBT is cut short") }
+}
+
+// A name or a string: where its bytes are.
+fn name(b: List<u8>, at: mut usize) -> Span ! Trouble {
+    try need(b, at, 2)
+    let n = usize(u16_be(b, at))
+    at += 2
+    try need(b, at, n)
+    at += n
+    return Span { from: at - n, len: n }
+}
+
+fn is(b: List<u8>, at: Span, word: str) -> bool {
+    if at.len != word.len() { return false }
+    for i in 0..at.len {
+        if b[at.from + i] != word.byte_at(i) { return false }
+    }
+    return true
+}
+
+fn int(b: List<u8>, at: mut usize) -> i32 ! Trouble {
+    try need(b, at, 4)
+    at += 4
+    return i32_be(b, at - 4)
+}
+
+fn length(b: List<u8>, at: mut usize) -> usize ! Trouble {
+    let n = try int(b, mut at)
+    if n < 0 { fail Trouble.Broken("a length in its NBT is below 0") }
+    return usize.wrap(n)
+}
+
+// The kind of a list's tags, and how many there are.
+fn list_head(b: List<u8>, at: mut usize) -> (u8, usize) ! Trouble {
+    try need(b, at, 1)
+    let kind = b[at]
+    at += 1
+    let n = try length(b, mut at)
+    if n > 0 and (kind == 0 or kind > LONGS) { fail Trouble.Broken("a list in its NBT has no kind") }
+    return (kind, n)
+}
+
+fn take_longs(b: List<u8>, at: mut usize, longs: mut List<u64>) -> Span ! Trouble {
+    let n = try length(b, mut at)
+    try need(b, at, n * 8)
+    let from = longs.len()
+    longs.reserve(n)
+    for i in 0..n { longs.push(u64_be(b, at + i * 8)) }
+    at += n * 8
+    return Span { from: from, len: n }
+}
+
+fn take_light(b: List<u8>, at: mut usize, light: mut List<u8>) -> Span ! Trouble {
+    let n = try length(b, mut at)
+    try need(b, at, n)
+    at += n
+    // The game writes an empty one for light that's the same all over.
+    if n == 0 { return NONE }
+    if n != LIGHT { fail Trouble.Broken("a section's light isn't as long as it must be") }
+    let from = light.len()
+    light.extend(b[at - n..at])
+    return Span { from: from, len: n }
+}
+
+fn skip(b: List<u8>, at: mut usize, kind: u8, depth: usize) ! Trouble {
+    if depth > DEEPEST { fail Trouble.Broken("its NBT is too deep") }
+    let size = size_of(kind)
+    if size > 0 {
+        try need(b, at, size)
+        at += size
+        return
+    }
+    match kind {
+        STRING => _ = try name(b, mut at),
+        LIST => {
+            let (inner, n) = try list_head(b, mut at)
+            let each = size_of(inner)
+            if each > 0 {
+                try need(b, at, n * each)
+                at += n * each
+                return
+            }
+            for _ in 0..n { try skip(b, mut at, inner, depth + 1) }
+        },
+        COMPOUND => loop {
+            try need(b, at, 1)
+            let inner = b[at]
+            at += 1
+            if inner == 0 { return }
+            _ = try name(b, mut at)
+            try skip(b, mut at, inner, depth + 1)
+        },
+        BYTES | 11 | LONGS => {
+            let n = (try length(b, mut at)) * match kind {
+                BYTES => 1,
+                11 => 4,
+                _ => 8,
+            }
+            try need(b, at, n)
+            at += n
+        },
+        _ => fail Trouble.Broken("its NBT has a kind of tag that isn't one"),
+    }
+}
+
+// How many bytes a number of a kind takes, or 0 for what isn't a number.
+fn size_of(kind: u8) -> usize {
+    return match kind {
+        1 => 1,
+        2 => 2,
+        3 | 5 => 4,
+        4 | 6 => 8,
+        _ => 0,
+    }
+}
+
+fn hash(b: List<u8>, from: usize, to: usize, seed: u64) -> u64 {
+    var h: u64 = (seed ^ u64(to - from)).wrapping_mul(0x9E3779B97F4A7C15)
+    var i = from
+    while i + 8 <= to {
+        h = (h ^ u64_be(b, i)).wrapping_mul(0xD6E8FEB86659FD93)
+        h = h ^ (h >> 32)
+        i += 8
+    }
+    while i < to {
+        h = (h ^ u64(b[i])).wrapping_mul(0x100000001B3)
+        i += 1
+    }
+    h = (h ^ (h >> 29)).wrapping_mul(0xD6E8FEB86659FD93)
+    return h ^ (h >> 32)
+}

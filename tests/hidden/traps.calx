@@ -1,0 +1,772 @@
+// Builds two worlds that look the same from outside and differ only in what's hidden, asks the server
+// for every tile and overview of both, and compares the answers byte for byte. Anything that differs is
+// something a player could learn of what's hidden. A few traps are ones the rule shows on purpose.
+//
+//     calx run --release tests/hidden/traps.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT [TRAP]
+//
+// It starts the server itself, once for each world, and stops it again.
+import std.env.{args}
+import std.fs.{exists}
+import std.process.{exit}
+import area.{Table, read_table}
+import scene.{How, Scene, flat, serve, write_world}
+import tiles.{Overview, ask, read_overview, read_tile, unpack}
+
+struct Trap {
+    scene: Scene
+    /// Whether both worlds have to give the same bytes.
+    same: bool
+    /// Blocks that have to be sent, and that mustn't be, in the world with something hidden.
+    must: List<String>
+    never: List<String>
+    /// Whether its middle chunk counts as not there, so nothing may be sent for it.
+    bare: bool
+    /// Whether what's added has to change the light on the blocks around it.
+    lights: bool
+    /// Whether what it shows is known and left so. Then it's noted, but blocks that mustn't be sent still fail.
+    known: bool
+}
+
+fn trap(scene: own Scene) -> Trap {
+    return Trap { scene: scene, same: true, must: [], never: [], bare: false, lights: false, known: false }
+}
+
+// What's in a hidden room: valuables, light and lava.
+fn furnish(s: mut Scene, x: i32, y: i32, z: i32) {
+    s.put(x, y, z, "diamond_block")
+    s.put(x + 1, y, z, "chest")
+    s.put(x, y, z + 1, "crafting_table")
+    s.put(x + 1, y, z + 1, "torch")
+    s.put(x + 2, y, z, "lava")
+}
+
+fn room(s: mut Scene, on: bool, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32) {
+    if not on { return }
+    s.fill(x0, x1, y0, y1, z0, z1, "air")
+    furnish(mut s, x0, y0, z0)
+    s.put(x1, y0, z1, "glowstone")
+}
+
+// A shaft closed by one block at the surface, down to a base 50 blocks below.
+fn capped(tx: i32, tz: i32, name: str, on: bool, cap: str) -> Trap {
+    var s = flat(name, tx, tz)
+    if on { s.fill(32, 32, 11, 62, 32, 32, "ladder facing=north") }
+    room(mut s, on, 28, 36, 6, 10, 28, 36)
+    s.put(32, 63, 32, cap)
+    var t = trap(s)
+    t.never = ["diamond_block", "chest"]
+    return t
+}
+
+// A tunnel off an open shaft at x, 62, z: 6 steps east, then south. Each floor is marked by how far it is.
+fn tunnel(s: mut Scene, x: i32, z: i32, long: i32) {
+    s.fill(x, x, 62, 63, z, z, "air")
+    for k in 1..=long {
+        let px = x + k.min(6)
+        let pz = z + (k - 6).max(0)
+        s.put(px, 62, pz, "air")
+        let floor = if k == 11 { "lime_concrete" } else if k == 12 { "yellow_concrete" } else if k == 13 { "orange_concrete" } else if k > 13 { "red_concrete" } else { "white_concrete" }
+        s.put(px, 61, pz, floor)
+    }
+}
+
+// A block at the bottom of a shaft of one, with a strip to see past it on some sides. The five places that
+// touch it are the same in both worlds, and all that's past those is hollow in one: straight on and round
+// the corners. Seeing past it has to end with the one block.
+fn sunk(tx: i32, tz: i32, on: bool, cap: str, first: str, x: i32) -> Trap {
+    var s = flat("", tx, tz)
+    let edge = if x == 63 { ", at a tile's edge" } else { "" }
+    s.name = "past the {first.split(" ")[0]} beside a sunk {cap.split(" ")[0]}{edge}"
+    if on {
+        s.fill(x - 4, x + 4, 55, 60, 28, 36, "air")
+        furnish(mut s, x - 4, 55, 28)
+        s.put(x + 4, 55, 36, "glowstone")
+        s.put(x + 2, 60, 32, "gold_block")
+        s.put(x + 1, 60, 33, "emerald_block")
+        s.put(x + 1, 59, 32, "lapis_block")
+    }
+    s.fill(x, x, 61, 63, 32, 32, "air")
+    s.put(x, 60, 32, cap)
+    for (dx, dy, dz) in [(-1, 0, 0), (1, 0, 0), (0, 0, -1), (0, 0, 1), (0, -1, 0)] { s.put(x + dx, 60 + dy, 32 + dz, first) }
+    // Stairs are only half as high in front, which is south for these, and people look out over that. So
+    // there's rock there, and what's hollow is behind them and on the sides they close.
+    if cap.starts_with("stone_stairs") { s.put(x, 60, 33, "stone") }
+    var t = trap(s)
+    t.never = ["diamond_block", "gold_block", "emerald_block", "lapis_block"]
+    return t
+}
+
+const COUNT: usize = 77
+
+fn make(n: usize, on: bool) -> Trap {
+    let tx = 2 + i32.wrap(n % 7) * 2
+    let tz = 2 + i32.wrap(n / 7) * 2
+    match n {
+        0 => {
+            var s = flat("a sealed room one block under grass", tx, tz)
+            room(mut s, on, 20, 30, 58, 62, 20, 30)
+            return trap(s)
+        }
+        1 => {
+            var s = flat("a room that touches a pit's corner, edge to edge", tx, tz)
+            s.fill(30, 33, 55, 63, 30, 33, "air")
+            room(mut s, on, 34, 38, 56, 60, 34, 38)
+            return trap(s)
+        }
+        2 => {
+            var s = flat("a room under a pit's edge, edge to edge", tx, tz)
+            s.fill(30, 33, 55, 63, 30, 33, "air")
+            room(mut s, on, 34, 38, 50, 54, 30, 33)
+            return trap(s)
+        }
+        3 => {
+            var s = flat("a lit room behind a wall one block thick", tx, tz)
+            s.fill(30, 33, 55, 63, 30, 33, "air")
+            room(mut s, on, 35, 40, 56, 60, 30, 33)
+            return trap(s)
+        }
+        4 => {
+            var s = flat("a room behind glass, shown on purpose", tx, tz)
+            s.fill(30, 33, 55, 63, 30, 33, "air")
+            room(mut s, on, 35, 39, 56, 59, 30, 33)
+            s.fill(34, 34, 56, 59, 30, 33, "glass")
+            var t = trap(s)
+            t.same = false
+            t.must = ["glass", "diamond_block", "chest"]
+            return t
+        }
+        5 => {
+            var t = capped(tx, tz, "a base under ice, shown on purpose", on, "ice")
+            t.same = false
+            t.must = ["ice", "diamond_block"]
+            t.never = []
+            return t
+        }
+        6 => {
+            var t = capped(tx, tz, "a base under leaves, shown on purpose", on, "spruce_leaves distance=1,persistent=true")
+            t.same = false
+            t.must = ["spruce_leaves", "diamond_block"]
+            t.never = []
+            return t
+        }
+        7 => { return capped(tx, tz, "a base under a closed spruce trapdoor", on, "spruce_trapdoor half=top,open=false") }
+        8 => { return capped(tx, tz, "a base under a bottom slab", on, "stone_slab type=bottom") }
+        9 => { return capped(tx, tz, "a base under a top slab", on, "stone_slab type=top") }
+        10 => { return capped(tx, tz, "a base under stairs", on, "stone_stairs half=bottom") }
+        11 => { return capped(tx, tz, "a base under farmland", on, "farmland") }
+        12 => { return capped(tx, tz, "a base under a dirt path", on, "dirt_path") }
+        13 => { return capped(tx, tz, "a base under lava", on, "lava") }
+        14 => { return capped(tx, tz, "a base under a shulker box", on, "shulker_box facing=up") }
+        15 => { return capped(tx, tz, "a base under soul sand", on, "soul_sand") }
+        16 => { return capped(tx, tz, "a base under mud", on, "mud") }
+        17 => {
+            var s = flat("a base behind a closed iron door", tx, tz)
+            s.fill(30, 33, 55, 63, 30, 33, "air")
+            if on { s.fill(35, 38, 55, 56, 31, 31, "air") }
+            room(mut s, on, 39, 44, 55, 58, 30, 34)
+            s.put(34, 55, 31, "iron_door half=lower,facing=west,open=false")
+            s.put(34, 56, 31, "iron_door half=upper,facing=west,open=false")
+            return trap(s)
+        }
+        18 => {
+            var s = flat("a base under a lake", tx, tz)
+            s.fill(20, 44, 50, 62, 20, 44, "water")
+            s.fill(20, 44, 63, 63, 20, 44, "air")
+            s.fill(20, 44, 49, 49, 20, 44, "sand")
+            room(mut s, on, 26, 38, 44, 48, 26, 38)
+            return trap(s)
+        }
+        19 => {
+            var s = flat("a winding tunnel, just under and just over the limit", tx, tz)
+            tunnel(mut s, 10, 10, 20)
+            var t = trap(s)
+            t.must = ["lime_concrete", "yellow_concrete"]
+            t.never = ["orange_concrete", "red_concrete"]
+            return t
+        }
+        20 => {
+            var s = flat("a torch 20 steps down a tunnel", tx, tz)
+            tunnel(mut s, 10, 10, 20)
+            if on { s.put(16, 62, 24, "torch") }
+            return trap(s)
+        }
+        21 => {
+            var s = flat("lava 25 steps down a tunnel", tx, tz)
+            tunnel(mut s, 10, 10, 26)
+            if on { s.put(16, 62, 29, "lava") }
+            return trap(s)
+        }
+        22 => {
+            var s = flat("a sealed room across a tile's corner", tx, tz)
+            room(mut s, on, 58, 70, 58, 62, 58, 70)
+            tunnel(mut s, 60, 90, 20)
+            tunnel(mut s, 90, 57, 20)
+            var t = trap(s)
+            t.must = ["lime_concrete", "yellow_concrete"]
+            t.never = ["orange_concrete", "red_concrete", "diamond_block"]
+            return t
+        }
+        23 => {
+            // Regions -1 and 0 meet in the middle of this one.
+            var s = flat("a sealed room across four regions' corner", -1, -1)
+            room(mut s, on, 58, 70, 58, 62, 58, 70)
+            tunnel(mut s, 60, 90, 20)
+            tunnel(mut s, 90, 57, 20)
+            var t = trap(s)
+            t.must = ["lime_concrete", "yellow_concrete"]
+            t.never = ["orange_concrete", "red_concrete", "diamond_block"]
+            return t
+        }
+        24 => {
+            var s = flat("a base under a roof bigger than a tile", tx, tz)
+            s.fill(8, 119, 100, 100, 8, 119, "stone_bricks")
+            room(mut s, on, 40, 80, 64, 70, 40, 80)
+            var t = trap(s)
+            t.must = ["stone_bricks"]
+            t.never = ["diamond_block"]
+            return t
+        }
+        25 => {
+            var s = flat("a sealed box at the very top of the world", tx, tz)
+            s.fill(19, 31, 312, 319, 19, 31, "polished_andesite")
+            room(mut s, on, 20, 30, 313, 318, 20, 30)
+            s.put(50, 319, 50, "gold_block")
+            var t = trap(s)
+            t.must = ["polished_andesite", "gold_block"]
+            return t
+        }
+        26 => {
+            var s = flat("a room at the very bottom, open to the void", tx, tz)
+            room(mut s, on, 20, 30, -64, -60, 20, 30)
+            return trap(s)
+        }
+        27 => {
+            var s = flat("a room under a mod's blocks", tx, tz)
+            s.fill(18, 32, 63, 63, 18, 32, "mymod:marble")
+            room(mut s, on, 20, 30, 58, 62, 20, 30)
+            return trap(s)
+        }
+        28 => {
+            var s = flat("a room behind a mod's wall", tx, tz)
+            s.fill(30, 33, 55, 63, 30, 33, "air")
+            s.fill(34, 34, 55, 63, 30, 33, "mymod:marble facing=north")
+            room(mut s, on, 35, 40, 56, 60, 30, 33)
+            return trap(s)
+        }
+        29 => {
+            var s = flat("a room under a whole section of a mod's block", tx, tz)
+            s.fill(32, 47, 48, 63, 32, 47, "mymod:marble")
+            room(mut s, on, 34, 45, 40, 47, 34, 45)
+            return trap(s)
+        }
+        30 => { return beside_hole(tx, tz, "rooms around a chunk that isn't there", on, How.Missing) }
+        31 => { return beside_hole(tx, tz, "rooms around a chunk with status features", on, How.Status("minecraft:features")) }
+        32 => { return beside_hole(tx, tz, "rooms around a chunk with status spawn", on, How.Status("minecraft:spawn")) }
+        33 => { return beside_hole(tx, tz, "rooms around a chunk with status structure_starts", on, How.Status("minecraft:structure_starts")) }
+        34 => { return beside_hole(tx, tz, "rooms around a chunk from 1.16", on, How.Level116) }
+        35 => { return beside_hole(tx, tz, "rooms around a chunk from 1.12", on, How.Level112) }
+        36 => {
+            var s = flat("a sealed room in a chunk from 1.18", tx, tz)
+            s.chunk(1, 1, How.Names118)
+            s.put(24, 64, 24, "gold_block")
+            s.put(26, 64, 24, "oak_slab type=double")
+            room(mut s, on, 18, 30, 58, 62, 18, 30)
+            var t = trap(s)
+            t.must = ["gold_block"]
+            t.never = ["diamond_block"]
+            return t
+        }
+        37 => {
+            var s = flat("a sealed room in a chunk with no light", tx, tz)
+            s.chunk(1, 1, How.Dark)
+            room(mut s, on, 18, 30, 58, 62, 18, 30)
+            return trap(s)
+        }
+        38 => {
+            var s = flat("a room beside a chunk with sections left out", tx, tz)
+            s.chunk(4, 4, How.NoDeep)
+            room(mut s, on, 56, 63, 30, 40, 66, 76)
+            return trap(s)
+        }
+        39 => {
+            var s = flat("a room beside a chunk with broken indexes", tx, tz)
+            s.chunk(4, 4, How.BadIndex)
+            room(mut s, on, 56, 63, 30, 40, 66, 76)
+            return trap(s)
+        }
+        40 => {
+            var s = flat("a deep dark far below", tx, tz)
+            if on { s.deep_biome = "minecraft:deep_dark" }
+            return trap(s)
+        }
+        41 => {
+            var s = flat("a cave open to land nobody has been to", tx, tz)
+            room(mut s, on, 0, 8, 50, 58, 10, 20)
+            return trap(s)
+        }
+        43 => {
+            // The neighbours' heightmaps say nothing here is higher than the grass.
+            var s = flat("a room in a hill, in a chunk with no heightmaps", tx, tz)
+            s.chunk(1, 1, How.NoMaps)
+            s.fill(17, 31, 64, 130, 17, 31, "stone_bricks")
+            room(mut s, on, 19, 29, 60, 70, 19, 29)
+            var t = trap(s)
+            t.must = ["stone_bricks"]
+            t.never = ["diamond_block"]
+            return t
+        }
+        51 => { return capped(tx, tz, "a base under a moss carpet", on, "moss_carpet") }
+        52 => {
+            // The column the biome is read in, for its 4 × 4.
+            var s = flat("a carpeted shaft down to a deep dark", tx, tz)
+            if on {
+                s.fill(34, 34, 0, 62, 34, 34, "ladder facing=north")
+                s.deep_biome = "minecraft:deep_dark"
+            }
+            s.put(34, 63, 34, "red_carpet")
+            return trap(s)
+        }
+        53 => {
+            // Within 16 blocks of the next tile's edge, which reads that far.
+            var s = flat("a carpeted shaft just over the next tile's edge", tx, tz)
+            if on { s.fill(60, 60, -40, 62, 32, 32, "ladder facing=north") }
+            s.put(60, 63, 32, "red_carpet")
+            return trap(s)
+        }
+        54 => {
+            // The tunnel is there either way. Daylight comes down the shaft, as it does through a trapdoor.
+            var s = flat("a hall lit through a shut trapdoor, at the far end of a tunnel", tx, tz)
+            tunnel(mut s, 10, 10, 20)
+            if on {
+                s.fill(16, 16, 61, 62, 21, 24, "air")
+                s.fill(15, 17, 61, 63, 21, 23, "air")
+            }
+            s.fill(15, 17, 63, 63, 21, 23, "spruce_trapdoor half=top,open=false")
+            return trap(s)
+        }
+        55 => {
+            var s = flat("a base under a slab at the bottom of a pond", tx, tz)
+            s.fill(28, 36, 58, 62, 28, 36, "water")
+            s.fill(28, 36, 63, 63, 28, 36, "air")
+            if on { s.fill(32, 32, 5, 56, 32, 32, "ladder facing=north") }
+            s.put(32, 57, 32, "stone_slab type=top,waterlogged=true")
+            return trap(s)
+        }
+        56 => {
+            var s = flat("a shaft under a carpet on a tower, higher than all around", tx, tz)
+            s.fill(20, 24, 64, 90, 20, 24, "stone_bricks")
+            if on { s.fill(22, 22, -20, 90, 22, 22, "ladder facing=north") }
+            s.put(22, 91, 22, "white_carpet")
+            return trap(s)
+        }
+        57 => {
+            var s = flat("a hollow under a pressure plate and a torch", tx, tz)
+            // Neither closes a side by a whole block, but the block they stand on does.
+            if on { s.fill(30, 34, 50, 60, 30, 34, "air") }
+            s.put(31, 64, 31, "torch")
+            s.put(33, 64, 33, "stone_pressure_plate")
+            return trap(s)
+        }
+        58 => {
+            // A waterlogged block says whether there's water over it, and here its own top hides that.
+            var s = flat("water over the slabs in a flooded tunnel's roof", tx, tz)
+            s.fill(30, 30, 50, 63, 30, 30, "air")
+            s.fill(30, 36, 50, 50, 30, 30, "water")
+            s.fill(32, 35, 51, 51, 30, 30, "stone_slab type=top,waterlogged=true")
+            if on { s.fill(32, 35, 52, 56, 28, 32, "water") }
+            return trap(s)
+        }
+        59 => {
+            var s = flat("a hollow behind a waterlogged trapdoor in a pond's side", tx, tz)
+            s.fill(28, 36, 55, 62, 28, 36, "water")
+            s.fill(28, 36, 63, 63, 28, 36, "air")
+            if on { s.fill(38, 42, 57, 60, 30, 34, "air") }
+            s.put(37, 58, 32, "oak_trapdoor facing=west,half=bottom,open=true,waterlogged=true")
+            return trap(s)
+        }
+        45 => { return capped(tx, tz, "a base under a carpet", on, "red_carpet") }
+        46 => {
+            // There's a strip to see past a chest, so what's right under it is the same either way.
+            var t = capped(tx, tz, "a base under a chest, from the second block down", on, "chest facing=north")
+            t.scene.put(32, 62, 32, "air")
+            t.never = ["diamond_block"]
+            return t
+        }
+        60..72 => {
+            let k = n - 60
+            let caps = ["chest facing=north", "dirt_path", "stone_stairs facing=north,half=bottom", "enchanting_table"]
+            let firsts = ["air", "ladder facing=north", "stone"]
+            return sunk(tx, tz, on, caps[k / 3], firsts[k % 3], 32)
+        }
+        // At a tile's edge, so that what's right beside it is the next tile's.
+        72 => { return sunk(tx, tz, on, "chest facing=north", "air", 63) }
+        73 => { return sunk(tx, tz, on, "stone_stairs facing=north,half=bottom", "air", 63) }
+        76 => {
+            // Known, and left so: in the game there's the same rim to look past, and hiding it would put a
+            // black ring round every chest. It's one block, which trap 46 and those from 60 hold it to.
+            var t = capped(tx, tz, "that the block right under a chest is missing", on, "chest facing=north")
+            t.never = ["diamond_block"]
+            t.known = true
+            return t
+        }
+        75 => {
+            var s = flat("a hollow in front of sunk stairs, shown on purpose", tx, tz)
+            s.fill(32, 32, 61, 63, 32, 32, "air")
+            s.put(32, 60, 32, "stone_stairs facing=north,half=bottom")
+            if on {
+                s.fill(32, 32, 60, 60, 33, 35, "air")
+                s.put(32, 60, 36, "gold_block")
+            }
+            var t = trap(s)
+            t.same = false
+            t.must = ["stone_stairs", "gold_block"]
+            return t
+        }
+        74 => {
+            var s = flat("a hollow under a chest at the 12th step", tx, tz)
+            tunnel(mut s, 10, 10, 11)
+            if on {
+                s.fill(13, 19, 57, 60, 12, 18, "air")
+                furnish(mut s, 13, 57, 12)
+            }
+            s.put(16, 61, 15, "chest facing=north")
+            for (x, y, z) in [(16, 60, 15), (15, 61, 15), (17, 61, 15), (16, 61, 16)] { s.put(x, y, z, "air") }
+            var t = trap(s)
+            t.never = ["diamond_block"]
+            return t
+        }
+        47 => { return capped(tx, tz, "a base under a closed trapdoor set low", on, "oak_trapdoor half=bottom,open=false") }
+        48 => {
+            var s = flat("a base behind an open trapdoor that stands in the way", tx, tz)
+            s.fill(30, 33, 55, 63, 30, 33, "air")
+            if on { s.fill(35, 38, 55, 55, 31, 31, "air") }
+            room(mut s, on, 39, 44, 55, 58, 30, 34)
+            s.put(34, 55, 31, "spruce_trapdoor facing=west,half=bottom,open=true")
+            return trap(s)
+        }
+        49 => {
+            var s = flat("a base behind an open door, shown on purpose", tx, tz)
+            s.fill(30, 33, 55, 63, 30, 33, "air")
+            room(mut s, on, 35, 39, 55, 58, 30, 34)
+            s.put(34, 55, 31, "iron_door half=lower,facing=west,open=true")
+            s.put(34, 56, 31, "iron_door half=upper,facing=west,open=true")
+            var t = trap(s)
+            t.same = false
+            t.must = ["iron_door", "diamond_block", "chest"]
+            return t
+        }
+        50 => {
+            var s = flat("a torch in the open, which has to light the ground", tx, tz)
+            if on { s.put(32, 64, 32, "torch") }
+            var t = trap(s)
+            t.same = false
+            t.lights = true
+            t.must = ["torch"]
+            return t
+        }
+        44 => {
+            var s = flat("a sealed room under a broken section", tx, tz)
+            s.chunk(4, 4, How.BadTop)
+            room(mut s, on, 66, 76, 40, 47, 66, 76)
+            return trap(s)
+        }
+        _ => {
+            var s = flat("ores in a pit's wall, one block in", tx, tz)
+            s.fill(30, 33, 40, 63, 30, 33, "air")
+            if on { s.fill(35, 37, 40, 60, 28, 36, "diamond_ore") }
+            var t = trap(s)
+            t.never = ["diamond_ore"]
+            return t
+        }
+    }
+}
+
+// An open pit in the middle chunk, which is written as `how`, with a room on each side that opens onto it.
+fn beside_hole(tx: i32, tz: i32, name: str, on: bool, how: own How) -> Trap {
+    var s = flat(name, tx, tz)
+    s.fill(64, 79, 40, 63, 64, 79, "air")
+    s.put(70, 40, 70, "gold_block")
+    s.chunk(4, 4, how)
+    room(mut s, on, 56, 63, 45, 50, 66, 76)
+    room(mut s, on, 80, 88, 45, 50, 66, 76)
+    room(mut s, on, 66, 76, 45, 50, 56, 63)
+    var t = trap(s)
+    t.never = ["diamond_block", "gold_block"]
+    t.bare = true
+    return t
+}
+
+/// Every answer the server gave about the traps: tiles by level and place, and overviews.
+struct Answers {
+    tiles: Map<(i32, i32, i32), List<u8>>
+    /// Each tile's status and headers, but for the time of day.
+    heads: Map<(i32, i32, i32), String>
+    overviews: Map<(i32, i32), List<u8>>
+    /// How many levels past 0 the server has.
+    levels: i32
+    failed: String
+}
+
+fn answers(server: String, jar: String, world: String, port: String, traps: List<Trap>) -> Answers ! Error {
+    var out = Answers { tiles: Map(), heads: Map(), overviews: Map(), levels: 0, failed: String() }
+    var child = try serve(server, jar, world, port)
+    let url = "http://127.0.0.1:{port}"
+    let first = traps[0].scene.tx
+    let probe = try ask("{url}/tile/0/1/{first >> 1}/{traps[0].scene.tz >> 1}")
+    if probe.status == 200 or probe.status == 204 { out.levels = 3 }
+    for t in traps {
+        for l in 0..=out.levels {
+            for i in 0..4 {
+                let x = (t.scene.tx + i % 2) >> l
+                let z = (t.scene.tz + i / 2) >> l
+                if out.tiles.contains((l, x, z)) { continue }
+                let where = if l == 0 { "tile/{x}/{z}" } else { "tile/0/{l}/{x}/{z}" }
+                let (raw, head) = fetch("{url}/{where}", mut out.failed)
+                out.tiles.insert((l, x, z), raw)
+                out.heads.insert((l, x, z), head)
+            }
+        }
+        for i in 0..4 {
+            let r = ((t.scene.tx + i % 2) >> 3, (t.scene.tz + i / 2) >> 3)
+            if out.overviews.contains(r) { continue }
+            let (raw, _) = fetch("{url}/overview/{r.0}/{r.1}", mut out.failed)
+            out.overviews.insert(r, raw)
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    return out
+}
+
+// What's at an address, unpacked, or no bytes for 204 and for an error, which is noted. Then its status and
+// headers, but for the time of day.
+fn fetch(url: String, failed: mut String) -> (List<u8>, String) {
+    match ask(url) {
+        ok(res) => {
+            var head: List<String> = ["{res.status}"]
+            for h in res.headers {
+                let name = h.name.to_lower_root()
+                // How long it took differs each time, and paths.calx checks that it isn't said.
+                if name != "date" and name != "server-timing" { head.push("{h.name}: {h.value}") }
+            }
+            if res.status == 204 { return ([], head.join(", ")) }
+            if res.status == 200 {
+                if let ok(raw) = unpack(res.body) { return (raw, head.join(", ")) }
+            }
+            failed.push_str("{url} gave {res.status}\n")
+        }
+        err(e) => { failed.push_str("{url}: {e}\n") }
+    }
+    return ([], String())
+}
+
+struct Seen {
+    id: u16
+    mask: u8
+    light: List<u8>
+    corner: List<u8>
+}
+
+// What a tile holds in one trap's part of the world, by place in cells of the world.
+fn places(raw: List<u8>, level: i32, tx: i32, tz: i32, scene: Scene, table: Table, into: mut Map<(i32, i32, i32), Seen>) ! Error {
+    if raw.is_empty() { return }
+    let t = try read_tile(raw.copy(), table.kinds)
+    for b in t.blocks {
+        let x = tx * 64 + i32.wrap(b.x)
+        let z = tz * 64 + i32.wrap(b.z)
+        // A coarse tile holds other traps too.
+        if not within(x << level, scene.tx * 64) or not within(z << level, scene.tz * 64) { continue }
+        var light: List<u8> = []
+        var corner: List<u8> = []
+        if table.kinds[usize(b.id)] == 2 {
+            var k: usize = 0
+            for d in 0u32..6 {
+                if (u32(b.mask) >> d) & 1 == 0 { continue }
+                light.push(t.lights[b.light + k])
+                corner.push(t.corners[b.corner + k])
+                k += 1
+            }
+        } else {
+            light.push(t.lights[b.light])
+        }
+        // A layer of a coarse tile is as tall as its cells are wide.
+        let y = t.floor + ((b.y - t.floor) << level)
+        into.insert((x, y, z), Seen { id: b.id, mask: b.mask, light: light, corner: corner })
+    }
+}
+
+fn within(at: i32, from: i32) -> bool {
+    return at >= from and at < from + 128
+}
+
+fn seen(a: Answers, scene: Scene, level: i32, table: Table) -> Map<(i32, i32, i32), Seen> ! Error {
+    var out = Map<(i32, i32, i32), Seen>()
+    var done = Set<(i32, i32)>()
+    for i in 0..4 {
+        let x = (scene.tx + i % 2) >> level
+        let z = (scene.tz + i / 2) >> level
+        if done.contains((x, z)) { continue }
+        done.insert((x, z))
+        if let raw = a.tiles.find((level, x, z)) { try places(raw, level, x, z, scene, table, mut out) }
+    }
+    return out
+}
+
+// What's different in two tiles whose blocks are the same.
+fn only_bytes(p: List<u8>, q: List<u8>, table: Table) -> String ! Error {
+    if p.is_empty() or q.is_empty() { return "one isn't there" }
+    let a = try read_tile(p.copy(), table.kinds)
+    let b = try read_tile(q.copy(), table.kinds)
+    var out: List<String> = []
+    if a.floor != b.floor { out.push("its floor is {a.floor} against {b.floor}") }
+    if a.high != b.high { out.push("it's {a.high} layers high against {b.high}") }
+    if a.palette != b.palette { out.push("its palette's order") }
+    if a.biome_names != b.biome_names { out.push("its biomes are {a.biome_names} against {b.biome_names}") } else if a.biomes != b.biomes { out.push("where its biomes are") }
+    return if out.is_empty() { "something a client doesn't read" } else { out.join("; ") }
+}
+
+// What's different between what the two worlds send of a trap, in words, or nothing if they're the same.
+fn differ(p: Map<(i32, i32, i32), Seen>, q: Map<(i32, i32, i32), Seen>, table: Table) -> String {
+    var out: List<String> = []
+    var more = 0
+    var fewer = 0
+    var ids = 0
+    var masks = 0
+    var lights = 0
+    var most: u8 = 0
+    var corners = 0
+    var low = 999
+    var named = Map<String, i32>()
+    for (k, v) in p {
+        let w = q.find(k) else {
+            more += 1
+            low = low.min(k.1)
+            let name = table.name(v.id).trim_prefix("minecraft:")
+            named.insert(name.copy(), (named.get(name) ?? 0) + 1)
+            continue
+        }
+        if v.id != w.id { ids += 1 }
+        if v.mask != w.mask { masks += 1 }
+        if v.mask == w.mask and v.light != w.light {
+            lights += 1
+            for (a, b) in v.light.zip(w.light) { most = most.max((a & 15).max(b & 15) - (a & 15).min(b & 15)) }
+        }
+        if v.mask == w.mask and v.corner != w.corner { corners += 1 }
+    }
+    for (k, _) in q { if not p.contains(k) { fewer += 1 } }
+    if more > 0 {
+        var top: List<(i32, String)> = []
+        for (name, n) in named { top.push((n, name.copy())) }
+        top.sort()
+        top.reverse()
+        out.push("{more} blocks more, down to y {low} ({top[..6usize.min(top.len())].map(|e| "{e.0} {e.1}").join(", ")})")
+    }
+    if fewer > 0 { out.push("{fewer} blocks fewer") }
+    if ids > 0 { out.push("{ids} blocks another state") }
+    if masks > 0 { out.push("{masks} with other sides showing") }
+    if lights > 0 { out.push("{lights} with other light, by up to {most}") }
+    if corners > 0 { out.push("{corners} with other corner shading") }
+    return out.join("; ")
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let folder = a[3].copy()
+    if exists(folder) { fail "{folder} is there already; name a new folder, as this never overwrites one" }
+    let only: usize? = if a.len() > 5 { usize.parse(a[5]) } else { none }
+    var traps: List<Trap> = []
+    for on in [false, true] {
+        var scenes: List<Scene> = []
+        traps.clear()
+        for n in 0usize..COUNT {
+            if let o = only { if o != n { continue } }
+            let t = make(n, on)
+            scenes.push(t.scene.copy())
+            traps.push(t)
+        }
+        try write_world(scenes, "{folder}/{if on { "on" } else { "off" }}", table)
+    }
+    let off = try answers(a[0], a[1], "{folder}/off", a[4], traps)
+    let on = try answers(a[0], a[1], "{folder}/on", a[4], traps)
+    if not off.failed.is_empty() { println("without anything hidden:\n{off.failed}") }
+    if not on.failed.is_empty() { println("with things hidden:\n{on.failed}") }
+    if on.levels == 0 { println("this server has no levels past 0, so only level 0 and the overviews are checked") }
+    var bad = 0
+    for (n, t) in traps.enumerate() {
+        var said: List<String> = []
+        for l in 0..=on.levels {
+            let p = try seen(on, t.scene, l, table)
+            let q = try seen(off, t.scene, l, table)
+            let at = if on.levels == 0 { String() } else { "level {l}: " }
+            var held = Set<String>()
+            for s in p.values() { held.insert(table.name(s.id).trim_prefix("minecraft:")) }
+            if t.same {
+                let d = differ(p, q, table)
+                if not d.is_empty() { said.push("{at}{d}") }
+                if l == 0 {
+                    for i in 0..4 {
+                        let k = (0, t.scene.tx + i % 2, t.scene.tz + i / 2)
+                        if on.tiles[k] != off.tiles[k] {
+                            if d.is_empty() { said.push("tile {k.1} {k.2} differs in its bytes only: {try only_bytes(on.tiles[k], off.tiles[k], table)}") }
+                        } else if on.heads[k] != off.heads[k] { said.push("tile {k.1} {k.2} is the same, but its headers aren't: {on.heads[k]} against {off.heads[k]}") }
+                    }
+                }
+            }
+            if t.lights and l == 0 and not differ(p, q, table).contains("with other light") { said.push("the blocks around it are no brighter") }
+            // A coarse cell can hold only one of the blocks in it, so what has to be sent is asked of level 0 alone.
+            if l == 0 { for m in t.must { if not held.contains(m) { said.push("{m} wasn't sent, and should be") } } }
+            for m in t.never { if held.contains(m) { said.push("{at}{m} was sent, and shouldn't be") } }
+            if t.bare {
+                var made_up = 0
+                for (k, _) in p {
+                    let x = (k.0 << l) - t.scene.tx * 64
+                    let z = (k.2 << l) - t.scene.tz * 64
+                    if x >= 64 and x < 80 and z >= 64 and z < 80 { made_up += 1 }
+                }
+                if made_up > 0 { said.push("{at}{made_up} blocks were sent for a chunk that isn't there") }
+            }
+        }
+        if said.is_empty() {
+            println("  ok    {n:>2} {t.scene.name}")
+            continue
+        }
+        if t.known and not said.any(|s| s.contains("shouldn't be")) {
+            println("  known {n:>2} {t.scene.name}: {said.join("; ")}")
+            continue
+        }
+        bad += 1
+        println("  FAILS {n:>2} {t.scene.name}")
+        for s in said { println("            {s}") }
+    }
+    for (r, p) in on.overviews {
+        if let q = off.overviews.find(r) {
+            if p == q { continue }
+            if p.is_empty() or q.is_empty() {
+                println("  FAILS overview {r.0} {r.1} is there in one world only")
+                bad += 1
+                continue
+            }
+            bad += overview_differs(r, try read_overview(p), try read_overview(q), table, traps)
+        }
+    }
+    println("{traps.len()} traps, {bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+fn overview_differs(r: (i32, i32), p: Overview, q: Overview, table: Table, traps: List<Trap>) -> i32 {
+    var found = Map<String, (i32, String)>()
+    for i in 0usize..512 * 512 {
+        if p.tops[i] == q.tops[i] and p.heights[i] == q.heights[i] and p.depths[i] == q.depths[i] and p.biomes[i] == q.biomes[i] { continue }
+        let x = r.0 * 512 + i32.wrap(i % 512)
+        let z = r.1 * 512 + i32.wrap(i / 512)
+        var name = String("somewhere")
+        for t in traps { if within(x, t.scene.tx * 64) and within(z, t.scene.tz * 64) { name = t.scene.name.copy() } }
+        let what = "at {x} {z}: {table.name(p.tops[i])} {p.heights[i]} deep {p.depths[i]}, against {table.name(q.tops[i])} {q.heights[i]} deep {q.depths[i]}"
+        let n = if let f = found.find(name) { f.0 } else { 0 }
+        found.insert(name.copy(), (n + 1, what))
+    }
+    if found.is_empty() { println("  FAILS overview {r.0} {r.1} differs in its biome names or length: {p.biome_names} and {q.biome_names}") }
+    for (name, f) in found { println("  FAILS overview {r.0} {r.1}, {name}: {f.0} columns differ, such as {f.1}") }
+    return 1
+}

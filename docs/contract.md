@@ -1,0 +1,167 @@
+# How the parts fit together
+
+Sunstone is a 3D map of a Minecraft world in the browser. A small Calx server reads the world's region files, and a page with no libraries draws them with WebGL 2. This file is what the parts agree on. Change it only together with every part that relies on it.
+
+## Rules
+
+- **The world is only read.** Nothing is ever written to a world's folder.
+- **What's underground stays on the server.** A tile holds only blocks within 12 steps, through air or anything see-through, of a place open to the sky. A chunk that isn't generated counts as solid, never as sky. No other endpoint, log or error may give away more.
+- **A closed side stops the view.** `closes` in `data/blocks.json` has a bit for each side of each block state that's closed: down, up, north, south, west, east, from the lowest. Neither the sky nor a step passes between two places if either one's side there is closed, so nothing shows under a shut trapdoor, a slab or a carpet, or behind a shut door. A block that closes a side still shows itself wherever an open place looks at it. `covers`, in the same order, has the sides a block covers whole. A block beside an open place shows the side it turns to it, unless what's in that place covers that side whole: beside a path or a chest there's a strip to see past it, and under a slab there isn't. That goes for the one block beside it and no further. Glass, leaves, bars and water close nothing, and lava and shulker boxes close every side.
+- **Light tells nothing about what isn't sent.** Block light in a tile comes only from glowing blocks the tile, or the ones beside it, would send.
+- **The Nether is off unless the owner turns it on.** It has no open sky, so no rule can tell a hall someone built from a cavern. `--show-nether` turns it on, and says plainly that closed halls may show.
+- **How fast an answer comes tells nothing either.** What's been made before goes out at once, old or not, and the new one is made behind it. A list of mobs nobody has asked for before goes out on a fixed beat.
+- **Timings are for the person running it.** `Server-Timing` is sent only with `--timings`, since how long a tile takes to read says how much is stored in it.
+- **Nothing is loaded from other sites.** Fonts, scripts and textures all come from the server.
+- **No Mojang files in the repo.** Textures and models are read from the client jar at start.
+- The server listens on 127.0.0.1 only.
+
+## Where things are
+
+| Part | Files |
+| --- | --- |
+| Start-up | `server/assets.calx`, `server/bake.calx`, `server/figures.calx`, `server/front.calx`, `server/paint.calx`, `server/ready.calx`, `tools/ready.calx`, `web/src/look.ts`, `web/src/models.ts`, `web/src/paint.ts`, `web/src/ready.ts`, `web/src/textures.ts`, `web/src/tint.ts`, `web/src/land.ts`, `web/src/worker.ts` |
+| Faces | `web/src/mesh.ts`, `web/src/faces/`, `tools/blocks/` |
+| Drawing | `web/src/map.ts`, `web/src/shaders.ts`, `web/src/math.ts` |
+| Server | The rest of `server/`, `tools/measure.calx`, `tools/check_hidden.calx`, `tests/` |
+| Hidden blocks | `tests/hidden/` |
+| Edge cases | `tests/edges/` |
+| Page | `web/index.html`, `web/style.css`, `web/src/main.ts`, `web/src/ui/` |
+| Mobs | `server/mobs.calx`, `server/shapes.calx`, `web/src/mobs/`, `tools/mobs/` |
+| Used by all the others | `web/src/tile.ts`, `web/package.json`, `docs/`, `data/`, `tools/blocktable/`, `tools/shot.calx`, `tools/profile.calx`, `tools/zoo.calx`, `README.md` |
+
+## Endpoints
+
+| Path | Gives |
+| --- | --- |
+| `/world.json` | See below |
+| `/assets/blocks-MARK.bin` | What blocks look like, as tables: states, quads, the land's colours and the biomes'. See "Ready-made files" |
+| `/assets/textures-MARK.bin` | The blocks' textures at every size |
+| `/assets/moving-MARK.bin` | The frames of the textures that move |
+| `/assets/models-MARK.json` | The blocks' models as text, for items and other things that aren't a block state |
+| `/assets/shapes-MARK.json`, `/assets/mobs-MARK.bin` | The shapes of the mobs' models, and the mobs' and items' textures |
+| `/tile/X/Z` | A tile of 4 × 4 chunks in the Overworld, 204 if none of it is there |
+| `/overview/X/Z` | A region's overview in the Overworld, 204 if none of it is there |
+| `/tile/D/X/Z`, `/overview/D/X/Z` | The same in dimension number `D`, by its place in `dimensions` |
+| `/tile/D/L/X/Z` | A coarser tile: level `L`, 1 to 3, in dimension `D`, 204 if none of it is there. See "Levels" |
+| `POST /tiles` | Many tiles in one request, as a stream. See docs/tiles.md. The page doesn't use it yet: on one machine, single tiles are quicker |
+| `/entities/D/X/Z` | The mobs and things standing in a level 0 tile. See "Mobs and players" |
+| `/events` | Server-sent events, below |
+
+A tile, an overview or a list of entities may answer 503 with `Retry-After` while the game is halfway through saving a chunk. That's neither empty nor failed: ask again after that many seconds, and keep showing what was there.
+
+`world.json`:
+
+```json
+{
+  "name": "world",
+  "spawn": [-112, 63, -32],
+  "regions": [[-1, -1], [0, 0]],
+  "dimensions": [
+    { "id": "minecraft:overworld", "name": "Overworld", "sky": true, "regions": [[-1, -1], [0, 0]] },
+    { "id": "minecraft:the_nether", "name": "Nether", "sky": false, "regions": [] }
+  ],
+  "assets": {
+    "blocks": "/assets/blocks-1.bin",
+    "textures": "/assets/textures-2.bin",
+    "moving": "/assets/moving-3.bin",
+    "models": "/assets/models-4.json",
+    "shapes": "/assets/shapes-5.json",
+    "mobs": "/assets/mobs-6.bin"
+  }
+}
+```
+
+`regions` at the top is the Overworld's, and stays for older pages. A region with no finished chunk is left out, and so is a dimension with no regions.
+
+`/events` says a tile changed only when what the tile sends has changed. A chunk saved because someone is digging far below changes nothing the map shows, and announcing it would tell where people are. The same goes for overviews, coarser tiles and lists of entities.
+
+`/events` sends an event named `tiles` when chunks on disk have changed, with `{"dimension": 0, "tiles": [[0, -1]], "regions": [[0, -1]]}`: the tiles to fetch again, and the regions whose overviews to fetch again.
+
+A changed chunk changes the coarser tiles over it too. The page works those out itself from `tiles`: tile `X`, `Z` lies in level `L`'s tile `X >> L`, `Z >> L`.
+
+## Ready-made files
+
+What's the same for every visitor is worked out once, when the server starts, from the client jar and the packs over it. It's only ever kept in memory.
+
+- **`assets` in `world.json` says where they are.** Never write one of these addresses down: `MARK` is worked out from what's in the file, so another jar or pack gives another address.
+- **A browser may keep them for good.** They're sent with `Cache-Control: immutable`. So are the page's own files when they're asked for with the version `index.html` names, as in `/main.js?v=...`.
+- **`shapes` and `mobs` are left out for the first second or two**, until they've been made. Ask for `world.json` again until they're there.
+- **`server/ready.calx` writes the first three and `web/src/ready.ts` and `web/src/textures.ts` read them.** Change them together. Each file starts with a mark, how many parts it has, and where each part starts and how long it is.
+- **`Blocks` in `web/src/ready.ts` is how to ask about blocks**, on the page and in workers: `get` for what a state number means, `find` for the state with a name and properties, `bake` for its quads, and `biome` for a biome's colours. `SunMap.blocks` has it once `SunMap.known` has settled.
+- **What can wait until there's land on the screen** waits for `SunMap.landed`.
+
+## Levels
+
+Between the blocks near you and the overview far off, there are three levels of coarser blocks, so the land keeps its shape as it goes into the distance.
+
+| Level | A cell is | A tile is wide | Drawn out to about |
+| --- | --- | --- | --- |
+| 0 | 1 block | 64 blocks | 384 blocks |
+| 1 | 2 blocks | 128 blocks | 768 blocks |
+| 2 | 4 blocks | 256 blocks | 1,536 blocks |
+| 3 | 8 blocks | 512 blocks | 3,072 blocks |
+| Overview | a height map | 512 blocks | everything else |
+
+- **The layout is a level 0 tile's, with cells for blocks.** It's 64 × 64 cells across. `floor` is in blocks and a multiple of the cell's size, and layer `n` starts at `floor + n * size`. The biome grid is 24 × 24, each 4 × 4 cells. So `readTile` and the mesher take it as it is, and the drawing scales it.
+- **A cell holds only full cubes, leaves, ice, glass, water or lava.** Plants, torches, fences and other small things are dropped. Leaves count as solid cubes, so nothing is drawn inside a tree. Ice and glass keep their own block, so a frozen sea stays frozen and a glass tower stays up.
+- **A cell's block is one that shows.** It's picked from the blocks a level 0 tile would send for the same place, the topmost first, and never from any other. A cell with none of those isn't sent, and no light, shade or mask may tell more than level 0 does. One change of form is allowed: a block that shows and fills most of its place stands as its own full form, such as `snow[layers=8]` for snow and `*_slab[type=double]` for slabs and stairs, so that snowy land stays white and roofs stay on. A path or a field stands as dirt, a carpet as wool of its colour, and a moss carpet as moss, since the ground under them isn't sent.
+- **Nothing is written to disk.** Coarser tiles and overviews are made when they're asked for, or ahead of that when nobody's waiting, by one thread at a time (`--on-demand` turns that off). They're kept in memory within the server's limit.
+
+## Mobs and players
+
+Mobs, and things such as armor stands, paintings and boats, are read from the world's `entities` folder. `/entities/D/X/Z` gives a JSON list, one object each:
+
+```json
+[{ "id": 1, "type": "minecraft:cow", "at": [160.5, 71, 800.5], "turn": 90, "head": 80, "tilt": 0, "baby": false, "look": { "variant": "minecraft:warm" } }]
+```
+
+`light` is the sky and lamp light where it stands, as a tile gives a block's. `turn`, `head` and `tilt` are the game's own angles in degrees. `look` holds only what changes how it's drawn: a variant, a colour, what it wears or holds, a size. `scale` is there for a mob that isn't its usual size. An item may have `patterns` and `base` for a banner or a shield, `asset` for armour's look and `custom` for a pack's own model. A mannequin's `skin` is one of the jar's, or the ID of a texture in a pack. `name` is there only for a mob with a visible name.
+
+- **Only what stands near open sky is sent**, by the rule for blocks: the cell it stands in must be one a tile counts as open, or the one above it for a mob whose feet sink into soul sand or mud. What's in a cave or a closed room is left out, with no count or gap that shows it's there.
+- **Nothing else about it is sent:** no UUID, owner, health, inventory, home or age.
+- **Shapes come from the client jar.** Models aren't data in the game: its code builds them. The server works them out from the jar's classes at start, so no shape is kept in the repo and a new version's or a mod's mobs can work too.
+
+A world on disk has no live players. Until the map runs inside a server, `--pretend N` makes up N players who walk about on the surface, so there's something to see. `/world.json` then has `"pretend": true`, and the page says they're made up. `/events` sends them a few times a second as `players`, with `[{ "id": 1, "name": "Pretend 1", "dimension": 0, "at": [0, 64, 0], "turn": 0, "head": 0, "tilt": 0, "skin": "wide/steve", "pose": "standing" }]`. A real player's rules will be the same as a mob's, and one who sneaks, is invisible, spectates or has vanished is never sent.
+
+## Layers
+
+What's drawn besides the land is a layer. `SunMap` has `layers: MapLayer[]`, and Drawing exports these from `web/src/map.ts`:
+
+```ts
+export interface LayerFrame {
+  gl: WebGL2RenderingContext;
+  /** From places relative to the camera to the screen. */
+  view: Mat4;
+  eye: Vec3;
+  now: number;
+  light: Daylight;
+  /** Sets the uniforms that LIGHT and SHADOW in shaders.ts use, for a program of the layer's own. */
+  common(program: WebGLProgram): void;
+  /** Whether a box, relative to the camera, is in sight. */
+  inView(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number): boolean;
+}
+
+export interface MapLayer {
+  /** Called each frame before drawing. Says whether something moves, so another frame is needed. */
+  update(map: SunMap, now: number): boolean;
+  /** Draws after the solid blocks and before water. */
+  draw(frame: LayerFrame): void;
+  /** Draws what casts a shadow, with the shadow map's own view in `frame.view`. */
+  cast?(frame: LayerFrame): void;
+  /** What's under a pixel, nearest first, for a click. */
+  find?(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3 } | null;
+  /** The context was lost and made again: everything on the graphics card is gone. */
+  restore?(gl: WebGL2RenderingContext): void;
+}
+```
+
+`LIGHT` and `SHADOW` are exported from `web/src/shaders.ts`.
+
+## Between the page and the map
+
+`SunMap` in `web/src/map.ts` is all the page uses. The page may rely on what it has now, and on these, which Drawing adds:
+
+- `dimension: number`, and `enter(dimension: number): void`, which shows another dimension, where it was last looked at or at the matching place.
+- `refresh(tiles: [number, number][], regions: [number, number][]): void`, which fetches those again and swaps each in once it's ready, with no gap. Tiles that failed before are fetched too.
+- `quality: "low" | "medium" | "high"`, which can be set at any time. It covers shadows, sharpness and how far blocks are loaded. `shadows` and `reach` stay, and setting them overrides the quality's own.
+- `tally`, as it is now. Fields may be added.

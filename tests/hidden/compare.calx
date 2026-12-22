@@ -1,0 +1,225 @@
+// Compares every tile of an area with what the rule in docs/contract.md lets a player see of it.
+import area.{Area, Look, Table, AIR, CLEAR, FLOOR, HIGH, LIMIT, NEVER, NOTHING, SOLID, beside, glow_of, look_at, passes, sky_of, steps}
+import tiles.{ask, read_tile, unpack}
+
+/// How many chunks around those compared have to be read too: one the rule's 12 steps reach into, and one
+/// more, as a block there may light this far only if the rule shows it.
+pub const AROUND: usize = 2
+
+/// Checks the tiles over the area, all but its outer `AROUND` chunks. Says what it found, and gives
+/// whether it's all as the rule has it.
+pub fn compare(area: Area, table: Table, url: String) -> bool ! Error {
+    let side = area.side
+    let rim = AROUND * 16
+    let far = steps(area, table)
+    let most = glow_of(area, table, far, false)
+    let least = glow_of(area, table, far, true)
+    let day = sky_of(area, table, far)
+    let first_x = (area.cx + i32.wrap(AROUND)) >> 2
+    let first_z = (area.cz + i32.wrap(AROUND)) >> 2
+    let across = (area.chunks - 2 * AROUND) / 4
+    // Which state was sent for each place, and 0 for none.
+    var sent: List<u16> = [0; area.ids.len()]
+    var swaps = Map<String, u64>()
+    var back = Map<String, u64>()
+    var twice = 0
+    var airs = 0
+    var tiles = 0
+    var empty = 0
+    var total: u64 = 0
+    var blind = 0
+    var bright = 0
+    var sunny = 0
+    var dark = 0
+    var said: List<String> = []
+    var dim: List<String> = []
+    // For see-through blocks' sides that they close themselves, onto a place that doesn't show: whether
+    // the side is marked as showing, and whether what's there is a full cube. If the marks go by what's
+    // there, they tell it.
+    var through: [[u64; 2]; 2] = [[0; 2]; 2]
+    for t in 0usize..across * across {
+        let tx = t % across
+        let tz = t / across
+        let x = first_x + i32.wrap(tx)
+        let z = first_z + i32.wrap(tz)
+        let res = try ask("{url}/tile/{x}/{z}")
+        if res.status == 204 {
+            empty += 1
+            continue
+        }
+        if res.status != 200 { fail "tile {x} {z} gave {res.status}" }
+        let tile = try read_tile(try unpack(res.body), table.kinds)
+        tiles += 1
+        if tile.left != 0 { println("  tile {x} {z} has {tile.left} bytes more than a client reads") }
+        for b in tile.blocks {
+            let i = (usize.wrap(b.y - FLOOR) * side + tz * 64 + b.z + rim) * side + tx * 64 + b.x + rim
+            if sent[i] != 0 { twice += 1 }
+            sent[i] = b.id
+            if area.ids[i] != b.id { count(mut swaps, "{table.name(area.ids[i])} sent as {table.name(b.id)}") }
+            total += 1
+            if table.kinds[usize(b.id)] == AIR { airs += 1 }
+            let solid = table.kinds[usize(b.id)] == SOLID
+            let place = "{area.cx * 16 + i32.wrap(i % side)} {b.y} {area.cz * 16 + i32.wrap(i / side % side)} {table.name(b.id)}"
+            var k: usize = 0
+            for d in 0usize..6 {
+                let marked = (u32(b.mask) >> u32.wrap(d)) & 1 == 1
+                let next = beside(side, i, d)
+                if solid and marked {
+                    let lamp = tile.lights[b.light + k] & 15
+                    k += 1
+                    let n = next else { continue }
+                    if far[n] > LIMIT {
+                        blind += 1
+                        if said.len() < 12 { said.push("LEAK: {place}, side {d} is marked as showing, and nothing open looks at it") }
+                    }
+                    let sky = tile.lights[b.light + k - 1] / 16
+                    if sky > day[n] {
+                        sunny += 1
+                        if said.len() < 12 { said.push("LEAK: {place}, side {d} has sky light {sky}, and the open places around give {day[n]} at most") }
+                    }
+                    if lamp > most[n] {
+                        bright += 1
+                        if said.len() < 12 { said.push("LEAK: {place}, side {d} has block light {lamp}, and what shows gives {most[n]} at most") }
+                    }
+                    if lamp < least[n] {
+                        dark += 1
+                        if dim.len() < 6 { dim.push("{place}, side {d} has block light {lamp}, and what's in the open gives it {least[n]}") }
+                    }
+                } else if not solid {
+                    let n = next else { continue }
+                    // Past a strip it's known what's there, as it's sent or there's nothing. Whole sides hide it.
+                    if table.covered(b.id, d) and not look_at(area, table, far, n).may {
+                        through[if marked { 1 } else { 0 }][if table.kinds[usize(area.ids[n])] == SOLID { 1 } else { 0 }] += 1
+                    }
+                }
+            }
+            if not solid {
+                let lamp = tile.lights[b.light] & 15
+                let sky = tile.lights[b.light] / 16
+                // One that's looked at from outside, as a shut trapdoor is, has the light of where it's seen from.
+                var most_lamp = most[i]
+                var most_sky = day[i]
+                var least_lamp = least[i]
+                for d in 0usize..6 {
+                    if far[i] <= LIMIT { break }
+                    let n = beside(side, i, d) else {
+                        most_sky = 15
+                        continue
+                    }
+                    if far[n] > LIMIT or table.covered(area.ids[n], d ^ 1) { continue }
+                    most_lamp = most_lamp.max(most[n])
+                    most_sky = most_sky.max(day[n])
+                    least_lamp = 0
+                }
+                if lamp > most_lamp {
+                    bright += 1
+                    if said.len() < 12 { said.push("LEAK: {place} has block light {lamp}, and what shows gives {most_lamp} at most") }
+                }
+                if lamp < least_lamp {
+                    dark += 1
+                    if dim.len() < 6 { dim.push("{place} has block light {lamp}, and what's in the open gives it {least_lamp}") }
+                }
+                if sky > most_sky {
+                    sunny += 1
+                    if said.len() < 12 { said.push("LEAK: {place} has sky light {sky}, and the open places around give {most_sky} at most") }
+                }
+            }
+        }
+    }
+    var gone: List<u64> = [0; 256]
+    var held: List<u64> = [0; 256]
+    var unseen: u64 = 0
+    var strips = 0
+    var leaked = 0
+    var missing = 0
+    var leaks: List<String> = []
+    var over = Map<String, u64>()
+    for y in 0usize..HIGH {
+        for z in rim..side - rim {
+            for x in rim..side - rim {
+                let i = (y * side + z) * side + x
+                let id = area.ids[i]
+                if table.kinds[usize(id)] == AIR or id == NOTHING { continue }
+                let l: Look = look_at(area, table, far, i)
+                if sent[i] != 0 { gone[usize(l.steps)] += 1 } else { held[usize(l.steps)] += 1 }
+                if (sent[i] != 0) == l.shows { continue }
+                if sent[i] != 0 and l.may {
+                    strips += 1
+                    continue
+                }
+                let place = "{area.cx * 16 + i32.wrap(x)} {FLOOR + i32.wrap(y)} {area.cz * 16 + i32.wrap(z)} {table.name(id)}, {if l.steps == NEVER { String("no way in") } else { "{l.steps} steps" }}"
+                if not l.shows {
+                    leaked += 1
+                    count(mut over, table.name(id))
+                    if leaks.len() < 12 { leaks.push("LEAK: {place}") }
+                } else if buried(area, table, far, i) {
+                    unseen += 1
+                } else {
+                    missing += 1
+                    count(mut back, table.name(id))
+                    if leaks.len() < 16 { leaks.push("HOLE: {place}") }
+                }
+            }
+        }
+    }
+    println("  {tiles} tiles and {empty} empty ones, {total} blocks sent, {twice} twice")
+    if airs > 0 { println("  {airs} of them are cave air or void air, which there's no use in sending") }
+    println("  steps       sent  kept back")
+    for s in 0usize..256 {
+        if gone[s] == 0 and held[s] == 0 { continue }
+        if s > 18 and s != 255 and gone[s] == 0 { continue }
+        println("  {if s == 255 { String("never") } else { "{s}" }:>5} {gone[s]:>10} {held[s]:>10}")
+    }
+    show("sent as another state", swaps)
+    show("sent though it's hidden", over)
+    show("kept back though it shows", back)
+    println("  {unseen} see-through blocks were kept back that have no side to show")
+    if table.has_covers { println("  {strips} see-through blocks were sent for the strip there is to see past a block that closes a side but doesn't cover it") } else { println("  blocks.json has no `covers` yet, so a closed side counts as covered") }
+    println("  {dark} sides darker than the glowing blocks around them make them, which tells nothing but may look wrong")
+    for d in dim { println("    {d}") }
+    for l in leaks { println("  {l}") }
+    for s in said { println("  {s}") }
+    var tells = 0
+    if (through[1][0] > 0 and through[0][1] > 0) or (through[0][0] > 0 and through[1][1] > 0) {
+        tells = 1
+        println("  LEAK: the marks on sides a block closes itself go by what's hidden there: over a full cube {through[1][1]} marked and {through[0][1]} not, over a hollow {through[1][0]} marked and {through[0][0]} not")
+    }
+    // What there is to hide here, so an area with nothing doesn't pass for safe.
+    var deep = 0
+    for i in 0usize..area.ids.len() {
+        let kind = table.kinds[usize(area.ids[i])]
+        if (kind == CLEAR or kind == AIR) and far[i] > LIMIT { deep += 1 }
+    }
+    println("  {deep} places here with air or something see-through are past the rule's reach")
+    println("  {leaked} blocks leaked, {blind} sides marked with nothing open beside them, {bright} block lights and {sunny} sky lights too bright, {missing} holes")
+    return leaked + blind + bright + sunny + missing + tells + twice == 0 and swaps.is_empty() and tiles > 0
+}
+
+// Whether nothing about a see-through block shows: beside each side is a full cube, more of the same, more
+// water for water, a closed side, or a place that isn't open.
+fn buried(a: Area, table: Table, far: List<u8>, i: usize) -> bool {
+    if table.kinds[usize(a.ids[i])] == SOLID { return false }
+    let name = table.name(a.ids[i])
+    for d in 0usize..6 {
+        let n = beside(a.side, i, d) else { continue }
+        if far[n] > LIMIT or not passes(a, table, i, n, d) { continue }
+        if table.name(a.ids[n]) != name and not (table.wet[usize(a.ids[i])] and table.wet[usize(a.ids[n])]) { return false }
+    }
+    return true
+}
+
+pub fn count(m: mut Map<String, u64>, key: String) {
+    if let n = mut m.find(key) {
+        n += 1
+        return
+    }
+    m.insert(key.copy(), 1)
+}
+
+pub fn show(what: str, m: Map<String, u64>) {
+    var top: List<(u64, String)> = []
+    for (k, n) in m { top.push((n, k.copy())) }
+    top.sort()
+    top.reverse()
+    for (n, k) in top[..14usize.min(top.len())] { println("  {what}: {n} {k}") }
+}

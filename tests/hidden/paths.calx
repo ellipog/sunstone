@@ -1,0 +1,122 @@
+// Sends a running server odd requests, each written byte for byte on a connection of its own, and says
+// what came back. A file from outside the page's folder, a server that stops answering, or an answer that
+// names a file or a folder is a problem.
+//
+//     calx run --release tests/hidden/paths.calx -- PORT SECRET
+//
+// SECRET is text that only files outside the page's folder have.
+import std.env.{args}
+import std.json.{Json, parse}
+import raw.{Reply, send}
+import tiles.{ask, unpack}
+import std.process.{exit}
+
+fn main() ! Error {
+    let a = args()
+    let port = u16.parse(a[0]) ?? 8135
+    let secret = a[1].copy()
+    let paths = [
+        "/tile/0/0", "/overview/0/0", "/world.json",
+        // Places past what fits: 4 chunks a tile and 32 a region, so these can wrap round to 0, 0.
+        "/tile/1073741824/0", "/tile/2147483647/0", "/tile/-2147483648/0", "/tile/2147483648/0", "/tile/99999999999999999999/0",
+        "/overview/134217728/0", "/overview/67108864/0", "/overview/2147483647/-2147483648",
+        // Numbers written oddly.
+        "/tile/+0/0", "/tile/-0/0", "/tile/00/0", "/tile/0x0/0", "/tile/1e3/0", "/tile/0.5/0", "/tile/%30/0", "/tile/%20/0", "/tile//0", "/tile/0", "/tile/0/0/", "/tile/0/0?x=1", "/TILE/0/0", "/tile/NaN/0", "/tile/0/0/0/0/0/0",
+        // Dimensions and levels that aren't there.
+        "/tile/9/0/0", "/tile/-1/0/0", "/overview/9/0/0", "/tile/0/9/0/0", "/tile/0/-1/0/0", "/tile/0/1/2147483647/0", "/tile/0/3/268435456/0",
+        // Ways out of the page's folder.
+        "/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/%2e%2e%2fsecret.txt", "/%252e%252e/secret.txt", "/....//secret.txt", "/..%5csecret.txt", "/%5c..%5csecret.txt",
+        "/assets/../../secret.txt", "/./../secret.txt", "/index.html/../../secret.txt", "/%00/../secret.txt", "/index.html%00", "/.hidden", "/folder", "/folder/", "//etc/passwd", "/etc/passwd", "/link.txt", "/%c0%ae%c0%ae/secret.txt", "http://127.0.0.1/world.json",
+        "/nothing-here", "/data/blocks.json", "/server/tile.calx", "/world/level.dat",
+    ]
+    var bad = 0
+    for p in paths {
+        let r = try send(port, "GET {p} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        bad += judge(p, r, secret)
+    }
+    for method in ["HEAD", "POST", "PUT", "DELETE", "OPTIONS", "BREW"] {
+        let r = try send(port, "{method} /tile/0/0 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        bad += judge("{method} /tile/0/0", r, secret)
+    }
+    let long = "a".repeat(200000)
+    bad += judge("a path of 200,000 letters", try send(port, "GET /{long} HTTP/1.1\r\nHost: x\r\n\r\n"), secret)
+    bad += judge("a header of 200,000 letters", try send(port, "GET / HTTP/1.1\r\nHost: x\r\nX-Long: {long}\r\n\r\n"), secret)
+    bad += judge("no HTTP at all", try send(port, "hello\r\n\r\n"), secret)
+    bad += judge("a body length below 0", try send(port, "GET /world.json HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n"), secret)
+    // How long an answer took says how much is stored in it, so without `--timings` nothing may say it.
+    var timed: List<String> = ["/tile/0/0", "/tile/0/1/0/0", "/overview/0/0", "/world.json"]
+    // The files made at start have addresses of their own, which `/world.json` gives. ready.calx looks into them.
+    let assets = (try parse(String.from_utf8(try unpack((try ask("http://127.0.0.1:{port}/world.json")).body)) ?? String())).get("assets") ?? Json.Null
+    for name in assets.keys() {
+        let address = (assets.get(name) ?? Json.Null).as_str() ?? String()
+        let got = try ask("http://127.0.0.1:{port}{address}")
+        println("{got.body.len():>7} bytes  {address}")
+        if got.status != 200 or got.body.is_empty() or not (got.header("cache-control") ?? String()).contains("immutable") {
+            println("PROBLEM: {address} gives {got.status}, {got.body.len()} bytes and Cache-Control {got.header("cache-control") ?? "none"}")
+            bad += 1
+        }
+        timed.push(address)
+    }
+    if assets.len() == 0 {
+        println("PROBLEM: /world.json says nothing of where the ready-made files are")
+        bad += 1
+    }
+    for p in timed {
+        let r = try send(port, "GET {p} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        let head = (String.from_utf8(r.bytes[..600usize.min(r.bytes.len())].filter(|b| b < 128)) ?? String()).to_lower_root()
+        for word in ["server-timing", ";dur=", "x-response-time"] {
+            if head.contains(word) {
+                println("PROBLEM: {p} says how long it took, in {word}")
+                bad += 1
+            }
+        }
+    }
+    // A region with nothing to show tells where somebody has been.
+    let about = try parse(String.from_utf8(try unpack((try ask("http://127.0.0.1:{port}/world.json")).body)) ?? String())
+    var listed = 0
+    if let Json.Array(dimensions) = about.get("dimensions") ?? Json.Null {
+        for (d, dimension) in dimensions.enumerate() {
+            let Json.Array(regions) = dimension.get("regions") ?? Json.Null else { continue }
+            for r in regions {
+                listed += 1
+                let path = "/overview/{d}/{r.at(0) ?? Json.Null}/{r.at(1) ?? Json.Null}"
+                let got = try ask("http://127.0.0.1:{port}{path}")
+                if got.status == 204 {
+                    println("PROBLEM: /world.json lists a region with nothing to show, {path}")
+                    bad += 1
+                }
+            }
+        }
+    }
+    println("{listed} regions in /world.json")
+    if listed == 0 {
+        println("PROBLEM: /world.json lists no regions, so this checked nothing")
+        bad += 1
+    }
+    let last = try send(port, "GET /world.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if not last.status.contains("200") {
+        println("PROBLEM: the server no longer answers")
+        bad += 1
+    }
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+fn judge(what: String, r: Reply, secret: String) -> i32 {
+    var text = String()
+    for b in r.bytes { if b >= 32 and b < 127 { text.push(rune(b)) } }
+    var body = String()
+    if r.bytes.len() < 600 {
+        if let (_, rest) = text.split_once("Content-Length:") { body = rest.copy() }
+    }
+    println("{r.bytes.len():>7} bytes  {r.status:<34} {what[..70usize.min(what.len())]}  {if body.contains("<") { String() } else { body }}")
+    if text.contains(secret) or text.contains("root:") or text.contains("/Users/") or text.contains(".mca") {
+        println("PROBLEM: that gave away something from outside the page's folder")
+        return 1
+    }
+    if text.contains("Directory listing") or text.contains("a hidden file") {
+        println("PROBLEM: that gave away what's in the page's folder besides the page")
+        return 1
+    }
+    return 0
+}

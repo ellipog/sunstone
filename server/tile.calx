@@ -1,0 +1,989 @@
+/// A tile: 4 × 4 chunks with every block that shows near open sky, and nothing else. What's deeper
+/// underground never leaves the server, so a client can't find ores, caves or hidden bases in it.
+///
+/// A dimension with a roof has no open sky. There, a place in the open is one in a clear space at least
+/// `ROOMY` blocks wide both ways and `TALL` high, under the roof, and the rest of the rule is the same but
+/// for its reach, and that it goes through air alone.
+module server.tile
+
+import std.bytes.{put_u16_le, put_u32_le}
+import server.chunk.{Chunk, Section, bits_for}
+import server.room.{drop_first, refill, roomy}
+import server.states.{AIR, CLOSER, FLUID, HIDDEN, PLAIN, SHUT, SOLID, States, UNKNOWN}
+
+/// How many blocks a tile is wide, and how many more are read on each side to see its edges right.
+pub const TILE: usize = 64
+pub const MARGIN: usize = 16
+pub const WIDE: usize = 96
+pub const LAYER: usize = 9216
+/// How many chunks are read for a tile, and how many of them that is a side.
+pub const CHUNKS: usize = 36
+pub const ACROSS: usize = 6
+// The sides of a place in the order `closes` has them: down, up, north, south, west and east, and how far
+// off the place beside it is. Side `d` faces side `d ^ 1`.
+const STEPS: [i64; 6] = [-9216, 9216, -96, 96, -1, 1]
+const DOWN: u8 = 1
+const UP: u8 = 2
+
+/// How far from open sky a block may be, in steps through air, and still be sent.
+const REACH: usize = 12
+/// The same under a roof, and how big a clear space there must be to count as open. A space is only seen
+/// whole if it's within the margin, so `INDOOR_REACH` and `ROOMY` - 1 come to no more than that.
+const INDOOR_REACH: usize = 8
+const ROOMY: usize = 9
+const TALL: usize = 12
+
+// The height of a column in a chunk with no heightmaps.
+const NO_MAP: i32 = -1000000
+
+/// What a tile took to make, in nanoseconds, and what's in it.
+pub struct Cost {
+    pub read: u64
+    pub see: u64
+    pub pack: u64
+    pub blocks: usize
+    pub faces: usize
+}
+
+/// What's drawn of a dimension: whether it has a sky, and if it hasn't, its lowest block's height and
+/// that of its roof's top.
+pub struct Shape {
+    pub sky: bool
+    pub low: i32
+    pub roof: i32
+}
+
+/// The blocks of a tile that show, in the order they're sent: layer by layer from the lowest.
+pub struct Shown {
+    /// The height of the lowest layer, how many layers there are, and how many blocks each has.
+    pub floor: i32
+    pub high: usize
+    pub rows: List<u32>
+    pub palette: List<u16>
+    /// For each block, its state's place in the palette, its place in its layer, and its sides that show.
+    pub kinds: List<u16>
+    pub spots: List<u16>
+    pub masks: List<u8>
+    /// The light at each side that shows of a solid block, and one for any other block.
+    pub lights: List<u8>
+    /// How open the corners of each side that shows are, for the solid ones.
+    pub corners: List<u8>
+    /// The biome of each 4 × 4 cells, 24 × 24 of them, by its place in `biome_names`.
+    pub biomes: List<u8>
+    pub biome_names: List<String>
+}
+
+impl Shown {
+    pub fn new() -> Shown {
+        return Shown { floor: 0, high: 0, rows: [], palette: [], kinds: [], spots: [], masks: [], lights: [], corners: [], biomes: [0u8; 576], biome_names: [] }
+    }
+
+    pub fn clear(mut self) {
+        self.rows.clear()
+        self.palette.clear()
+        self.kinds.clear()
+        self.spots.clear()
+        self.masks.clear()
+        self.lights.clear()
+        self.corners.clear()
+    }
+
+    /// The tile as the client reads it: web/src/tile.ts has the same layout.
+    pub fn bytes(self) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(roomy(64 + self.rows.len() * 4 + self.palette.len() * 2 + self.kinds.len() * 5 + self.lights.len() + self.corners.len() + 1024))
+        put_u32_le(mut out, 0x314E5553)
+        put_u32_le(mut out, u32.wrap(self.floor))
+        put_u32_le(mut out, u32.wrap(self.high))
+        put_u32_le(mut out, u32.wrap(self.kinds.len()))
+        put_u32_le(mut out, u32.wrap(self.corners.len()))
+        put_u32_le(mut out, u32.wrap(self.lights.len()))
+        put_u32_le(mut out, u32.wrap(self.palette.len()))
+        for n in self.rows { put_u32_le(mut out, n) }
+        for id in self.palette { put_u16_le(mut out, id) }
+        for k in self.kinds { put_u16_le(mut out, k) }
+        for s in self.spots { put_u16_le(mut out, s) }
+        out.extend(self.masks)
+        out.extend(self.lights)
+        out.extend(self.corners)
+        out.extend(self.biomes)
+        out.push(u8.wrap(self.biome_names.len()))
+        for n in self.biome_names {
+            out.push(u8.wrap(n.len()))
+            out.extend(n.to_bytes())
+        }
+        return out
+    }
+}
+
+// 16 × 16 × 16 blocks of a volume, and where they are in their chunk: its states, each block's index in
+// `bits` bits, or none if they're all one, and its light. `sky` and `glow` are places in the chunk's light,
+// or `DARK`, or `LIT`.
+struct Part {
+    states: usize
+    kinds: usize
+    blocks: usize
+    bits: u32
+    sky: usize
+    glow: usize
+    known: bool
+}
+
+const DARK: usize = 1000000000
+const LIT: usize = 1000000001
+
+/// The space a tile is worked out in, kept from one tile to the next. A place in it is
+/// `(y * WIDE + z) * WIDE + x`.
+pub struct Volume {
+    pub floor: i32
+    pub high: usize
+    /// What each block is, from the state table.
+    pub kinds: List<u8>
+    /// Whether each place is open to the sky, or near enough to one that is: 1, or 0.
+    pub open: List<u8>
+    /// Whether what's in a place that isn't open still shows, though it isn't solid: 1 for a closed
+    /// trapdoor seen from above, or the top of lava.
+    pub shut: List<u8>
+    // The light from the glowing blocks that show, and from no other. Empty if there are none.
+    lamps: List<u8>
+    // Where every glowing block is.
+    glowing: List<u32>
+    /// What shows, once `look` has found it.
+    pub shown: Shown
+    // For each column, the lowest layer the sky reaches.
+    ground: List<i32>
+    // For each column, how low its chunk's heightmaps say the ground is, or `NO_MAP`.
+    lows: List<i32>
+    // The places a step reached, and the ones the step before it did.
+    next: List<u32>
+    last: List<u32>
+    // The chunks it was filled from, and where each part of it is in them. Few blocks show, so what they
+    // are and how light it is there is only looked up for those.
+    held: List<Shared<Chunk>>
+    parts: List<Part>
+    // What each index of a section's palette is, and each two of them side by side.
+    looks: List<u8>
+    pairs: List<u16>
+    // Where each state is in the palette of what shows, or 65535.
+    places: List<u16>
+    zeros: List<u8>
+    spare: List<u8>
+}
+
+/// Whether any of the tile's own chunks are there.
+pub fn any_inside(chunks: List<Shared<Chunk>>) -> bool {
+    for i in 0..CHUNKS {
+        if is_inside(i) and chunks[i].value.there { return true }
+    }
+    return false
+}
+
+/// Whether chunk `i` of the 36 is one of the tile's own, not of the margin around it.
+pub fn is_inside(i: usize) -> bool {
+    let x = i % ACROSS
+    let z = i / ACROSS
+    return x > 0 and x < ACROSS - 1 and z > 0 and z < ACROSS - 1
+}
+
+impl Volume {
+    pub fn new() -> Volume {
+        return Volume {
+            floor: 0, high: 0, kinds: [], open: [], shut: [], lamps: [], glowing: [], shown: Shown.new(), ground: [0; LAYER], lows: [NO_MAP; LAYER], next: [], last: [],
+            held: [], parts: [], looks: [], pairs: [0; 256], places: [65535; 65536], zeros: [0; TILE], spare: [],
+        }
+    }
+
+    /// Unpacks a tile's 36 chunks, its own and those around it, in rows from the north-west.
+    pub fn fill(mut self, chunks: List<Shared<Chunk>>, states: States, shape: Shape) {
+        if not shape.sky {
+            self.unpack(chunks, states, shape.low, shape.roof)
+            self.find_biomes(false)
+            return
+        }
+        // Only the sections that can be seen are unpacked. The heightmaps say how low that is,
+        // unless something see-through covers the lowest ground, and then it's tried again lower.
+        let (lowest, bottom, top) = self.heights(chunks, states)
+        var floor = lowest_layer(lowest).max(bottom)
+        loop {
+            self.unpack(chunks, states, floor, top + 1)
+            let deepest = floor + self.find_ground(states) - 1
+            if deepest < floor and floor > bottom {
+                floor = (floor - 48).max(bottom)
+                continue
+            }
+            // A heightmap doesn't count everything that closes the way down, such as a carpet, so it can
+            // tell how deep a shaft under one is. Where the tile starts is worked out again from what
+            // the sky reaches.
+            var clean = i32.MAX
+            for c in 0usize..LAYER {
+                clean = clean.min(self.lows[c].max(floor + self.ground[c]))
+            }
+            var start = lowest_layer(if clean == i32.MAX { bottom } else { clean }).max(bottom)
+            while start > bottom and deepest < start { start = (start - 48).max(bottom) }
+            if start < floor {
+                floor = start
+                continue
+            }
+            self.drop_layers(usize.wrap(start - floor))
+            self.find_biomes(true)
+            return
+        }
+    }
+
+    // Leaves out the lowest layers.
+    fn drop_layers(mut self, n: usize) {
+        if n == 0 { return }
+        let from = n * LAYER
+        drop_first(mut self.parts, n / 16 * CHUNKS)
+        drop_first(mut self.kinds, from)
+        drop_first(mut self.open, from)
+        drop_first(mut self.shut, from)
+        self.high -= n
+        self.floor += i32.wrap(n)
+        for c in 0usize..LAYER { self.ground[c] -= i32.wrap(n) }
+        var kept: List<u32> = []
+        for g in self.glowing {
+            if usize(g) >= from { kept.push(g - u32.wrap(from)) }
+        }
+        self.glowing = kept
+    }
+
+    // The lowest ground any chunk's heightmaps give, the world's lowest block, and one past the
+    // highest block, rounded up to a whole section. Leaves each column's lowest in `lows`.
+    fn heights(mut self, chunks: List<Shared<Chunk>>, states: States) -> (i32, i32, i32) {
+        var lowest = i32.MAX
+        var bottom = i32.MAX
+        var top = i32.MIN
+        self.lows = [NO_MAP; LAYER]
+        for (i, held) in chunks.enumerate() {
+            if not held.value.there { continue }
+            let base = held.value.bottom
+            bottom = bottom.min(base)
+            for map in [held.value.floor, held.value.no_leaves] {
+                if map.len == 0 { continue }
+                for k in 0usize..256 {
+                    let h = base + held.value.height(map, k)
+                    let c = (i / ACROSS * 16 + k / 16) * WIDE + i % ACROSS * 16 + k % 16
+                    self.lows[c] = if self.lows[c] == NO_MAP { h } else { self.lows[c].min(h) }
+                    lowest = lowest.min(h)
+                }
+            }
+            if held.value.surface.len > 0 {
+                for k in 0usize..256 { top = top.max(base + held.value.height(held.value.surface, k)) }
+            } else {
+                // Without one, it's as high as its highest section with anything in it.
+                for s in held.value.sections {
+                    for k in s.states.from..s.states.from + s.states.len {
+                        if states.kinds[usize(held.value.ids[k])] & AIR == 0 { top = top.max(s.y * 16 + 16) }
+                    }
+                }
+            }
+        }
+        if lowest == i32.MAX { lowest = bottom }
+        if top == i32.MIN { top = bottom }
+        return (lowest, bottom, ((top + 15) >> 4) << 4)
+    }
+
+    // Unpacks the chunks' sections from `floor` up to `top` into the volume.
+    fn unpack(mut self, chunks: List<Shared<Chunk>>, states: States, floor: i32, top: i32) {
+        self.floor = floor
+        self.high = usize.wrap(top - floor)
+        let cells = self.high * LAYER
+        self.held = chunks.copy()
+        // Air with the sky's light, until something's laid there.
+        let empty = Part { states: 0, kinds: 0, blocks: 0, bits: 0, sky: LIT, glow: DARK, known: true }
+        self.parts = [empty; (self.high + 15) / 16 * CHUNKS]
+        refill(mut self.kinds, states.kinds[0], cells)
+        refill(mut self.open, 0, cells)
+        refill(mut self.shut, 0, cells)
+        self.lamps.clear()
+        self.glowing.clear()
+        self.shown.biome_names.clear()
+        self.shown.biomes = [0u8; 576]
+        for i in 0..CHUNKS {
+            let x0 = (i % ACROSS) * 16
+            let z0 = (i / ACROSS) * 16
+            if chunks[i].value.there { self.lay(chunks[i].value, states, i, x0, z0) } else { self.wall_off(i, x0, z0) }
+        }
+    }
+
+    // Fills a chunk that isn't there with nothing known. Left as air it would count as open sky, and
+    // every ore and cave along the edge of the explored world would show as if on a cliff.
+    fn wall_off(mut self, chunk: usize, x0: usize, z0: usize) {
+        for k in 0..self.parts.len() / CHUNKS { self.parts[k * CHUNKS + chunk].known = false }
+        for y in 0..self.high {
+            for z in z0..z0 + 16 {
+                let row = (y * WIDE + z) * WIDE + x0
+                for i in row..row + 16 { self.kinds[i] = SOLID | HIDDEN }
+            }
+        }
+    }
+
+    fn lay(mut self, c: Chunk, states: States, chunk: usize, x0: usize, z0: usize) {
+        // Sections above the last one with sky light are fully lit, and dark ones below it aren't.
+        var lit = i32.MIN
+        for s in c.sections {
+            if s.sky.len > 0 { lit = lit.max(s.y) }
+        }
+        for s in c.sections {
+            let y0 = s.y * 16 - self.floor
+            if y0 < 0 or usize.wrap(y0) + 16 > self.high { continue }
+            let base = usize.wrap(y0) * LAYER + z0 * WIDE + x0
+            let sky = if s.sky.len > 0 { s.sky.from } else if s.y < lit { DARK } else { LIT }
+            let glow = if s.glow.len > 0 { s.glow.from } else { DARK }
+            let bits = if s.blocks.len > 0 { bits_for(s.states.len, 4) } else { 0 }
+            let part = Part { states: s.states.from, kinds: s.states.len, blocks: s.blocks.from, bits: bits, sky: sky, glow: glow, known: true }
+            self.parts[usize.wrap(y0) / 16 * CHUNKS + chunk] = part
+            self.lay_kinds(c, s, part, states, base)
+        }
+    }
+
+    // Writes what kind of block each of a section's is.
+    fn lay_kinds(mut self, c: Chunk, s: Section, part: Part, states: States, base: usize) {
+        if s.states.len == 0 { return }
+        assert(base + 15 * LAYER + 15 * WIDE + 16 <= self.kinds.len())
+        self.looks.clear()
+        var glows = false
+        // Whether they're all of one kind, as deep in rock.
+        var alike = true
+        for k in 0..1usize << part.bits {
+            // An index past the palette is something broken, and nothing is known of it.
+            let id = if k < s.states.len { c.ids[s.states.from + k] } else { UNKNOWN }
+            self.looks.push(states.kinds[usize(id)])
+            if k < s.states.len {
+                if states.glows[usize(id)] != 0 { glows = true }
+                if self.looks[k] != self.looks[0] { alike = false }
+            }
+        }
+        if alike and s.states.len < self.looks.len() and part.bits > 0 { alike = is_within(c, s, part.bits) }
+        if alike {
+            let kind = self.looks[0]
+            if kind != states.kinds[0] {
+                for r in 0usize..256 {
+                    let row = base + r / 16 * LAYER + r % 16 * WIDE
+                    for i in row..row + 16 { self.kinds[i] = kind }
+                }
+            }
+        } else if part.bits == 4 {
+            self.lay_pairs(c, s, base)
+        } else {
+            self.lay_one_by_one(c, s, part.bits, base)
+        }
+        if not glows { return }
+        self.find_glowing(c, s, part.bits, states, base)
+    }
+
+    // Notes where a section's glowing blocks are.
+    fn find_glowing(mut self, c: Chunk, s: Section, bits: u32, states: States, base: usize) {
+        // Which indexes of its palette glow, for the first 64 of them.
+        var glows: u64 = 0
+        for k in 0..s.states.len {
+            if states.glows[usize(c.ids[s.states.from + k])] != 0 { glows |= 1u64 << u32.wrap(k.min(63)) }
+        }
+        let each = if bits > 0 { 64 / usize(bits) } else { 4096 }
+        let mask = if bits > 0 { (1u64 << bits) - 1 } else { 0 }
+        var at: usize = 0
+        while at < 4096 {
+            var word = if bits > 0 { c.longs[s.blocks.from + at / each] } else { 0 }
+            for i in at..(at + each).min(4096) {
+                let index = usize.wrap(word & mask)
+                word = if bits > 0 { word >> bits } else { 0 }
+                if (glows >> u32.wrap(index.min(63))) & 1 == 0 or index >= s.states.len { continue }
+                if states.glows[usize(c.ids[s.states.from + index])] != 0 { self.glowing.push(u32.wrap(base + i / 256 * LAYER + i / 16 % 16 * WIDE + i % 16)) }
+            }
+            at += each
+        }
+    }
+
+    // The same for a section with 4 bits to an index, two blocks at a time.
+    fn lay_pairs(mut self, c: Chunk, s: Section, base: usize) {
+        for a in 0usize..16 {
+            for b in 0usize..16 { self.pairs[a * 16 + b] = u16(self.looks[b]) | u16.wrap(u32(self.looks[a]) << 8) }
+        }
+        assert(s.blocks.from + 256 <= c.longs.len() and base % 2 == 0 and self.pairs.len() == 256)
+        // Every pair of indexes has a place in `pairs`, and `lay_kinds` has checked where the last row ends.
+        unsafe {
+            let pairs = self.pairs.as_ptr()
+            let kinds = self.kinds.as_mut_ptr().add(base)
+            let longs = c.longs.as_ptr().add(s.blocks.from)
+            for r in 0usize..256 {
+                let word = longs.read_at(r)
+                let row = kinds.add(r / 16 * LAYER + r % 16 * WIDE).cast<u16>()
+                for x in 0usize..8 { row.write_at(x, pairs.read_at(usize.wrap((word >> u32.wrap(x * 8)) & 255))) }
+            }
+        }
+    }
+
+    fn lay_one_by_one(mut self, c: Chunk, s: Section, bits: u32, base: usize) {
+        let each = 64 / usize(bits)
+        assert(s.blocks.from + (4095 / each) < c.longs.len() and self.looks.len() == 1usize << bits)
+        let mask = (1u64 << bits) - 1
+        // An index never spans two longs. Every index has a place in `looks`, and `lay_kinds` has checked
+        // where the last row ends.
+        unsafe {
+            let looks = self.looks.as_ptr()
+            let kinds = self.kinds.as_mut_ptr().add(base)
+            let longs = c.longs.as_ptr().add(s.blocks.from)
+            var word: u64 = 0
+            var left: usize = 0
+            var from: usize = 0
+            for r in 0usize..256 {
+                let row = r / 16 * LAYER + r % 16 * WIDE
+                for x in row..row + 16 {
+                    if left == 0 {
+                        word = longs.read_at(from)
+                        from += 1
+                        left = each
+                    }
+                    kinds.write_at(x, looks.read_at(usize.wrap(word & mask)))
+                    word = word >> bits
+                    left -= 1
+                }
+            }
+        }
+    }
+
+    /// The state of the block in place `i`.
+    pub fn block(self, i: usize) -> u16 {
+        let (k, at) = part_at(i)
+        let part = self.parts[k]
+        if not part.known { return UNKNOWN }
+        if part.kinds == 0 { return 0 }
+        var index: usize = 0
+        if part.bits > 0 {
+            let each = 64 / usize(part.bits)
+            index = usize.wrap((self.held[k % CHUNKS].value.longs[part.blocks + at / each] >> (u32.wrap(at % each) * part.bits)) & ((1u64 << part.bits) - 1))
+        }
+        return if index < part.kinds { self.held[k % CHUNKS].value.ids[part.states + index] } else { UNKNOWN }
+    }
+
+    // The light that's saved for a place: the sky's in the top four bits, and that from blocks in the low.
+    fn saved_light(self, i: usize) -> u8 {
+        let (k, at) = part_at(i)
+        let part = self.parts[k]
+        let sky = if part.sky == LIT { 15u8 } else if part.sky == DARK { 0 } else { nibble(self.held[k % CHUNKS].value.light[part.sky + at / 2], at) }
+        let glow = if part.glow == DARK { 0u8 } else { nibble(self.held[k % CHUNKS].value.light[part.glow + at / 2], at) }
+        return sky * 16 + glow
+    }
+
+    // The biome at the surface of each 4 × 4 columns of every chunk. Under the sky the surface is never lower
+    // than the sky reaches, since a heightmap looks through a carpet, and what biome is far under one would
+    // tell of a shaft there.
+    fn find_biomes(mut self, sky: bool) {
+        for i in 0..CHUNKS {
+            let held = self.held[i].copy()
+            if held.value.there { self.lay_biomes(held.value, i % ACROSS * 4, i / ACROSS * 4, sky) }
+        }
+    }
+
+    fn lay_biomes(mut self, c: Chunk, qx: usize, qz: usize, sky: bool) {
+        for i in 0usize..16 {
+            var top = 64
+            if c.blocking.len > 0 { top = c.bottom + c.height(c.blocking, (i / 4 * 4 + 2) * 16 + i % 4 * 4 + 2) }
+            let column = ((qz + i / 4) * 4 + 2) * WIDE + (qx + i % 4) * 4 + 2
+            if sky { top = top.max(self.floor + self.ground[column]) }
+            for s in c.sections {
+                if s.y != top >> 4 { continue }
+                if let b = c.biome(s, i % 4, usize.wrap((top >> 2) & 3), i / 4) {
+                    self.shown.biomes[(qz + i / 4) * 24 + qx + i % 4] = place_of(mut self.shown.biome_names, c.biome_names[usize(b)])
+                }
+            }
+        }
+    }
+
+    // Opens every place the sky reaches: down each column, until a side in the way is closed. Gives the
+    // lowest layer it reaches in any of them, where one it goes all the way down has 0.
+    fn find_ground(mut self, states: States) -> i32 {
+        var y = self.high
+        self.ground = [0; LAYER]
+        assert(self.kinds.len() == y * LAYER and self.open.len() == y * LAYER)
+        // The columns the sky still goes on down.
+        var left: List<u16> = []
+        left.reserve(LAYER)
+        for c in 0u16..u16.wrap(LAYER) { left.push(c) }
+        while y > 0 and not left.is_empty() {
+            y -= 1
+            let row = y * LAYER
+            // Over the highest thing there is, it's all air.
+            if left.len() == LAYER and self.is_all_air(row) {
+                unsafe {
+                    let open = self.open.as_mut_ptr().add(row)
+                    for c in 0usize..LAYER { open.write_at(c, 1) }
+                }
+                continue
+            }
+            var kept: usize = 0
+            for k in 0..left.len() {
+                let c = usize(left[k])
+                let i = row + c
+                let kind = self.kinds[i]
+                if kind == AIR | HIDDEN {
+                    self.open[i] = 1
+                } else {
+                    let shut = self.closed_at(states, i)
+                    if kind & SOLID != 0 or shut & UP != 0 {
+                        if kind & SOLID == 0 { self.shut[i] = 1 }
+                        self.ground[c] = i32.wrap(y + 1)
+                        continue
+                    }
+                    self.open[i] = 1
+                    if shut & DOWN != 0 {
+                        self.ground[c] = i32.wrap(y)
+                        if y > 0 { self.show_past(states, i, shut, i - LAYER, 0) }
+                        continue
+                    }
+                }
+                left[kept] = u16.wrap(c)
+                kept += 1
+            }
+            left.truncate(kept)
+        }
+        var deepest = i32.wrap(self.high)
+        for c in 0usize..LAYER {
+            deepest = deepest.min(self.ground[c])
+        }
+        return deepest
+    }
+
+    // Whether a whole layer is plain air. `row` is where it starts, and it's all in the volume.
+    fn is_all_air(self, row: usize) -> bool {
+        assert(row + LAYER <= self.kinds.len())
+        unsafe {
+            let kinds = self.kinds.as_ptr().add(row)
+            for eight in 0usize..LAYER / 8 {
+                if eight_at(kinds, eight * 8) != EIGHT_AIR { return false }
+            }
+        }
+        return true
+    }
+
+    /// Finds the places near enough to the open, once the volume is filled, and the light there.
+    pub fn see(mut self, states: States, shape: Shape) {
+        self.next.clear()
+        if shape.sky { self.see_from_sky(states) } else { self.see_indoors(states) }
+        self.next.clear()
+        self.light_up(states)
+    }
+
+    // From the places the sky reaches, under overhangs and into caves, `REACH` steps and no further.
+    fn see_from_sky(mut self, states: States) {
+        for z in 1usize..WIDE - 1 {
+            for x in 1usize..WIDE - 1 {
+                let c = z * WIDE + x
+                let here = self.ground[c]
+                for (d, n) in [(2usize, c - WIDE), (3, c + WIDE), (4, c - 1), (5, c + 1)] {
+                    for y in here..self.ground[n] {
+                        let row = usize.wrap(y) * LAYER
+                        let shut = self.closed_at(states, row + c)
+                        self.pass(states, row + c, shut, row + n, d, false)
+                    }
+                }
+            }
+        }
+        for _ in 1usize..REACH { self.step(states, false) }
+        self.look_out(states)
+    }
+
+    // Which sides of what's in a place are closed.
+    fn closed_at(self, states: States, i: usize) -> u8 {
+        if self.kinds[i] & SOLID != 0 { return SHUT }
+        return if self.kinds[i] & CLOSER == 0 { 0 } else { states.closes[usize(self.block(i))] }
+    }
+
+    // The sides that what's in a place covers whole.
+    fn covered_at(self, states: States, i: usize) -> u8 {
+        if self.kinds[i] & SOLID != 0 { return SHUT }
+        return if self.kinds[i] & CLOSER == 0 { 0 } else { states.covers[usize(self.block(i))] }
+    }
+
+    // Goes on to place `n` over side `d` of the open place `i`, whose closed sides are `shut`. What's there
+    // shows if the way is closed. Indoors it goes on from air alone.
+    fn pass(mut self, states: States, i: usize, shut: u8, n: usize, d: usize, air_alone: bool) {
+        if self.open[n] != 0 or self.kinds[n] & SOLID != 0 { return }
+        if is_closed(shut, d) or is_closed(self.closed_at(states, n), d ^ 1) {
+            self.show_past(states, i, shut, n, d)
+            return
+        }
+        self.open[n] = 1
+        self.shut[n] = 0
+        if not air_alone or self.kinds[n] & AIR != 0 { self.next.push(u32.wrap(n)) }
+    }
+
+    // Marks what's in place `n` as showing, over the closed side `d` of the open place `i`, unless what's in
+    // the open place covers that side whole. A solid block needs no mark, and air has nothing to show.
+    fn show_past(mut self, states: States, i: usize, shut: u8, n: usize, d: usize) {
+        if self.open[n] != 0 or self.kinds[n] & (SOLID | AIR) != 0 { return }
+        if is_closed(shut, d) and is_closed(self.covered_at(states, i), d) { return }
+        self.shut[n] = 1
+    }
+
+    // One step on from the places the last one reached.
+    fn step(mut self, states: States, air_alone: bool) {
+        self.last.clear()
+        for k in 0..self.next.len() { self.last.push(self.next[k]) }
+        self.next.clear()
+        for k in 0..self.last.len() {
+            let i = usize(self.last[k])
+            let shut = self.closed_at(states, i)
+            for d in 0usize..6 {
+                if let n = self.beside(i, d) { self.pass(states, i, shut, n, d, air_alone) }
+            }
+        }
+    }
+
+    // What closes the way from the last places reached shows too, as a solid block beside them does.
+    fn look_out(mut self, states: States) {
+        for k in 0..self.next.len() {
+            let i = usize(self.next[k])
+            let shut = self.closed_at(states, i)
+            for d in 0usize..6 {
+                let n = self.beside(i, d) else { continue }
+                if is_closed(shut, d) or is_closed(self.closed_at(states, n), d ^ 1) { self.show_past(states, i, shut, n, d) }
+            }
+        }
+    }
+
+    // The place over side `d` of place `i`, if it's in the volume.
+    fn beside(self, i: usize, d: usize) -> usize? {
+        let there = match d {
+            0 => i >= LAYER,
+            1 => i + LAYER < self.open.len(),
+            2 => i / WIDE % WIDE > 0,
+            3 => i / WIDE % WIDE < WIDE - 1,
+            4 => i % WIDE > 0,
+            _ => i % WIDE < WIDE - 1,
+        }
+        return if there { some(usize.wrap(i64.wrap(i) + STEPS[d])) } else { none }
+    }
+
+    // Whether what's in place `i` is looked at over its side `d` by an open place.
+    fn is_seen(self, states: States, i: usize, d: usize) -> bool {
+        let n = self.beside(i, d) else { return false }
+        return self.open[n] != 0 and not is_closed(self.covered_at(states, n), d ^ 1)
+    }
+
+    // Works out the light from blocks again, from the glowing ones that show and through open places
+    // alone. What's saved has the light of every torch and lava lake that's hidden in it too.
+    fn light_up(mut self, states: States) {
+        var levels: List<List<u32>> = []
+        for _ in 0..16 { levels.push([]) }
+        var any = false
+        for g in self.glowing {
+            let i = usize(g)
+            var shows = self.open[i] != 0 or self.shut[i] != 0
+            if self.kinds[i] & SOLID != 0 {
+                for d in 0usize..6 { shows = shows or self.is_seen(states, i, d) }
+            }
+            if not shows { continue }
+            levels[usize(states.glows[usize(self.block(i))])].push(g)
+            any = true
+        }
+        self.lamps.clear()
+        if not any { return }
+        refill(mut self.lamps, 0, self.open.len())
+        for l in 0usize..15 {
+            let level = 15 - l
+            for at in levels[level].copy() {
+                let i = usize(at)
+                if usize(self.lamps[i]) > level { continue }
+                self.lamps[i] = u8.wrap(level)
+                if level == 1 { continue }
+                // A full cube that glows, or lava, gives light from every side.
+                let shut = if self.kinds[i] & (SOLID | PLAIN) != 0 { 0u8 } else { self.closed_at(states, i) }
+                for d in 0usize..6 {
+                    let n = self.beside(i, d) else { continue }
+                    if self.open[n] == 0 or usize(self.lamps[n]) >= level - 1 or is_closed(shut, d) or is_closed(self.closed_at(states, n), d ^ 1) { continue }
+                    self.lamps[n] = u8.wrap(level - 1)
+                    levels[level - 1].push(u32.wrap(n))
+                }
+            }
+        }
+    }
+
+    /// Whether the chunk a column is in is generated in full.
+    pub fn is_there(self, column: usize) -> bool {
+        let chunk = column / WIDE / 16 * ACROSS + column % WIDE / 16
+        return chunk < self.held.len() and self.held[chunk].value.there
+    }
+
+    /// The light in an open place: what's saved, but no more from blocks than those that show give.
+    pub fn light_at(self, i: usize) -> u8 {
+        let light = self.saved_light(i)
+        if self.lamps.is_empty() { return light & 0xF0 }
+        return (light & 0xF0) | (light & 15).min(self.lamps[i])
+    }
+
+    // Under a roof: opens every place in a clear space big enough, then goes on from there.
+    fn see_indoors(mut self, states: States) {
+        if self.high < TALL { return }
+        let cells = self.high * LAYER
+        // Whether there's air at each place, then at each and the `TALL` - 1 above it, then at each of
+        // those columns in a square of `ROOMY`: that's the low corner of a clear space.
+        refill(mut self.spare, 0, cells)
+        var run: List<u8> = [0; LAYER]
+        var y = self.high
+        while y > 0 {
+            y -= 1
+            for c in 0usize..LAYER {
+                run[c] = if self.kinds[y * LAYER + c] & AIR != 0 { (run[c] + 1).min(u8.wrap(TALL)) } else { 0 }
+                self.spare[y * LAYER + c] = if usize(run[c]) == TALL { 1 } else { 0 }
+            }
+        }
+        for level in 0..self.high {
+            let layer = level * LAYER
+            var corner: List<u8> = self.spare[layer..layer + LAYER]
+            narrow(mut corner, 1)
+            narrow(mut corner, WIDE)
+            widen(mut corner, 1)
+            widen(mut corner, WIDE)
+            for c in 0usize..LAYER { self.spare[layer + c] = corner[c] }
+        }
+        // `run` is now how many layers up a clear space goes on from here.
+        run = [0; LAYER]
+        for level in 0..self.high {
+            for c in 0usize..LAYER {
+                if self.spare[level * LAYER + c] != 0 { run[c] = u8.wrap(TALL) }
+                if run[c] > 0 {
+                    self.open[level * LAYER + c] = 1
+                    run[c] -= 1
+                }
+            }
+        }
+        for i in 0..cells {
+            if self.open[i] != 0 { self.next.push(u32.wrap(i)) }
+        }
+        for _ in 0..INDOOR_REACH { self.step(states, true) }
+        self.look_out(states)
+    }
+
+    /// Finds what shows, for `shown`. Without `shaded`, the corners' shades are left out.
+    pub fn look(mut self, states: States, shaded: bool = true) {
+        self.shown.clear()
+        self.shown.floor = self.floor
+        self.shown.high = self.high
+        assert(self.open.len() == self.high * LAYER and self.kinds.len() == self.open.len() and self.shut.len() == self.open.len() and self.zeros.len() == TILE)
+        var wanted: [u8; 64] = [0; 64]
+        for y in 0..self.high {
+            let before = self.shown.kinds.len()
+            for z in MARGIN..MARGIN + TILE {
+                let row = (y * WIDE + z) * WIDE + MARGIN
+                // First, which of the row's blocks can show at all, as most can't: the solid ones
+                // beside an open place, and the others that are in one.
+                var any: u8 = 0
+                unsafe {
+                    let kinds = self.kinds.as_ptr().add(row)
+                    let open = self.open.as_ptr()
+                    let here = open.add(row)
+                    let shut = self.shut.as_ptr().add(row)
+                    let west = open.add(row - 1)
+                    let east = open.add(row + 1)
+                    let north = open.add(row - WIDE)
+                    let south = open.add(row + WIDE)
+                    let below = if y > 0 { open.add(row - LAYER) } else { self.zeros.as_ptr() }
+                    let above = if y + 1 < self.high { open.add(row + LAYER) } else { self.zeros.as_ptr() }
+                    for eight in 0usize..TILE / 8 {
+                        let at = eight * 8
+                        // Most are all air, or all deep in rock, and nothing of those shows.
+                        let beside = eight_at(west, at) | eight_at(east, at) | eight_at(north, at) | eight_at(south, at) | eight_at(below, at) | eight_at(above, at) | eight_at(here, at) | eight_at(shut, at)
+                        if beside == 0 or eight_at(kinds, at) == EIGHT_AIR {
+                            for x in at..at + 8 { wanted[x] = 0 }
+                            continue
+                        }
+                        for x in at..at + 8 {
+                            let k = kinds.read_at(x)
+                            let near = west.read_at(x) | east.read_at(x) | north.read_at(x) | south.read_at(x) | below.read_at(x) | above.read_at(x)
+                            let solid = (k & SOLID) / SOLID
+                            let gone = (k & HIDDEN) / HIDDEN
+                            let w = ((solid & near) | ((solid ^ 1) & (here.read_at(x) | shut.read_at(x)))) & (gone ^ 1)
+                            wanted[x] = w
+                            any |= w
+                        }
+                    }
+                }
+                if any == 0 { continue }
+                for x in 0usize..TILE {
+                    if wanted[x] == 0 { continue }
+                    let i = row + x
+                    let kind = self.kinds[i]
+                    let solid = kind & SOLID != 0
+                    let fluid = kind & PLAIN != 0
+                    let open = self.open[i] != 0
+                    let closed = self.closed_at(states, i)
+                    var mask: u8 = 0
+                    for d in 0usize..6 {
+                        if (d == 0 and y == 0) or (d == 1 and y + 1 == self.high) { continue }
+                        let n = usize.wrap(i64.wrap(i) + STEPS[d])
+                        // A block in an open place shows all its sides but those against something solid or
+                        // hidden. Any other shows those an open place looks at. What's behind a side it closes
+                        // itself is said to show only if it's open too.
+                        let shows = if open { self.open[n] != 0 or (self.shut[n] != 0 and not is_closed(closed, d)) } else { self.open[n] != 0 and not is_closed(self.covered_at(states, n), d ^ 1) }
+                        if shows and not (fluid and self.kinds[n] & FLUID != 0) { mask |= u8.wrap(1u32 << u32.wrap(d)) }
+                    }
+                    if mask == 0 and (not open or fluid) { continue }
+                    let sides = mask
+                    if not fluid and kind & FLUID != 0 {
+                        mask |= 128
+                        let above = i + LAYER
+                        if y + 1 == self.high or self.kinds[above] & FLUID == 0 or self.open[above] | self.shut[above] == 0 { mask |= 64 }
+                    }
+                    let id = self.block(i)
+                    if self.places[usize(id)] == 65535 {
+                        self.places[usize(id)] = u16.wrap(self.shown.palette.len())
+                        self.shown.palette.push(id)
+                    }
+                    self.shown.kinds.push(self.places[usize(id)])
+                    self.shown.spots.push(u16.wrap((z - MARGIN) * TILE + x))
+                    self.shown.masks.push(mask)
+                    if not solid {
+                        self.shown.lights.push(if open { self.light_at(i) } else { self.light_before(i, sides) })
+                        continue
+                    }
+                    for d in 0usize..6 {
+                        if u32(mask) & (1u32 << u32.wrap(d)) == 0 { continue }
+                        let n = usize.wrap(i64.wrap(i) + STEPS[d])
+                        self.shown.lights.push(self.light_at(n))
+                        if shaded { self.shown.corners.push(self.shade(n, d)) }
+                    }
+                }
+            }
+            self.shown.rows.push(u32.wrap(self.shown.kinds.len() - before))
+        }
+        for id in self.shown.palette { self.places[usize(id)] = 65535 }
+    }
+
+    // The brightest light in the open places that look at place `i` over these sides.
+    fn light_before(self, i: usize, sides: u8) -> u8 {
+        var sky: u8 = 0
+        var glow: u8 = 0
+        for d in 0usize..6 {
+            if not is_closed(sides, d) { continue }
+            let light = self.light_at(usize.wrap(i64.wrap(i) + STEPS[d]))
+            sky = sky.max(light & 0xF0)
+            glow = glow.max(light & 15)
+        }
+        return sky | glow
+    }
+
+    // How open each corner of a face is: `n` is the place the face looks into, and `d` the way it looks.
+    fn shade(self, n: usize, d: usize) -> u8 {
+        let (a, b) = match d / 2 {
+            0 => (1i64, 96i64),
+            1 => (1i64, 9216i64),
+            _ => (96i64, 9216i64),
+        }
+        let at = i64.wrap(n)
+        let reach = LAYER + WIDE + 1
+        if n >= reach and n + reach < self.open.len() {
+            assert(self.shut.len() == self.open.len())
+            unsafe {
+                let open = self.open.as_ptr()
+                let shut = self.shut.as_ptr()
+                var around: [u8; 8] = [0; 8]
+                for (k, by) in [-a - b, -b, a - b, -a, a, b - a, b, a + b].enumerate() {
+                    let i = usize.wrap(at + by)
+                    around[k] = (open.read_at(i) | shut.read_at(i)) ^ 1
+                }
+                return corners_of(around)
+            }
+        }
+        return corners_of([
+            self.is_solid(at - a - b), self.is_solid(at - b), self.is_solid(at + a - b),
+            self.is_solid(at - a), self.is_solid(at + a),
+            self.is_solid(at - a + b), self.is_solid(at + b), self.is_solid(at + a + b),
+        ])
+    }
+
+    // What isn't open counts as solid, whatever it is, unless it shows.
+    fn is_solid(self, i: i64) -> u8 {
+        if i < 0 or usize.wrap(i) >= self.kinds.len() { return 0 }
+        return (self.open[usize.wrap(i)] | self.shut[usize.wrap(i)]) ^ 1
+    }
+}
+
+/// How open each corner of a face is, 0 to 3 in two bits each, as the game shades corners, from
+/// which of the eight places around the one it looks into are solid, row by row.
+pub fn corners_of(around: [u8; 8]) -> u8 {
+    var out: u32 = 0
+    for (corner, (s1, s2, across)) in [(3usize, 1usize, 0usize), (4, 1, 2), (3, 6, 5), (4, 6, 7)].enumerate() {
+        let sides = around[s1] + around[s2]
+        let level: u32 = if sides == 2 { 0 } else { u32(3 - sides - around[across]) }
+        out |= level << u32.wrap(corner * 2)
+    }
+    return u8.wrap(out)
+}
+
+/// A name's place in a list of up to 255 of them, where it's added if it's new.
+pub fn place_of(names: mut List<String>, name: String) -> u8 {
+    if let i = names.position(|n| n == name) { return u8.wrap(i) }
+    if names.len() == 255 { return 0 }
+    names.push(name.copy())
+    return u8.wrap(names.len() - 1)
+}
+
+// Keeps a place only if the `ROOMY` - 1 after it, `step` apart, are kept too. Those past the edge aren't.
+fn narrow(layer: mut List<u8>, step: usize) {
+    for line in 0usize..WIDE {
+        let start = if step == 1 { line * WIDE } else { line }
+        var run: usize = 0
+        var k = WIDE
+        while k > 0 {
+            k -= 1
+            let i = start + k * step
+            run = if layer[i] != 0 { run + 1 } else { 0 }
+            layer[i] = if run >= ROOMY { 1 } else { 0 }
+        }
+    }
+}
+
+// Keeps each place that's kept and the `ROOMY` - 1 after it.
+fn widen(layer: mut List<u8>, step: usize) {
+    for line in 0usize..WIDE {
+        let start = if step == 1 { line * WIDE } else { line }
+        var left: usize = 0
+        for k in 0usize..WIDE {
+            let i = start + k * step
+            if layer[i] != 0 { left = ROOMY }
+            layer[i] = if left > 0 { 1 } else { 0 }
+            if left > 0 { left -= 1 }
+        }
+    }
+}
+
+// Eight places of plain air side by side.
+const EIGHT_AIR: u64 = 0x2121212121212121
+
+// Eight bytes as one number.
+unsafe fn eight_at(p: *const u8, at: usize) -> u64 {
+    return unsafe { p.add(at).cast<u64>().read() }
+}
+
+// Which part a place is in, and where in it.
+fn part_at(i: usize) -> (usize, usize) {
+    let (x, z, y) = (i % WIDE, i / WIDE % WIDE, i / LAYER)
+    return (y / 16 * CHUNKS + z / 16 * ACROSS + x / 16, (y % 16 * 16 + z % 16) * 16 + x % 16)
+}
+
+// One of the two values a byte of light holds.
+fn nibble(both: u8, at: usize) -> u8 {
+    return if at % 2 == 0 { both & 15 } else { both / 16 }
+}
+
+// Whether every index of a section is one its palette has.
+fn is_within(c: Chunk, s: Section, bits: u32) -> bool {
+    let each = 64 / usize(bits)
+    let mask = (1u64 << bits) - 1
+    for i in 0usize..4096 {
+        if usize.wrap((c.longs[s.blocks.from + i / each] >> (u32.wrap(i % each) * bits)) & mask) >= s.states.len { return false }
+    }
+    return true
+}
+
+// Whether the bit for side `d` is set.
+fn is_closed(sides: u8, d: usize) -> bool {
+    return (u32(sides) >> u32.wrap(d)) & 1 != 0
+}
+
+// The layer a tile starts at, for the lowest ground in it.
+fn lowest_layer(ground: i32) -> i32 {
+    return ((ground - i32.wrap(REACH) - 2) >> 4) << 4
+}

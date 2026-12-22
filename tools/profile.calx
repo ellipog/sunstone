@@ -1,0 +1,131 @@
+// Says where a page load's time goes, by Chrome's own sampling: each thread's busiest functions, how
+// long the page was held up, what was downloaded, and how long until the view was whole.
+//
+//     calx run --release tools/profile.calx -- ADDRESS [SECONDS]
+//
+// Needs a headless Chrome, as tools/shot.calx does, on port 9333 or the one in CHROME_PORT.
+import std.env.{args, variable}
+import std.http.{put}
+import std.http.websocket.{Message, WebSocket, connect}
+import std.json.{Json, parse}
+import std.time.{Instant}
+
+struct Page {
+    ws: WebSocket
+    next: i64
+    // The page's workers, each reached through the page's own connection.
+    sessions: List<(String, String)>
+}
+
+impl Page {
+    fn call(mut self, session: String, method: str, params: String) -> Json ! Error {
+        self.next += 1
+        let id = self.next
+        let to = if session.is_empty() { String() } else { ",\"sessionId\":\"{session}\"" }
+        try self.ws.send_text("\{\"id\":{id},\"method\":\"{method}\",\"params\":{params}{to}\}")
+        let start = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(start) < 40.0 {
+            let got = try self.ws.receive(1000)
+            let Message.Text(text) = got else { continue }
+            let m = try parse(text)
+            if (m.get("id") ?? Json.Null).as_i64() == some(id) {
+                if let e = m.get("error") { fail "{method}: {e}" }
+                return m.get("result") ?? Json.Null
+            }
+            if (m.get("method") ?? Json.Null).as_str() == some("Target.attachedToTarget") {
+                let s = (m.pointer("/params/sessionId") ?? Json.Null).as_str() ?? String()
+                let kind = (m.pointer("/params/targetInfo/type") ?? Json.Null).as_str() ?? String()
+                self.sessions.push((s, kind))
+            }
+        }
+        fail "{method} took over 40 seconds"
+    }
+
+    fn run(mut self, script: String) -> String ! Error {
+        let r = try self.call(String(), "Runtime.evaluate", "\{\"expression\":{Json.Str(script.copy())},\"returnByValue\":true,\"awaitPromise\":true\}")
+        let v = r.pointer("/result/value") ?? Json.Null
+        return v.as_str() ?? "{v}"
+    }
+}
+
+
+// The functions a thread spent longest in, not counting what they called.
+fn busiest(name: String, result: Json) {
+    let profile = result.get("profile") ?? Json.Null
+    var names = Map<i64, String>()
+    if let Json.Array(nodes) = profile.get("nodes") ?? Json.Null {
+        for n in nodes {
+            let id = (n.get("id") ?? Json.Null).as_i64() ?? 0
+            let called = (n.pointer("/callFrame/functionName") ?? Json.Null).as_str() ?? String()
+            let line = (n.pointer("/callFrame/lineNumber") ?? Json.Null).as_i64() ?? 0
+            let column = (n.pointer("/callFrame/columnNumber") ?? Json.Null).as_i64() ?? 0
+            names.insert(id, if called.is_empty() { "(unnamed at {line}:{column})" } else { called })
+        }
+    }
+    var spent = Map<String, f64>()
+    var total = 0.0
+    if let Json.Array(samples) = profile.get("samples") ?? Json.Null {
+        if let Json.Array(deltas) = profile.get("timeDeltas") ?? Json.Null {
+            for (s, d) in samples.zip(deltas) {
+                let who = names.find((s.as_i64() ?? 0)) else { continue }
+                let ms = (d.as_f64() ?? 0.0) / 1000.0
+                if who == "(idle)" or who == "(program)" { continue }
+                total += ms
+                spent.insert(who.copy(), (spent.get(who) ?? 0.0) + ms)
+            }
+        }
+    }
+    var top: List<(String, f64)> = []
+    for (k, v) in spent { top.push((k.copy(), v)) }
+    top.sort_by(|a, b| b.1.total_cmp(a.1))
+    println("{name}: busy {total:.0} ms")
+    for (k, v) in top[..9usize.min(top.len())] { println("  {v:>7.0} ms  {k}") }
+}
+
+fn main() ! Error {
+    let a = args()
+    let chrome = variable("CHROME_PORT") ?? String("9333")
+    let seconds = if a.len() > 1 { f64.parse(a[1]) ?? 8.0 } else { 8.0 }
+    var r = put("http://127.0.0.1:{chrome}/json/new?about:blank", [], [], 10000, 1 << 20)
+    let made = try parse(String.from_utf8((try r.wait()).body) ?? String())
+    let id = (made.get("id") ?? Json.Null).as_str() ?? String()
+    let ws = try connect((made.get("webSocketDebuggerUrl") ?? Json.Null).as_str() ?? String())
+    var page = Page { ws: ws, next: 0, sessions: [] }
+    let none_needed = String("\{\}")
+    _ = try page.call(String(), "Page.enable", none_needed)
+    _ = try page.call(String(), "Emulation.setFocusEmulationEnabled", String("\{\"enabled\":true\}"))
+    _ = try page.call(String(), "Emulation.setDeviceMetricsOverride", String("\{\"width\":1440,\"height\":900,\"deviceScaleFactor\":2,\"mobile\":false\}"))
+    _ = try page.call(String(), "Profiler.enable", none_needed)
+    _ = try page.call(String(), "Profiler.setSamplingInterval", String("\{\"interval\":500\}"))
+    _ = try page.call(String(), "Target.setAutoAttach", String("\{\"autoAttach\":true,\"waitForDebuggerOnStart\":true,\"flatten\":true\}"))
+    _ = try page.call(String(), "Page.addScriptToEvaluateOnNewDocument", String("\{\"source\":\"window.held=[];new PerformanceObserver(l=>\{for(const e of l.getEntries())window.held.push(Math.round(e.duration))\}).observe(\{type:'longtask',buffered:true\})\"\}"))
+    _ = try page.call(String(), "Profiler.start", none_needed)
+    _ = try page.call(String(), "Page.navigate", "\{\"url\":{Json.Str(a[0].copy())}\}")
+    let start = unsafe { Instant.now() }
+    var begun: usize = 0
+    while unsafe { Instant.now() }.secs_since(start) < seconds {
+        // Workers wait to be told to start, so none of their work is missed.
+        _ = try page.run(String("new Promise(r => setTimeout(r, 40))"))
+        while begun < page.sessions.len() {
+            let s = page.sessions[begun].0.copy()
+            begun += 1
+            _ = try page.call(s, "Profiler.enable", none_needed)
+            _ = try page.call(s, "Profiler.setSamplingInterval", String("\{\"interval\":500\}"))
+            _ = try page.call(s, "Profiler.start", none_needed)
+            _ = try page.call(s, "Runtime.runIfWaitingForDebugger", none_needed)
+        }
+    }
+    busiest(String("The page"), try page.call(String(), "Profiler.stop", none_needed))
+    for i in 0..begun {
+        let s = page.sessions[i].0.copy()
+        busiest("Worker {i + 1}", try page.call(s, "Profiler.stop", none_needed))
+    }
+    println(try page.run(String("(() => \{ const h = window.held; const p = performance.getEntriesByType('paint').map(e => e.name + ' ' + Math.round(e.startTime) + ' ms').join(', '); return 'held up ' + h.length + ' times, ' + h.reduce((n, v) => n + v, 0) + ' ms in all, ' + Math.max(0, ...h) + ' ms at most; ' + p; \})()")))
+    println(try page.run(String("performance.getEntriesByType('resource').filter(e => !/\\/(tile|overview)\\//.test(e.name)).map(e => '  ' + Math.round(e.startTime) + ' to ' + Math.round(e.responseEnd) + ' ms, ' + Math.round(e.encodedBodySize / 1024) + ' KB, unpacked ' + Math.round(e.decodedBodySize / 1024) + ' KB  ' + e.name.split('/').slice(3).join('/')).join('\\n')")))
+    println(try page.run(String("(() => \{ const t = window.sunstone && window.sunstone.tally; const all = performance.getEntriesByType('resource'); const m = performance.memory; return JSON.stringify(t) + '\\n' + all.length + ' requests, page memory ' + Math.round(m.usedJSHeapSize / 1048576) + ' MB'; \})()")))
+    var bye = put("http://127.0.0.1:{chrome}/json/close/{id}", [], [], 5000, 1 << 16)
+    match bye.wait() {
+        ok(_) => {},
+        err(_) => {},
+    }
+}

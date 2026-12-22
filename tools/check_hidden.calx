@@ -1,0 +1,160 @@
+// Checks what the map gives away: counts each ore in a world's region files, then in every tile a
+// running server sends for the same chunks, at every level. An ore a tile holds is one a player could
+// find with it. A coarser tile may only hold an ore that a level 0 tile sends from the same place.
+//
+//     calx run --release tools/check_hidden.calx -- REGION_FOLDER [URL] [BLOCKS.json] [DIMENSION]
+//
+// tests/hidden/ checks the whole rule, block by block. This is the quick look at a real world.
+import std.bytes.{i32_le, u16_le, u32_le}
+import std.env.{args}
+import std.fs.{list, read_text}
+import std.http.{Request, get}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.path
+import std.process.{exit}
+import std.zlib.{Format, decompress}
+
+const ORES: [str; 8] = ["diamond_ore", "emerald_ore", "gold_ore", "redstone_ore", "lapis_ore", "iron_ore", "coal_ore", "copper_ore"]
+
+fn ore_of(name: String) -> usize? {
+    for i in 0usize..8 {
+        if name.ends_with(ORES[i]) { return some(i) }
+    }
+    return none
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.is_empty() { fail "it takes REGION_FOLDER [URL] [BLOCKS.json] [DIMENSION]" }
+    let url = if a.len() > 1 { a[1].copy() } else { String("http://127.0.0.1:8123") }
+    let table = try parse(try read_text(if a.len() > 2 { a[2].copy() } else { String("data/blocks.json") }) ?? String())
+    let dimension = if a.len() > 3 { a[3].copy() } else { String("0") }
+    // Which ore each state is.
+    var firsts: List<(u32, usize?)> = []
+    if let Json.Array(blocks) = table.get("blocks") ?? Json.Null {
+        for b in blocks { firsts.push((u32.wrap((b.at(1) ?? Json.Null).as_i64() ?? 0), ore_of((b.at(0) ?? Json.Null).as_str() ?? String()))) }
+    }
+    var ore: List<usize?> = [none; 65536]
+    for (i, f) in firsts.enumerate() {
+        let end = if i + 1 < firsts.len() { firsts[i + 1].0 } else { f.0 + 1 }
+        for s in f.0..end { ore[usize(s)] = f.1 }
+    }
+
+    var there: List<u64> = [0; 8]
+    var tiles = Set<(i32, i32)>()
+    var chunks = 0
+    for file in try list(a[0]) {
+        if not file.ends_with(".mca") { continue }
+        var region = try RegionFile.open_read("{a[0]}/{path.file_name(file) ?? file.copy()}")
+        for (x, z) in region.chunks() {
+            let root = (try region.read(x, z)) ?? Tag.End
+            let Compound(parts) = root else { continue }
+            let status = (root.get("status") ?? root.get("Status") ?? Tag.End).as_str() ?? String()
+            if status != "minecraft:full" { continue }
+            chunks += 1
+            tiles.insert((x >> 2, z >> 2))
+            let Tag.List(sections) = parts.find("sections") else { continue }
+            for s in sections { count(s, mut there) }
+        }
+        try region.close()
+    }
+
+    var sent: List<List<u64>> = []
+    var cells: List<u64> = [0; 4]
+    var foreign = 0
+    // Where level 0 sends an ore, and which.
+    var shown = Map<(i32, i32, i32), u16>()
+    for level in 0u32..4 {
+        sent.push([0; 8])
+        let size = 1i32 << level
+        var todo = Set<(i32, i32)>()
+        for t in tiles { todo.insert((t.0 >> level, t.1 >> level)) }
+        var left: List<(i32, i32)> = []
+        for t in todo { left.push(t) }
+        var flying: List<(Request, i32, i32)> = []
+        while not left.is_empty() or not flying.is_empty() {
+            while flying.len() < 8 {
+                let (x, z) = left.pop() else { break }
+                let place = if level == 0 { "{x}/{z}" } else { "{level}/{x}/{z}" }
+                flying.push((get("{url}/tile/{dimension}/{place}", [], 60000, 1 << 26), x, z))
+            }
+            var one = flying.remove(0)
+            let (tx, tz) = (one.1, one.2)
+            let res = try one.0.wait()
+            if res.status != 200 { fail "tile {tx} {tz} of level {level} gave {res.status}" }
+            // The same layout web/src/tile.ts reads.
+            let tile = try decompress(res.body, Format.Gzip, 1 << 26)
+            let floor = i32_le(tile, 4)
+            let high = usize(u32_le(tile, 8))
+            let n = usize(u32_le(tile, 12))
+            let palette = 28 + high * 4
+            let kinds = palette + usize(u32_le(tile, 24)) * 2
+            cells[usize(level)] += u64(n)
+            var k: usize = 0
+            for y in 0..high {
+                for _ in 0..u32_le(tile, 28 + y * 4) {
+                    let id = u16_le(tile, palette + usize(u16_le(tile, kinds + k * 2)) * 2)
+                    let spot = i32(u16_le(tile, kinds + n * 2 + k * 2))
+                    k += 1
+                    let o = ore[usize(id)] else { continue }
+                    sent[usize(level)][o] += 1
+                    let at = ((tx * 64 + spot % 64) * size, floor + i32.wrap(y) * size, (tz * 64 + spot / 64) * size)
+                    if level == 0 {
+                        shown.insert(at, id)
+                    } else if not is_shown(shown, at, size, id) {
+                        foreign += 1
+                        println("level {level} has an ore at {at.0} {at.1} {at.2} that level 0 doesn't send")
+                    }
+                }
+            }
+        }
+    }
+
+    println("{chunks} chunks in {tiles.len()} tiles; {cells[0]} blocks sent at level 0, and {cells[1]}, {cells[2]} and {cells[3]} cells at levels 1 to 3")
+    println("{"ore":<14} {"in the world":>13} {"level 0":>8} {"level 1":>8} {"level 2":>8} {"level 3":>8}")
+    for i in 0usize..8 { println("{ORES[i]:<14} {there[i]:>13} {sent[0][i]:>8} {sent[1][i]:>8} {sent[2][i]:>8} {sent[3][i]:>8}") }
+    if foreign > 0 {
+        println("{foreign} ores in coarser tiles aren't sent at level 0")
+        exit(1)
+    }
+}
+
+// Whether level 0 sends this ore anywhere in a coarser cell.
+fn is_shown(shown: Map<(i32, i32, i32), u16>, at: (i32, i32, i32), size: i32, id: u16) -> bool {
+    for y in at.1..at.1 + size {
+        for z in at.2..at.2 + size {
+            for x in at.0..at.0 + size {
+                if shown.get((x, y, z)) == some(id) { return true }
+            }
+        }
+    }
+    return false
+}
+
+// Adds a section's ores, by each palette entry's count of its indexes.
+fn count(section: Tag, there: mut List<u64>) {
+    let Compound(parts) = section else { return }
+    let Tag.Compound(held) = parts.find("block_states") else { return }
+    let Tag.List(palette) = held.find("palette") else { return }
+    var kinds: List<usize?> = []
+    var some_ore = false
+    for e in palette {
+        let name = e.as_str() ?? (e.get("id") ?? e.get("Name") ?? Tag.End).as_str() ?? String()
+        let k = ore_of(name)
+        if k != none { some_ore = true }
+        kinds.push(k)
+    }
+    if not some_ore { return }
+    let Tag.LongArray(data) = held.find("data") else { return }
+    var bits: u32 = 4
+    while (1usize << bits) < kinds.len() { bits += 1 }
+    let each = 64 / usize(bits)
+    for i in 0usize..4096 {
+        let k = usize.wrap((u64.wrap(data[i / each]) >> (u32.wrap(i % each) * bits)) & ((1u64 << bits) - 1))
+        if k < kinds.len() {
+            if let o = kinds[k] { there[o] += 1 }
+        }
+    }
+}

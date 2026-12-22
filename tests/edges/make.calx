@@ -1,0 +1,168 @@
+// Small worlds with something odd in them. A `Land` says how a chunk is made, and each test changes one thing.
+import std.bytes.{put_u32_be}
+import std.fs.{list, make_dir_all, write_parts}
+import std.nbt.{NbtFile, Tag, parse_snbt}
+import std.nbt.region.{RegionFile}
+
+pub struct Land {
+    /// The lowest block, and how many blocks high the world is. Both are whole sections.
+    pub low: i32
+    pub high: i32
+    /// The height of the top block. Below it's all stone, or all air if it's under the lowest.
+    pub ground: i32
+    pub top: String
+    pub biome: String
+    /// Whether it has heightmaps and biomes.
+    pub maps: bool
+    pub biomes: bool
+    /// Blocks put in afterwards: x and z from 0 to 15, y, and the state as `name key=value,...`.
+    pub edits: List<(i32, i32, i32, String)>
+}
+
+pub fn land() -> Land {
+    return Land { low: -64, high: 384, ground: 63, top: "grass_block", biome: "minecraft:plains", maps: true, biomes: true, edits: [] }
+}
+
+pub fn compound() -> Tag {
+    return Tag.Compound(LinkedMap())
+}
+
+/// A palette entry from `oak_slab type=bottom,waterlogged=false`.
+pub fn entry(kind: String) -> Tag {
+    let (name, props) = kind.split_once(" ") ?? (kind.copy(), String())
+    let full = if name.contains(":") { name.copy() } else { "minecraft:{name}" }
+    if props.is_empty() { return Tag.String(full) }
+    var held = compound()
+    for p in props.split(",") {
+        let (k, v) = p.split_once("=") ?? (p.copy(), String())
+        _ = held.insert(k, Tag.String(v))
+    }
+    var out = compound()
+    _ = out.insert("id", Tag.String(full))
+    _ = out.insert("properties", held)
+    return out
+}
+
+fn bits_for(n: usize, least: u32) -> u32 {
+    var bits = least
+    while (1usize << bits) < n { bits += 1 }
+    return bits
+}
+
+/// Numbers packed as the game packs them, none across two longs.
+pub fn pack(all: List<usize>, bits: u32) -> List<i64> {
+    let each = 64 / usize(bits)
+    var out: List<i64> = [0; (all.len() + each - 1) / each]
+    for (i, v) in all.enumerate() { out[i / each] |= i64.wrap(u64(v) << (u32.wrap(i % each) * bits)) }
+    return out
+}
+
+impl Land {
+    // The state at a place of a chunk, by the last edit there.
+    fn section(self, y: i32) -> Tag {
+        let base = y * 16
+        var names: List<String> = []
+        var ids: List<usize> = []
+        ids.reserve(4096)
+        for up in 0..16 {
+            let here = base + up
+            let name = if here > self.ground { String("air") } else if here == self.ground { self.top.copy() } else { String("stone") }
+            var k = names.len()
+            if let known = names.position(|n| n == name) { k = known } else { names.push(name) }
+            for _ in 0..256 { ids.push(k) }
+        }
+        for (x, at, z, name) in self.edits {
+            if at < base or at >= base + 16 { continue }
+            var k = names.len()
+            if let known = names.position(|n| n == name) { k = known } else { names.push(name.copy()) }
+            ids[usize.wrap(((at - base) * 16 + z) * 16 + x)] = k
+        }
+        var states = compound()
+        _ = states.insert("palette", Tag.List(names.map(|n| entry(n))))
+        if names.len() > 1 { _ = states.insert("data", Tag.LongArray(pack(ids, bits_for(names.len(), 4)))) }
+        var s = compound()
+        _ = s.insert("Y", Tag.Byte(i8.wrap(y)))
+        _ = s.insert("block_states", states)
+        if self.biomes {
+            var biomes = compound()
+            _ = biomes.insert("palette", Tag.List([Tag.String(self.biome.copy())]))
+            _ = s.insert("biomes", biomes)
+        }
+        return s
+    }
+
+    /// The chunk at `x`, `z`, as the game saves it.
+    pub fn chunk(self, x: i32, z: i32) -> Tag {
+        var sections: List<Tag> = []
+        for y in self.low >> 4..(self.low + self.high) >> 4 { sections.push(self.section(y)) }
+        var root = compound()
+        _ = root.insert("DataVersion", Tag.Int(5141))
+        _ = root.insert("xPos", Tag.Int(x))
+        _ = root.insert("yPos", Tag.Int(self.low >> 4))
+        _ = root.insert("zPos", Tag.Int(z))
+        _ = root.insert("status", Tag.String("minecraft:full"))
+        _ = root.insert("sections", Tag.List(sections))
+        if self.maps {
+            var tops: List<usize> = [usize.wrap((self.ground + 1 - self.low).max(0)); 256]
+            for (ex, at, ez, name) in self.edits {
+                let i = usize.wrap(ez * 16 + ex)
+                if name != "air" { tops[i] = tops[i].max(usize.wrap(at + 1 - self.low)) }
+            }
+            var maps = compound()
+            for name in ["WORLD_SURFACE", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR"] {
+                _ = maps.insert(String(name), Tag.LongArray(pack(tops, bits_for(usize.wrap(self.high) + 1, 1))))
+            }
+            _ = root.insert("Heightmaps", maps)
+        }
+        return root
+    }
+
+    /// `n` by `n` chunks of it, the first at `x`, `z`.
+    pub fn square(self, x: i32, z: i32, n: i32) -> List<(i32, i32, Tag)> {
+        let one = self.chunk(0, 0)
+        var out: List<(i32, i32, Tag)> = []
+        for dz in 0..n {
+            for dx in 0..n {
+                var c = one.copy()
+                _ = c.insert("xPos", Tag.Int(x + dx))
+                _ = c.insert("zPos", Tag.Int(z + dz))
+                out.push((x + dx, z + dz, c))
+            }
+        }
+        return out
+    }
+}
+
+pub const OVERWORLD: str = "dimensions/minecraft/overworld/region"
+
+/// Writes chunks into the region files of a folder.
+pub fn put(folder: String, chunks: List<(i32, i32, Tag)>) ! Error {
+    try make_dir_all(folder)
+    var open = Map<(i32, i32), RegionFile>()
+    for (x, z, root) in chunks {
+        let at = (x >> 5, z >> 5)
+        if not open.contains(at) { open.insert(at, try RegionFile.open("{folder}/r.{at.0}.{at.1}.mca")) }
+        if let region = mut open.find(at) { try region.write(x, z, root) }
+    }
+    for region in mut open.values() { try region.close() }
+}
+
+/// Writes a level.dat with a name and a spawn.
+pub fn level(world: String, name: String, x: i32, y: i32, z: i32) ! Error {
+    try make_dir_all(world)
+    var root = try parse_snbt("\{Data:\{DataVersion:5141,version:19133,spawn:\{pos:[I;{x},{y},{z}],dimension:\"minecraft:overworld\",yaw:0.0f,pitch:0.0f\}\}\}")
+    var data = root.get("Data") ?? compound()
+    _ = data.insert("LevelName", Tag.String(name.copy()))
+    _ = root.insert("Data", data)
+    try NbtFile.new(root).save("{world}/level.dat")
+}
+
+/// Says every chunk in a folder was saved at a time, in seconds since 1970. It's long ago unless it's given, or a
+/// broken one would count as still being written.
+pub fn age(folder: String, at: u32 = 1600000000) ! Error {
+    var old: List<u8> = []
+    for _ in 0..1024 { put_u32_be(mut old, at) }
+    for file in try list(folder) {
+        if file.ends_with(".mca") { try write_parts("{folder}/{file}", [(4096u64, old.copy())], false) }
+    }
+}

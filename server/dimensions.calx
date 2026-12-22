@@ -1,0 +1,197 @@
+/// A world's dimensions: where each one's region files are, in this version's folders or the older ones,
+/// and whether it has a sky, which its type says in the game's data or a datapack's.
+module server.dimensions
+
+import std.fs.{Kind, is_dir, kind, list, read}
+import std.json.{Json, parse}
+import std.path
+import server.jar.{Jar}
+import server.tile.{Shape}
+
+pub struct Dimension {
+    /// Such as `minecraft:the_nether`.
+    pub id: String
+    /// Such as `Nether`.
+    pub name: String
+    /// The folder of its region files.
+    pub folder: String
+    pub shape: Shape
+}
+
+/// Where a dimension's type may be written: a datapack's folder, or an archive.
+pub struct Packs {
+    /// The archives, each over those before it.
+    pub zips: List<Jar>
+    folders: List<String>
+}
+
+/// How deep a dimension's name may go in folders, as in `mod:worlds/deep/one`.
+const DEEPEST: usize = 6
+/// The most layers drawn under a roof.
+const HIGHEST: i32 = 512
+
+/// The client jar and the packs over it, then the world's own datapacks.
+pub fn open_packs(jars: List<String>, world: String) -> Packs ! Error {
+    var packs = Packs { zips: [], folders: [] }
+    for file in jars {
+        match Jar.open(file) {
+            ok(z) => packs.zips.push(z),
+            err(e) => fail "{file} isn't a jar or a zip that can be read: {e}",
+        }
+    }
+    let folder = path.join(world, "datapacks")
+    for name in names_in(folder) {
+        let at = path.join(folder, name)
+        if is_dir(at) {
+            packs.folders.push(at)
+            continue
+        }
+        if not name.ends_with(".zip") { continue }
+        // The game leaves out a datapack it can't read, and so does the map.
+        if let ok(z) = Jar.open(at) { packs.zips.push(z) }
+    }
+    return packs
+}
+
+impl Packs {
+    // The JSON of a data file, from the last pack that has it.
+    fn data(self, name: String) -> Json? {
+        for i in 0..self.folders.len() {
+            let file = path.join(self.folders[self.folders.len() - 1 - i], name)
+            if let ok(bytes) = read(file) {
+                if let ok(json) = parse(String.from_utf8(bytes) ?? String()) { return some(json) }
+            }
+        }
+        for i in 0..self.zips.len() {
+            let z = self.zips.len() - 1 - i
+            if self.zips[z].find(name) == none { continue }
+            if let ok(bytes) = self.zips[z].read_named(name) {
+                if let ok(json) = parse(String.from_utf8(bytes) ?? String()) { return some(json) }
+            }
+        }
+        return none
+    }
+
+    /// What's drawn of the dimension `id`. One whose type can't be found is taken to have a sky, as that
+    /// rule never shows what's inside: a roof it turns out to have is all that's seen.
+    pub fn shape(self, id: String) -> Shape {
+        var kind_id = id.copy()
+        var made = Json.Null
+        if let own_file = self.data(data_path(id, "dimension")) {
+            let said = own_file.get("type") ?? Json.Null
+            if let name = said.as_str() { kind_id = with_space(name) } else { made = said }
+        }
+        if made == Json.Null { made = self.data(data_path(kind_id, "dimension_type")) ?? Json.Null }
+        // Sections are 16 high, and the game wants a dimension to start and end with one.
+        let low = i32.wrap((made.get("min_y") ?? Json.Null).as_i64() ?? 0).max(-2032).min(2031) >> 4 << 4
+        let high = i32.wrap((made.get("logical_height") ?? Json.Null).as_i64() ?? 128).max(16).min(HIGHEST) >> 4 << 4
+        // Without the game's own file, the Nether is as it's always been.
+        let roofed = (made.get("has_ceiling") ?? Json.Null).as_bool() ?? (made == Json.Null and id == "minecraft:the_nether")
+        return Shape { sky: not roofed, low: low, roof: low + high }
+    }
+}
+
+fn data_path(id: String, folder: str) -> String {
+    let (space, name) = with_space(id).split_once(":") ?? (String("minecraft"), id.copy())
+    return "data/{space}/{folder}/{name}.json"
+}
+
+fn with_space(id: String) -> String {
+    return if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+}
+
+/// The dimensions `world` has folders for, with the game's own three first.
+pub fn find_dimensions(world: String, packs: Packs) -> List<Dimension> {
+    return dimension_folders(world).map(|d| make_dimension(d.0, d.1, packs))
+}
+
+pub fn make_dimension(id: String, folder: String, packs: Packs) -> Dimension {
+    return Dimension { id: id.copy(), name: name_of(id), folder: folder.copy(), shape: packs.shape(id) }
+}
+
+/// The ID of each dimension `world` has a folder for, and its folder of region files.
+pub fn dimension_folders(world: String) -> List<(String, String)> {
+    var found: List<(String, String)> = []
+    for (id, now, before) in [("minecraft:overworld", "overworld", "region"), ("minecraft:the_nether", "the_nether", "DIM-1/region"), ("minecraft:the_end", "the_end", "DIM1/region")] {
+        let new = path.join(world, "dimensions/minecraft/{now}/region")
+        let old = path.join(world, before)
+        // A world that's been brought up to date may still have its old folders, empty.
+        let folder = if is_dir(new) and (not is_dir(old) or not regions_in(new).is_empty()) { new } else { old }
+        if is_dir(folder) { found.push((String(id), folder)) }
+    }
+    let root = path.join(world, "dimensions")
+    for space in names_in(root) {
+        if is_id(space) { look_in(path.join(root, space), "{space}:", 0, mut found) }
+    }
+    return found
+}
+
+fn look_in(folder: String, id: String, depth: usize, found: mut List<(String, String)>) {
+    if depth > DEEPEST { return }
+    for name in names_in(folder) {
+        let at = path.join(folder, name)
+        // A link could lead round in a circle, or out of the world.
+        if not is_id(name) or not is_own_folder(at) { continue }
+        let region = path.join(at, "region")
+        let own_id = "{id}{name}"
+        if not is_dir(region) {
+            look_in(at, "{own_id}/", depth + 1, mut found)
+        } else if not found.any(|d| d.0 == own_id) {
+            found.push((own_id, region))
+        }
+    }
+}
+
+/// What to call a dimension: the last part of its ID in words, without the `the_` the game's own have.
+pub fn name_of(id: String) -> String {
+    let parts = id.replace(":", "/").split("/")
+    var words: List<String> = []
+    for w in parts[parts.len() - 1].split("_") {
+        if w.is_empty() or (w == "the" and words.is_empty()) { continue }
+        words.push("{w[0..1].to_upper_root()}{w[1..]}")
+    }
+    return if words.is_empty() { id.copy() } else { words.join(" ") }
+}
+
+// What's in a folder, or nothing if it isn't there.
+fn names_in(folder: String) -> List<String> {
+    return match list(folder) {
+        ok(names) => names,
+        err(_) => [],
+    }
+}
+
+// Whether a folder's name can be part of a dimension's ID.
+fn is_id(name: String) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte_at(i)
+        let fine = (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 46
+        if not fine { return false }
+    }
+    return not name.is_empty()
+}
+
+fn is_own_folder(at: String) -> bool {
+    return match kind(at) {
+        ok(some(Kind.Dir)) => true,
+        _ => false,
+    }
+}
+
+/// The regions with a file in `folder`, by their coordinates.
+pub fn regions_in(folder: String) -> List<(i32, i32)> {
+    var out: List<(i32, i32)> = []
+    for file in names_in(folder) {
+        if let at = region_at(file) { out.push(at) }
+    }
+    return out
+}
+
+/// The coordinates in a region file's name, `r.X.Z.mca`, if it's one.
+pub fn region_at(name: String) -> (i32, i32)? {
+    let bits = name.split(".")
+    if bits.len() != 4 or bits[0] != "r" or bits[3] != "mca" { return none }
+    let x = i32.parse(bits[1]) else { return none }
+    let z = i32.parse(bits[2]) else { return none }
+    return some((x, z))
+}

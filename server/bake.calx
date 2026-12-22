@@ -1,0 +1,700 @@
+/// Block models turned into quads, as the game bakes them: parents and textures followed, elements
+/// turned, and a state's variant or multipart picked. It's done once, at the start, for every state,
+/// and what's the same is kept once, so the page and its workers only look things up.
+module server.bake
+
+import std.java.math.{PI, cos}
+import std.json.{Json, parse}
+import server.figures.{Figure, State, Window, Windows, faces_of, figures_of, has, turned, window_name, windows}
+
+/// How a texture's pixels let light through, which says what pass its faces are drawn in.
+pub const OPAQUE: u8 = 0
+pub const CUTOUT: u8 = 1
+pub const TRANSLUCENT: u8 = 2
+
+/// The tint of a quad with a colour of its own.
+pub const OWN: i32 = -2
+
+const UP: i32 = 1
+const NAMES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+const NORMALS: [[f64; 3]; 6] = [[0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+const ZERO: [f64; 3] = [0.0, 0.0, 0.0]
+const MIDDLE: [f64; 3] = [8.0, 8.0, 8.0]
+
+// Which of from (0) and to (1) each corner takes for x, y and z, for each side.
+const CORNERS: [[[u8; 3]; 4]; 6] = [
+    [[0, 0, 1], [0, 0, 0], [1, 0, 0], [1, 0, 1]],
+    [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]],
+    [[1, 1, 0], [1, 0, 0], [0, 0, 0], [0, 1, 0]],
+    [[0, 1, 1], [0, 0, 1], [1, 0, 1], [1, 1, 1]],
+    [[0, 1, 0], [0, 0, 0], [0, 0, 1], [0, 1, 1]],
+    [[1, 1, 1], [1, 0, 1], [1, 0, 0], [1, 1, 0]],
+]
+
+/// A quad: its four corners in blocks, and their places on the texture, 0 to 16.
+pub struct Quad {
+    pub at: [f32; 12]
+    pub uv: [f32; 8]
+    pub layer: i32
+    /// Which of the block's tints it takes, -1 for none, or `OWN`.
+    pub tint: i32
+    pub color: u32
+    /// The way it looks, and the side of the block it lies on, or -1.
+    pub dir: i32
+    pub cull: i32
+    /// Whether it's darkened by the way it looks, and whether it shines by itself.
+    pub shade: bool
+    pub glow: bool
+    pub pass: i32
+}
+
+/// A quad as it's kept: by where its corners and their places on the texture are in their lists. What
+/// it's painted with is apart, so that stairs of every wood share theirs.
+pub struct Kept {
+    pub place: u32
+    pub spot: u32
+    /// Which of its look's paints it has, then the way it looks, the side it lies on plus one, whether
+    /// it's shaded, whether it shines and its pass, from the 16th bit.
+    pub bits: u32
+}
+
+/// A look: its quads and its paints, by where each is in its list.
+pub struct Look {
+    pub shape: u32
+    pub coat: u32
+}
+
+/// The layers textures are in, by name, and what kind each is.
+pub struct Layers {
+    pub by_name: Map<String, usize>
+    pub kinds: List<u8>
+    pub skins: Map<String, Windows>
+}
+
+impl Layers {
+    /// A texture's layer, or -1.
+    pub fn find(self, texture: String) -> i32 {
+        if let n = self.by_name.get(spaced(texture)) { return i32.wrap(n) }
+        return -1
+    }
+
+    fn kind(self, layer: i32) -> i32 {
+        return if layer < 0 { i32(CUTOUT) } else { i32(self.kinds[usize.wrap(layer)]) }
+    }
+}
+
+struct Flat {
+    textures: Map<String, String>
+    // Which of the lists of elements it has. The first is empty.
+    elements: usize
+}
+
+// The most often a look can be in its set, whatever weight a pack gives it.
+const MOST_WEIGHT: i64 = 256
+
+struct Choice {
+    model: String
+    turn: [f64; 3]
+    locked: bool
+    weight: usize
+}
+
+pub struct Baker {
+    // The files as they're written, since reading them all at once would take many times the memory.
+    states: LinkedMap<String, String>
+    models: LinkedMap<String, String>
+    pub layers: Layers
+    flat: Map<String, usize>
+    flats: List<Flat>
+    elements: List<List<Json>>
+    // Each choice's quads, by what it asks for.
+    made: Map<String, List<Raw>>
+    place_ids: Map<[u32; 12], u32>
+    spot_ids: Map<[u32; 8], u32>
+    quad_ids: Map<(u32, u32, u32), u32>
+    paint_ids: Map<(u32, u32), u32>
+    shape_ids: Map<List<u32>, u32>
+    coat_ids: Map<List<u32>, u32>
+    look_ids: Map<(u32, u32), u32>
+    set_ids: Map<List<u32>, u32>
+    pub places: List<[f32; 12]>
+    pub spots: List<[f32; 8]>
+    pub quads: List<Kept>
+    /// A layer and a colour, with the tint plus two from the colour's 24th bit.
+    pub paints: List<(u32, u32)>
+    /// The quads of each shape, and the paints of each coat.
+    pub shapes: List<List<u32>>
+    pub coats: List<List<u32>>
+    /// Each look a state can have, and each set of looks, one of which a place picks. A
+    /// look that's likelier is in its set more than once.
+    pub looks: List<Look>
+    pub sets: List<List<u32>>
+    /// The textures models name that aren't there, each with a model that does.
+    pub missing: LinkedMap<String, String>
+}
+
+fn spaced(id: String) -> String {
+    return if id.contains(":") { id.copy() } else { "minecraft:{id}" }
+}
+
+fn members(v: Json, key: str) -> LinkedMap<String, Json> {
+    if let Json.Object(m) = v.get(key) ?? Json.Null { return m.copy() }
+    return LinkedMap()
+}
+
+fn number(v: Json, key: str, otherwise: f64) -> f64 {
+    return (v.get(key) ?? Json.Null).as_f64() ?? otherwise
+}
+
+fn text(v: Json, key: str) -> String {
+    return (v.get(key) ?? Json.Null).as_str() ?? String()
+}
+
+fn three(v: Json, key: str) -> [f64; 3]? {
+    let a = v.get(key) ?? Json.Null
+    if a.at(2) == none { return none }
+    return some([(a.at(0) ?? Json.Null).as_f64() ?? 0.0, (a.at(1) ?? Json.Null).as_f64() ?? 0.0, (a.at(2) ?? Json.Null).as_f64() ?? 0.0])
+}
+
+fn choice_of(v: Json) -> Choice {
+    return Choice {
+        model: text(v, "model"), turn: [number(v, "x", 0.0), number(v, "y", 0.0), number(v, "z", 0.0)], locked: v.get("uvlock") == some(Json.Bool(true)),
+        weight: usize.wrap(i64.saturate(number(v, "weight", 1.0)).max(1).min(MOST_WEIGHT)),
+    }
+}
+
+// The way a direction looks, of the six.
+fn facing(n: [f64; 3]) -> i32 {
+    var best = UP
+    var most = -f64.INFINITY
+    for d in 0..6 {
+        let along = n[0] * NORMALS[usize.wrap(d)][0] + n[1] * NORMALS[usize.wrap(d)][1] + n[2] * NORMALS[usize.wrap(d)][2]
+        if along > most + 1e-4 {
+            most = along
+            best = d
+        }
+    }
+    return best
+}
+
+fn side_named(name: String) -> i32 {
+    for (i, n) in NAMES.enumerate() {
+        if name == n { return i32.wrap(i) }
+    }
+    return -1
+}
+
+fn default_uv(side: i32, f: [f64; 3], t: [f64; 3]) -> [f64; 4] {
+    return match side {
+        0 => [f[0], 16.0 - t[2], t[0], 16.0 - f[2]],
+        1 => [f[0], f[2], t[0], t[2]],
+        2 => [16.0 - t[0], 16.0 - t[1], 16.0 - f[0], 16.0 - f[1]],
+        3 => [f[0], 16.0 - t[1], t[0], 16.0 - f[1]],
+        4 => [f[2], 16.0 - t[1], t[2], 16.0 - f[1]],
+        _ => [16.0 - t[2], 16.0 - t[1], 16.0 - f[2], 16.0 - f[1]],
+    }
+}
+
+// Where a point of a side's texture is on the block, when the texture lies as it does by default, and
+// the other way round.
+fn point_on(side: i32, u: f64, v: f64) -> [f64; 3] {
+    return match side {
+        0 => [u, 0.0, 16.0 - v],
+        1 => [u, 16.0, v],
+        2 => [16.0 - u, 16.0 - v, 0.0],
+        3 => [u, 16.0 - v, 16.0],
+        4 => [0.0, 16.0 - v, u],
+        _ => [16.0, 16.0 - v, 16.0 - u],
+    }
+}
+
+fn flat_on(side: i32, p: [f64; 3]) -> (f64, f64) {
+    return match side {
+        0 => (p[0], 16.0 - p[2]),
+        1 => (p[0], p[2]),
+        2 => (16.0 - p[0], 16.0 - p[1]),
+        3 => (p[0], 16.0 - p[1]),
+        4 => (p[2], 16.0 - p[1]),
+        _ => (16.0 - p[2], 16.0 - p[1]),
+    }
+}
+
+// The game turns a variant by x, then y, then z, each the other way round from the usual.
+fn whole(p: [f64; 3], turn: [f64; 3], center: [f64; 3]) -> [f64; 3] {
+    return turned(turned(turned(p, 0, -turn[0], center), 1, -turn[1], center), 2, -turn[2], center)
+}
+
+fn resolve(textures: Map<String, String>, name: String) -> String? {
+    var at = name.copy()
+    for _ in 0..12 {
+        if not at.starts_with("#") { break }
+        let next = if let t = textures.find(at[1..]) { t.copy() } else { return none }
+        at = next
+    }
+    return if at.starts_with("#") { none } else { some(at) }
+}
+
+struct Part {
+    window: Window
+    whole: bool
+    u0: f64
+    v0: f64
+    u1: f64
+    v1: f64
+}
+
+// The windows that cover a part of a texture, and what each has of it: one if there's one that has it
+// all, or as many as it takes.
+fn parts(all: List<Window>, u0: f64, v0: f64, u1: f64, v1: f64) -> List<Part> {
+    for w in all {
+        if has(w, u0, v0, u1, v1) { return [Part { window: w, whole: true, u0: u0, v0: v0, u1: u1, v1: v1 }] }
+    }
+    var out: List<Part> = []
+    var top = v0
+    while top < v1 - 0.01 {
+        var bottom = v1
+        var left = u0
+        while left < u1 - 0.01 {
+            // The window that has this corner and reaches furthest from it.
+            var best: Window? = none
+            for w in all {
+                if not has(w, left, top, left + 0.02, top + 0.02) { continue }
+                if let b = best {
+                    if w.right + w.bottom <= b.right + b.bottom { continue }
+                }
+                best = some(w)
+            }
+            let b = best else { return out }
+            let right = u1.min(b.right)
+            bottom = bottom.min(b.bottom)
+            out.push(Part { window: b, whole: false, u0: left, v0: top, u1: right, v1: bottom })
+            left = right
+        }
+        for p in mut out {
+            if p.v0 == top { p.v1 = bottom }
+        }
+        top = bottom
+    }
+    return out
+}
+
+// An eighth of a pixel in from an edge inside a window, so what's beside it never shows.
+fn edge(n: f64, low: f64, high: f64, start: f64, size: f64) -> f64 {
+    if high - low < 0.5 or n - start < 0.01 or start + size - n < 0.01 { return 0.0 }
+    return if n - low < high - n { 0.125 } else { -0.125 }
+}
+
+fn least(n: [f64; 4]) -> f64 {
+    return n[0].min(n[1]).min(n[2]).min(n[3])
+}
+
+fn greatest(n: [f64; 4]) -> f64 {
+    return n[0].max(n[1]).max(n[2]).max(n[3])
+}
+
+// The place on a quad where its texture is at `u`, `v`.
+fn within(at: [f32; 12], us: [f64; 4], vs: [f64; 4], u: f64, v: f64) -> [f64; 3] {
+    let u0 = least(us)
+    let v0 = least(vs)
+    var found: [usize; 3] = [0, 0, 0]
+    for (k, want) in [(false, false), (true, false), (false, true)].enumerate() {
+        for i in 0usize..4 {
+            if (us[i] != u0) == want.0 and (vs[i] != v0) == want.1 {
+                found[k] = i * 3
+                break
+            }
+        }
+    }
+    let (o, a, b) = (found[0], found[1], found[2])
+    let wide = greatest(us) - u0
+    let high = greatest(vs) - v0
+    let fu = (u - u0) / (if wide == 0.0 { 1.0 } else { wide })
+    let fv = (v - v0) / (if high == 0.0 { 1.0 } else { high })
+    var out = ZERO
+    for k in 0usize..3 { out[k] = f64(at[o + k]) + (f64(at[a + k]) - f64(at[o + k])) * fu + (f64(at[b + k]) - f64(at[o + k])) * fv }
+    return out
+}
+
+// Puts a quad in the layer its texture is in, or in as many parts as it takes where the texture is cut
+// into windows. The quad's places on the texture are 0 to 16 across the whole of it.
+fn lay(layers: Layers, missing: mut LinkedMap<String, String>, out: mut List<Quad>, texture: String, model: String, start: Quad, plain: String) {
+    var q = start
+    let cut = windows(texture, layers.skins) else {
+        q.layer = layers.find(texture)
+        if q.layer < 0 {
+            missing.insert(texture.copy(), model.copy())
+            return
+        }
+        if q.pass < 0 { q.pass = layers.kind(q.layer) }
+        out.push(q)
+        return
+    }
+    let scale = cut.wide / 16.0
+    let us = [f64(q.uv[0]) * scale, f64(q.uv[2]) * scale, f64(q.uv[4]) * scale, f64(q.uv[6]) * scale]
+    let vs = [f64(q.uv[1]) * scale, f64(q.uv[3]) * scale, f64(q.uv[5]) * scale, f64(q.uv[7]) * scale]
+    let all = parts(cut.at, least(us), least(vs), greatest(us), greatest(vs))
+    if all.any(|p| layers.find(window_name(texture, p.window)) < 0) {
+        // One that wasn't cut is drawn squashed, and one that isn't there as the block's plain texture.
+        missing.insert(texture.copy(), model.copy())
+        q.layer = layers.find(texture).max(if plain.is_empty() { -1 } else { layers.find(plain) })
+        if q.pass < 0 { q.pass = layers.kind(q.layer) }
+        if q.layer >= 0 { out.push(q) }
+        return
+    }
+    for part in all {
+        let layer = layers.find(window_name(texture, part.window))
+        var next = q
+        next.layer = layer
+        if q.pass < 0 { next.pass = layers.kind(layer) }
+        let w = part.window
+        for i in 0usize..4 {
+            let u = if part.whole { us[i] } else if us[i] == least(us) { part.u0 } else { part.u1 }
+            let v = if part.whole { vs[i] } else if vs[i] == least(vs) { part.v0 } else { part.v1 }
+            next.uv[i * 2] = f32.nearest((u - w.u + edge(u, part.u0, part.u1, w.u, w.size)) * 16.0 / w.size)
+            next.uv[i * 2 + 1] = f32.nearest((v - w.v + edge(v, part.v0, part.v1, w.v, w.size)) * 16.0 / w.size)
+            if part.whole { continue }
+            let p = within(q.at, us, vs, u, v)
+            for k in 0usize..3 { next.at[i * 3 + k] = f32.nearest(p[k]) }
+        }
+        out.push(next)
+    }
+}
+
+fn element(e: Json, textures: Map<String, String>, choice: Choice, layers: Layers, missing: mut LinkedMap<String, String>, out: mut List<Quad>) {
+    let r = e.get("rotation") ?? Json.Null
+    let from = three(e, "from") ?? ZERO
+    let to = three(e, "to") ?? ZERO
+    var axis = -1
+    for (i, n) in ["x", "y", "z"].enumerate() {
+        if text(r, "axis") == n { axis = i32.wrap(i) }
+    }
+    var turns: List<(usize, f64)> = []
+    if r != Json.Null {
+        if axis >= 0 { turns.push((usize.wrap(axis), number(r, "angle", 0.0))) } else { turns = [(0, number(r, "x", 0.0)), (1, number(r, "y", 0.0)), (2, number(r, "z", 0.0))] }
+    }
+    let hinge = three(r, "origin") ?? MIDDLE
+    let stretch = if r.get("rescale") == some(Json.Bool(true)) and axis >= 0 { 1.0 / cos(number(r, "angle", 0.0).abs() * PI / 180.0) } else { 1.0 }
+    for (face, f) in members(e, "faces") {
+        let faced = side_named(face)
+        if faced < 0 { continue }
+        let named = text(f, "texture")
+        let texture = resolve(textures, if named.starts_with("#") or named.contains("/") { named.copy() } else { "#{named}" }) else {
+            missing.insert(named, choice.model.copy())
+            continue
+        }
+        var uvs = default_uv(faced, from, to)
+        if let Json.Array(given) = f.get("uv") ?? Json.Null {
+            for i in 0..given.len().min(4) { uvs[i] = given[i].as_f64() ?? 0.0 }
+        }
+        let spin = usize.wrap(i64.saturate(number(f, "rotation", 0.0) / 90.0) & 3)
+        var at: [f32; 12] = [0.0f32; 12]
+        var uv: [f32; 8] = [0.0f32; 8]
+        for (i, c) in CORNERS[usize.wrap(faced)].enumerate() {
+            var p = ZERO
+            for k in 0usize..3 {
+                p[k] = if c[k] == 1 { to[k] } else { from[k] }
+                if stretch != 1.0 and i32.wrap(k) != axis { p[k] = hinge[k] + (p[k] - hinge[k]) * stretch }
+            }
+            for (k, angle) in turns { p = turned(p, k, angle, hinge) }
+            p = whole(p, choice.turn, MIDDLE)
+            for k in 0usize..3 { at[i * 3 + k] = f32.nearest(p[k] / 16.0) }
+            let k = (i + spin) % 4
+            uv[i * 2] = f32.nearest(if k < 2 { uvs[0] } else { uvs[2] })
+            uv[i * 2 + 1] = f32.nearest(if k == 0 or k == 3 { uvs[1] } else { uvs[3] })
+        }
+        let straight = NORMALS[usize.wrap(faced)]
+        var n = straight
+        for (k, angle) in turns { n = turned(n, k, angle, ZERO) }
+        let dir = facing(whole(n, choice.turn, ZERO))
+        if choice.locked and choice.turn != ZERO {
+            // A locked texture lies as if the block hadn't been turned: each point of it goes where the
+            // turn takes its place on the face.
+            let side = facing(whole(straight, choice.turn, ZERO))
+            for i in 0usize..4 {
+                let (u, v) = flat_on(side, whole(point_on(faced, f64(uv[i * 2]), f64(uv[i * 2 + 1])), choice.turn, MIDDLE))
+                uv[i * 2] = f32.nearest(u.max(0.0).min(16.0))
+                uv[i * 2 + 1] = f32.nearest(v.max(0.0).min(16.0))
+            }
+        }
+        let hidden = text(f, "cullface")
+        let side = side_named(if hidden == "bottom" { String("down") } else { hidden })
+        let cull = if side < 0 { -1 } else { facing(whole(NORMALS[usize.wrap(side)], choice.turn, ZERO)) }
+        let level = e.get("shade") == some(Json.Bool(false)) or text(e, "shade_direction_override") == "up"
+        let q = Quad {
+            at: at, uv: uv, layer: -1, tint: i32.saturate(number(f, "tintindex", -1.0)), color: 0, dir: if level { UP } else { dir }, cull: cull, shade: not level,
+            glow: number(e, "light_emission", 0.0) > 0.0, pass: -1,
+        }
+        lay(layers, mut missing, mut out, spaced(texture), choice.model, q, String())
+    }
+}
+
+fn figure_quads(f: Figure, plain: String, layers: Layers, missing: mut LinkedMap<String, String>, out: mut List<Quad>) {
+    for face in faces_of(f) {
+        var at: [f32; 12] = [0.0f32; 12]
+        for i in 0usize..4 {
+            for k in 0usize..3 { at[i * 3 + k] = f32.nearest(face.corners[i][k] / 16.0) }
+        }
+        let (a, b, c) = (face.corners[0], face.corners[1], face.corners[2])
+        let p = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+        let q = [c[0] - b[0], c[1] - b[1], c[2] - b[2]]
+        let dir = facing([p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]])
+        // One that lies on a side of the block is hidden by what's beside it, as a model's would be.
+        let end = if dir % 2 != 0 { 16.0 } else { 0.0 }
+        let k: usize = if dir < 2 { 1 } else if dir < 4 { 2 } else { 0 }
+        var on_side = true
+        for o in face.corners {
+            if not ((o[k] - end).abs() < 0.01) { on_side = false }
+        }
+        var uv: [f32; 8] = [0.0f32; 8]
+        for i in 0usize..8 { uv[i] = f32.nearest(face.uv[i] * 16.0 / f.wide) }
+        var made = Quad { at: at, uv: uv, layer: -1, tint: -1, color: 0, dir: dir, cull: if on_side { dir } else { -1 }, shade: true, glow: false, pass: i32(if f.holes { CUTOUT } else { OPAQUE }) }
+        if let dyed = f.color {
+            made.tint = OWN
+            made.color = u32(dyed[0]) | u32(dyed[1]) << 8 | u32(dyed[2]) << 16
+        }
+        lay(layers, mut missing, mut out, "minecraft:entity/{f.texture}", f.texture, made, plain)
+    }
+}
+
+fn matches(key: List<(String, String?)>, state: State) -> bool {
+    for (k, v) in key {
+        if let has_value = state.get(k) {
+            if some(has_value) != v { return false }
+        }
+    }
+    return true
+}
+
+fn holds(when: Json, state: State) -> bool {
+    if let Json.Array(all) = when.get("OR") ?? Json.Null { return all.any(|w| holds(w, state)) }
+    if let Json.Array(all) = when.get("AND") ?? Json.Null { return all.all(|w| holds(w, state)) }
+    if let Json.Object(wants) = when {
+        for (k, v) in wants {
+            let value = state.get(k) else { return false }
+            let given = v.as_str() ?? "{v}"
+            if not given.split("|").contains(value) { return false }
+        }
+    }
+    return true
+}
+
+// A quad on its own, while the looks it's in are put together.
+struct Raw {
+    place: u32
+    spot: u32
+    bits: u32
+    paint: u32
+}
+
+// A list's number among those kept, which it's added to if it's new.
+fn numbered(ids: mut Map<List<u32>, u32>, all: mut List<List<u32>>, one: List<u32>) -> u32 {
+    if let had = ids.get(one) { return had }
+    let id = u32.wrap(all.len())
+    all.push(one.copy())
+    ids.insert(one.copy(), id)
+    return id
+}
+
+impl Baker {
+    pub fn new(states: own LinkedMap<String, String>, models: own LinkedMap<String, String>, layers: own Layers) -> Baker {
+        return Baker {
+            states: states, models: models, layers: layers, flat: Map(), flats: [], elements: [[]], made: Map(), place_ids: Map(), spot_ids: Map(), quad_ids: Map(), paint_ids: Map(), shape_ids: Map(), coat_ids: Map(), look_ids: Map(),
+            set_ids: Map(), places: [], spots: [], quads: [], paints: [], shapes: [], coats: [], looks: [], sets: [], missing: LinkedMap(),
+        }
+    }
+
+    // A model with what it has from its parents, `depth` of which led to it. Each is read from its text
+    // once, and only what's needed of it is kept.
+    fn flatten(mut self, id: String, depth: usize) -> usize {
+        let key = spaced(id)
+        if let had = self.flat.get(key) { return had }
+        var made = Flat { textures: Map(), elements: 0 }
+        var m = Json.Null
+        if let body = self.models.find(key) {
+            if let ok(v) = parse(body) { m = v }
+        }
+        for (k, v) in members(m, "textures") { made.textures.insert(k.copy(), v.as_str() ?? text(v, "sprite")) }
+        if let Json.Array(all) = m.get("elements") ?? Json.Null {
+            if not all.is_empty() {
+                self.elements.push(all)
+                made.elements = self.elements.len() - 1
+            }
+        }
+        let parent = text(m, "parent")
+        // One that's its own parent, however far up, would go on for ever.
+        if not parent.is_empty() and depth < 24 {
+            let up = self.flatten(parent, depth + 1)
+            for (k, v) in self.flats[up].textures {
+                if not made.textures.contains(k) { made.textures.insert(k.copy(), v.copy()) }
+            }
+            if made.elements == 0 { made.elements = self.flats[up].elements }
+        }
+        self.flats.push(made)
+        self.flat.insert(key, self.flats.len() - 1)
+        return self.flats.len() - 1
+    }
+
+    // The quads of one of a state's choices, by their numbers.
+    fn quads_of(mut self, choice: Choice) -> List<Raw> {
+        let key = "{choice.model} {choice.turn} {choice.locked}"
+        if let had = self.made.find(key) { return had.copy() }
+        let k = self.flatten(choice.model, 0)
+        var out: List<Quad> = []
+        for e in self.elements[self.flats[k].elements] { element(e, self.flats[k].textures, choice, self.layers, mut self.missing, mut out) }
+        let ids = self.keep(out)
+        self.made.insert(key, ids.copy())
+        return ids
+    }
+
+    fn keep(mut self, quads: List<Quad>) -> List<Raw> {
+        var out: List<Raw> = []
+        for q in quads {
+            // A zero below zero is the same place.
+            let at = q.at.map(|v| (v + 0.0f32).to_bits())
+            let uv = q.uv.map(|v| (v + 0.0f32).to_bits())
+            var place_key: [u32; 12] = [0; 12]
+            for i in 0usize..12 { place_key[i] = at[i] }
+            var spot_key: [u32; 8] = [0; 8]
+            for i in 0usize..8 { spot_key[i] = uv[i] }
+            let place = self.place_ids.get(place_key) ?? u32.wrap(self.places.len())
+            if place == u32.wrap(self.places.len()) {
+                self.places.push(q.at)
+                self.place_ids.insert(place_key, place)
+            }
+            let spot = self.spot_ids.get(spot_key) ?? u32.wrap(self.spots.len())
+            if spot == u32.wrap(self.spots.len()) {
+                self.spots.push(q.uv)
+                self.spot_ids.insert(spot_key, spot)
+            }
+            let bits = u32.wrap(q.dir) << 16 | u32.wrap(q.cull + 1) << 19 | (if q.shade { 1u32 << 22 } else { 0 }) | (if q.glow { 1u32 << 23 } else { 0 }) | u32.wrap(q.pass) << 24
+            let color = (u32.wrap(q.layer), q.color | u32.wrap(q.tint + 2) << 24)
+            let paint = self.paint_ids.get(color) ?? u32.wrap(self.paints.len())
+            if paint == u32.wrap(self.paints.len()) {
+                self.paints.push(color)
+                self.paint_ids.insert(color, paint)
+            }
+            out.push(Raw { place: place, spot: spot, bits: bits, paint: paint })
+        }
+        return out
+    }
+
+    fn choices(mut self, v: Json) -> List<List<Raw>> {
+        let Json.Array(all) = v else { return [self.quads_of(choice_of(v))] }
+        var out: List<List<Raw>> = []
+        for c in all {
+            let choice = choice_of(c)
+            let quads = self.quads_of(choice)
+            for _ in 0..choice.weight { out.push(quads.copy()) }
+        }
+        // The rest counts on there being one.
+        if out.is_empty() { out.push([]) }
+        return out
+    }
+
+    // The texture of a block's crumbs, which stands in for one that's missing.
+    fn particle(mut self, file: Json) -> String {
+        let wood = String("minecraft:block/oak_planks")
+        for (_, v) in members(file, "variants") {
+            let model = text(if let first = v.at(0) { first } else { v.copy() }, "model")
+            if model.is_empty() { return wood }
+            let k = self.flatten(model, 0)
+            if let found = resolve(self.flats[k].textures, String("#particle")) { return spaced(found) }
+            return wood
+        }
+        return wood
+    }
+
+    /// The set of looks each of a block's states has, in the order of the states' numbers.
+    pub fn bake(mut self, states: List<State>) -> List<u32> {
+        var out: List<u32> = []
+        if states.is_empty() { return out }
+        var file = Json.Null
+        if let body = self.states.find(states[0].name) {
+            if let ok(v) = parse(body) { file = v }
+        }
+        // The variants, each with what its key asks for, and the looks it gives.
+        var variants: List<(List<(String, String?)>, List<List<Raw>>)> = []
+        let has_variants = file.get("variants") != none
+        for (key, v) in members(file, "variants") {
+            var wants: List<(String, String?)> = []
+            if not key.is_empty() and key != "normal" {
+                for pair in key.split(",") {
+                    if let (k, value) = pair.split_once("=") { wants.push((k, some(value))) } else { wants.push((pair.copy(), none)) }
+                }
+            }
+            variants.push((wants, self.choices(v)))
+        }
+        var multipart: List<(Json, List<List<Raw>>)> = []
+        if not has_variants {
+            if let Json.Array(all) = file.get("multipart") ?? Json.Null {
+                for part in all { multipart.push((part.get("when") ?? Json.Null, self.choices(part.get("apply") ?? Json.Null))) }
+            }
+        }
+        for state in states {
+            var looks: List<List<Raw>> = []
+            for (wants, given) in variants {
+                if not matches(wants, state) { continue }
+                looks = given.copy()
+                break
+            }
+            if not multipart.is_empty() {
+                // The game picks each part's look with the same number, so the first look goes with the first.
+                var used: List<usize> = []
+                var most: usize = 1
+                for (i, part) in multipart.enumerate() {
+                    if part.0 != Json.Null and not holds(part.0, state) { continue }
+                    used.push(i)
+                    most = most.max(part.1.len())
+                }
+                for k in 0..most {
+                    var quads: List<Raw> = []
+                    for i in used { quads.extend(multipart[i].1[k % multipart[i].1.len()]) }
+                    looks.push(quads)
+                }
+            }
+            let figures = figures_of(state)
+            if not figures.is_empty() {
+                let plain = self.particle(file)
+                let under = if looks.is_empty() { List<Raw>() } else { looks[0].copy() }
+                looks = []
+                for look in figures {
+                    var quads: List<Quad> = []
+                    for f in look { figure_quads(f, plain, self.layers, mut self.missing, mut quads) }
+                    var ids = under.copy()
+                    ids.extend(self.keep(quads))
+                    looks.push(ids)
+                }
+            }
+            if looks.is_empty() { looks.push([]) }
+            out.push(self.set_of(looks))
+        }
+        return out
+    }
+
+    fn set_of(mut self, looks: List<List<Raw>>) -> u32 {
+        var set: List<u32> = []
+        for look in looks {
+            var shape: List<u32> = []
+            var coat: List<u32> = []
+            for q in look {
+                let slot = coat.position(|p| p == q.paint) ?? coat.len()
+                if slot == coat.len() { coat.push(q.paint) }
+                let key = (q.place, q.spot, q.bits | u32.wrap(slot))
+                let id = self.quad_ids.get(key) ?? u32.wrap(self.quads.len())
+                if id == u32.wrap(self.quads.len()) {
+                    self.quads.push(Kept { place: q.place, spot: q.spot, bits: key.2 })
+                    self.quad_ids.insert(key, id)
+                }
+                shape.push(id)
+            }
+            let pair = (numbered(mut self.shape_ids, mut self.shapes, shape), numbered(mut self.coat_ids, mut self.coats, coat))
+            let id = self.look_ids.get(pair) ?? u32.wrap(self.looks.len())
+            if id == u32.wrap(self.looks.len()) {
+                self.looks.push(Look { shape: pair.0, coat: pair.1 })
+                self.look_ids.insert(pair, id)
+            }
+            set.push(id)
+        }
+        return numbered(mut self.set_ids, mut self.sets, set)
+    }
+}

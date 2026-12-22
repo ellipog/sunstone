@@ -1,0 +1,168 @@
+// Asks whether how quickly an answer comes tells what's hidden. The server keeps what it has made, makes some
+// of it before anyone asks, and makes it again once a chunk in it is saved. If the next one to ask has to wait
+// for that, then anyone who keeps asking can tell where chunks are being saved, and so where people are
+// underground, which `/events` is careful not to say.
+//
+//     calx run --release tests/hidden/ahead.calx -- SERVER CLIENT.jar BLOCKS.json WORLD NEW_FOLDER PORT
+//
+// It copies two regions of WORLD, which is only read. In one of them, blocks deep in the rock are changed,
+// and half of its tiles are left alone. It also checks that an answer is the same however it came about.
+// Times say little on a busy machine, so run it on a quiet one.
+import std.env.{args}
+import std.fs.{copy, exists, make_dir_all}
+import std.http.sse.{EventSource, connect}
+import std.process.{exit}
+import std.thread
+import std.time.{Instant}
+import area.{read_area, read_table, steps}
+import edit.{hidden, put_blocks, read_chunk, save_chunk}
+import scene.{serve}
+import tiles.{ask}
+
+const ROUNDS: usize = 4
+const EACH: usize = 6
+
+// How long an answer took, in milliseconds, and what it was: its status, headers and body.
+struct Timed {
+    ms: f64
+    head: String
+    body: List<u8>
+}
+
+fn time(url: String) -> Timed ! Error {
+    let start = unsafe { Instant.now() }
+    let res = try ask(url)
+    let ms = unsafe { Instant.now() }.secs_since(start) * 1000.0
+    var head: List<String> = ["{res.status}"]
+    for h in res.headers { if h.name.to_lower_root() != "date" { head.push("{h.name}: {h.value}") } }
+    return Timed { ms: ms, head: head.join(", "), body: res.body.copy() }
+}
+
+fn middle(list: List<f64>) -> f64 {
+    var sorted = list.copy()
+    sorted.sort_by(|a, b| a.total_cmp(b))
+    return sorted[sorted.len() / 2]
+}
+
+// How often one time tells the changed from the rest, with the best line to draw between them.
+fn told(changed: List<f64>, rest: List<f64>) -> f64 {
+    var best = 0.5
+    for line in changed {
+        let right = changed.count(|t| t >= line) + rest.count(|t| t < line)
+        best = best.max(f64.nearest(right) / f64.nearest(changed.len() + rest.len()))
+    }
+    return best
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[4].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let folder = "{world}/dimensions/minecraft/overworld/region"
+    try make_dir_all(folder)
+    for r in ["r.0.0.mca", "r.-1.0.mca"] { try copy("{a[3]}/dimensions/minecraft/overworld/region/{r}", "{folder}/{r}") }
+    try copy("{a[3]}/level.dat", "{world}/level.dat")
+    let area = try read_area(folder, table, 0, 0, 32)
+    let far = steps(area, table)
+    // Tiles with rock in the middle to change, away from the other region, every other one to be left alone.
+    var spots: List<(i32, i32)> = []
+    var still: List<(i32, i32)> = []
+    for i in 0..64 {
+        let t = (i % 8, i / 8)
+        if t.0 < 2 or t.0 > 6 or hidden(area, table, far, t.0, t.1) == none { continue }
+        if spots.len() <= still.len() { spots.push(t) } else { still.push(t) }
+    }
+    if spots.len() < EACH or still.len() < EACH { fail "this region has too little rock to try this on" }
+    spots.truncate(EACH)
+    still.truncate(EACH)
+    let url = "http://127.0.0.1:{a[5]}"
+    var bad = 0
+
+    // However it came about, an answer is the same: made when asked for, kept, or made ahead.
+    let paths: List<String> = ["overview/0/0", "overview/-1/0", "tile/0/3/0/0", "tile/0/3/-1/0", "tile/0/2/1/1", "tile/0/1/2/1", "tile/0/1/-2/3", "tile/3/3", "tile/-3/2"]
+    var asked: List<Timed> = []
+    var child = try serve(a[0], a[1], world, a[5], ["--on-demand"])
+    for p in paths {
+        let first = try time("{url}/{p}")
+        let kept = try time("{url}/{p}")
+        if first.head != kept.head or first.body != kept.body {
+            println("  FAILS /{p} says whether it was kept: {first.head} at first, and then {kept.head}")
+            bad += 1
+        }
+        asked.push(first)
+    }
+    child.kill()
+    _ = child.wait()
+    child = try serve(a[0], a[1], world, a[5])
+    unsafe { thread.sleep(6000000000) }
+    var quick = 0
+    for (i, p) in paths.enumerate() {
+        let t = try time("{url}/{p}")
+        if t.head != asked[i].head or t.body != asked[i].body {
+            println("  FAILS /{p} isn't the same when it's made ahead: {t.head} against {asked[i].head}")
+            bad += 1
+        }
+        if t.ms < asked[i].ms / 4.0 { quick += 1 }
+    }
+    if bad == 0 { println("  ok    {paths.len()} answers are the same made when asked for, kept, or made ahead, headers and all; {quick} of them came sooner made ahead") }
+
+    // Then what a save deep down does to the time an answer takes, with nobody listening and with somebody.
+    let wide: List<(String, String, String)> = [("a tile of level 3", "tile/0/3/0/0", "tile/0/3/-1/0"), ("an overview", "overview/0/0", "overview/-1/0"), ("a tile of level 1", "tile/0/1/{spots[0].0 >> 1}/{spots[0].1 >> 1}", "tile/0/1/-3/2")]
+    var stream: EventSource? = none
+    for listening in [false, true] {
+        println("with {if listening { "somebody" } else { "nobody" }} listening to /events:")
+        if listening { stream = some(try connect("{url}/events")) }
+        var moved: List<f64> = []
+        var rest: List<f64> = []
+        var over: List<List<f64>> = [[], [], []]
+        var beside: List<List<f64>> = [[], [], []]
+        for round in 0usize..ROUNDS {
+            // Everything is asked for until it's kept, so that only a save can make it slow.
+            for _ in 0..3 {
+                for t in spots { _ = try ask("{url}/tile/{t.0}/{t.1}") }
+                for t in still { _ = try ask("{url}/tile/{t.0}/{t.1}") }
+                for w in wide {
+                    _ = try ask("{url}/{w.1}")
+                    _ = try ask("{url}/{w.2}")
+                }
+            }
+            // An overview is good for 5 seconds after it's made, whatever happens.
+            unsafe { thread.sleep(5500000000) }
+            for t in spots {
+                let at = hidden(area, table, far, t.0, t.1)!
+                var root = try read_chunk(folder, at.0 >> 4, at.2 >> 4)
+                put_blocks(mut root, [at], ["diamond_block", "gold_block", "emerald_block", "lapis_block"][round % 4])
+                try save_chunk(folder, at.0 >> 4, at.2 >> 4, root)
+            }
+            unsafe { thread.sleep(4000000000) }
+            // The widest first, as whatever is asked for first has most of the work to wait for.
+            // The first answer after a pause is slower whatever it is, so one is asked for that nobody counts,
+            // and which of two comes first changes from round to round.
+            _ = try time("{url}/world.json")
+            for (i, w) in wide.enumerate() {
+                if round % 2 == 0 { over[i].push((try time("{url}/{w.1}")).ms) }
+                beside[i].push((try time("{url}/{w.2}")).ms)
+                if round % 2 == 1 { over[i].push((try time("{url}/{w.1}")).ms) }
+            }
+            for i in 0usize..EACH {
+                moved.push((try time("{url}/tile/{spots[i].0}/{spots[i].1}")).ms)
+                rest.push((try time("{url}/tile/{still[i].0}/{still[i].1}")).ms)
+            }
+        }
+        let share = told(moved, rest)
+        let tells = share >= 0.85
+        if tells { bad += 1 }
+        println("  {if tells { "FAILS" } else { "ok   " }} a tile takes {middle(moved):.2} ms after a hidden change in it, and {middle(rest):.2} ms without one: one answer tells which {share * 100.0:.0}% of the time")
+        for (i, w) in wide.enumerate() {
+            let slow = middle(over[i]) > middle(beside[i]) * 4.0 and middle(over[i]) > middle(beside[i]) + 1.0
+            if slow { bad += 1 }
+            println("  {if slow { "FAILS" } else { "ok   " }} {w.0} takes {middle(over[i]):.2} ms after a hidden change under it, and {middle(beside[i]):.2} ms without one")
+        }
+    }
+    if let s = stream { s.close() }
+    child.kill()
+    _ = child.wait()
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}

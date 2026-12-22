@@ -1,0 +1,73 @@
+// What the tests that time answers share: how long one took, and whether two sets of times can be told apart.
+import std.time.{Instant}
+import tiles.{ask}
+
+/// How long an answer took, in milliseconds, and what it was: its status, headers and body.
+pub struct Timed {
+    pub ms: f64
+    pub head: String
+    pub body: List<u8>
+}
+
+pub fn time(url: String) -> Timed ! Error {
+    let start = unsafe { Instant.now() }
+    let res = try ask(url)
+    let ms = since(start)
+    var head: List<String> = ["{res.status}"]
+    for h in res.headers { if h.name.to_lower_root() != "date" { head.push("{h.name}: {h.value}") } }
+    return Timed { ms: ms, head: head.join(", "), body: res.body.copy() }
+}
+
+/// The milliseconds since a moment.
+pub fn since(start: Instant) -> f64 {
+    return unsafe { Instant.now() }.secs_since(start) * 1000.0
+}
+
+pub fn middle(list: List<f64>) -> f64 {
+    if list.is_empty() { return 0.0 }
+    var sorted = list.copy()
+    sorted.sort_by(|a, b| a.total_cmp(b))
+    return sorted[sorted.len() / 2]
+}
+
+/// The average without the slowest and quickest tenth, which are mostly the machine doing something else.
+pub fn average(list: List<f64>) -> f64 {
+    var sorted = list.copy()
+    sorted.sort_by(|a, b| a.total_cmp(b))
+    let cut = sorted.len() / 10
+    let kept = sorted[cut..sorted.len() - cut]
+    return if kept.is_empty() { 0.0 } else { kept.sum() / f64.nearest(kept.len()) }
+}
+
+/// How often one time tells the first set from the second, with the best line to draw between them. Half is
+/// no better than guessing.
+pub fn told(slow: List<f64>, rest: List<f64>) -> f64 {
+    var best = 0.5
+    for line in slow {
+        let right = slow.count(|t| t >= line) + rest.count(|t| t < line)
+        best = best.max(f64.nearest(right) / f64.nearest(slow.len() + rest.len()))
+    }
+    return best
+}
+
+/// What rounds of one difference come to: its middle, and in how many rounds it was over nothing.
+pub struct Trend {
+    pub middle: f64
+    pub over: usize
+    pub rounds: usize
+}
+
+pub fn trend(list: List<f64>) -> Trend {
+    return Trend { middle: middle(list), over: list.count(|d| d > 0.0), rounds: list.len() }
+}
+
+impl Trend {
+    /// Whether it's there: in nine rounds of ten or more, and by more than a clock's own unsteadiness.
+    pub fn is_there(self, least: f64) -> bool {
+        return self.over * 10 >= self.rounds * 9 and self.middle > least
+    }
+
+    pub fn said(self) -> String {
+        return "{self.middle:.3} ms, slower in {self.over} of {self.rounds} rounds"
+    }
+}

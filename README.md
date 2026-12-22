@@ -1,0 +1,91 @@
+# Sunstone
+
+A 3D map of a Minecraft world in the browser, read straight from the world's own files. It makes no second copy of the world, and never writes to it.
+
+This is a demo that runs beside a world folder. It isn't a server plugin yet, so it has no live players.
+
+## Running it
+
+You need [Calx](https://calxlang.com), [Bun](https://bun.sh) and Minecraft's client jar for the world's version, which the textures come from.
+
+```sh
+cd web && bun install && bun run build && cd ..
+calx build --release server/sunstone.calx -o sunstone
+./sunstone PATH/TO/WORLD --jar PATH/TO/client.jar
+```
+
+Then open http://127.0.0.1:8123. Only this machine can reach it.
+
+## Finding your way
+
+| | |
+| --- | --- |
+| Move | Drag, or W A S D |
+| Turn and tilt | Right-drag, Shift and drag, two fingers, or drag the compass. Press it to face north |
+| Zoom | Scroll, or pinch |
+| Time of day | Drag the sun round the stone |
+| A block's name and a link to it | Click it, or press Enter for the one in the middle |
+| Go somewhere | Type x and z over the coordinates |
+
+## Options
+
+| Option | What it does | Without it |
+| --- | --- | --- |
+| `--jar FILE` | Minecraft's client jar, which textures and models come from | Needed |
+| `--pack FILE` | A resource pack or a mod's jar whose look goes over the game's. Give it again for more, the topmost last | None |
+| `--port N` | The port on this machine | 8123 |
+| `--threads N` | How many threads read the world | 4 |
+| `--memory N` | About how many megabytes to use, not counting the 30 to 50 it needs for itself. Each reading thread takes about 16 of them, and the rest keeps finished tiles and what they're made of | 192 |
+| `--behind-proxy` | Tells visitors apart by the last address in `X-Forwarded-For` | By the address that connects |
+| `--show-nether` | Shows the Nether and any other dimension with a roof | They're left out |
+| `--on-demand` | Makes nothing before someone asks | The far view near the spawn is made ahead |
+| `--timings` | Says with each tile how long it took to make | Left out |
+| `--pretend N` | Makes up N players who walk about near the spawn | None |
+| `--report` | Prints how much is kept in memory every ten seconds | Left out |
+| `--data DIR`, `--web DIR` | Where `blocks.json` and the built page are | `data`, `web/dist` |
+
+## Running it for others
+
+Sunstone only listens on the machine it runs on. To let others in, put a web server such as nginx or Caddy in front of it, on the same machine. **Don't open its port to the internet by itself.** It has no HTTPS, and it doesn't time out a visitor who connects and then says nothing.
+
+What follows is worked out from what the server lacks, and hasn't been tried behind either of them yet. In the web server in front:
+
+- Send everything on to `http://127.0.0.1:8123`, and start Sunstone with `--behind-proxy`. Without that, all visitors count as one and share one visitor's limits.
+- Have it add the visitor's address to `X-Forwarded-For`. Only the last address in it is trusted.
+- Don't buffer `/events` or `/tiles`. Both send a little at a time.
+- Limit how long a request's head may take and how large it may be. 10 seconds and 8 KB are plenty.
+- Limit how many connections one address may have. 32 is plenty.
+
+On the machine:
+
+- **Memory:** at its busiest it takes `--memory` plus 30 to 50 MB, and about a quarter of a megabyte more for each visitor who's there at the same moment. When it's quiet again it gives much of that back. On a Mac, `ps` and Activity Monitor's "Real Memory" also count some of what it has given back.
+
+  | Options | At its busiest | At rest | Finished tiles kept |
+  | --- | --- | --- | --- |
+  | None | 240 MB | 165 MB | 55 MB, enough for five visitors in five places |
+  | `--memory 128` | 170 MB | 90 MB | 20 MB, enough for one or two |
+  | `--memory 32 --threads 1` | 100 MB, as it starts | 50 MB | 7 MB, less than one view |
+
+  With less, the map works the same, but coming back to a place takes as long as the first time.
+- **Many visitors:** 500 at once, all moving, used about three cores here and saw near tiles in about a millisecond. Far land nobody has looked at before can take seconds while many explore new places at the same moment.
+- **Processor:** `--threads 1` or `2` leaves more for the game if both share a small machine. New tiles come more slowly then.
+- **Files:** it only reads the world, so it can run as a user who can't write there.
+
+## What visitors can see
+
+- Blocks near open sky, and the mobs that stand there. Ores, caves and rooms deeper in never leave the server.
+- A dimension with a roof has no open sky, so no rule can tell a hall someone built from a cavern. **With `--show-nether`, closed halls there may show.**
+- `--timings` says a little about how much is stored in a tile. Leave it off on a map others can reach.
+
+`tests/hidden/` tries to find what's hidden from what the map sends. Its `all.calx` runs everything and says how.
+
+## The parts
+
+- `server/`: reads chunks and serves tiles, in Calx.
+- `web/`: the page, in TypeScript and WebGL 2, with no libraries.
+- `data/blocks.json`: the game's block states, and which sides of each are closed, written from Calcite's own tables by `tools/blocktable/`.
+- `tools/`: measuring, checking and taking pictures.
+- `tests/`: the server's own tests, and those for what's hidden.
+- `docs/contract.md`: what the parts agree on.
+
+Familjen Grotesk is used under the SIL Open Font License, in `web/familjen-grotesk.LICENSE`. Not an official Minecraft product, and not approved by or associated with Mojang or Microsoft.

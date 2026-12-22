@@ -1,0 +1,92 @@
+// A server whose log can't be written: on a full disk, or to a program that's gone. And streams of events that
+// nobody reads, with 200 made-up players to tell of.
+//
+//     calx run --release tests/edges/logs.calx -- SERVER CLIENT.jar NEW_FOLDER PORT
+//
+// The full disk is a small image it makes in NEW_FOLDER, on macOS only, and lets go of again.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all}
+import std.net.{Conn, Event, Net}
+import std.process.{Child, Command, Stdio, exit}
+import std.thread
+import make.{OVERWORLD, age, land, level, put}
+import run.{Setup, ask, start}
+
+fn main() ! Error {
+    let a = args()
+    let out = try absolute(a[2])
+    if exists(out) { fail "{out} is there already; name a new folder" }
+    let world = "{out}/world"
+    try level(world, "Logs", 32, 64, 32)
+    // Blocks nobody knows, a new one in each chunk, so that there's always something to say.
+    var l = land()
+    for i in 0..8 { l.edits.push((i, 64, 3, "mod:thing_{i}_{"x".repeat(200)}")) }
+    try put("{world}/{OVERWORLD}", l.square(0, 0, 16))
+    try age("{world}/{OVERWORLD}")
+    let server = try absolute(a[0])
+    var found: usize = 0
+    let line = "'{server}' '{world}' --jar '{a[1]}' --port {a[3]}"
+
+    // To a program that reads one line and leaves.
+    if not (try lives("exec {line} 2>&1 | head -1 > /dev/null", a[3])) {
+        found += 1
+        eprintln("FOUND with a log nobody reads any more, the server stops")
+    } else { eprintln("ok    a log nobody reads any more") }
+
+    // To a disk with no room left.
+    let disk = "{out}/disk"
+    try make_dir_all(disk)
+    try Command.new("hdiutil").args(["create", "-quiet", "-size", "2m", "-fs", "HFS+", "-volname", "edges-full", "{out}/disk.dmg"]).run()
+    try Command.new("hdiutil").args(["attach", "-quiet", "-nobrowse", "-mountpoint", disk.copy(), "{out}/disk.dmg"]).run()
+    let fine = try lives("exec {line} > '{disk}/log' 2>&1", a[3], "{disk}/filler")
+    try Command.new("hdiutil").args(["detach", "-quiet", "-force", disk.copy()]).run()
+    if not fine {
+        found += 1
+        eprintln("FOUND with its log on a full disk, the server stops")
+    } else { eprintln("ok    a log on a full disk") }
+
+    // Sixteen streams that nobody reads, each told of 200 players a few times a second.
+    var site = (try start(Setup { server: server, jar: a[1].copy(), port: a[3].copy() }, world, "{out}/server.log", ["--pretend", "200"])) else { fail "it didn't start; see {out}/server.log" }
+    unsafe { thread.sleep(2500000000) }
+    let before = site.memory()
+    let net = try Net.new()
+    var conns: List<Conn> = []
+    for _ in 0..16 { conns.push(try net.connect("127.0.0.1", u16.parse(a[3]) ?? 8140)) }
+    var events: List<Event> = []
+    var most = before
+    for turn in 0..150 {
+        net.poll(100, mut events)
+        for e in events { if let Connected(k) = e { net.write(k, "GET /events HTTP/1.1\r\nHost: a\r\n\r\n".to_bytes()) } }
+        if turn % 10 == 0 { most = most.max(site.memory()) }
+    }
+    for k in conns { net.abort(k) }
+    if most > before + 60 or not site.alive() {
+        found += 1
+        eprintln("FOUND streams nobody reads take it from {before} to {most} MB")
+    } else { eprintln("ok    streams nobody reads: from {before} to {most} MB") }
+    site.stop()
+    if found > 0 { exit(1) }
+}
+
+// Whether a server started by a shell's line still answers once it has had plenty to say.
+fn lives(line: String, port: String, fill: String = "") -> bool ! Error {
+    var child: Child = try Command.new("/bin/sh").args(["-c", line.copy()]).stdout(Stdio.Null).stderr(Stdio.Null).own_group().ends_with_this().spawn()
+    let url = "http://127.0.0.1:{port}"
+    var up = false
+    for _ in 0..300 {
+        unsafe { thread.sleep(30000000) }
+        if ask("{url}/world.json").status == 200 {
+            up = true
+            break
+        }
+        if child.try_wait() != none { break }
+    }
+    if not fill.is_empty() { _ = try Command.new("dd").args(["if=/dev/zero", "of={fill}", "bs=1024"]).stderr(Stdio.Null).status() }
+    for z in 0..4 { for x in 0..4 { _ = ask("{url}/tile/0/{x}/{z}") } }
+    unsafe { thread.sleep(400000000) }
+    let still = ask("{url}/tile/0/0/0").status == 200
+    child.kill_tree()
+    _ = child.wait()
+    unsafe { thread.sleep(200000000) }
+    return up and still
+}

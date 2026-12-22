@@ -1,0 +1,230 @@
+/// Many visitors moving about the map at once, each asking for what the page would draw around them, the
+/// nearest first. Says how long answers took, what the server spent on them, and what each visitor costs.
+///
+///     calx run --release tests/load.calx -- PORT VISITORS SECONDS [SERVER'S PROCESS NUMBER]
+///
+/// Start the server with `--behind-proxy`, as each visitor has an address of its own, given as a proxy would.
+/// Two in three are near the spawn, where most people look, and the rest are anywhere. Run it on a quiet
+/// machine: what it says of time means little otherwise. The server's processor time means something still.
+module tests.load
+
+import std.env.{args}
+import std.http.{get}
+import std.json.{Json, parse}
+import std.net.{Conn, Event, Net}
+import std.process.{Command}
+import std.random.{Random}
+import std.time.{Instant}
+import std.zlib.{Format, decompress}
+
+// How far each level is drawn, in its own tiles, and how many connections a visitor has.
+const REACH: [i32; 4] = [13, 6, 6, 6]
+const CONNECTIONS: usize = 2
+
+struct Visitor {
+    x: f64
+    z: f64
+    // Which way they're going, in blocks a second, and when they next change their mind.
+    vx: f64
+    vz: f64
+    turn_at: f64
+    planned_at: f64
+    has: Set<u64>
+    // What's wanted, the nearest last.
+    wants: List<(i32, i32, i32, i32)>
+}
+
+struct Line {
+    conn: Conn
+    visitor: usize
+    // What's being waited for: its level, and when it was asked for. -1 for nothing.
+    level: i32
+    what: u64
+    since: Instant
+    got: List<u8>
+}
+
+fn key(level: i32, x: i32, z: i32) -> u64 {
+    return u64.wrap(level) << 48 | u64.wrap(x & 0xFFFFFF) << 24 | u64.wrap(z & 0xFFFFFF)
+}
+
+impl Visitor {
+    // Works out what's in sight and not there yet: the finest near them, and coarser further out.
+    fn plan(mut self) {
+        self.wants.clear()
+        for level in 0..4 {
+            let size = 64i32 << u32.wrap(level)
+            let cx = i32.saturate(self.x) / size
+            let cz = i32.saturate(self.z) / size
+            let r = REACH[usize.wrap(level)]
+            for z in -r..r + 1 {
+                for x in -r..r + 1 {
+                    let off = x * x + z * z
+                    if off > r * r { continue }
+                    // The finest are only drawn far out in the way they look.
+                    if level == 0 and off > 36 and f64(x) * self.vx + f64(z) * self.vz < 0.0 { continue }
+                    if self.has.contains(key(level, cx + x, cz + z)) { continue }
+                    self.wants.push((off * size / 64 * size / 64, level, cx + x, cz + z))
+                }
+            }
+        }
+        self.wants.sort()
+        self.wants.reverse()
+    }
+}
+
+// The server's processor time in seconds, and its memory in megabytes.
+fn usage(pid: String) -> (f64, f64) {
+    if pid.is_empty() { return (0.0, 0.0) }
+    let ok(o) = Command.new("ps").args(["-o", "time=,rss=", "-p", pid.copy()]).output() else { return (0.0, 0.0) }
+    let words = (String.from_utf8(o.stdout) ?? String()).trim().split(" ").filter(|w| not w.is_empty())
+    if words.len() < 2 { return (0.0, 0.0) }
+    var secs = 0.0
+    for part in words[0].split(":") { secs = secs * 60.0 + (f64.parse(part) ?? 0.0) }
+    return (secs, (f64.parse(words[1]) ?? 0.0) / 1024.0)
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 3 { fail "it takes PORT VISITORS SECONDS [SERVER'S PROCESS NUMBER]" }
+    let port = u16.parse(a[0]) ?? 8133
+    let count = usize.parse(a[1]) ?? 100
+    let secs = f64.parse(a[2]) ?? 20.0
+    let pid = if a.len() > 3 { a[3].copy() } else { String() }
+    var r = get("http://127.0.0.1:{port}/world.json", [], 10000, 1 << 24)
+    let res = try r.wait()
+    let about = try parse(String.from_utf8(try decompress(res.body, Format.Gzip, 1 << 24)) ?? String())
+    let spawn = about.get("spawn") ?? Json.Null
+    let (sx, sz) = ((spawn.at(0) ?? Json.Null).as_f64() ?? 0.0, (spawn.at(2) ?? Json.Null).as_f64() ?? 0.0)
+    var regions: List<(f64, f64)> = []
+    if let Json.Array(all) = about.get("regions") ?? Json.Null {
+        for p in all { regions.push(((p.at(0) ?? Json.Null).as_f64() ?? 0.0, (p.at(1) ?? Json.Null).as_f64() ?? 0.0)) }
+    }
+    if regions.is_empty() { fail "the world has no regions" }
+
+    var random = Random.new(11)
+    let (cpu0, memory0) = usage(pid)
+    let net = try Net.new()
+    var visitors: List<Visitor> = []
+    var lines: List<Line> = []
+    // Which line each connection is, by its slot.
+    var by_slot: List<usize> = []
+    let start = unsafe { Instant.now() }
+    for i in 0..count {
+        let r_at = random.index(regions.len())
+        let home = i % 3 != 0
+        visitors.push(Visitor {
+            x: if home { sx + random.uniform(-400.0, 400.0) } else { (regions[r_at].0 + random.float()) * 512.0 },
+            z: if home { sz + random.uniform(-400.0, 400.0) } else { (regions[r_at].1 + random.float()) * 512.0 },
+            vx: 1.0, vz: 0.0, turn_at: 0.0, planned_at: -10.0, has: Set(), wants: [],
+        })
+        for _ in 0..CONNECTIONS {
+            let c = try net.connect("127.0.0.1", port)
+            while by_slot.len() <= c.slot() { by_slot.push(0) }
+            by_slot[c.slot()] = lines.len()
+            lines.push(Line { conn: c, visitor: i, level: -1, what: 0, since: start, got: [] })
+        }
+    }
+    var times: List<List<f64>> = [[], [], [], []]
+    var bytes: u64 = 0
+    var statuses = Map<i32, i32>()
+    var closed = 0
+    var first_in: List<f64> = []
+    var events: List<Event> = []
+    var moved = 0.0
+    loop {
+        let now = unsafe { Instant.now() }.secs_since(start)
+        if now > secs { break }
+        // Everyone moves on a little, and now and then looks somewhere else or stops.
+        let step = now - moved
+        moved = now
+        for v in mut visitors {
+            if now >= v.turn_at {
+                v.turn_at = now + random.uniform(1.0, 5.0)
+                let speed = if random.chance(0.4) { 0.01 } else { random.uniform(20.0, 160.0) }
+                let (dx, dz) = (random.uniform(-1.0, 1.0), random.uniform(-1.0, 1.0))
+                v.vx = dx * speed
+                v.vz = dz * speed
+            }
+            v.x += v.vx * step
+            v.z += v.vz * step
+            if now - v.planned_at > 0.25 {
+                v.planned_at = now
+                v.plan()
+            }
+        }
+        for l in mut lines {
+            if l.level >= 0 { continue }
+            let (_, level, x, z) = visitors[l.visitor].wants.pop() else continue
+            visitors[l.visitor].has.insert(key(level, x, z))
+            let path = if level == 0 { "/tile/{x}/{z}" } else { "/tile/0/{level}/{x}/{z}" }
+            net.write(l.conn, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: gzip\r\nX-Forwarded-For: 10.0.{l.visitor / 250}.{l.visitor % 250}\r\n\r\n".to_bytes())
+            l.level = level
+            l.what = key(level, x, z)
+            l.since = unsafe { Instant.now() }
+        }
+        net.poll(5, mut events)
+        for e in events {
+            match e {
+                Received(c) => {
+                    let i = by_slot[c.slot()]
+                    _ = net.read(c, mut lines[i].got)
+                    if let (status, all) = whole(lines[i].got) {
+                        // What was put off is asked for again when they next look around.
+                        if status == 429 or status == 503 { visitors[lines[i].visitor].has.remove(lines[i].what) }
+                        bytes += u64(all)
+                        statuses.insert(status, (statuses.get(status) ?? 0) + 1)
+                        times[usize.wrap(lines[i].level)].push(unsafe { Instant.now() }.secs_since(lines[i].since) * 1000.0)
+                        lines[i].got.clear()
+                        lines[i].level = -1
+                        let v = lines[i].visitor
+                        if visitors[v].has.len() == 150 { first_in.push(now) }
+                    }
+                },
+                Closed(_) => closed += 1,
+                _ => {},
+            }
+        }
+    }
+    let (cpu1, memory1) = usage(pid)
+    var all: usize = 0
+    for t in times { all += t.len() }
+    println("{count} visitors for {secs:.0} s: {all} answers, {f64.nearest(all) / secs:.0} a second, {f64.nearest(bytes) / 1048576.0:.0} MB; statuses {statuses}; {closed} connections lost")
+    for (level, t) in times.enumerate() {
+        if t.is_empty() { continue }
+        var sorted = t.copy()
+        sorted.sort_by(|p, q| p.total_cmp(q))
+        let last = sorted.len() - 1
+        println("  level {level}: {sorted.len():>7} answers, {sorted[last / 2]:.2} ms median, {sorted[last * 95 / 100]:.2} at 95%, {sorted[last * 99 / 100]:.2} at 99%, {sorted[last]:.1} at most")
+    }
+    if not first_in.is_empty() {
+        first_in.sort_by(|p, q| p.total_cmp(q))
+        println("  half of them had their first 150 tiles after {first_in[first_in.len() / 2]:.2} s, and the last of {first_in.len()} after {first_in[first_in.len() - 1]:.2} s")
+    }
+    if not pid.is_empty() {
+        let cpu = cpu1 - cpu0
+        println("  the server used {cpu:.2} s of processor time: {cpu * 1000000.0 / f64.nearest(all.max(1)):.0} us an answer, {cpu / secs / f64.nearest(count) * 100.0:.3}% of a core a visitor")
+        println("  its memory went from {memory0:.0} to {memory1:.0} MB; each visitor was sent {f64.nearest(bytes) / f64.nearest(count) / 1048576.0:.1} MB")
+    }
+}
+
+// An answer's status and how many bytes it is in all, once all of it is there.
+fn whole(b: List<u8>) -> (i32, usize)? {
+    var end: usize = 0
+    var i: usize = 3
+    while i < b.len().min(4096) {
+        if b[i] == 10 and b[i - 1] == 13 and b[i - 2] == 10 {
+            end = i + 1
+            break
+        }
+        i += 1
+    }
+    if end == 0 { return none }
+    let head = String.from_utf8(b[..end]) ?? String()
+    let status = i32.parse(head[9..12]) ?? 0
+    var length: usize = 0
+    if let (_, rest) = head.split_once("Content-Length: ") {
+        if let (n, _) = rest.split_once("\r\n") { length = usize.parse(n) ?? 0 }
+    }
+    return if b.len() >= end + length { some((status, end + length)) } else { none }
+}

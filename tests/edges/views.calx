@@ -1,0 +1,115 @@
+// What the page draws where it's hard: the same patch of blocks near 0, 0 and at the world's border, which must
+// look the same, a tile with millions of sides that show, and real mobs with their data damaged at random.
+//
+//     calx run --release tests/edges/views.calx -- SERVER CLIENT.jar NEW_FOLDER PORT BORDERS_WORLD [TWISTED_WORLD]...
+//
+// BORDERS_WORLD is the world tests/edges/borders.calx leaves behind, and a TWISTED_WORLD one that
+// tests/edges/twist.calx does with `keep`.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all}
+import std.image.{Image}
+import std.nbt.{Tag}
+import std.process.{exit}
+import chrome.{Chrome, Page, start_chrome}
+import make.{OVERWORLD, age, land, level, put}
+import run.{Setup, Site, start}
+
+fn main() ! Error {
+    let a = args()
+    let out = try absolute(a[2])
+    if exists(out) { fail "{out} is there already; name a new folder" }
+    try make_dir_all("{out}/pictures")
+    let s = Setup { server: try absolute(a[0]), jar: a[1].copy(), port: a[3].copy() }
+    var chrome = try start_chrome("{out}/chrome")
+    var found: usize = 0
+
+    // The same patch, from the same side.
+    var site = try up(s, a[4], "{out}/borders.log")
+    let places: List<(str, i32, i32)> = [("near", 1056, 1056), ("border", 29999648, 29999648), ("other", -29999840, 29999904)]
+    var tabs: List<Page> = []
+    for (name, x, z) in places {
+        var p = try chrome.page(900, 600)
+        try p.open("http://{name}.localhost:{s.port}/#{x}/66/{z}/34/20/38/12")
+        tabs.push(p)
+    }
+    var place: usize = 0
+    for p in mut tabs {
+        let state = try p.settle(15.0)
+        // Close to the ground too, where a pixel is far less than a block.
+        let where = try p.run(String("(async () => \{ await new Promise(r => setTimeout(r, 1200)); const m = sunstone; const c = document.getElementById('map'); const f = m.find(450, 330); const v = m.view; return JSON.stringify([f && f.name, f && f.x - Math.round(v.x), f && f.y, f && f.z - Math.round(v.z)]) \})()"))
+        try p.shot("{out}/pictures/{places[place].0}.png")
+        eprintln("      {places[place].0}: {state}, a click gives {where} {p.errors.join(" | ")}")
+        p.close()
+        place += 1
+    }
+    let near = try Image.open("{out}/pictures/near.png")
+    for (name, _, _) in places[1..] {
+        let there = try Image.open("{out}/pictures/{name}.png")
+        // Away from the panels, which say other coordinates. Water and lava move, and which way some textures
+        // are turned goes by where they are, so a few in a hundred always differ.
+        var other: usize = 0
+        for y in 150usize..420 {
+            for x in 250usize..720 {
+                let (c, d) = (near.get(x, y), there.get(x, y))
+                if (i32(c.r) - i32(d.r)).abs() + (i32(c.g) - i32(d.g)).abs() + (i32(c.b) - i32(d.b)).abs() > 60 { other += 1 }
+            }
+        }
+        let share = f64.nearest(u64(other)) * 100.0 / (270.0 * 470.0)
+        if share > 6.0 {
+            found += 1
+            eprintln("FOUND {name}: {share:.1}% of the picture isn't as it is near 0, 0")
+        } else { eprintln("ok    {name}: {share:.2}% of the picture isn't as it is near 0, 0") }
+    }
+    site.stop()
+
+    // Pillars from the lowest block to the highest, each with air on every side.
+    let world = "{out}/pillars"
+    try level(world, "Pillars", 96, 200, 96)
+    var l = land()
+    l.ground = -63
+    var tall: List<(i32, i32, i32, String)> = []
+    for z in 0..16 { for x in 0..16 { if (x + z) % 2 == 0 { for y in -62..300 { tall.push((x, y, z, String("stone"))) } } } }
+    var chunks: List<(i32, i32, Tag)> = land().square(0, 0, 12)
+    l.edits = tall
+    chunks.extend(l.square(4, 4, 4))
+    try put("{world}/{OVERWORLD}", chunks)
+    try age("{world}/{OVERWORLD}")
+    site = try up(s, world, "{out}/pillars.log")
+    let bytes = site.ask("/tile/0/1/1").body.len()
+    found += try one(chrome, "pillars", "http://pillars.localhost:{s.port}/#96/200/96/300/20/35/12", "{out}/pictures/pillars.png", "a tile of {bytes >> 20} MB")
+    if not site.alive() {
+        found += 1
+        eprintln("FOUND the server stopped: {site.said()}")
+    }
+    site.stop()
+
+    for (k, w) in a[5..].enumerate() {
+        site = try up(s, w, "{out}/twisted-{k}.log")
+        // From the middle of the platform tools/zoo.calx makes.
+        found += try one(chrome, "twisted-{k}", "http://twisted-{k}.localhost:{s.port}/#256/91/704/90/0/50/12", "{out}/pictures/twisted-{k}.png", "mobs with damaged data")
+        site.stop()
+    }
+    chrome.stop()
+    if found > 0 { exit(1) }
+}
+
+// Opens a view, and gives 1 if it doesn't go on drawing.
+fn one(chrome: Chrome, name: String, address: String, picture: String, what: String) -> usize ! Error {
+    var p = try chrome.page(900, 600)
+    try p.open(address)
+    let state = try p.settle(20.0)
+    _ = try p.run(String("new Promise(r => setTimeout(r, 2500))"))
+    let frames = if p.hung { String("no") } else { try p.frames() }
+    let mobs = if p.hung { String() } else { try p.run(String("JSON.stringify([mobs.tally.mobs, mobs.tally.models, sunstone.tally.faces, Math.round(sunstone.tally.card)])")) }
+    let threw = p.errors.filter(|e| e.starts_with("threw"))
+    let fine = state == "ready" and (i32.parse(frames) ?? 0) > 0 and threw.is_empty()
+    eprintln("{if fine { "ok   " } else { "FOUND" }} {name}, {what}: {state}, {frames} frames in 0.6 s, mobs, models, sides and MB on the card {mobs} {threw[..threw.len().min(2)].join(" | ")}")
+    if not p.hung { try p.shot(picture) }
+    p.close()
+    return if fine { 0 } else { 1 }
+}
+
+fn up(s: Setup, world: String, log: String) -> Site ! Error {
+    let site = (try start(s, world, log)) else { fail "the server didn't start; see {log}" }
+    return site
+}

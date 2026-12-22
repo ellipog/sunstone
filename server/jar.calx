@@ -1,0 +1,146 @@
+/// A jar or a pack, read from disk a file at a time. The game's own jar is 40 MB, most of it never looked
+/// at, and a small server that also runs the game has no such room to spare while it starts.
+module server.jar
+
+import std.bytes.{u16_le, u32_le}
+import std.fs.{metadata, read, read_part}
+import std.zip.{Zip}
+import std.zlib.{Format, crc32, decompress}
+
+// What the records in it start with: the one at its end, one for each file in the list before that, and one
+// before each file itself.
+const END: u32 = 0x06054B50
+const LISTED: u32 = 0x02014B50
+const LOCAL: u32 = 0x04034B50
+// How long each is without the names and such that follow it, and the longest comment after the end.
+const END_SIZE: usize = 22
+const LISTED_SIZE: usize = 46
+const LOCAL_SIZE: usize = 30
+const COMMENT: usize = 65535
+/// The most a file in one may hold. The largest in the game's is a few MB.
+const LARGEST: usize = 1 << 28
+/// How much is read past a file's name and its bytes, for what else may be between the two.
+const SPARE: usize = 64
+
+struct Item {
+    name: String
+    size: usize
+    packed: usize
+    at: u64
+    method: u16
+    sum: u32
+}
+
+pub struct Jar {
+    path: String
+    items: List<Item>
+    by_name: Map<String, usize>
+    // All of one in a form that isn't read here, as one of more than 4 GB or 65,535 files has.
+    whole: Zip?
+}
+
+impl Jar {
+    pub fn open(path: String) -> Jar ! String {
+        var jar = Jar { path: path.copy(), items: [], by_name: Map(), whole: none }
+        if let list = try listed(path) {
+            jar.items = try items_in(list)
+        } else {
+            let bytes = match read(path) {
+                ok(b) => b,
+                err(e) => fail "{e}",
+            }
+            let zip = try Zip.open(bytes)
+            for i in 0..zip.len() { jar.items.push(Item { name: zip.name(i), size: 0, packed: 0, at: 0, method: 0, sum: 0 }) }
+            jar.whole = some(zip)
+        }
+        for (i, f) in jar.items.enumerate() { jar.by_name.insert(f.name.copy(), i) }
+        return jar
+    }
+
+    /// How many files and folders there are, and the name of one.
+    pub fn len(self) -> usize {
+        return self.items.len()
+    }
+
+    pub fn name(self, i: usize) -> String {
+        return self.items[i].name.copy()
+    }
+
+    pub fn find(self, name: String) -> usize? {
+        return self.by_name.get(name)
+    }
+
+    /// What a file in it holds.
+    pub fn read(self, i: usize) -> List<u8> ! String {
+        if let zip = self.whole { return try zip.read(i) }
+        let f = self.items[i].copy()
+        if f.size > LARGEST or f.packed > LARGEST { fail "{f.name} is too large" }
+        var got = try part(self.path, f.at, LOCAL_SIZE + f.name.len() + SPARE + f.packed)
+        if got.len() < LOCAL_SIZE or u32_le(got, 0) != LOCAL { fail "{f.name} isn't where the list says it is" }
+        let start = LOCAL_SIZE + usize(u16_le(got, 26)) + usize(u16_le(got, 28))
+        if start + f.packed > got.len() { got = try part(self.path, f.at, start + f.packed) }
+        if start + f.packed > got.len() { fail "{f.name} is cut off" }
+        let packed = got[start..start + f.packed].copy()
+        let bytes = match f.method {
+            0 => packed,
+            8 => match decompress(packed, Format.Raw, f.size) {
+                ok(b) => b,
+                err(e) => fail "{f.name}: {e}",
+            },
+            _ => fail "{f.name} is packed in a way that isn't known",
+        }
+        if bytes.len() != f.size or crc32(bytes) != f.sum { fail "{f.name} is spoiled" }
+        return bytes
+    }
+
+    pub fn read_named(self, name: String) -> List<u8> ! String {
+        let i = self.find(name) else { fail "there's no {name}" }
+        return try self.read(i)
+    }
+}
+
+fn part(path: String, from: u64, n: usize) -> List<u8> ! String {
+    return match read_part(path, from, n) {
+        ok(b) => b,
+        err(e) => fail "{e}",
+    }
+}
+
+// The list of what's in it, which is at its end, or `none` if that's in the longer form.
+fn listed(path: String) -> List<u8>? ! String {
+    let size = match metadata(path) {
+        ok(m) => m.size,
+        err(e) => fail "{e}",
+    }
+    let tail = usize.wrap(size.min(u64(END_SIZE + COMMENT)))
+    let end = try part(path, size - u64(tail), tail)
+    var i = end.len()
+    while i >= END_SIZE {
+        let at = i - END_SIZE
+        i -= 1
+        if u32_le(end, at) != END or at + END_SIZE + usize(u16_le(end, at + 20)) > end.len() { continue }
+        let (long, start) = (u32_le(end, at + 12), u32_le(end, at + 16))
+        if u16_le(end, at + 10) == 0xFFFF or long == 0xFFFFFFFF or start == 0xFFFFFFFF { return none }
+        if u64(start) + u64(long) > size { fail "its list of files is cut off" }
+        return some(try part(path, u64(start), usize(long)))
+    }
+    fail "it has no end, so it's no archive or it's cut off"
+}
+
+fn items_in(list: List<u8>) -> List<Item> ! String {
+    var out: List<Item> = []
+    var at: usize = 0
+    while at + LISTED_SIZE <= list.len() {
+        if u32_le(list, at) != LISTED { fail "its list of files is spoiled" }
+        let name_end = at + LISTED_SIZE + usize(u16_le(list, at + 28))
+        let next = name_end + usize(u16_le(list, at + 30)) + usize(u16_le(list, at + 32))
+        if next > list.len() { fail "its list of files is spoiled" }
+        if u16_le(list, at + 8) & 1 != 0 { fail "it's locked with a password" }
+        let name = String.from_utf8(list[at + LISTED_SIZE..name_end].copy()) else { fail "a file in it has a name that can't be read" }
+        out.push(Item {
+            name: name, size: usize(u32_le(list, at + 24)), packed: usize(u32_le(list, at + 20)), at: u64(u32_le(list, at + 42)), method: u16_le(list, at + 10), sum: u32_le(list, at + 16),
+        })
+        at = next
+    }
+    return out
+}

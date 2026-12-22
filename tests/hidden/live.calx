@@ -1,0 +1,181 @@
+// What happens to a server while the world under it changes and grows, as a real one does:
+//
+// - A chunk is saved again and moves in its region file, and another chunk takes its old place. A server
+//   that goes by where chunks were when it opened the file then shows the wrong chunk, and the sides of
+//   the chunks around it, ores and rooms and all.
+// - A region is made after the server was asked about it.
+// - There are more regions than the server may have open files, 256 for a program macOS starts.
+// - Somebody asks for far more places than the world has.
+//
+//     calx run --release tests/hidden/live.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT
+import std.env.{args}
+import std.fs.{exists}
+import std.http.{Request, get}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.process.{Child, exit}
+import area.{Table, read_table}
+import scene.{flat, serve, write_chunks, write_world}
+import raw.{send}
+import tiles.{ask, read_tile, unpack}
+
+const REGIONS: i32 = 300
+
+// Asks for a tile 24 times, 8 at once, so every thread of the server gets to answer, and says which of
+// some blocks the answers had and how many answers were alike.
+fn all(url: String, where: str, table: Table, names: List<String>) -> String ! Error {
+    var flying: List<Request> = []
+    var said = Map<String, i32>()
+    for _ in 0..3 {
+        // A chunk that's being saved gives 503 for a while, so this waits that out first.
+        _ = try ask("{url}{where}")
+        for _ in 0..8 { flying.push(get("{url}{where}", [], 5000, 1 << 26)) }
+        while not flying.is_empty() {
+            var r = flying.remove(0)
+            let res = try r.wait()
+            var held = "status {res.status}"
+            if res.status == 200 {
+                let t = try read_tile(try unpack(res.body), table.kinds)
+                for n in names {
+                    let count = t.blocks.count(|b| table.name(b.id) == "minecraft:{n}")
+                    if count > 0 { held.push_str(", {count} {n}") }
+                }
+            }
+            said.insert(held.copy(), (said.get(held) ?? 0) + 1)
+        }
+    }
+    var lines: List<String> = []
+    for (k, n) in said { lines.push("{n} × ({k})") }
+    lines.sort()
+    return lines.join(" and ")
+}
+
+fn memory(child: Child) -> u64 {
+    return unsafe { child.usage() }.peak_memory / 1048576
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[3].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let folder = "{world}/dimensions/minecraft/overworld/region"
+    let url = "http://127.0.0.1:{a[4]}"
+    var bad = 0
+
+    // A room of diamonds in the chunk at 20, 18, against the side of the one at 19, 18.
+    var s = flat("a moving chunk", 4, 4)
+    s.fill(64, 70, 45, 50, 36, 44, "air")
+    s.fill(64, 70, 44, 44, 36, 44, "diamond_block")
+    s.put(56, 64, 40, "gold_block")
+    // Far off in the same region, a chunk with nothing above y 20.
+    var low = flat("a low chunk", 0, 0)
+    low.fill(0, 127, 21, 63, 0, 127, "air")
+    low.fill(0, 127, 20, 20, 0, 127, "emerald_block")
+    try write_world([s, low], world, table)
+    // One chunk alone in each of many more regions, all copies of one.
+    var first = try RegionFile.open_read("{folder}/r.0.0.mca")
+    let plain = (try first.read(2, 2)) ?? Tag.End
+    let moved = (try first.read(19, 18)) ?? Tag.End
+    try first.close()
+    var many: List<(i32, i32, Tag)> = []
+    for i in 0..REGIONS {
+        var root = plain.copy()
+        _ = root.insert("xPos", Tag.Int((i + 10) * 32))
+        _ = root.insert("zPos", Tag.Int(0))
+        many.push(((i + 10) * 32, 0, root))
+    }
+    // A hundred files at a time, as this has to do with 256 too.
+    for i in 0usize..3 { try write_chunks(many[i * 100..(i + 1) * 100], folder) }
+
+    var child = try serve(a[0], a[1], world, a[4])
+    let look: List<String> = ["gold_block", "emerald_block", "diamond_block"]
+    let before = try all(url, "/tile/4/4", table, look)
+    let closed = try all(url, "/tile/5/4", table, look)
+    let nowhere = try all(url, "/tile/-40/0", table, look)
+    // The game saves the chunk again, bigger, so it moves, and then a low one takes its old place.
+    var region = try RegionFile.open("{folder}/r.0.0.mca")
+    let lower = (try region.read(3, 3)) ?? Tag.End
+    var bigger = moved.copy()
+    var noise: List<i64> = []
+    var dice: u64 = 88172645463325252
+    for _ in 0..6000 {
+        dice ^= dice << 13
+        dice ^= dice >> 7
+        dice ^= dice << 17
+        noise.push(i64.wrap(dice))
+    }
+    _ = bigger.insert("noise", Tag.LongArray(noise))
+    try region.write(19, 18, bigger)
+    for z in 24..32 {
+        for x in 24..32 {
+            var here = lower.copy()
+            _ = here.insert("xPos", Tag.Int(x))
+            _ = here.insert("zPos", Tag.Int(z))
+            try region.write(x, z, here)
+        }
+    }
+    try region.close()
+    // And a player walks into a region that wasn't there.
+    var new = plain.copy()
+    _ = new.insert("xPos", Tag.Int(-160))
+    _ = new.insert("zPos", Tag.Int(0))
+    try write_chunks([(-160, 0, new)], folder)
+    let after = try all(url, "/tile/4/4", table, look)
+    let side = try all(url, "/tile/5/4", table, look)
+    println("a chunk saved again, asked 24 times: before {before}, and after {after}")
+    println("the tile beside it, with a sealed room of diamonds: before {closed}, and after {side}")
+    if side.contains("diamond") {
+        println("  FAILS: the wrong chunk opened the side of the one next to it, and the room in it shows")
+        bad += 1
+    }
+    if before != after {
+        println("  FAILS: nothing in that tile changed, so the server read another chunk in its place")
+        bad += 1
+    }
+    let there = try all(url, "/tile/-40/0", table, look)
+    println("a region made later, asked 24 times: before {nowhere}, and after {there}")
+    if there.contains("204") {
+        println("  FAILS: the server never looks again for a region it once didn't find")
+        bad += 1
+    }
+
+    let start = memory(child)
+    var flying: List<Request> = []
+    var slow = 0
+    for i in 0..20000 {
+        flying.push(get("{url}/overview/{100000 + i}/{i % 7}", [], 5000, 1 << 20))
+        if flying.len() < 16 { continue }
+        var r = flying.remove(0)
+        if let err(_) = r.wait() { slow += 1 }
+    }
+    while not flying.is_empty() {
+        var r = flying.remove(0)
+        if let err(_) = r.wait() { slow += 1 }
+    }
+    println("20,000 regions that aren't there: {slow} went unanswered, and memory went from {start} to {memory(child)} MB")
+
+    var good = 0
+    var empty = 0
+    var silent = 0
+    for i in 0..REGIONS {
+        var r = get("{url}/tile/{(i + 10) * 8}/0", [], 3000, 1 << 26)
+        match r.wait() {
+            ok(res) => { if res.status == 200 { good += 1 } else { empty += 1 } }
+            err(_) => { silent += 1 }
+        }
+        // Once it's stuck it stays so, and there's no use waiting for the rest.
+        if silent == 3 { break }
+    }
+    println("{REGIONS} regions with a chunk each: {good} tiles came, {empty} were said to be empty, {silent} asked for in vain")
+    if silent + empty > 0 {
+        let r = try send(u16.parse(a[4]) ?? 0, "GET /world.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        let alive = r.status.contains("200")
+        println("  FAILS: the server ran out of open files, and {if alive { "still answers" } else { "no longer answers anyone new" }}")
+        bad += 1
+    }
+    child.kill()
+    _ = child.wait()
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}

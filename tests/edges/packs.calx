@@ -1,0 +1,254 @@
+// Resource packs and jars that are sharp, broken, half there or of another version, each on a server of its own,
+// and then opened in a browser. Whatever a pack has in it, the map must start and show land.
+//
+//     calx run --release tests/edges/packs.calx -- SERVER CLIENT.jar NEW_FOLDER PORT [TEST or OTHER.jar]...
+//
+// Another version's client jar may be named among the tests, and is only read. `sharp-32`, `sharp-64`,
+// `sharp-128` and `sharp-512` take a while and much memory, so they only run when they're named.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all, read, write, write_text}
+import std.image.{Image, Kind}
+import std.json.{Json, parse}
+import std.path
+import std.process.{exit}
+import std.time.{Instant}
+import std.zip.{Writer, Zip}
+import chrome.{Chrome, start_chrome}
+import make.{OVERWORLD, age, land, level, put}
+import run.{Setup, said, start}
+
+const TESTS: [str; 16] = [
+    "plain", "no-jar", "not-a-jar", "empty-jar", "png-broken", "png-odd", "meta-broken", "json-broken", "circles", "weights", "no-weight", "no-apply", "no-maps", "frames", "two", "nothing-in-it",
+]
+
+struct Check {
+    s: Setup
+    out: String
+    world: String
+    found: usize
+}
+
+fn main() ! Error {
+    let a = args()
+    let out = try absolute(a[2])
+    if exists(out) { fail "{out} is there already; name a new folder" }
+    try make_dir_all("{out}/pictures")
+    let world = "{out}/world"
+    try level(world, "Packs", 32, 64, 32)
+    var l = land()
+    // One of everything that's drawn in a way of its own: water, a part of many, a chest, leaves, glass and fire.
+    for (i, what) in ["water", "lava", "oak_fence north=true,east=true", "chest facing=south", "oak_leaves", "glass", "fire", "oak_stairs facing=east", "white_bed part=foot,facing=south", "cactus", "redstone_wire power=9", "torch"].enumerate() {
+        l.edits.push((2 + i32.wrap(i % 4) * 3, 64, 2 + i32.wrap(i / 4) * 4, String(what)))
+    }
+    try put("{world}/{OVERWORLD}", l.square(0, 0, 8))
+    try age("{world}/{OVERWORLD}")
+    var c = Check { s: Setup { server: try absolute(a[0]), jar: a[1].copy(), port: a[3].copy() }, out: out.copy(), world: world, found: 0 }
+    var chrome = try start_chrome("{out}/chrome")
+    var tests: List<String> = a[4..]
+    if tests.is_empty() { for t in TESTS { tests.push(String(t)) } }
+    for t in tests { try c.test(chrome, t) }
+    chrome.stop()
+    if c.found > 0 { exit(1) }
+}
+
+fn pack(files: List<(String, List<u8>)>, to: String) ! Error {
+    var w = Writer.new()
+    w.add("pack.mcmeta", "\{\"pack\":\{\"pack_format\":80,\"description\":\"A test\"\}\}".to_bytes())
+    for (name, bytes) in files { w.add(name, bytes) }
+    try write(to, w.finish())
+}
+
+fn text(name: str, body: str) -> (String, List<u8>) {
+    return ("assets/minecraft/{name}", body.to_bytes())
+}
+
+// A picture of one colour.
+fn square(wide: usize, high: usize, r: u8, g: u8, b: u8) -> List<u8> {
+    var pixels: List<u8> = []
+    for _ in 0..wide * high { pixels.extend([r, g, b, 255u8]) }
+    return Image.from_pixels(wide, high, Kind.Rgba, pixels).encode_png(1)
+}
+
+// Every block texture of the jar at `size` pixels, each pixel as many as it takes.
+fn sharp(jar: String, size: usize, to: String) ! Error {
+    let z = try Zip.open(try read(jar))
+    var names: List<(usize, String)> = []
+    for i in 0..z.len() {
+        let name = z.name(i)
+        if name.starts_with("assets/minecraft/textures/block/") and name.ends_with(".png") { names.push((i, name)) }
+    }
+    var made: List<List<u8>> = []
+    for _ in names { made.push([]) }
+    parallel for k in 0usize..names.len() {
+        if let ok(bytes) = z.read(names[k].0) {
+            if let ok(im) = Image.decode(bytes) { made[k] = grown(im, size / 16) }
+        }
+    }
+    var w = Writer.new()
+    for (k, n) in names.enumerate() {
+        w.add(n.1, made[k], 1)
+        if let meta = z.find("{n.1}.mcmeta") { w.add("{n.1}.mcmeta", try z.read(meta)) }
+    }
+    try write(to, w.finish())
+}
+
+fn grown(im: Image, by: usize) -> List<u8> {
+    var pixels: List<u8> = []
+    pixels.reserve(im.width() * im.height() * by * by * 4)
+    for y in 0..im.height() * by {
+        for x in 0..im.width() * by {
+            let c = im.get(x / by, y / by)
+            pixels.extend([c.r, c.g, c.b, c.a])
+        }
+    }
+    return Image.from_pixels(im.width() * by, im.height() * by, Kind.Rgba, pixels).encode_png(1)
+}
+
+impl Check {
+    fn want(mut self, fine: bool, name: String, what: String) {
+        eprintln("{if fine { "ok   " } else { "FOUND" }} {name}: {what}")
+        if not fine { self.found += 1 }
+    }
+
+    // A jar with none of the files `without` says.
+    fn jar_without(self, to: String, without: Fn(String) -> bool) ! Error {
+        let z = try Zip.open(try read(self.s.jar))
+        var w = Writer.new()
+        for i in 0..z.len() {
+            let name = z.name(i)
+            if name.ends_with("/") or without(name) { continue }
+            w.add(name, try z.read(i), 1)
+        }
+        try write(to, w.finish())
+    }
+
+    fn test(mut self, chrome: Chrome, name: String) ! Error {
+        let file = "{self.out}/{path.file_name(name) ?? name.copy()}.zip"
+        var jar = self.s.jar.copy()
+        var more: List<String> = ["--pack", file.copy()]
+        // Whether it should start at all. If not, it has to say why.
+        var starts = true
+        match name {
+            "plain" => more = [],
+            "no-jar" => {
+                jar = "{self.out}/none.jar"
+                more = []
+                starts = false
+            }
+            "not-a-jar" => {
+                jar = "{self.out}/text.jar"
+                try write_text(jar, "This is only text.")
+                more = []
+                starts = false
+            }
+            "empty-jar" => {
+                jar = "{self.out}/empty.jar"
+                try pack([], jar)
+                more = []
+                starts = false
+            }
+            "png-broken" => {
+                let whole = square(16, 16, 200, 0, 200)
+                try pack([
+                    ("assets/minecraft/textures/block/stone.png", []), ("assets/minecraft/textures/block/grass_block_top.png", "not a picture".to_bytes()),
+                    ("assets/minecraft/textures/block/dirt.png", whole[..whole.len() / 2]), ("assets/minecraft/textures/entity/chest/normal.png", [137, 80, 78, 71]),
+                    ("assets/minecraft/textures/colormap/grass.png", []),
+                ], file)
+            }
+            "png-odd" => try pack([
+                ("assets/minecraft/textures/block/stone.png", square(1, 1, 200, 0, 0)), ("assets/minecraft/textures/block/grass_block_top.png", square(17, 5, 0, 200, 0)), ("assets/minecraft/textures/block/water_still.png", square(3, 1000, 0, 0, 200)),
+                ("assets/minecraft/textures/block/dirt.png", square(1500, 2, 90, 50, 0)), ("assets/minecraft/textures/entity/chest/normal.png", square(7, 9, 200, 200, 0)), ("assets/minecraft/textures/colormap/grass.png", square(2, 2, 200, 200, 200)),
+            ], file),
+            "meta-broken" => try pack([
+                text("textures/block/water_still.png.mcmeta", "\{\"animation\":"), text("textures/block/lava_still.png.mcmeta", "[]"), text("textures/block/fire_0.png.mcmeta", "\{\"animation\":7\}"), ("assets/minecraft/textures/block/fire_1.png.mcmeta", [255, 254, 0, 1]),
+            ], file),
+            "json-broken" => try pack([
+                text("blockstates/stone.json", "\{"), text("blockstates/oak_fence.json", "[1,2,3]"), text("blockstates/chest.json", "\{\"variants\":[]\}"), text("blockstates/glass.json", "\{\"variants\":\{\"\":\"glass\"\}\}"),
+                text("models/block/grass_block.json", "null"), text("models/block/cactus.json", "\{\"parent\":\"block/block\",\"elements\":[\{\},7,\{\"from\":[0,0],\"to\":\"x\",\"faces\":\{\"up\":\{\},\"sideways\":\{\"texture\":\"#x\"\}\}\},\{\"from\":[-1e300,0,0],\"to\":[1e300,16,16],\"faces\":\{\"up\":\{\"texture\":\"#side\",\"rotation\":-90\}\}\}],\"textures\":\{\"side\":\"block/cactus_side\"\}\}"),
+                ("assets/minecraft/blockstates/fire.json", [0, 1, 2, 255]),
+            ], file),
+            "circles" => try pack([
+                text("models/block/stone.json", "\{\"parent\":\"block/stone\"\}"), text("models/block/dirt.json", "\{\"parent\":\"block/glass\"\}"), text("models/block/glass.json", "\{\"parent\":\"block/dirt\",\"textures\":\{\"all\":\"#side\",\"side\":\"#all\",\"particle\":\"#particle\"\}\}"),
+                text("models/block/oak_stairs.json", "\{\"parent\":\"nowhere:block/at_all\",\"textures\":\{\"top\":\"nowhere:none\"\}\}"),
+            ], file),
+            "weights" => try pack([text("blockstates/stone.json", "\{\"variants\":\{\"\":[\{\"model\":\"block/stone\",\"weight\":3000000\},\{\"model\":\"block/dirt\"\}]\}\}")], file),
+            "no-weight" => try pack([text("blockstates/stone.json", "\{\"variants\":\{\"\":[\{\"model\":\"block/stone\",\"weight\":0\}]\}\}"), text("blockstates/dirt.json", "\{\"variants\":\{\"\":[]\}\}")], file),
+            "no-apply" => try pack([text("blockstates/oak_fence.json", "\{\"multipart\":[\{\"apply\":[]\},\{\"when\":\{\"OR\":[]\},\"apply\":\{\"model\":\"block/oak_fence_post\"\}\}]\}")], file),
+            "no-maps" => {
+                // As in a version from before one of the colour maps, and with no biomes.
+                jar = "{self.out}/no-maps.jar"
+                try self.jar_without(jar, |n| n.contains("/colormap/") or n.contains("/worldgen/biome/") or n.contains("/textures/entity/chest/"))
+                more = []
+            }
+            "frames" => try pack([
+                text("textures/block/water_still.png.mcmeta", "\{\"animation\":\{\"frames\":[],\"frametime\":0\}\}"), text("textures/block/lava_still.png.mcmeta", "\{\"animation\":\{\"frames\":[99,-1,\{\"index\":5000000000\},\"x\"],\"frametime\":-4\}\}"),
+                text("textures/block/fire_0.png.mcmeta", "\{\"animation\":\{\"frametime\":1e30,\"width\":7,\"height\":-3\}\}"),
+            ], file),
+            "two" => {
+                try pack([("assets/minecraft/textures/block/grass_block_top.png", square(16, 16, 250, 0, 0))], file)
+                try pack([("assets/minecraft/textures/block/grass_block_top.png", square(32, 32, 0, 0, 250))], "{file}.over.zip")
+                more = ["--pack", file.copy(), "--pack", "{file}.over.zip"]
+            }
+            "nothing-in-it" => try pack([], file),
+            _ => {
+                if name.starts_with("sharp-") { try sharp(self.s.jar, usize.parse(name[6..]) ?? 32, file) } else if exists(name) {
+                    // Another version's jar in place of this one's.
+                    jar = name.copy()
+                    more = []
+                } else { fail "there's no test {name}" }
+            }
+        }
+        let title = path.file_name(name) ?? name.copy()
+        let log = "{self.out}/{title}.log"
+        let s = Setup { server: self.s.server.copy(), jar: jar, port: self.s.port.copy() }
+        let t = unsafe { Instant.now() }
+        let got = try start(s, self.world, log, more)
+        let took = unsafe { Instant.now() }.secs_since(t)
+        let what = said(log)
+        var site = got else {
+            let last = if what.is_empty() { String("nothing") } else { what.lines()[0].copy() }
+            self.want(not starts and not what.contains("panic") and not what.is_empty(), title, "it doesn't start, and says: {last}{if what.contains("panic") { " ... {what.lines()[..what.lines().len().min(4)].join(" ")}" } else { String() }}")
+            return
+        }
+        if not starts {
+            self.want(false, title, "it starts, and shouldn't")
+            site.stop()
+            return
+        }
+        let first = site.memory()
+        var sizes: List<String> = []
+        let world = try parse(site.text("/world.json"))
+        if let Json.Object(all) = world.get("assets") ?? Json.Null {
+            for (kind, at) in all { sizes.push("{kind} {site.ask(at.as_str() ?? String()).body.len() >> 10} KB") }
+        }
+        var p = try chrome.page(900, 600)
+        try p.open("http://{title.replace(".", "-").to_lower_root()}.localhost:{self.s.port}/#66/64/66/22/20/42/12")
+        let state = try p.settle(14.0)
+        let frames = if p.hung { String("no") } else { try p.frames() }
+        let bad = p.errors.filter(|e| not e.contains("Failed to load resource"))
+        self.want(state == "ready" and bad.is_empty() and (i32.parse(frames) ?? 0) > 0 and site.alive(), title, "starts in {took:.1} s with {first} MB ({site.memory()} MB later), the page is {state} with {frames} frames. {sizes.join(", ")}. {bad[..bad.len().min(3)].join(" | ")}")
+        if not what.is_empty() { eprintln("      it says {what.lines().len()} lines: {what.lines()[..what.lines().len().min(4)].join(" / ")}") }
+        if not p.hung {
+            try p.shot("{self.out}/pictures/{title}.png")
+            let light = try brightness("{self.out}/pictures/{title}.png")
+            if light < 40.0 { self.want(false, title, "the ground is black: the picture is {light:.0} bright on average, of 255") }
+        }
+        p.close()
+        site.stop()
+    }
+}
+
+// How bright the middle of a picture is, away from the panels.
+fn brightness(file: String) -> f64 ! Error {
+    let im = try Image.open(file)
+    var sum: u64 = 0
+    var n: u64 = 0
+    for y in 200usize..420 {
+        for x in 240usize..700 {
+            let c = im.get(x, y)
+            sum += u64(c.r) + u64(c.g) + u64(c.b)
+            n += 3
+        }
+    }
+    return f64.nearest(sum) / f64.nearest(n)
+}

@@ -1,0 +1,232 @@
+// Checks the mobs and things the server sends against the world's entities files: one that stands in a
+// place a tile counts as open has to be sent, and any other mustn't leave a trace.
+//
+//     calx run --release tests/hidden/entities.calx -- SERVER CLIENT.jar BLOCKS.json WORLD ZOO.txt NEW_FOLDER PORT
+//
+// WORLD is the one with the platform of mobs tools/zoo.calx builds, and ZOO.txt its list. It copies the
+// region the platform is in, and only reads the rest. It also makes a second copy in which the hidden mobs
+// were never there. Both have to give the same answers, to the byte.
+import std.env.{args}
+import std.fs.{copy, exists, make_dir_all, read_text}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.process.{exit}
+import area.{Area, Table, FLOOR, HIGH, LIMIT, UP, beside, glow_of, read_area, read_table, sky_of, steps}
+import scene.{serve}
+import tiles.{ask, unpack}
+
+/// What may be said of one, by the contract.
+const KEYS: [str; 10] = ["id", "type", "at", "turn", "head", "tilt", "baby", "look", "name", "light"]
+/// Names that mustn't be in an answer, whatever they're in.
+const SECRETS: [str; 16] = ["uuid", "owner", "health", "inventory", "items", "brain", "home", "home_pos", "age", "gossips", "custom_name", "tags", "pos", "offers", "loot_table", "passengers"]
+const RX: i32 = 0
+const RZ: i32 = 1
+
+struct Mob {
+    kind: String
+    at: [f64; 3]
+    name: String
+    named: bool
+    /// The first number of its UUID, which nothing sent may hold.
+    uuid: String
+    open: bool
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let out = a[5].copy()
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    let from = "{a[3]}/dimensions/minecraft/overworld"
+    let file = "r.{RX}.{RZ}.mca"
+    for w in ["all", "bare"] {
+        for f in ["region", "entities"] {
+            let to = "{out}/{w}/dimensions/minecraft/overworld/{f}"
+            try make_dir_all(to)
+            try copy("{from}/{f}/{file}", "{to}/{file}")
+        }
+        try copy("{a[3]}/level.dat", "{out}/{w}/level.dat")
+    }
+    let area = try read_area("{out}/all/dimensions/minecraft/overworld/region", table, RX * 32 - 1, RZ * 32 - 1, 34)
+    let far = steps(area, table)
+    let day = sky_of(area, table, far)
+    let lamp = glow_of(area, table, far, false)
+    let mobs = try sort_out("{out}/bare/dimensions/minecraft/overworld/entities/{file}", area, table, far)
+    println("{mobs.len()} mobs and things, {mobs.count(|m| not m.open)} of them hidden")
+
+    let all = try answers(a[0], a[1], "{out}/all", a[6])
+    if all.is_empty() {
+        println("this server has no /entities yet")
+        exit(2)
+    }
+    let bare = try answers(a[0], a[1], "{out}/bare", a[6])
+    var bad = 0
+    var changed = 0
+    for i in 0usize..all.len() { if all[i] != bare[i] { changed += 1 } }
+    if changed > 0 {
+        println("  FAILS {changed} of 64 answers change when mobs that don't show are taken away")
+        bad += 1
+    }
+    var sent: List<(String, [f64; 3], String)> = []
+    var odd = Set<String>()
+    var looks = SortedSet<String>()
+    for (i, text) in all.enumerate() {
+        let low = text.to_lower_root()
+        for s in SECRETS { if low.contains("\"{s}\":") { odd.insert("{s} is in an answer") } }
+        for m in mobs { if text.contains(m.uuid) { odd.insert("the UUID of a {m.kind}") } }
+        let Json.Array(list) = try parse(text) else { fail "an answer isn't a list: {text[..80usize.min(text.len())]}" }
+        for (k, e) in list.enumerate() {
+            for key in e.keys() { if not KEYS.any(|q| q == key) { odd.insert("{key} is said of a {(e.get("type") ?? Json.Null).as_str() ?? "?"}") } }
+            for key in (e.get("look") ?? Json.Null).keys() { looks.insert(key.copy()) }
+            // Numbers that aren't one after another would tell that something was left out.
+            if (e.get("id") ?? Json.Null).as_i64() != some(i64.wrap(u64(k)) + 1) and list.len() > 1 { odd.insert("the numbers in tile {i % 8} {i / 8 + 8} aren't 1, 2, 3 and so on") }
+            let at = e.get("at") ?? Json.Null
+            // Light is for what's drawn, and mustn't be more than what shows gives, as on a block.
+            if let light = (e.get("light") ?? Json.Null).as_i64() {
+                if let c = stands_in(area, table, [number(at, 0), number(at, 1), number(at, 2)]) {
+                    var most = (day[c], lamp[c])
+                    // The game takes the light at its eyes, in the place over its feet if that's open too.
+                    if let up = beside(area.side, c, UP) { if far[up] <= LIMIT { most = (most.0.max(day[up]), most.1.max(lamp[up])) } }
+                    if light >> 4 > i64(most.0) or light & 15 > i64(most.1) { odd.insert("a {(e.get("type") ?? Json.Null).as_str() ?? "?"} at {at} has light {light >> 4} and {light & 15}, and what shows gives {most.0} and {most.1} at most") }
+                }
+            }
+            sent.push(((e.get("type") ?? Json.Null).as_str() ?? String(), [number(at, 0), number(at, 1), number(at, 2)], (e.get("name") ?? Json.Null).as_str() ?? String()))
+        }
+    }
+    for o in odd {
+        println("  FAILS {o}")
+        bad += 1
+    }
+    println("  what `look` says: {looks}")
+
+    var leaks = 0
+    var holes = 0
+    var never = SortedMap<String, i32>()
+    var there = Set<String>()
+    for (kind, _, _) in sent { there.insert(kind.copy()) }
+    for m in mobs {
+        let found = sent.find(|s| s.0 == m.kind and near(s.1, m.at))
+        if m.open and found == none {
+            // Some things aren't drawn at all, such as markers. A kind that's sent elsewhere is.
+            if there.contains(m.kind) {
+                holes += 1
+                if holes < 9 { println("  HOLE: {m.kind} at {m.at[0]} {m.at[1]} {m.at[2]}") }
+            } else {
+                let n = never.remove(m.kind) ?? 0
+                never.insert(m.kind.copy(), n + 1)
+            }
+        }
+        if let f = found {
+            if not m.open {
+                leaks += 1
+                if leaks < 9 { println("  LEAK: {m.kind} at {m.at[0]} {m.at[1]} {m.at[2]}, called {m.name}") }
+            }
+            if f.2 != (if m.named { m.name.copy() } else { String() }) {
+                println("  FAILS {m.kind} at {m.at[0]} {m.at[1]} {m.at[2]} is called '{f.2}', and people see '{if m.named { m.name.copy() } else { String() }}' over it")
+                bad += 1
+            }
+        }
+    }
+    println("  open to see, but of a kind that's never sent: {never}")
+    // The four the list says to look for.
+    var asked = 0
+    for line in (try read_text(a[4]) ?? String()).lines() {
+        let must = line.contains(": must show")
+        if not must and not line.contains(": must not show") { continue }
+        asked += 1
+        let words = line.split_whitespace()
+        let at = [f64.parse(words[0]) ?? 0.0, f64.parse(words[1]) ?? 0.0, f64.parse(words[2]) ?? 0.0]
+        // The list has each one's block, and it stands in the middle of it.
+        let is_sent = sent.any(|s| s.0 == "minecraft:{words[3]}" and near(s.1, [at[0] + 0.5, at[1], at[2] + 0.5]))
+        println("  {if is_sent == must { "ok   " } else { "FAILS" }} {line.trim()}")
+        if is_sent != must { bad += 1 }
+    }
+    if asked != 4 {
+        println("  FAILS the list has {asked} to look for, not 4")
+        bad += 1
+    }
+    println("{sent.len()} sent, {leaks} leaks, {holes} holes, {bad} other problems")
+    if bad + leaks + holes > 0 { exit(1) }
+}
+
+fn number(list: Json, i: usize) -> f64 {
+    return (list.at(i) ?? Json.Null).as_f64() ?? 0.0
+}
+
+fn near(p: [f64; 3], q: [f64; 3]) -> bool {
+    for i in 0usize..3 { if (p[i] - q[i]).abs() > 0.05 { return false } }
+    return true
+}
+
+// Every mob in a region's file, with whether it shows. Those that don't are taken out of the file.
+fn sort_out(file: String, area: Area, table: Table, far: List<u8>) -> List<Mob> ! Error {
+    var out: List<Mob> = []
+    var region = try RegionFile.open(file)
+    for (x, z) in region.chunks() {
+        var root = (try region.read(x, z)) ?? Tag.End
+        let Tag.List(list) = root.get("Entities") ?? Tag.End else { continue }
+        var kept: List<Tag> = []
+        for e in list {
+            let start = out.len()
+            gather(e, area, table, far, mut out)
+            if out.len() > start and out[start].open { kept.push(e.copy()) }
+        }
+        if kept.len() == list.len() { continue }
+        _ = root.insert("Entities", Tag.List(kept))
+        try region.write(x, z, root)
+    }
+    try region.close()
+    return out
+}
+
+// The place in the area something stands in, or none outside it.
+fn cell(area: Area, at: [f64; 3]) -> usize? {
+    let x = i64.saturate(at[0].floor()) - i64(area.cx) * 16
+    let y = i64.saturate(at[1].floor()) - i64(FLOOR)
+    let z = i64.saturate(at[2].floor()) - i64(area.cz) * 16
+    let side = i64.wrap(u64(area.side))
+    if x < 0 or y < 0 or z < 0 or x >= side or z >= side or y >= i64.wrap(u64(HIGH)) { return none }
+    return some(usize.wrap((y * side + z) * side + x))
+}
+
+// The place something stands in: the one over its feet if they've sunk into soul sand or mud, which are
+// drawn as whole blocks.
+fn stands_in(area: Area, table: Table, at: [f64; 3]) -> usize? {
+    let c = cell(area, at) else { return none }
+    let name = table.name(area.ids[c])
+    if at[1] > at[1].floor() and (name == "minecraft:soul_sand" or name == "minecraft:mud") { return beside(area.side, c, UP) }
+    return some(c)
+}
+
+// One entity, and those that ride it.
+fn gather(e: Tag, area: Area, table: Table, far: List<u8>, out: mut List<Mob>) {
+    let pos = e.get("Pos") ?? Tag.End
+    var at: [f64; 3] = [0.0; 3]
+    for i in 0usize..3 { at[i] = (pos.at(i) ?? Tag.End).as_float() ?? 0.0 }
+    // Over the top of the world there's only sky.
+    let open = if let c = stands_in(area, table, at) { far[c] <= LIMIT } else { at[1] >= f64(FLOOR + i32.wrap(HIGH)) }
+    var uuid = String("no UUID")
+    if let Tag.IntArray(parts) = e.get("UUID") ?? Tag.End { if parts.len() == 4 { uuid = "{parts[0]}" } }
+    let name = e.get("CustomName") ?? Tag.End
+    out.push(Mob {
+        kind: (e.get("id") ?? Tag.End).as_str() ?? String(), at: at, name: name.as_str() ?? (name.get("text") ?? Tag.End).as_str() ?? String(),
+        named: (e.get("CustomNameVisible") ?? Tag.End).as_bool() ?? false, uuid: uuid, open: open,
+    })
+    if let Tag.List(riders) = e.get("Passengers") ?? Tag.End { for r in riders { gather(r, area, table, far, mut out) } }
+}
+
+// The region's 64 lists, or none if the server doesn't know the address.
+fn answers(server: String, jar: String, world: String, port: String) -> List<String> ! Error {
+    var child = try serve(server, jar, world, port)
+    var out: List<String> = []
+    for i in 0..64 {
+        let res = try ask("http://127.0.0.1:{port}/entities/0/{RX * 8 + i % 8}/{RZ * 8 + i / 8}")
+        if res.status == 404 { break }
+        if res.status != 200 and res.status != 204 { fail "a list of entities gave {res.status}" }
+        out.push(if res.status == 200 { String.from_utf8(try unpack(res.body)) ?? String() } else { String("[]") })
+    }
+    child.kill()
+    _ = child.wait()
+    return out
+}

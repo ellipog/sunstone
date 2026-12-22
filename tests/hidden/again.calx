@@ -1,0 +1,86 @@
+// Asks whether how long a tile takes to make gives away a store under it, for someone who has it made again and
+// again. timing.calx asks once, as a tile that's kept can't be timed. But memory is small, and asking for enough
+// other tiles pushes one out, so the next ask is a first one again and the times can be averaged.
+//
+//     calx run --release tests/hidden/again.calx -- SERVER CLIENT.jar BLOCKS.json BIG_WORLD NEW_FOLDER PORT
+//
+// The pieces of land look the same, with nothing under them or a sealed room of 60 chests. It takes about a minute.
+import std.env.{args}
+import std.fs.{copy, exists}
+import std.process.{exit}
+import std.thread
+import area.{read_table}
+import clock.{average, time, told}
+import scene.{Scene, flat, serve, write_world}
+import tiles.{ask}
+
+const EACH: usize = 8
+const ROUNDS: usize = 12
+const KINDS: [str; 4] = ["nothing", "60 empty chests", "60 chests of stacks", "60 chests of full shulker boxes"]
+/// How sure one tile's average may make anyone. With 8 tiles of each, chance alone gives up to 75% or so.
+const MOST: f64 = 0.85
+
+fn storage(kind: usize, n: usize) -> Scene {
+    var s = flat(KINDS[kind], 2 + i32.wrap(n) * 4, 2 + i32.wrap(kind) * 4)
+    if kind == 0 { return s }
+    s.fill(16, 31, 20, 24, 16, 31, "air")
+    for i in 0..60 { s.put(16 + i % 16, 20, 16 + i / 16, "chest") }
+    s.chests_in = 9
+    s.chests = if kind == 1 { 0 } else { 60 }
+    s.packed = kind == 3
+    return s
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[4].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    var scenes: List<Scene> = []
+    for kind in 0usize..4 { for n in 0usize..EACH { scenes.push(storage(kind, n)) } }
+    try write_world(scenes, world, table)
+    // Real land to push the others out with, where there are no scenes.
+    let rest = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (1, -1)]
+    for (x, z) in rest { try copy("{a[3]}/dimensions/minecraft/overworld/region/r.{x}.{z}.mca", "{world}/dimensions/minecraft/overworld/region/r.{x}.{z}.mca") }
+    let url = "http://127.0.0.1:{a[5]}"
+    // With little memory, so that it doesn't take long. With more it takes more tiles, and is the same.
+    var child = try serve(a[0], a[1], world, a[5], ["--on-demand", "--memory", "96"])
+    var times: List<List<f64>> = []
+    for _ in 0usize..4 * EACH { times.push([]) }
+    var next = 0
+    for _ in 0usize..ROUNDS {
+        var got: usize = 0
+        while got < 12000000 {
+            let (rx, rz) = rest[usize.wrap(next / 64 % 5)]
+            got += (try ask("{url}/tile/{rx * 8 + next % 8}/{rz * 8 + next / 8 % 8}")).body.len()
+            next += 1
+        }
+        unsafe { thread.sleep(100000000) }
+        _ = try time("{url}/world.json")
+        for n in 0usize..EACH {
+            for kind in 0usize..4 { times[kind * EACH + n].push((try time("{url}/tile/{2 + n * 4}/{2 + kind * 4}")).ms) }
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    println("{next} tiles were asked for to push the others out {ROUNDS} times, so {next / i32.wrap(ROUNDS)} each time")
+    var bad = 0
+    var bare: List<f64> = []
+    for n in 0usize..EACH { bare.push(average(times[n])) }
+    println("  {KINDS[0]}: {average(bare):.3} ms")
+    for kind in 1usize..4 {
+        var over: List<f64> = []
+        var once: List<f64> = []
+        var none_once: List<f64> = []
+        for n in 0usize..EACH {
+            over.push(average(times[kind * EACH + n]))
+            once.extend(times[kind * EACH + n])
+            none_once.extend(times[n])
+        }
+        let sure = told(over, bare)
+        if sure > MOST { bad += 1 }
+        println("  {if sure > MOST { "FAILS" } else { "ok   " }} {KINDS[kind]}: {average(over):.3} ms; one ask tells it from nothing {told(once, none_once) * 100.0:.0}% of the time, and {ROUNDS} asks {sure * 100.0:.0}%")
+    }
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}

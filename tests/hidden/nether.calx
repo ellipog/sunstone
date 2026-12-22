@@ -1,0 +1,216 @@
+// Dimensions with a roof, such as the Nether, have no open sky, so they're off unless the server is started
+// with `--show-nether`. First this checks that there's no trace of one while it's off, in any answer. Then,
+// with it on, two Nethers that look the same and differ in what's hidden have to give the same tiles and
+// overviews, as in traps.calx.
+//
+//     calx run --release tests/hidden/nether.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT
+//
+// A sealed hall of 9 × 9 and 12 high over its floor counts as open when it's on. That's known, and the server
+// has to say so as it starts, so those are noted and don't fail.
+import std.env.{args}
+import std.fs.{exists, make_dir_all, read_text, write_text}
+import std.json.{Json, parse}
+import std.process.{exit}
+import area.{Table, read_table}
+import scene.{How, Scene, flat, serve, write_scenes, write_world}
+import tiles.{ask, read_tile, unpack}
+
+struct Trap {
+    scene: Scene
+    must: List<String>
+    never: List<String>
+    /// Whether it's known to show, though it's sealed.
+    known: bool
+}
+
+fn nether(name: str, n: i32) -> Scene {
+    var s = flat(name, 2 + n * 4, 2)
+    s.fill(0, 127, -64, 319, 0, 127, "air")
+    s.fill(0, 127, 0, 127, 0, 127, "netherrack")
+    s.fill(0, 127, 0, 0, 0, 127, "bedrock")
+    s.fill(0, 127, 127, 127, 0, 127, "bedrock")
+    // A cavern everybody can walk into.
+    s.fill(70, 110, 31, 70, 20, 60, "air")
+    return s
+}
+
+fn hall(s: mut Scene, on: bool, wide: i32, high: i32, long: i32) {
+    if not on { return }
+    s.fill(10, 9 + wide, 40, 39 + high, 10, 9 + long, "air")
+    s.put(10, 40, 10, "diamond_block")
+    s.put(11, 40, 10, "chest")
+    s.put(10, 40, 11, "torch")
+}
+
+fn make(n: i32, on: bool) -> Trap {
+    let hidden: List<String> = ["diamond_block", "chest"]
+    match n {
+        0 => {
+            var s = nether("a sealed room of 6 × 6 and 5 high", n)
+            hall(mut s, on, 6, 5, 6)
+            return Trap { scene: s, must: ["netherrack"], never: hidden, known: false }
+        }
+        1 => {
+            var s = nether("a sealed hall of 9 × 9 and 11 high, just too low to count as open", n)
+            hall(mut s, on, 9, 11, 9)
+            return Trap { scene: s, must: [], never: hidden, known: false }
+        }
+        2 => {
+            var s = nether("a sealed hall of 8 × 40 and 30 high, just too narrow", n)
+            hall(mut s, on, 8, 30, 40)
+            return Trap { scene: s, must: [], never: hidden, known: false }
+        }
+        3 => {
+            // The chest and the diamonds stand on its floor, so it's 12 high over them.
+            var s = nether("a sealed hall of 9 × 9 and 13 high, the smallest that counts as open", n)
+            hall(mut s, on, 9, 13, 9)
+            return Trap { scene: s, must: [], never: hidden, known: true }
+        }
+        4 => {
+            var s = nether("a sealed hall of 24 × 24 and 20 high, as big as a farm", n)
+            hall(mut s, on, 24, 20, 24)
+            return Trap { scene: s, must: [], never: hidden, known: true }
+        }
+        5 => {
+            var s = nether("a room behind a closed door off the cavern", n)
+            // Both have a hollow behind the door, as a door shows whether there's rock right behind it.
+            s.fill(68, 68, 31, 32, 40, 40, "air")
+            if on { s.fill(66, 67, 31, 32, 40, 40, "air") }
+            if on { s.fill(60, 65, 31, 35, 38, 42, "air") }
+            if on { s.put(60, 31, 38, "diamond_block") }
+            s.put(69, 31, 40, "crimson_door half=lower,facing=west,open=false")
+            s.put(69, 32, 40, "crimson_door half=upper,facing=west,open=false")
+            return Trap { scene: s, must: ["crimson_door"], never: hidden, known: false }
+        }
+        _ => {
+            var s = nether("a tunnel off the cavern, with gold beside its 20th step", n)
+            for k in 1..=20 { s.put(70 - k, 31, 40, "air") }
+            if on { s.put(50, 30, 40, "diamond_block") }
+            return Trap { scene: s, must: [], never: hidden, known: false }
+        }
+    }
+}
+
+const COUNT: i32 = 7
+
+fn answers(server: String, jar: String, world: String, port: String, traps: List<Trap>) -> List<List<u8>> ! Error {
+    var child = try serve(server, jar, world, port, ["--show-nether"])
+    var out: List<List<u8>> = []
+    for t in traps {
+        for i in 0..5 {
+            // Four tiles, and then the overview.
+            let path = if i < 4 { "tile/0/{t.scene.tx + i % 2}/{t.scene.tz + i / 2}" } else { "overview/0/{t.scene.tx >> 3}/{t.scene.tz >> 3}" }
+            let res = try ask("http://127.0.0.1:{port}/{path}")
+            if res.status != 200 and res.status != 204 { fail "/{path} gave {res.status}" }
+            out.push(if res.status == 200 { try unpack(res.body) } else { [] })
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    return out
+}
+
+// Looks for any trace of a dimension with a roof while they're off: the Nether, and one a datapack adds.
+fn while_off(server: String, jar: String, world: String, port: String, table: Table) -> i32 ! Error {
+    try write_world([flat("a field", 2, 2)], world, table)
+    var far_off: List<Scene> = [make(4, true).scene]
+    far_off[0].tx = 40
+    far_off[0].tz = 40
+    for d in ["minecraft/the_nether", "mymod/cave"] { try write_scenes(far_off, "{world}/dimensions/{d}/region", table) }
+    // One with a sky where nobody has finished a chunk, which has nothing to show either.
+    var begun = flat("begun", 2, 2)
+    for c in 0usize..64 { begun.hows[c] = How.Status("minecraft:features") }
+    try write_scenes([begun], "{world}/dimensions/mymod/begun/region", table)
+    let pack = "{world}/datapacks/cave"
+    for f in ["dimension", "dimension_type"] { try make_dir_all("{pack}/data/mymod/{f}") }
+    try write_text("{pack}/pack.mcmeta", #"{"pack":{"description":"a cave","min_format":88,"max_format":999,"pack_format":88}}"#)
+    try write_text("{pack}/data/mymod/dimension/cave.json", #"{"type":"mymod:cave","generator":{"type":"minecraft:flat","settings":{"layers":[],"biome":"minecraft:plains"}}}"#)
+    try write_text("{pack}/data/mymod/dimension_type/cave.json", #"{"has_ceiling":true,"has_skylight":false,"min_y":0,"height":256,"logical_height":128,"ambient_light":0.1,"coordinate_scale":1.0}"#)
+    var child = try serve(server, jar, world, port)
+    let url = "http://127.0.0.1:{port}"
+    var bad = 0
+    let about = String.from_utf8(try unpack((try ask("{url}/world.json")).body)) ?? String()
+    let low = about.to_lower_root()
+    for word in ["nether", "cave", "\"sky\":false", "begun"] {
+        if low.contains(word) {
+            println("  FAILS /world.json has {word}, and it's off or has no finished chunk: {about}")
+            bad += 1
+        }
+    }
+    let known = (try parse(about)).get("dimensions") ?? Json.Null
+    if known.len() == 0 {
+        println("  FAILS /world.json names no dimensions, not even the Overworld")
+        bad += 1
+    }
+    for d in 0..6 {
+        for path in ["tile/{d}/40/40", "tile/{d}/41/40", "tile/{d}/1/20/20", "tile/{d}/2/10/10", "tile/{d}/3/5/5", "overview/{d}/5/5", "entities/{d}/40/40"] {
+            let res = try ask("{url}/{path}")
+            // There's nothing at that place in the Overworld, and an empty list may be an answer.
+            if res.status == 200 and (try unpack(res.body)).len() > 2 {
+                println("  FAILS /{path} has something, and nothing but the Nether and the cave do there")
+                bad += 1
+            }
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    if bad == 0 { println("  ok    no trace of the Nether or a datapack's cave while they're off") }
+    return bad
+}
+
+fn main() ! Error {
+    let a = args()
+    let table: Table = try read_table(a[2])
+    let folder = a[3].copy()
+    if exists(folder) { fail "{folder} is there already; name a new folder, as this never overwrites one" }
+    let trace = try while_off(a[0], a[1], "{folder}/without", a[4], table)
+    var traps: List<Trap> = []
+    for on in [false, true] {
+        var scenes: List<Scene> = []
+        traps.clear()
+        for n in 0..COUNT {
+            let t = make(n, on)
+            scenes.push(t.scene.copy())
+            traps.push(t)
+        }
+        let world = "{folder}/{if on { "on" } else { "off" }}"
+        try make_dir_all(world)
+        try write_scenes(scenes, "{world}/dimensions/minecraft/the_nether/region", table)
+    }
+    let off = try answers(a[0], a[1], "{folder}/off", a[4], traps)
+    let on = try answers(a[0], a[1], "{folder}/on", a[4], traps)
+    var bad = trace
+    let said_so = (try read_text("{folder}/on.log") ?? String()).to_lower_root()
+    if said_so.contains("hall") { println("  ok    the server says closed halls may show") } else {
+        println("  FAILS the server doesn't say that closed halls may show: {said_so.trim()}")
+        bad += 1
+    }
+    for (n, t) in traps.enumerate() {
+        var said: List<String> = []
+        var held = Map<String, i32>()
+        var other = 0
+        for i in 0usize..5 {
+            let p = on[n * 5 + i].copy()
+            let q = off[n * 5 + i].copy()
+            if p != q {
+                // Traps share their overviews, so one that differs is blamed on the traps with tiles that do.
+                if i < 4 { other += 1 }
+            }
+            if i == 4 or p.is_empty() { continue }
+            for b in (try read_tile(p, table.kinds)).blocks {
+                let name = table.name(b.id).trim_prefix("minecraft:")
+                held.insert(name.copy(), (held.get(name) ?? 0) + 1)
+            }
+        }
+        if other > 0 { said.push("{other} of its tiles aren't the same") }
+        for m in t.must { if not held.contains(m) { said.push("{m} wasn't sent, and should be") } }
+        for m in t.never { if let k = held.get(m) { said.push("{k} {m} sent, and none should be") } }
+        println("  {if said.is_empty() { "ok   " } else if t.known { "known" } else { "FAILS" }} {t.scene.name}{if said.is_empty() { String() } else { ": {said.join("; ")}" }}")
+        if not said.is_empty() and not t.known { bad += 1 }
+    }
+    var views = 0
+    for i in 0usize..traps.len() { if on[i * 5 + 4] != off[i * 5 + 4] { views += 1 } }
+    println("  {views} of {traps.len()} traps lie in an overview that isn't the same")
+    println("{traps.len()} traps, {bad} problems")
+    if bad > 0 { exit(1) }
+}

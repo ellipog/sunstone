@@ -1,0 +1,106 @@
+// Opens the map once, goes from view to view, and saves a picture of each as soon as all in sight is
+// drawn. Quicker than tools/shot.calx for comparing many views, since the page loads only once.
+//
+//     calx run --release tools/blocks/snap.calx -- WIDTH HEIGHT PAGE SETUP [PLACE OUT.png]...
+//
+// PAGE is the page's address, SETUP a script to run before the first view, with the map as `m`, and
+// PLACE what is after the # in a link. ` ;; SCRIPT` after a place runs first, with the map as `m`. Run it from the top folder. Water stands still, so two runs give the same picture.
+import std.bytes.{from_base64}
+import std.env.{args, variable}
+import std.fs.{read_text, write}
+import std.http.{put}
+import std.http.websocket.{Message, WebSocket, connect}
+import std.json.{Json, parse}
+import std.time.{Instant}
+
+struct Page {
+    ws: WebSocket
+    next: i64
+    errors: List<String>
+}
+
+impl Page {
+    fn call(mut self, method: str, params: String) -> Json ! Error {
+        self.next += 1
+        let id = self.next
+        try self.ws.send_text("\{\"id\":{id},\"method\":\"{method}\",\"params\":{params}\}")
+        let start = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(start) < 30.0 {
+            let got = try self.ws.receive(1000)
+            let Message.Text(text) = got else { continue }
+            let m = try parse(text)
+            if (m.get("id") ?? Json.Null).as_i64() == some(id) {
+                if let e = m.get("error") { fail "{method}: {e}" }
+                return m.get("result") ?? Json.Null
+            }
+            self.note(m)
+        }
+        fail "{method} took over 30 seconds"
+    }
+
+    fn note(mut self, m: Json) {
+        let kind = (m.get("method") ?? Json.Null).as_str() ?? String()
+        if kind == "Runtime.exceptionThrown" {
+            self.errors.push("{m.pointer("/params/exceptionDetails/exception/description") ?? Json.Null}")
+        }
+        if kind == "Log.entryAdded" { self.errors.push("{m.pointer("/params/entry/text") ?? Json.Null} {m.pointer("/params/entry/url") ?? Json.Null}") }
+        if kind == "Runtime.consoleAPICalled" {
+            let level = (m.pointer("/params/type") ?? Json.Null).as_str() ?? String()
+            if level == "error" or level == "warning" { self.errors.push("{level}: {m.pointer("/params/args") ?? Json.Null}") }
+        }
+    }
+
+    // What a script in the page gives, as text.
+    fn run(mut self, script: String) -> String ! Error {
+        let r = try self.call("Runtime.evaluate", "\{\"expression\":{Json.Str(script.copy())},\"returnByValue\":true,\"awaitPromise\":true\}")
+        if let e = r.get("exceptionDetails") { fail "{script}: {e}" }
+        let v = r.pointer("/result/value") ?? Json.Null
+        return v.as_str() ?? "{v}"
+    }
+}
+
+
+fn main() ! Error {
+    let a = args()
+    let chrome = variable("CHROME_PORT") ?? String("9333")
+    var r = put("http://127.0.0.1:{chrome}/json/new?about:blank", [], [], 10000, 1 << 20)
+    let made = try parse(String.from_utf8((try r.wait()).body) ?? String())
+    let id = (made.get("id") ?? Json.Null).as_str() ?? String()
+    let ws = try connect((made.get("webSocketDebuggerUrl") ?? Json.Null).as_str() ?? String())
+    var page = Page { ws: ws, next: 0, errors: [] }
+    match look(mut page, a) {
+        ok => {},
+        err(e) => println("error: {e}"),
+    }
+    // The page is closed whatever happened, so none is left behind to keep drawing.
+    var bye = put("http://127.0.0.1:{chrome}/json/close/{id}", [], [], 5000, 1 << 16)
+    match bye.wait() {
+        ok(_) => {},
+        err(_) => {},
+    }
+    for e in page.errors { println("page: {e}") }
+}
+
+fn look(page: mut Page, a: List<String>) ! Error {
+    _ = try page.call("Page.enable", String("\{\}"))
+    _ = try page.call("Runtime.enable", String("\{\}"))
+    _ = try page.call("Emulation.setFocusEmulationEnabled", String("\{\"enabled\":true\}"))
+    _ = try page.call("Emulation.setDeviceMetricsOverride", "\{\"width\":{a[0]},\"height\":{a[1]},\"deviceScaleFactor\":1,\"mobile\":false\}")
+    _ = try page.call("Page.navigate", "\{\"url\":{Json.Str("{a[2]}#{a[4]}")}\}")
+    var state = String()
+    for _ in 0..100 {
+        state = try page.run(String("new Promise(r => setTimeout(() => r(window.sunstone && window.sunstone.drawn ? 'open' : 'waiting'), 100))"))
+        if state == "open" { break }
+    }
+    if state != "open" { fail "the page didn't open" }
+    _ = try page.run((try read_text("tools/blocks/snap.js")) ?? String())
+    _ = try page.run("snap.begin((m) => \{ {a[3]} \})")
+    var i: usize = 4
+    while i + 1 < a.len() {
+        let (place, script) = a[i].split_once(" ;; ") ?? (a[i].copy(), String())
+        if not script.is_empty() { _ = try page.run("((m) => \{ {script} \})(sunstone)") }
+        println("{a[i + 1]}: {try page.run("snap.settle({Json.Str(place)})")}")
+        try write(a[i + 1], from_base64(try page.run(String("snap.picture()"))) ?? List<u8>())
+        i += 2
+    }
+}

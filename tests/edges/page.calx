@@ -1,0 +1,326 @@
+// The page itself, in a browser, while everything around it goes wrong.
+//
+//     calx run --release tests/edges/page.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT PROXY_PORT [TEST]...
+//
+// WORLD is only read. `long`, which watches the page's memory for a while, only runs when it's named.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all, write}
+import std.json.{Json}
+import std.process.{exit}
+import std.thread
+import std.zip.{Writer}
+import chrome.{Chrome, Page, start_chrome}
+import proxy.{Line, Proxy}
+import run.{Setup, Site, start}
+
+const TESTS: [str; 13] = ["links", "typed", "sizes", "zoom", "time", "no-storage", "calm", "two-tabs", "lost", "lost-early", "gone", "other-look", "bad-line"]
+
+struct Check {
+    s: Setup
+    world: String
+    out: String
+    chrome: Chrome
+    proxy_port: u16
+    name: String
+    found: usize
+    tabs: i32
+}
+
+fn main() ! Error {
+    let a = args()
+    let out = try absolute(a[3])
+    if exists(out) { fail "{out} is there already; name a new folder" }
+    try make_dir_all("{out}/pictures")
+    let s = Setup { server: try absolute(a[0]), jar: a[1].copy(), port: a[4].copy() }
+    var c = Check { s: s, world: a[2].copy(), out: out.copy(), chrome: try start_chrome("{out}/chrome"), proxy_port: u16.parse(a[5]) ?? 8142, name: String(), found: 0, tabs: 0 }
+    var tests: List<String> = a[6..]
+    if tests.is_empty() { for t in TESTS { tests.push(String(t)) } }
+    var site = try c.serve([])
+    for t in tests {
+        c.name = t.copy()
+        let before = c.found
+        // Some take the server away, and give back the one that's there afterwards.
+        match t {
+            "gone" => site = try c.gone(site),
+            "other-look" => site = try c.other_look(site),
+            _ => try c.test(t),
+        }
+        if c.found == before { eprintln("ok    {t}") }
+    }
+    c.chrome.stop()
+    if not site.alive() {
+        c.found += 1
+        eprintln("FOUND the server stopped: {site.said()}")
+    }
+    site.stop()
+    if c.found > 0 { exit(1) }
+}
+
+const TELL: str = "JSON.stringify([sunstone.view.x, sunstone.view.y, sunstone.view.z, sunstone.view.far, sunstone.time, sunstone.tally.tiles, sunstone.tally.failed, sunstone.tally.waiting])"
+
+impl Check {
+    fn want(mut self, fine: bool, what: String) {
+        if fine { return }
+        self.found += 1
+        eprintln("FOUND {self.name}: {what}")
+    }
+
+    fn serve(self, more: List<String>) -> Site ! Error {
+        let site = (try start(self.s, self.world, "{self.out}/server.log", more)) else { fail "the server didn't start; see {self.out}/server.log" }
+        return site
+    }
+
+    // A tab in a process of its own.
+    fn tab(mut self, end: String, wide: i32 = 900, high: i32 = 600) -> Page ! Error {
+        self.tabs += 1
+        var p = try self.chrome.page(wide, high)
+        try p.open("http://p{self.tabs}.localhost:{self.s.port}/{end}")
+        return p
+    }
+
+    // Whether a page goes on as it should: it answers, draws, has land, and threw nothing.
+    fn well(mut self, p: mut Page, what: String) ! Error {
+        let frames = if p.hung { String("no") } else { try p.frames() }
+        self.want(not p.hung, "{what}: the tab hangs")
+        if p.hung { return }
+        self.want((i32.parse(frames) ?? 0) > 0, "{what}: {frames} frames in 0.6 s")
+        let said = try p.run(String(TELL))
+        self.want(not said.contains("null"), "{what}: the view is {said}")
+        let threw = p.errors.filter(|e| e.starts_with("threw"))
+        self.want(threw.is_empty(), "{what}: {threw[..threw.len().min(2)].join(" | ")}")
+        p.errors = []
+    }
+
+    fn wait(mut self, p: mut Page, until: String, most: f64, what: String) ! Error {
+        let said = try p.run("new Promise(r => \{ const t0 = performance.now(); const t = setInterval(() => \{ let ok = false; try \{ ok = !!({until}) \} catch \{\} if (ok || performance.now() - t0 > {most * 1000.0}) \{ clearInterval(t); r(ok ? 'yes' : 'no') \} \}, 60) \})", most + 5.0)
+        self.want(said == "yes", "{what} (after {most} s: {try p.run(String(TELL))})")
+    }
+
+    fn picture(self, p: mut Page) ! Error {
+        if not p.hung { try p.shot("{self.out}/pictures/{self.name}.png") }
+    }
+
+    fn test(mut self, t: String) ! Error {
+        match t {
+            "links" => {
+                let all: List<String> = [
+                    "#1e19/64/0/190/0/45/12", "#1e300/1e300/-1e300/1e300/1e300/1e300/1e300", "#0/64/9999999999999999999999/190/0/45/12", "#//////", "#nonsense", "#NaN/NaN/NaN/NaN/NaN/NaN", "#Infinity/0/0/100/0/45", "#32/64/32/-5/0/-400/99", "#32/64/32/190/0/45/12/no:such/place",
+                    "#%zz/%00", "#0x20/64/32/190/0/45/24", "#32/64/32/190/0/45/0/minecraft:the_nether", "#29999999/64/29999999/50/0/45/12", "#32/64/32/190/0/45/12/<script>alert(1)</script>", "#{"1/".repeat(20000)}",
+                ]
+                // The odd part comes in a tab that's open already too, as a link on the same page does.
+                var p = try self.tab(String())
+                _ = try p.settle()
+                for l in all {
+                    _ = try p.run("location.hash = {Json.Str(l.copy())}")
+                    _ = try p.run(String("new Promise(r => setTimeout(r, 150))"), 5.0)
+                    try self.well(mut p, "{l[..l.len().min(60)]} in an open tab")
+                    if p.hung { p = try self.tab(String()) }
+                }
+                p.close()
+                for i in [0usize, 1, 3, 7, 12, 14] {
+                    let l = all[i].copy()
+                    var q = try self.tab(l.copy())
+                    _ = try q.settle(8.0)
+                    try self.well(mut q, "{l[..l.len().min(60)]} from nothing")
+                    q.close()
+                }
+            }
+            "typed" => {
+                var p = try self.tab(String("#0/64/0/190/0/45/12"))
+                _ = try p.settle()
+                for (typed, moves) in [("nonsense", false), ("99999999999999999999999 1", false), ("12", false), ("", false), ("40, 50", true), ("40.7 -50.2", true), ("10 64 -20", true), ("x: 5 z: 9", true), ("−30, −40", true), ("5;6;7;8;9", true), ("<b>1</b> 2", true)] {
+                    let said = try p.run("(async () => \{ const f = document.getElementById('at'); f.focus(); f.value = {Json.Str(String(typed))}; document.getElementById('goto').requestSubmit(); await new Promise(r => setTimeout(r, 60)); const w = document.getElementById('at-wrong'); const s = w.hidden ? 'goes' : 'says ' + w.textContent; f.blur(); return s \})()")
+                    self.want(said.starts_with("goes") == moves, "\"{typed}\" {said}")
+                }
+                try self.well(mut p, String("after typing"))
+                p.close()
+            }
+            "sizes" => {
+                var p = try self.tab(String("#0/64/0/190/0/45/12"))
+                _ = try p.settle()
+                for (w, h) in [(1, 1), (120, 90), (3800, 200), (200, 1900), (320, 480), (900, 600)] {
+                    try p.size(w, h)
+                    _ = try p.run(String("new Promise(r => setTimeout(r, 250))"))
+                    try self.well(mut p, "{w} by {h}")
+                    let over = try p.run(String("String(document.documentElement.scrollWidth > innerWidth + 1)"))
+                    self.want(w < 300 or over == "false", "{w} by {h}: the page scrolls sideways")
+                    try p.shot("{self.out}/pictures/size-{w}x{h}.png")
+                }
+                p.close()
+            }
+            "zoom" => {
+                // Right in and right out, and dragging, before anything has come.
+                var p = try self.tab(String("#0/64/0/190/0/45/12"))
+                try self.wait(mut p, String("window.sunstone && !document.body.classList.contains('loading')"), 12.0, String("the page doesn't open"))
+                _ = try p.run(String("(async () => \{ const c = document.getElementById('map'); const wheel = (d, x, y) => c.dispatchEvent(new WheelEvent('wheel', \{ deltaY: d, clientX: x, clientY: y, cancelable: true \})); const at = (t, x, y, b) => c.dispatchEvent(new PointerEvent(t, \{ pointerId: 1, clientX: x, clientY: y, button: b, buttons: 1, pointerType: 'mouse' \})); c.setPointerCapture = () => \{\}; for (let i = 0; i < 160; i++) \{ for (let k = 0; k < 6; k++) wheel(i % 40 < 20 ? -160 : 160, (i * 37) % innerWidth, (i * 53) % innerHeight); if (i % 5 === 0) \{ at('pointerdown', 400, 300, i % 2 ? 0 : 2); for (let k = 0; k < 5; k++) at('pointermove', 400 + k * 90, 300 - k * 70, 0); at('pointerup', 800, 20, 0) \} await new Promise(r => setTimeout(r, 12)) \} \})()"), 30.0)
+                try self.well(mut p, String("after zooming in and out all the time"))
+                _ = try p.run(String("location.hash = '#0/64/0/190/0/45/12'"))
+                try self.wait(mut p, String("sunstone.tally.waiting === 0 && sunstone.tally.tiles > 0"), 15.0, String("the land doesn't all come once it's still"))
+                try self.picture(mut p)
+                p.close()
+            }
+            "time" => {
+                var p = try self.tab(String("#0/64/0/190/0/45/12"))
+                _ = try p.settle()
+                for hour in ["0", "24", "23.999", "6", "18", "-5", "1000", "1e300"] {
+                    _ = try p.run("sunstone.time = {hour}")
+                    _ = try p.run(String("new Promise(r => setTimeout(r, 120))"))
+                    let clock = try p.run(String("document.getElementById('clock').textContent"))
+                    try self.well(mut p, "at {hour}, when the clock says {clock}")
+                    if hour == "0" or hour == "24" { try p.shot("{self.out}/pictures/time-{hour}.png") }
+                }
+                p.close()
+            }
+            "no-storage" => {
+                self.tabs += 1
+                var p = try self.chrome.page(900, 600)
+                _ = try p.call("Page.addScriptToEvaluateOnNewDocument", String("\{\"source\":\"for (const k of ['localStorage','sessionStorage','indexedDB']) Object.defineProperty(window, k, \{ get() \{ throw new DOMException('denied', 'SecurityError') \} \})\"\}"))
+                try p.open("http://p{self.tabs}.localhost:{self.s.port}/")
+                let state = try p.settle()
+                self.want(state == "ready", "without storage the page is {state}")
+                _ = try p.run(String("document.getElementById('show-more').click(); document.querySelector('#quality input[value=low]').click()"))
+                _ = try p.run(String("new Promise(r => setTimeout(r, 300))"))
+                try self.well(mut p, String("without storage"))
+                p.close()
+            }
+            "calm" => {
+                self.tabs += 1
+                var p = try self.chrome.page(900, 600)
+                _ = try p.call("Emulation.setEmulatedMedia", String("\{\"features\":[\{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"\}]\}"))
+                try p.open("http://p{self.tabs}.localhost:{self.s.port}/")
+                let state = try p.settle()
+                self.want(state == "ready", "with less motion the page is {state}")
+                // Going to the spawn is a jump then, not a flight.
+                let hops = try p.run(String("(async () => \{ location.hash = '#300/64/300/190/0/45/12'; await new Promise(r => setTimeout(r, 400)); const seen = new Set(); document.getElementById('spawn').click(); for (let i = 0; i < 12; i++) \{ seen.add(Math.round(sunstone.view.x)); await new Promise(r => setTimeout(r, 25)) \} return String(seen.size) \})()"))
+                self.want((i32.parse(hops) ?? 99) < 3, "with less motion it still flies, through {hops} places")
+                try self.well(mut p, String("with less motion"))
+                p.close()
+            }
+            "two-tabs" => {
+                self.tabs += 1
+                let address = "http://p{self.tabs}.localhost:{self.s.port}/#0/64/0/190/0/45/12"
+                var p = try self.chrome.page(900, 600)
+                var q = try self.chrome.page(900, 600)
+                try p.open(address)
+                try q.open(address)
+                self.want((try p.settle(15.0)) == "ready" and (try q.settle(15.0)) == "ready", String("two tabs at once don't both get ready"))
+                try self.well(mut p, String("the first of two tabs"))
+                try self.well(mut q, String("the second of two tabs"))
+                p.close()
+                q.close()
+            }
+            "lost" => {
+                var p = try self.tab(String("#0/64/0/120/0/45/12"))
+                _ = try p.settle()
+                let before = try p.run(String("String(sunstone.tally.tiles)"))
+                for turn in 0..2 {
+                    _ = try p.run(String("window.taken = document.getElementById('map').getContext('webgl2').getExtension('WEBGL_lose_context'); taken.loseContext()"))
+                    _ = try p.run(String("new Promise(r => setTimeout(r, 300))"))
+                    _ = try p.run(String("taken.restoreContext()"))
+                    try self.wait(mut p, "sunstone.tally.tiles >= {before} * 0.7 && sunstone.tally.waiting === 0", 12.0, "after the graphics card was lost for the {turn + 1}. time the {before} tiles don't come back")
+                    try self.well(mut p, "after the graphics card was lost for the {turn + 1}. time")
+                }
+                try self.picture(mut p)
+                p.close()
+            }
+            "lost-early" => {
+                // Taken away at one moment after another of the start.
+                for after in [0, 15, 60, 150, 400, 900] {
+                    self.tabs += 1
+                    var p = try self.chrome.page(900, 600)
+                    _ = try p.call("Page.addScriptToEvaluateOnNewDocument", "\{\"source\":{Json.Str("const own = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function (...a) \{ const gl = own.apply(this, a); if (gl && a[0] === 'webgl2' && this.id === 'map' && !window.taken) \{ window.taken = gl.getExtension('WEBGL_lose_context'); setTimeout(() => \{ taken.loseContext(); setTimeout(() => \{ try \{ taken.restoreContext() \} catch (e) \{ console.error('restore: ' + e) \} \}, 250) \}, {after}) \} return gl \}")}\}")
+                    try p.open("http://p{self.tabs}.localhost:{self.s.port}/#0/64/0/120/0/45/12")
+                    _ = try p.settle(9.0)
+                    try self.wait(mut p, String("sunstone.tally.tiles > 5 && sunstone.tally.waiting === 0"), 9.0, "with the graphics card lost {after} ms into the start, no blocks come")
+                    try self.well(mut p, "with the graphics card lost {after} ms into the start")
+                    try p.shot("{self.out}/pictures/lost-early-{after}.png")
+                    p.close()
+                }
+            }
+            "bad-line" => {
+                let port = self.proxy_port
+                _ = unsafe { Thread.spawn(Proxy { port: port, to: "http://127.0.0.1:{self.s.port}", line: Line { late: 60, half: 12, wrong: 12, never: 4 }, seed: 11 }) }
+                unsafe { thread.sleep(300000000) }
+                self.tabs += 1
+                var p = try self.chrome.page(900, 600)
+                try p.open("http://p{self.tabs}.localhost:{port}/#0/64/0/190/0/45/12")
+                try self.wait(mut p, String("window.sunstone && !document.body.classList.contains('loading')"), 20.0, String("over a bad line the page doesn't open"))
+                try self.wait(mut p, String("sunstone.tally.tiles > 20"), 20.0, String("over a bad line hardly any blocks come"))
+                try self.well(mut p, String("over a bad line"))
+                try self.picture(mut p)
+                p.close()
+            }
+            "long" => try self.long(),
+            _ => fail "there's no test {t}",
+        }
+    }
+
+    // The server goes away and comes back, with the page open.
+    fn gone(mut self, site: own Site) -> Site ! Error {
+        var old = site
+        var p = try self.tab(String("#0/64/0/190/0/45/12"))
+        _ = try p.settle()
+        old.stop()
+        try self.wait(mut p, String("!document.getElementById('notice').hidden"), 8.0, String("nothing says that the server is gone"))
+        _ = try p.run(String("location.hash = '#260/64/260/150/0/45/12'"))
+        _ = try p.run(String("new Promise(r => setTimeout(r, 1500))"))
+        try self.well(mut p, String("while the server is away"))
+        let new = try self.serve([])
+        try self.wait(mut p, String("document.getElementById('notice').hidden"), 14.0, String("it still says the server is gone once it's back"))
+        try self.wait(mut p, String("sunstone.tally.tiles > 5 && sunstone.tally.waiting === 0"), 25.0, String("what was missing doesn't come once the server is back"))
+        try self.well(mut p, String("once the server is back"))
+        p.close()
+        return new
+    }
+
+    // The server comes back with another pack, with a page open and with files in the browser's cache.
+    fn other_look(mut self, site: own Site) -> Site ! Error {
+        var old = site
+        let place = String("#0/64/0/120/0/45/12")
+        var p = try self.tab(place)
+        let kept = self.tabs
+        _ = try p.settle()
+        old.stop()
+        var w = Writer.new()
+        w.add("pack.mcmeta", "\{\"pack\":\{\"pack_format\":80,\"description\":\"\"\}\}".to_bytes())
+        w.add("assets/minecraft/blockstates/stone.json", "\{\"variants\":\{\"\":\{\"model\":\"block/gold_block\"\}\}\}".to_bytes())
+        try write("{self.out}/gold.zip", w.finish())
+        let new = try self.serve(["--pack", "{self.out}/gold.zip"])
+        try self.wait(mut p, String("document.getElementById('notice').hidden"), 14.0, String("the page doesn't find the new server"))
+        // Whatever it needs of its first server's files isn't there any more.
+        _ = try p.run(String("window.taken = document.getElementById('map').getContext('webgl2').getExtension('WEBGL_lose_context'); taken.loseContext(); setTimeout(() => taken.restoreContext(), 200)"))
+        try self.wait(mut p, String("sunstone.tally.tiles > 5 && sunstone.tally.waiting === 0"), 12.0, String("after the server came back with another pack, a page that was open loses its blocks once the graphics card is lost"))
+        try self.well(mut p, String("with a server that has another pack"))
+        try self.picture(mut p)
+        p.close()
+        // The same address again, with what the browser kept.
+        var q = try self.chrome.page(900, 600)
+        try q.open("http://p{kept}.localhost:{self.s.port}/{place}")
+        let state = try q.settle()
+        self.want(state == "ready", "with files kept from an older server the page is {state}")
+        try self.well(mut q, String("with files kept from an older server"))
+        let same = try q.run(String("(async () => \{ const w = await (await fetch('/world.json')).json(); return String(w.assets.blocks === sunstone.world.assets.blocks) \})()"))
+        self.want(same == "true", String("a page opened anew still has the older server's looks"))
+        q.close()
+        return new
+    }
+
+    // Moves about for a while and looks at how much memory the page has once what's unused is let go of.
+    fn long(mut self) ! Error {
+        var p = try self.tab(String("#0/64/0/150/0/45/12"))
+        _ = try p.settle()
+        var seen: List<String> = []
+        var each: List<f64> = []
+        for turn in 0..5 {
+            _ = try p.run(String("(async () => \{ for (let i = 0; i < 40; i++) \{ const a = i / 40 * Math.PI * 2; location.hash = `#$\{Math.round(Math.cos(a) * 350)\}/64/$\{Math.round(Math.sin(a) * 350)\}/$\{60 + (i % 5) * 90\}/$\{i * 9\}/45/$\{i % 24\}`; await new Promise(r => setTimeout(r, 180)) \} location.hash = '#0/64/0/150/0/45/12'; await new Promise(r => setTimeout(r, 1200)) \})()"), 30.0)
+            _ = try p.call("HeapProfiler.collectGarbage", String("\{\}"))
+            let heap = f64.parse(try p.run(String("String(performance.memory.usedJSHeapSize / 1048576)"))) ?? 0.0
+            each.push(heap)
+            seen.push("{heap:.0} MB and {try p.run(String("Math.round(sunstone.tally.card) + ' MB on the card'"))}")
+            if turn == 0 { try self.well(mut p, String("after moving about")) }
+        }
+        eprintln("      after each round: {seen.join(", ")}")
+        self.want(each[4] < each[1] * 1.25 + 10.0, "the page's memory grows round by round: {seen.join(", ")}")
+        p.close()
+    }
+}

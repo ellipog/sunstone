@@ -1,0 +1,102 @@
+// Starts a built server on a world and asks it for things. What matters most in every test is whether it's
+// still there afterwards.
+import std.fs.{read_text}
+import std.http.{Header, get}
+import std.process.{Child, Command, Stdio}
+import std.thread
+import std.zlib.{Format, decompress}
+
+pub struct Setup {
+    pub server: String
+    pub jar: String
+    pub port: String
+}
+
+pub struct Site {
+    pub child: Child
+    pub url: String
+    pub log: String
+}
+
+pub struct Said {
+    /// 0 if there was no answer.
+    pub status: i32
+    pub body: List<u8>
+}
+
+/// Runs the server and waits until it answers. `none` if it stopped by itself, as it does for a world it
+/// can't show. What it said is in `log`.
+pub fn start(s: Setup, world: String, log: String, more: List<String> = []) -> Site? ! Error {
+    var options: List<String> = [world.copy(), "--jar", s.jar.copy(), "--port", s.port.copy()]
+    options.extend(more)
+    var child = try Command.new(s.server).args(options).stdout(Stdio.File(log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()
+    let url = "http://127.0.0.1:{s.port}"
+    for _ in 0..1500 {
+        unsafe { thread.sleep(20000000) }
+        if child.try_wait() != none { return none }
+        if ask("{url}/world.json").status != 0 { return some(Site { child: child, url: url, log: log.copy() }) }
+    }
+    child.kill()
+    _ = child.wait()
+    fail "the server didn't answer in 30 seconds; see {log}"
+}
+
+pub fn ask(url: String, wait: u32 = 20000) -> Said {
+    var r = get(url, List<Header>(), wait, 1 << 28)
+    match r.wait() {
+        ok(res) => {
+            var body = res.body.copy()
+            if body.len() > 2 and body[0] == 0x1f and body[1] == 0x8b {
+                if let ok(flat) = decompress(body, Format.Gzip, 1 << 28) { body = flat }
+            }
+            return Said { status: i32.wrap(res.status), body: body }
+        },
+        err(_) => return Said { status: 0, body: [] },
+    }
+}
+
+impl Site {
+    pub fn ask(self, path: String) -> Said {
+        return ask("{self.url}{path}")
+    }
+
+    pub fn text(self, path: String) -> String {
+        return String.from_utf8(self.ask(path).body) ?? String("(not UTF-8)")
+    }
+
+    /// Asks for each, one after another, and gives what each was answered.
+    pub fn all(self, paths: List<String>) -> String {
+        return paths.map(|p| "{p} {self.ask(p).status}").join(", ")
+    }
+
+    /// Whether it's still running, a moment after the last answer.
+    pub fn alive(self) -> bool {
+        unsafe { thread.sleep(150000000) }
+        return self.child.try_wait() == none
+    }
+
+    /// How much memory it has, in megabytes.
+    pub fn memory(self) -> i64 {
+        let kb = match Command.new("ps").args(["-o", "rss=", "-p", "{self.child.id()}"]).read() {
+            ok(t) => t,
+            err(_) => String(),
+        }
+        return (i64.parse(kb.trim()) ?? 0) / 1024
+    }
+
+    pub fn stop(mut self) {
+        if self.child.try_wait() == none { self.child.kill() }
+        _ = self.child.wait()
+    }
+
+    pub fn said(self) -> String {
+        return said(self.log)
+    }
+}
+
+pub fn said(log: String) -> String {
+    return match read_text(log) {
+        ok(t) => (t ?? String()).trim(),
+        err(_) => String(),
+    }
+}

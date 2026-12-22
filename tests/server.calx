@@ -1,0 +1,1102 @@
+/// The server's own tests, on small worlds built by hand. From the project's folder:
+///
+///     calx test tests/server.calx
+module tests.server
+
+import std.fs.{make_dir_all, read as read_file, read_part, remove_dir_all, temp_dir, write, write_parts, write_text}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.thread
+import std.thread.{Task}
+import std.zip.{Writer}
+import server.chunk.{Chunk, Memo}
+import server.desk.{Desk, MEMORY, MOBS, Reply, network_of, to_keep}
+import server.dimensions.{Dimension, find_dimensions, name_of, open_packs, region_at}
+import server.jar.{Jar}
+import server.levels.{COARSEST, summaries}
+import server.overview.{patch_indoors, patch_of}
+import server.states.{States, UNKNOWN, read_states}
+import server.store.{Store}
+import server.tile.{Shape, any_inside}
+import server.watch.{Files, News, changed, finished_regions}
+import server.work.{Done, Job, Maker, Want, chunks_of, own_chunks}
+import server.world.{Reader, seconds}
+import tests.ground.{GROUND, Ground, SKY, coarse, compound, entry, job, pack, read, sent, spoil, table}
+
+const SMALL: str = "\{\"blocks\":[[\"minecraft:air\",0,0,[]],[\"minecraft:stone\",1,1,[]],[\"minecraft:short_grass\",2,2,[]],[\"minecraft:oak_log\",3,4,[[\"axis\",1,[\"x\",\"y\",\"z\"]]]],[\"minecraft:lamp\",6,7,[[\"half\",2,[\"top\",\"bottom\"]],[\"lit\",1,[\"true\",\"false\"]]]]],\"flags\":[1,4,0,4,4,4,240,0,240,0],\"closes\":[0,0,0,0,0,0,1,1,2,2]\}"
+
+// The state table.
+
+@test
+fn states_by_name_and_properties() {
+    let s = read_states(SMALL)!
+    assert(s.of(Tag.String("minecraft:stone")) == 1)
+    assert(s.of(Tag.String("minecraft:oak_log")) == 4)
+    assert(s.of(entry("oak_log axis=z")) == 5)
+    assert(s.of(entry("lamp half=bottom")) == 9)
+    assert(s.of(entry("lamp half=bottom,lit=true")) == 8)
+    // A property or a value it doesn't know leaves the usual one.
+    assert(s.of(entry("oak_log axis=w,wet=true")) == 4)
+}
+
+@test
+fn states_from_older_versions() {
+    let s = read_states(SMALL)!
+    assert(s.of(entry("oak_log axis=x", true)) == 3)
+    assert(s.of(entry("grass", true)) == 2)
+    // A list of names and compounds keeps its names in compounds too.
+    var wrapped = compound()
+    _ = wrapped.insert("", Tag.String("minecraft:stone"))
+    assert(s.of(wrapped) == 1)
+}
+
+@test
+fn states_nobody_knows() {
+    let s = read_states(SMALL)!
+    for t in [Tag.String("mod:marble"), entry("mod:marble facing=up"), Tag.Int(3), Tag.End] { assert(s.of(t) == UNKNOWN) }
+    // One counts as a wall that's never drawn.
+    assert(s.kinds[usize(UNKNOWN)] == 36 and s.closes[usize(UNKNOWN)] == 63)
+}
+
+@test
+fn states_close_and_glow() {
+    let s = read_states(SMALL)!
+    // A solid cube closes every side, whatever the table says.
+    assert(s.closes[1] == 63 and s.closes[2] == 0 and s.closes[6] == 1)
+    assert(s.glows[6] == 15 and s.glows[7] == 0)
+}
+
+@test
+fn a_table_with_nothing_in_it_says_so() {
+    for text in ["\{\}", "[]", "\{\"blocks\":[],\"flags\":[]\}", "nonsense"] {
+        match read_states(text) {
+            ok(_) => panic("{text} was read"),
+            err(_) => {},
+        }
+    }
+}
+
+// Palettes and heightmaps.
+
+@test
+fn palettes_of_every_size() {
+    let states = table()
+    var names: List<String> = []
+    for (name, _) in states.by_name { names.push(name.copy()) }
+    names.sort()
+    for n in [2i32, 16, 17, 33, 300] {
+        var g = Ground.new()
+        for i in 0..n { g.put(i % 16, 80 + i / 256, i / 16 % 16, names[usize.wrap(i)].trim_prefix("minecraft:")) }
+        var memo = Memo.new()
+        for old_names in [false, true] {
+            let c = read(g.chunk(0, 0, old_names), states, mut memo, 0, 0)
+            assert(c.there)
+            for i in 0..n {
+                let want = states.of(Tag.String(names[usize.wrap(i)].copy()))
+                let got = c.block(c.sections[5], usize.wrap(i % 16), usize.wrap(i / 256), usize.wrap(i / 16 % 16))
+                assert(got == want, "{n} kinds: {names[usize.wrap(i)]} was read as state {got}, not {want}")
+            }
+            assert(c.block(c.sections[5], 15, 15, 15) == 0)
+        }
+    }
+}
+
+@test
+fn heightmaps_are_read_from_the_lowest_block() {
+    let states = table()
+    var g = Ground.new()
+    g.put(3, 90, 2, "stone")
+    g.put(4, 70, 2, "water")
+    var memo = Memo.new()
+    let c = read(g.chunk(0, 0), states, mut memo, 0, 0)
+    assert(c.height(c.surface, 0) == GROUND + 1)
+    assert(c.height(c.surface, 35) == 91 and c.height(c.floor, 35) == 91)
+    assert(c.height(c.surface, 36) == 71 and c.height(c.floor, 36) == GROUND + 1)
+}
+
+@test
+fn heightmaps_are_as_wide_as_the_world_is_high() {
+    let states = table()
+    var memo = Memo.new()
+    let g = Ground.new()
+    for bits in [8u32, 9, 10, 11] {
+        var root = g.chunk(0, 0)
+        var maps = compound()
+        for name in ["WORLD_SURFACE", "MOTION_BLOCKING", "OCEAN_FLOOR", "MOTION_BLOCKING_NO_LEAVES"] { _ = maps.insert(String(name), Tag.LongArray(pack([u64.wrap(GROUND + 1); 256], bits))) }
+        _ = root.insert("Heightmaps", maps)
+        let c = read(root, states, mut memo, 0, 0)
+        assert(c.surface.len > 0 and c.height(c.surface, 0) == GROUND + 1 and c.height(c.floor, 255) == GROUND + 1, "{bits} bits")
+    }
+    // One that can't be right is left out, and so are all of them if the chunk doesn't start where it says.
+    var odd = g.chunk(0, 0)
+    var short = compound()
+    _ = short.insert("WORLD_SURFACE", Tag.LongArray([0; 40]))
+    _ = odd.insert("Heightmaps", short)
+    assert(read(odd, states, mut memo, 0, 0).surface.len == 0)
+    var low = g.chunk(0, 0)
+    _ = low.insert("yPos", Tag.Int(-100))
+    let c = read(low, states, mut memo, 0, 0)
+    assert(c.surface.len == 0 and c.bottom == 0 and c.there)
+}
+
+// What shows.
+
+@test
+fn flat_ground_is_its_top_alone() {
+    let states = table()
+    let v = Ground.new().volume(states)
+    let t = sent(v.shown.bytes(), states)
+    assert(t.blocks.len() == 4096)
+    assert(t.at(5, GROUND, 9) == "grass_block" and t.sides(5, GROUND, 9) == 2)
+}
+
+@test
+fn ore_shows_in_a_pits_wall_and_not_behind_it() {
+    let states = table()
+    var g = Ground.new()
+    g.fill((20, 22), (40, GROUND), (20, 22), "air")
+    g.put(23, 50, 21, "diamond_ore")
+    g.put(24, 50, 21, "gold_ore")
+    let t = sent(g.volume(states).shown.bytes(), states)
+    assert(t.has("diamond_ore") and not t.has("gold_ore"))
+    assert(t.sides(23, 50, 21) == 16)
+}
+
+@test
+fn a_tunnel_shows_for_twelve_steps() {
+    let states = table()
+    var g = Ground.new()
+    g.fill((5, 5), (50, GROUND), (30, 30), "air")
+    g.fill((6, 40), (50, 50), (30, 30), "air")
+    let t = sent(g.volume(states).shown.bytes(), states)
+    // Its floor, by how many steps the place over it is from the shaft.
+    assert(t.at(5 + 12, 49, 30) == "stone" and t.at(5 + 13, 49, 30) == "")
+}
+
+@test
+fn nothing_shows_under_what_closes_the_way() {
+    let states = table()
+    for cap in ["oak_trapdoor half=top,open=false", "oak_trapdoor half=bottom,open=false", "stone_slab type=bottom", "stone_slab type=top", "oak_stairs half=bottom", "farmland", "dirt_path", "lava", "shulker_box", "white_carpet"] {
+        var g = Ground.new()
+        g.fill((32, 32), (30, GROUND - 1), (32, 32), "ladder facing=north")
+        g.fill((28, 36), (24, 29), (28, 36), "air")
+        g.put(30, 24, 30, "diamond_block")
+        g.put(32, GROUND, 32, cap)
+        let v = g.volume(states)
+        let t = sent(v.shown.bytes(), states)
+        let name = (cap.split_once(" ") ?? (String(cap), String())).0
+        assert(t.at(32, GROUND, 32) == name, "{cap} doesn't show itself")
+        assert(not t.has("diamond_block") and not t.has("ladder"), "something shows under {cap}")
+        // How low the tile starts would tell how deep the shaft is.
+        var plain = Ground.new()
+        plain.put(32, GROUND, 32, cap)
+        assert(t.floor == sent(plain.volume(states).shown.bytes(), states).floor, "the tile starts lower for what's under {cap}")
+    }
+}
+
+@test
+fn beside_a_path_a_strip_shows_and_under_it_nothing_does() {
+    var states = table()
+    for (name, whole) in [("dirt_path", 1u8), ("chest", 0)] {
+        let id = usize(states.of(entry(String(name))))
+        states.covers[id] = whole
+        var g = Ground.new()
+        g.fill((30, 34), (GROUND - 3, GROUND - 1), (30, 34), "stone_bricks")
+        g.put(32, GROUND, 32, name)
+        g.put(32, GROUND - 2, 32, "diamond_block")
+        let t = sent(g.volume(states).shown.bytes(), states)
+        // The grass to the west of it shows the side it turns to it, as well as its top.
+        assert(t.sides(31, GROUND, 32) == 34, "beside {name}: {t.sides(31, GROUND, 32)}")
+        // What a chest stands on shows around its foot, and what's under a path doesn't.
+        assert((t.at(32, GROUND - 1, 32) == "stone_bricks") == (whole == 0), "under {name}")
+        assert(not t.has("diamond_block"))
+    }
+}
+
+@test
+fn glass_leaves_and_water_are_seen_through() {
+    let states = table()
+    for cap in ["glass", "oak_leaves", "water", "iron_bars", "tall_grass half=upper"] {
+        var g = Ground.new()
+        g.fill((30, 33), (56, GROUND - 1), (30, 33), "air")
+        g.put(31, 55, 31, "gold_block")
+        g.fill((30, 33), (GROUND, GROUND), (30, 33), cap)
+        assert(sent(g.volume(states).shown.bytes(), states).has("gold_block"), "nothing shows under {cap}")
+    }
+}
+
+@test
+fn a_shut_door_hides_the_room_and_an_open_one_shows_it() {
+    let states = table()
+    for (open, seen) in [("false", false), ("true", true)] {
+        var g = Ground.new()
+        g.fill((30, 33), (55, GROUND), (30, 33), "air")
+        g.fill((35, 40), (55, 57), (30, 33), "air")
+        g.put(37, 54, 31, "gold_block")
+        g.put(34, 55, 31, "iron_door half=lower,facing=west,open={open}")
+        g.put(34, 56, 31, "iron_door half=upper,facing=west,open={open}")
+        let t = sent(g.volume(states).shown.bytes(), states)
+        assert(t.has("iron_door") and t.has("gold_block") == seen, "a door with open={open}")
+    }
+}
+
+@test
+fn light_from_a_hidden_lamp_stays_hidden() {
+    let states = table()
+    // The world says every place is lit, as if by lamps all through the rock.
+    var g = Ground.new()
+    g.glow = 9
+    g.put(30, 40, 30, "glowstone")
+    assert(sent(g.volume(states).shown.bytes(), states).brightest() == 0)
+    g.put(30, GROUND + 1, 30, "torch")
+    let t = sent(g.volume(states).shown.bytes(), states)
+    assert(t.brightest() == 9)
+    // It's 14 where the torch is, and one less for each step from it.
+    assert(t.blocks[(38, GROUND, 30)].2[0] & 15 == 6 and t.blocks[(50, GROUND, 30)].2[0] & 15 == 0)
+}
+
+@test
+fn a_mods_block_is_a_hole_that_hides_what_is_behind() {
+    let states = table()
+    var g = Ground.new()
+    g.fill((20, 24), (GROUND, GROUND), (20, 24), "mod:marble")
+    g.fill((20, 24), (50, GROUND - 1), (20, 24), "air")
+    g.put(22, 49, 22, "diamond_block")
+    let t = sent(g.volume(states).shown.bytes(), states)
+    assert(t.blocks.len() == 4096 - 25)
+}
+
+// Edges between tiles, and chunks that aren't there.
+
+@test
+fn a_pit_across_two_tiles_has_no_wall_between_them() {
+    let states = table()
+    var g = Ground.new()
+    g.fill((60, 67), (50, GROUND), (10, 14), "air")
+    let west = sent(g.volume(states, 0, 0).shown.bytes(), states)
+    let east = sent(g.volume(states, 1, 0).shown.bytes(), states)
+    for y in 50..=GROUND {
+        for z in 10..15 {
+            assert(west.at(63, y, z) == "" and east.at(0, y, z) == "")
+            assert(west.at(59, y, z) != "" and east.at(4, y, z) != "")
+        }
+    }
+    assert(west.at(63, 49, 12) == "stone" and west.sides(63, 49, 12) == 2)
+    assert(east.at(0, 49, 12) == "stone" and east.sides(0, 49, 12) == 2)
+}
+
+@test
+fn a_missing_chunk_is_solid_and_sends_nothing() {
+    let states = table()
+    var g = Ground.new()
+    // A room that opens onto the chunk that isn't there.
+    g.fill((10, 15), (40, 44), (4, 8), "air")
+    g.put(12, 40, 6, "diamond_block")
+    let t = sent(g.volume(states, 0, 0, [(1, 0)]).shown.bytes(), states)
+    assert(not t.has("diamond_block"))
+    assert(t.blocks.len() == 4096 - 256)
+    assert(t.sides(15, GROUND, 5) == 2)
+    var all: List<(i32, i32)> = []
+    for z in 0..4 {
+        for x in 0..4 { all.push((x, z)) }
+    }
+    assert(not any_inside(g.chunks(states, 0, 0, all)))
+}
+
+@test
+fn chunks_from_before_1_18_count_as_not_there() {
+    let states = table()
+    var memo = Memo.new()
+    var level = compound()
+    _ = level.insert("Status", Tag.String("full"))
+    _ = level.insert("Sections", Tag.List([compound()]))
+    var root = compound()
+    _ = root.insert("DataVersion", Tag.Int(2230))
+    _ = root.insert("Level", level)
+    assert(not read(root, states, mut memo, 0, 0).there)
+    // One that isn't finished isn't there either.
+    var half = Ground.new().chunk(0, 0)
+    _ = half.insert("status", Tag.String("minecraft:features"))
+    assert(not read(half, states, mut memo, 0, 0).there)
+}
+
+// The chunks of the tile at 0, 0, without those around it.
+fn own_of(g: Ground, states: States) -> List<Shared<Chunk>> {
+    var memo = Memo.new()
+    var out: List<Shared<Chunk>> = []
+    for (x, z) in own_chunks(0, 0) { out.push(Shared(read(g.chunk(x, z), states, mut memo, x, z))) }
+    return out
+}
+
+@test
+fn a_chunk_without_heightmaps_keeps_its_top() {
+    let states = table()
+    var g = Ground.new()
+    g.heightmaps = false
+    g.fill((20, 30), (GROUND + 1, 110), (20, 30), "stone_bricks")
+    let t = sent(g.volume(states).shown.bytes(), states)
+    assert(t.at(25, 110, 25) == "stone_bricks")
+    // The overview has it too, just as it would with them.
+    let bare = patch_of(own_of(g, states), states)
+    g.heightmaps = true
+    assert(not bare.is_empty() and bare == patch_of(own_of(g, states), states))
+}
+
+// Under a roof.
+
+@test
+fn under_a_roof_only_wide_open_places_show() {
+    let states = table()
+    let roofed = Shape { sky: false, low: 0, roof: 64 }
+    var g = Ground.new()
+    g.fill((10, 24), (20, 40), (10, 24), "air")
+    g.fill((40, 46), (20, 40), (10, 24), "air")
+    g.put(17, 19, 17, "gold_block")
+    g.put(43, 19, 17, "diamond_block")
+    let t = sent(g.volume(states, 0, 0, [], roofed).shown.bytes(), states)
+    assert(t.has("gold_block") and not t.has("diamond_block"))
+    // The roof itself shows only from below.
+    assert(not t.has("grass_block"))
+}
+
+// Coarser tiles.
+
+@test
+fn under_a_roof_a_closed_hall_is_the_same_as_rock() {
+    let states = table()
+    let roofed = Shape { sky: false, low: 0, roof: 64 }
+    let rock = patch_indoors(Ground.new().volume(states, 0, 0, [], roofed), states)
+    var hall = Ground.new()
+    hall.fill((20, 26), (30, 35), (20, 26), "air")
+    // And so is a block that isn't known, down where nobody sees it.
+    hall.put(40, 0, 40, "mod:marble")
+    assert(patch_indoors(hall.volume(states, 0, 0, [], roofed), states) == rock)
+    var cave = Ground.new()
+    cave.fill((10, 40), (20, 50), (10, 40), "air")
+    assert(patch_indoors(cave.volume(states, 0, 0, [], roofed), states) != rock)
+    // A chunk that isn't there is told from rock.
+    assert(patch_indoors(Ground.new().volume(states, 0, 0, [(0, 0)], roofed), states) != rock)
+}
+
+@test
+fn flat_ground_moves_by_half_a_cell_at_most() {
+    let states = table()
+    for depth in 0..8 {
+        var g = Ground.new()
+        if depth > 0 { g.fill((-16, 79), (GROUND + 1 - depth, GROUND), (-16, 79), "air") }
+        g.heightmaps = false
+        let v = g.volume(states)
+        let parts = summaries(v, states)
+        var before = GROUND + 1 - depth
+        for level in 1..COARSEST + 1 {
+            let size = 1i32 << u32.wrap(level)
+            let t = coarse(v, states, level, parts)
+            assert(t.blocks.len() == 4096, "level {level} of ground at {before} has {t.blocks.len()} cells")
+            var top = i32.MIN
+            for (at, b) in t.blocks {
+                assert(top == i32.MIN or top == at.1 + size)
+                top = at.1 + size
+                assert(b.1 == 2)
+            }
+            assert((top - before).abs() <= size / 2, "level {level}: the ground went from {before} to {top}")
+            before = top
+        }
+    }
+}
+
+@test
+fn coarser_tiles_tell_nothing_of_a_hidden_room() {
+    let states = table()
+    var g = Ground.new()
+    let plain = summaries(g.volume(states), states)
+    g.fill((20, 40), (40, GROUND - 1), (20, 40), "air")
+    g.put(30, 40, 30, "glowstone")
+    assert(summaries(g.volume(states), states) == plain)
+}
+
+@test
+fn snow_and_roofs_stay_on_from_far_away() {
+    let states = table()
+    var g = Ground.new()
+    g.fill((-16, 79), (GROUND + 1, GROUND + 1), (-16, 79), "snow layers=1")
+    g.fill((16, 31), (GROUND + 8, GROUND + 8), (16, 31), "oak_slab type=bottom")
+    let v = g.volume(states)
+    let parts = summaries(v, states)
+    for level in 1..COARSEST + 1 {
+        let t = coarse(v, states, level, parts)
+        assert(t.has("snow") and t.has("oak_slab") and not t.has("grass_block"), "level {level}")
+    }
+}
+
+@test
+fn a_frozen_sea_stays_frozen_and_glass_stands() {
+    let states = table()
+    var g = Ground.new()
+    g.fill((-16, 79), (40, GROUND - 1), (-16, 79), "water")
+    g.fill((-16, 79), (GROUND, GROUND), (-16, 79), "ice")
+    g.fill((24, 31), (GROUND + 1, GROUND + 24), (24, 31), "glass")
+    let v = g.volume(states)
+    let parts = summaries(v, states)
+    for level in 1..COARSEST + 1 {
+        let t = coarse(v, states, level, parts)
+        assert(t.has("ice") and t.has("glass"), "level {level}")
+    }
+}
+
+@test
+fn a_block_in_the_topmost_layer_under_a_roof() {
+    let states = table()
+    let roofed = Shape { sky: false, low: 0, roof: 64 }
+    var g = Ground.new()
+    // A hole in the roof itself, over a big open space, so the roof's edge shows from inside it.
+    g.fill((10, 30), (20, GROUND), (10, 30), "air")
+    let v = g.volume(states, 0, 0, [], roofed)
+    assert(sent(v.shown.bytes(), states).at(9, GROUND, 20) == "grass_block")
+    let parts = summaries(v, states)
+    assert(parts.len() == COARSEST and not patch_indoors(v, states).is_empty())
+}
+
+// Region files.
+
+@test
+fn a_broken_chunk_is_a_hole_and_never_a_crash() {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    let path = "{world}/region/r.0.0.mca"
+    let clean = {
+        var maker = Maker.new(states)
+        maker.make(job(world, Want.Tile)).raw
+    }
+    assert(clean > 0)
+    // Chunk 1, 1's bytes are spoiled, and it was saved long ago, so it's not being written.
+    let place = read_part(path, 33 * 4, 4)!
+    let at = (u64(place[0]) << 16 | u64(place[1]) << 8 | u64(place[2])) * 4096
+    write_parts(path, [(at + 40, [1, 2, 3, 4, 5, 6, 7, 8]), (4096u64 + 33 * 4, [1, 1, 1, 1])], false)!
+    var maker = Maker.new(states)
+    let done = maker.make(job(world, Want.Tile))
+    assert(not done.torn and done.raw > 0 and done.raw < clean and done.notes.len() == 1)
+    remove_dir_all(world)!
+}
+
+@test
+fn a_chunk_half_written_keeps_the_last_good_one() {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    let path = "{world}/region/r.0.0.mca"
+    var reader = Reader.new(states)
+    let first = reader.chunks("{world}/region", [(1, 1)], [none])
+    assert(first.chunks[0].value.there and not first.torn and not first.late)
+    let place = read_part(path, 33 * 4, 4)!
+    let at = (u64(place[0]) << 16 | u64(place[1]) << 8 | u64(place[2])) * 4096
+    let whole = read_part(path, at, 64)!
+    write_parts(path, [(at + 30, [0; 34])], false)!
+    // With nothing from before there's no answer, and with it that's what stands.
+    var fresh = Reader.new(states)
+    assert(fresh.chunks("{world}/region", [(1, 1)], [none]).torn)
+    let held = reader.chunks("{world}/region", [(1, 1)], [some(first.chunks[0].copy())])
+    assert(held.late and not held.torn and held.chunks[0].value.there)
+    write_parts(path, [(at, whole)], false)!
+    let again = reader.chunks("{world}/region", [(1, 1)], [none])
+    assert(again.chunks[0].value.there and not again.torn)
+    remove_dir_all(world)!
+}
+
+struct Saver {
+    path: String
+    versions: List<Tag>
+    times: i32
+}
+
+impl Task for Saver {
+    fn run(own self) {
+        var r = RegionFile.open(self.path)!
+        for i in 0..self.times {
+            let n = usize.wrap(i) % self.versions.len()
+            var root = self.versions[n].copy()
+            // It needs more room each time or less, so it moves about in the file.
+            _ = root.insert("padding", Tag.ByteArray([i8.wrap(i); usize.wrap(i * 977 % 20000)]))
+            r.write(1, 1, root)!
+            r.write(2, 1, root)!
+        }
+        r.close()!
+    }
+}
+
+@test
+fn every_read_is_whole_while_chunks_are_saved() {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    var versions: List<Tag> = []
+    for block in ["gold_block", "diamond_block"] {
+        var g = Ground.new()
+        g.fill((16, 47), (GROUND, GROUND), (16, 31), block)
+        // The other chunk is saved over it too, so each must be known for what it is.
+        versions.push(g.chunk(1, 1))
+    }
+    let saver = unsafe { Thread.spawn(Saver { path: "{world}/region/r.0.0.mca", versions: versions.copy(), times: 400 }) }
+    var reader = Reader.new(states)
+    var held: Shared<Chunk>? = none
+    var kinds = Set<u16>()
+    for _ in 0..600 {
+        let got = reader.chunks("{world}/region", [(1, 1)], [held.copy()])
+        assert(not got.torn, "a read found nothing whole")
+        let c = got.chunks[0].copy()
+        assert(c.value.there)
+        // All of it is one version or the other.
+        let first = c.value.block(c.value.sections[3], 0, 15, 0)
+        for i in 0usize..256 { assert(c.value.block(c.value.sections[3], i % 16, 15, i / 16) == first) }
+        kinds.insert(first)
+        held = some(c)
+    }
+    saver.join()
+    assert(kinds.len() >= 2, "it never changed")
+    remove_dir_all(world)!
+}
+
+// tests/net.calx has more of it.
+@test
+fn random_bytes_are_never_a_chunk_or_a_crash() { spoil(7, 25) }
+
+// Watching.
+
+@test
+fn a_header_says_which_chunks_were_saved() {
+    var before: List<u8> = [0; 8192]
+    before[3] = 1
+    before[2] = 2
+    before[4096 + 3] = 50
+    var after = before.copy()
+    assert(changed(before, after, 1000, false, false).is_empty())
+    // Another place, another time, and one saved so lately that it may have been saved again since.
+    after[4 * 5 + 2] = 9
+    after[4 * 5 + 3] = 1
+    after[4096 + 3] = 51
+    assert(changed(before, after, 1000, false, false) == [0u16, 5])
+    assert(changed(after, after, 51, true, false) == [0u16])
+    // Without a header from before it goes by the times, or it's all of them.
+    assert(changed([], after, 51, false, false) == [0u16])
+    assert(changed([], after, 1000, false, false) == [0u16, 5])
+    assert(changed([], after, 1000, true, false).is_empty())
+}
+
+// Makes all that's waiting, as the readers would, and gives the answers.
+fn work_through(desk: mut Desk, maker: mut Maker) -> List<(u32, Reply)> {
+    var out: List<(u32, Reply)> = []
+    while let j = desk.next() {
+        for (asker, r) in desk.done(maker.make(j)) { out.push((asker, r.copy())) }
+    }
+    return out
+}
+
+@test
+fn a_file_put_back_as_it_was_is_looked_at_again() {
+    let world = Ground.new().world()
+    let path = "{world}/region/r.0.0.mca"
+    let was = read_file(path)!
+    unsafe { thread.sleep(2100000000) }
+    var files = Files.new("{world}/region", [(0, 0)])
+    assert(files.look(0).is_empty())
+    // Nobody looks while it's something else, but a tile may have been made from it.
+    var high = Ground.new()
+    high.put(5, GROUND + 1, 5, "gold_block")
+    save(world, high)
+    write(path, was)!
+    assert(files.look(0).is_empty())
+    unsafe { thread.sleep(2100000000) }
+    var told: usize = files.look(0).len()
+    unsafe { thread.sleep(100000000) }
+    told += files.look(0).len()
+    assert(told == 1, "it was told {told} times")
+    assert(files.look(0).is_empty())
+    remove_dir_all(world)!
+}
+
+@test
+fn a_save_is_told_only_if_it_changes_what_shows() {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    var maker = Maker.new(states)
+    var files = Files.new("{world}/region", [(0, 0)])
+    assert(files.look(0).is_empty())
+    desk.listen()
+    for (i, (x, z)) in [(0, 0), (-1, 0), (0, -1), (-1, -1), (1, 0)].enumerate() { assert(desk.ask(0, 0, false, x, z, u32.wrap(i), "someone") == none) }
+    assert(desk.ask(0, 1, false, 0, 0, 9, "someone") == none)
+    assert(work_through(mut desk, mut maker).len() == 6)
+    // It's all kept now.
+    assert(desk.ask(0, 0, false, 0, 0, 10, "someone") != none)
+
+    // Someone digs far below.
+    var deep = Ground.new()
+    deep.fill((4, 9), (20, 24), (4, 9), "air")
+    save(world, deep)
+    for n in files.look(0) { desk.hear(n) }
+    // What was kept goes out at once, so how long it takes says nothing of the digging, and nobody waits.
+    assert(desk.ask(0, 0, false, 0, 0, 11, "someone") != none)
+    assert(work_through(mut desk, mut maker).is_empty())
+    unsafe { thread.sleep(1100000000) }
+    assert(desk.changes() == none, "digging was told to everyone")
+
+    // And then puts something on the ground, at the corner of four tiles.
+    var high = Ground.new()
+    high.put(0, GROUND + 1, 0, "gold_block")
+    save(world, high)
+    for n in files.look(0) { desk.hear(n) }
+    _ = work_through(mut desk, mut maker)
+    let c = desk.changes() else panic("nothing was told")
+    assert(c.dimension == 0 and c.tiles == [(-1, -1), (-1, 0), (0, -1), (0, 0)] and c.regions.is_empty(), "it told {c.tiles} and {c.regions}")
+    assert(desk.changes() == none)
+    remove_dir_all(world)!
+}
+
+fn save(world: String, g: Ground) {
+    var r = RegionFile.open("{world}/region/r.0.0.mca")!
+    r.write(0, 0, g.chunk(0, 0))!
+    r.close()!
+}
+
+const KINDS: [(usize, bool); 5] = [(0, false), (1, false), (2, false), (3, false), (0, true)]
+
+// The marks of what's kept of each kind, and nobody may have to wait for one.
+fn marks_kept(desk: mut Desk) -> List<u64> {
+    var out: List<u64> = []
+    for (level, overview) in KINDS {
+        let r = desk.ask(0, level, overview, 0, 0, 1, "someone") else panic("level {level} (overview: {overview}) made someone wait")
+        match r {
+            Kept(a) => out.push(a.value.mark),
+            _ => panic("level {level} wasn't kept"),
+        }
+    }
+    return out
+}
+
+@test
+fn what_is_kept_goes_out_at_once_when_nobody_listens() { keep_and_change(false) }
+
+@test
+fn what_is_kept_goes_out_at_once_when_someone_listens() { keep_and_change(true) }
+
+fn keep_and_change(listening: bool) {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    var maker = Maker.new(states)
+    var files = Files.new("{world}/region", [(0, 0)])
+    assert(files.look(0).is_empty())
+    if listening { desk.listen() }
+    for (level, overview) in KINDS { assert(desk.ask(0, level, overview, 0, 0, 0, "someone") == none) }
+    assert(work_through(mut desk, mut maker).len() == KINDS.len())
+    let first = marks_kept(mut desk)
+    // An overview rests for five seconds after it's made.
+    unsafe { thread.sleep(5100000000) }
+
+    var high = Ground.new()
+    high.fill((8, 16), (GROUND + 1, GROUND + 25), (8, 16), "gold_block")
+    save(world, high)
+    for n in files.look(0) { desk.hear(n) }
+    assert(marks_kept(mut desk) == first)
+    desk.tick()
+    // Once the tile is told, the coarser ones over it are ready for whoever asks then.
+    var told: List<(i32, i32)> = []
+    while let j = desk.next() {
+        assert(desk.done(maker.make(j)).is_empty(), "someone waited")
+        if let c = desk.changes() {
+            if c.tiles.contains((0, 0)) {
+                let now = marks_kept(mut desk)
+                for i in 0usize..4 { assert(now[i] != first[i], "{KINDS[i]} was told too soon") }
+            }
+            told.extend(c.tiles)
+        }
+    }
+    let second = marks_kept(mut desk)
+    for i in 0..KINDS.len() { assert(second[i] != first[i], "{KINDS[i]} is still the old one") }
+    desk.tick()
+    assert(desk.next() == none)
+    unsafe { thread.sleep(1000000000) }
+    if let c = desk.changes() { told.extend(c.tiles) }
+    // The ones beside it end where this small world does, and that edge is as high as what's in it.
+    assert(told.contains((0, 0)) and told.all(|t| t.0 >= -1 and t.0 <= 0 and t.1 >= -1 and t.1 <= 0), "it told {told}")
+    for t in told { assert(told.count(|o| o == t) == 1, "it told {told}") }
+    remove_dir_all(world)!
+}
+
+@test
+fn near_tiles_are_made_before_far_ones() {
+    let world = Ground.new().world()
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    assert(desk.ask(0, 3, false, 0, 0, 1, "one") == none)
+    let first = desk.next() else panic("nothing to do")
+    assert(first.want == Want.Summary)
+    assert(desk.ask(0, 0, false, 3, 3, 2, "another") == none)
+    let second = desk.next() else panic("nothing to do")
+    assert(second.want == Want.Tile and second.x == 3 and second.z == 3)
+    remove_dir_all(world)!
+}
+
+@test
+fn the_newest_near_tile_goes_first() {
+    let world = Ground.new().world()
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    // Someone looks one way, and then moves on, which drops what they asked for first.
+    for x in 0..4 { assert(desk.ask(0, 0, false, x * 2, 0, u32.wrap(x), "one") == none) }
+    let first = desk.next() else panic("nothing to do")
+    assert(first.x == 6)
+    remove_dir_all(world)!
+}
+
+@test
+fn coarse_tiles_are_made_ahead_only_when_nobody_waits() {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    var maker = Maker.new(states)
+    desk.plan_ahead(0, 0, 0, 2)
+    assert(desk.next() == none, "it made something ahead unasked")
+    desk.makes_ahead = true
+    desk.plan_ahead(0, 0, 0, 2)
+    let first = desk.next() else panic("nothing to do")
+    // One at a time, and none while there's something to do for someone.
+    assert(desk.next() == none)
+    assert(desk.ask(0, 0, false, 0, 0, 1, "one") == none)
+    let asked = desk.next() else panic("nothing to do")
+    assert(asked.want == Want.Tile)
+    assert(desk.done(maker.make(asked)).len() == 1 and desk.done(maker.make(first)).is_empty())
+    // Asking for something that's only planned brings it forward, and it's made once.
+    assert(desk.ask(0, 3, false, 0, 0, 2, "one") == none)
+    assert(work_through(mut desk, mut maker).len() == 1)
+    assert(desk.ask(0, 3, false, 0, 0, 3, "two") != none and desk.ask(0, 0, true, 0, 0, 4, "two") != none)
+    remove_dir_all(world)!
+}
+
+@test
+fn what_was_made_ahead_is_told_of_once_someone_has_it() {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    var maker = Maker.new(states)
+    var files = Files.new("{world}/region", [(0, 0)])
+    assert(files.look(0).is_empty())
+    desk.makes_ahead = true
+    desk.listen()
+    desk.plan_ahead(0, 0, 0, 1)
+    assert(work_through(mut desk, mut maker).is_empty())
+    assert(desk.ask(0, 0, true, 0, 0, 1, "someone") != none, "it wasn't made ahead")
+    // An overview rests for five seconds after it's made.
+    unsafe { thread.sleep(5100000000) }
+    var high = Ground.new()
+    high.put(5, GROUND + 1, 5, "gold_block")
+    save(world, high)
+    for n in files.look(0) { desk.hear(n) }
+    var told: List<(i32, i32)> = []
+    while let j = desk.next() {
+        _ = desk.done(maker.make(j))
+        if let c = desk.changes() { told.extend(c.regions) }
+    }
+    unsafe { thread.sleep(1100000000) }
+    if let c = desk.changes() { told.extend(c.regions) }
+    assert(told.contains((0, 0)), "it told {told}")
+    remove_dir_all(world)!
+}
+
+@test
+fn what_is_made_ahead_never_pushes_out_what_someone_asked_for() {
+    var s: Store<List<u8>> = Store.new(1000)
+    for k in 0u64..5 { s.insert(k, Shared(List<u8>()), 100) }
+    for k in 100u64..150 { s.insert_unasked(k, Shared(List<u8>()), 100) }
+    for k in 0u64..5 { assert(s.contains(k), "{k} is gone") }
+    // Made again without being asked for, it's no newer than it was.
+    s.insert_unasked(0, Shared(List<u8>()), 100)
+    for k in 200u64..206 { s.insert(k, Shared(List<u8>()), 100) }
+    assert(not s.contains(0) and s.contains(205))
+}
+
+// Something as big as what a reader makes of a job on a real world, without reading one.
+fn pretend(j: Job) -> Done {
+    let (body, parts, chunks): (usize, List<(usize, usize)>, i32) = match j.want {
+        Tile => (34000, [(1, 5900), (2, 2000), (3, 600)], 16),
+        Summary => (0, [(1, 5900), (2, 2000), (3, 600)], 16),
+        Patch => (0, [(4, 1900)], 16),
+        Level(_) => (21000, [], 0),
+        Overview => (55000, [], 0),
+        Mobs => (500, [], 0),
+    }
+    var done = Done { id: j.id, body: [u8.wrap(j.x); body], raw: body, timing: String(), took: 0, chunks: [], parts: [], late: false, torn: false, failed: false, notes: [] }
+    for (which, n) in parts { done.parts.push((which, Shared([u8.wrap(j.z); n]))) }
+    for i in 0..chunks {
+        var c = Chunk.nothing()
+        c.longs = [0; 5000]
+        done.chunks.push((j.x * 4 + i % 4, j.z * 4 + i / 4, Shared(c)))
+    }
+    return done
+}
+
+// What the page asks for in a view: `n` tiles a side around a place, coarser ones and overviews further out, and the
+// mobs nearby. Gives how many of them weren't there.
+fn look_at(desk: mut Desk, x: i32, z: i32, n: i32) -> usize {
+    var missing: usize = 0
+    for (level, overview, reach, shift) in [(0usize, false, n / 2, 0u32), (1, false, 3, 1), (2, false, 2, 2), (3, false, 2, 3), (usize.wrap(MOBS), false, 4, 0), (0, true, 3, 3)] {
+        for dz in -reach..reach + 1 {
+            for dx in -reach..reach + 1 {
+                if desk.ask(0, level, overview, (x >> shift) + dx, (z >> shift) + dz, 1, "someone") == none { missing += 1 }
+            }
+        }
+    }
+    while let j = desk.next() { _ = desk.done(pretend(j)) }
+    return missing
+}
+
+@test
+fn a_view_of_500_tiles_is_still_there_after_a_busy_while() {
+    let world = temp_dir()!
+    make_dir_all("{world}/region")!
+    var regions: List<(i32, i32)> = []
+    for i in 0..256 {
+        regions.push((i % 16 - 8, i / 16 - 8))
+        write_text("{world}/region/r.{i % 16 - 8}.{i / 16 - 8}.mca", "")!
+    }
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [regions], to_keep(MEMORY, 4) << 20)
+    assert(look_at(mut desk, 0, 0, 22) > 700)
+    assert(look_at(mut desk, 0, 0, 22) == 0, "it's gone at once")
+    // Then all there is gets made ahead, two others look around elsewhere, and the game saves.
+    desk.makes_ahead = true
+    desk.plan_ahead(0, 0, 0, 8)
+    _ = look_at(mut desk, 40, 30, 12)
+    _ = look_at(mut desk, -40, -30, 12)
+    var all: List<u16> = []
+    for i in 0u16..1024 { all.push(i) }
+    for (x, z) in [(0, 0), (-1, 0), (0, -1), (-1, -1)] { desk.hear(News.Saved { dimension: 0, x: x, z: z, chunks: all.copy(), fresh: false, gone: false }) }
+    desk.listen()
+    desk.tick()
+    while let j = desk.next() { _ = desk.done(pretend(j)) }
+    let gone = look_at(mut desk, 0, 0, 22)
+    assert(gone == 0, "{gone} of it is gone")
+    remove_dir_all(world)!
+}
+
+@test
+fn asked_for_twice_is_made_once() {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    var maker = Maker.new(states)
+    for i in 0u32..5 { assert(desk.ask(0, 0, false, 0, 0, i, "visitor {i}") == none) }
+    let first = desk.next() else panic("nothing to do")
+    assert(desk.next() == none)
+    assert(desk.done(maker.make(first)).len() == 5)
+    remove_dir_all(world)!
+}
+
+@test
+fn a_region_with_nothing_finished_is_not_told_of() {
+    let world = temp_dir()!
+    make_dir_all("{world}/region")!
+    var half = Ground.new().chunk(32, 0)
+    _ = half.insert("status", Tag.String("minecraft:carvers"))
+    for (x, root) in [(0, Ground.new().chunk(0, 0)), (32, half)] {
+        var r = RegionFile.open("{world}/region/r.{x / 32}.0.mca")!
+        r.write(x, 0, root)!
+        r.close()!
+    }
+    assert(finished_regions("{world}/region") == [(0, 0)])
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(0, 0)]], 1 << 26)
+    var files = Files.new("{world}/region", [(0, 0)])
+    _ = files.look(0)
+    assert(desk.regions(0) == [(0, 0)])
+    // Once a chunk in it is finished, it is.
+    var r = RegionFile.open("{world}/region/r.1.0.mca")!
+    r.write(33, 0, Ground.new().chunk(33, 0))!
+    r.close()!
+    for n in files.look(0) { desk.hear(n) }
+    assert(desk.regions(0) == [(0, 0), (1, 0)] and desk.has_news)
+    remove_dir_all(world)!
+}
+
+@test
+fn the_biome_under_a_carpet_is_the_grounds() {
+    let states = table()
+    var g = Ground.new()
+    g.deep_biome = "minecraft:deep_dark"
+    g.put(34, GROUND + 1, 34, "red_carpet")
+    let plain = g.volume(states).shown.bytes()
+    g.fill((34, 34), (4, GROUND), (34, 34), "ladder facing=north")
+    let v = g.volume(states)
+    assert(v.shown.biome_names == [String("minecraft:plains")], "it told of {v.shown.biome_names}")
+    assert(v.shown.bytes() == plain)
+}
+
+@test
+fn a_whole_ipv6_network_is_one_visitor() {
+    assert(network_of("203.0.113.9") == "203.0.113.9" and network_of("::ffff:203.0.113.9") == "203.0.113.9")
+    assert(network_of("2001:db8:1:2::5") == network_of("2001:db8:1:2:ffff::77"))
+    assert(network_of("2001:db8:1:2::5") != network_of("2001:db8:1:3::5"))
+    assert(network_of("not an address") == "not an address")
+}
+
+// Saves some mobs in the chunk at 0, 0, each by its kind and where it stands.
+fn save_mobs(world: String, all: List<(String, f64, f64, f64)>) {
+    var list: List<Tag> = []
+    for (id, x, y, z) in all {
+        var one = compound()
+        _ = one.insert("id", Tag.String(id.copy()))
+        _ = one.insert("Pos", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        list.push(one)
+    }
+    var root = compound()
+    _ = root.insert("Entities", Tag.List(list))
+    make_dir_all("{world}/entities")!
+    var r = RegionFile.open("{world}/entities/r.0.0.mca")!
+    r.write(0, 0, root)!
+    r.close()!
+}
+
+fn mark_of_mobs(desk: mut Desk) -> u64 {
+    let r = desk.ask(0, usize.wrap(MOBS), false, 0, 0, 2, "two") else panic("someone had to wait")
+    return match r {
+        Kept(a) => a.value.mark,
+        _ => panic("it wasn't kept"),
+    }
+}
+
+@test
+fn a_list_of_mobs_is_kept_until_its_files_change() {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    var maker = Maker.new(states)
+    let up = f64(GROUND + 1)
+    save_mobs(world, [("minecraft:cow", 8.5, up, 8.5)])
+    var files = Files.mobs_beside("{world}/region")
+    assert(files.look(0).is_empty())
+    assert(desk.ask(0, usize.wrap(MOBS), false, 0, 0, 1, "one") == none)
+    assert(work_through(mut desk, mut maker).len() == 1)
+    let first = mark_of_mobs(mut desk)
+    unsafe { thread.sleep(2100000000) }
+    assert(mark_of_mobs(mut desk) == first and desk.next() == none, "it was made again for nothing")
+
+    // One deep in the rock is read, and the list is what it was.
+    save_mobs(world, [("minecraft:cow", 8.5, up, 8.5), ("minecraft:pig", 4.5, 20.0, 4.5)])
+    for n in files.look(0) { desk.hear(n) }
+    assert(mark_of_mobs(mut desk) == first and desk.busy() == 0)
+    desk.tick()
+    var made_again = 0
+    while let j = desk.next() {
+        made_again += 1
+        assert(desk.done(maker.make(j)).is_empty())
+    }
+    assert(made_again == 1 and mark_of_mobs(mut desk) == first)
+
+    // One in the open is told to whoever asks after it's been made again, and whoever asks before has the old list.
+    unsafe { thread.sleep(2100000000) }
+    save_mobs(world, [("minecraft:cow", 8.5, up, 8.5), ("minecraft:pig", 4.5, up, 4.5)])
+    for n in files.look(0) { desk.hear(n) }
+    assert(mark_of_mobs(mut desk) == first)
+    desk.tick()
+    assert(work_through(mut desk, mut maker).is_empty() and mark_of_mobs(mut desk) != first)
+    remove_dir_all(world)!
+}
+
+@test
+fn what_nobody_wants_any_more_is_not_made() {
+    let world = Ground.new().world()
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    // A list's tiles are made in its order.
+    for x in 0..3 { assert(desk.ask(0, 0, false, x * 2, 0, u32.wrap(x), "one", true) == none) }
+    let first = desk.next() else panic("nothing to do")
+    assert(first.x == 0)
+    // Someone else wants one of them too, so it's made though the first has gone.
+    assert(desk.ask(0, 0, false, 2, 0, 9, "two") == none)
+    for x in 0..3 { desk.forget(0, 0, false, x * 2, 0, u32.wrap(x)) }
+    let second = desk.next() else panic("nothing to do")
+    assert(second.x == 2 and desk.next() == none)
+    // A coarse tile that's dropped takes what it was to be made of with it.
+    assert(desk.ask(0, 3, false, 0, 0, 20, "one", true) == none)
+    let part = desk.next() else panic("nothing to do")
+    assert(part.want == Want.Summary)
+    desk.forget(0, 3, false, 0, 0, 20)
+    assert(desk.next() == none)
+    remove_dir_all(world)!
+}
+
+// Dimensions.
+
+@test
+fn a_jar_is_read_a_file_at_a_time() {
+    let folder = temp_dir()!
+    let path = "{folder}/a.zip"
+    var w = Writer.new()
+    let long = "the same again ".repeat(5000).to_bytes()
+    w.add("a/long.txt", long)
+    w.add("a/plain.bin", [1, 2, 3], level: 0)
+    w.add_dir("empty")
+    w.add("a/nothing", [])
+    let bytes = w.finish()
+    // An archive may have a comment after its end.
+    var noted = bytes.copy()
+    noted[bytes.len() - 2] = 5
+    noted.extend("hello".to_bytes())
+    for all in [bytes.copy(), noted] {
+        write(path, all)!
+        let jar = Jar.open(path)!
+        assert(jar.len() == 4 and jar.name(0) == "a/long.txt" and jar.find("a/none") == none)
+        assert(jar.read_named("a/long.txt")! == long and jar.read_named("a/plain.bin")! == [1, 2, 3] and jar.read_named("a/nothing")!.is_empty())
+    }
+    // One that's cut off or spoiled says so, and nothing worse.
+    for n in [0usize, 10, 21, 100, bytes.len() - 1] {
+        write(path, bytes[..n].copy())!
+        assert(is_refused(path), "{n} bytes of it were read")
+    }
+    var spoiled = bytes.copy()
+    for i in 60usize..70 { spoiled[i] = 255 - spoiled[i] }
+    write(path, spoiled)!
+    match Jar.open(path)!.read_named("a/long.txt") {
+        ok(_) => panic("a spoiled file was read"),
+        err(_) => {},
+    }
+    remove_dir_all(folder)!
+}
+
+fn is_refused(path: String) -> bool {
+    return match Jar.open(path) {
+        ok(_) => false,
+        err(_) => true,
+    }
+}
+
+@test
+fn dimensions_in_new_folders_and_old() {
+    let world = temp_dir()!
+    for folder in ["region", "DIM-1/region", "DIM1/region", "dimensions/minecraft/the_end/region", "dimensions/sky_mod/far/islands/region", "dimensions/sky_mod/data"] { make_dir_all("{world}/{folder}")! }
+    write_text("{world}/dimensions/minecraft/the_end/region/r.0.-1.mca", "")!
+    make_dir_all("{world}/datapacks/caves/data/sky_mod/dimension/far")!
+    write_text("{world}/datapacks/caves/data/sky_mod/dimension/far/islands.json", "\{\"type\":\{\"has_ceiling\":true,\"min_y\":-32,\"logical_height\":96\}\}")!
+    let all = find_dimensions(world, open_packs([], world)!)
+    let said = all.map(|d| "{d.id} {d.name} {d.folder[world.len() + 1..]} {d.shape.sky}")
+    assert(said == [
+        String("minecraft:overworld Overworld region true"),
+        String("minecraft:the_nether Nether DIM-1/region false"),
+        String("minecraft:the_end End dimensions/minecraft/the_end/region true"),
+        String("sky_mod:far/islands Islands dimensions/sky_mod/far/islands/region false"),
+    ], "{said}")
+    assert(all[3].shape.low == -32 and all[3].shape.roof == 64)
+    remove_dir_all(world)!
+}
+
+@test
+fn names_of_regions_and_dimensions() {
+    assert(region_at("r.-3.12.mca") == some((-3, 12)))
+    for name in ["r.1.mca", "r.a.b.mca", "r.1.2.mcr", "c.1.2.mcc", "r.1.2.mca.tmp", ""] { assert(region_at(name) == none) }
+    assert(name_of("minecraft:the_nether") == "Nether" and name_of("mod:deep_dark/lost_city") == "Lost City")
+    assert(chunks_of(-1, 0)[0] == (-5, -1) and chunks_of(-1, 0).len() == 36)
+    assert(seconds() > 1700000000)
+}

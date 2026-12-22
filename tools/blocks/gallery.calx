@@ -1,0 +1,528 @@
+/// Makes a small world with every block in it, to see on the map whether each looks right: each
+/// block's default state in the order of data/blocks.json, then the states that change a block's
+/// look, then blocks that need others beside them. The floor is flat and the sky is open. An index
+/// of what is where goes in `index.txt` in the world's folder.
+///
+///     calx run --release tools/blocks/gallery.calx -- data/blocks.json FOLDER
+///
+/// FOLDER must not be there yet, so nothing is ever written over.
+import std.env.{args}
+import std.fs.{exists, make_dir_all, read_text, write_text}
+import std.json.{Json, parse}
+import std.nbt.{NbtFile, Tag}
+import std.nbt.region.{RegionFile}
+
+const FLOOR: i32 = 64
+const BOTTOM: i32 = 48
+const APART: i32 = 3
+const ACROSS: i32 = 48
+/// How many chunks the world is wide and deep.
+const WIDE: i32 = 26
+const DEEP: i32 = 22
+/// Where the parts start: states south of the defaults, and scenes east of both.
+const STATES_Z: i32 = 100
+const SCENES_X: i32 = 176
+const BIOMES_X: i32 = 288
+
+struct Property {
+    name: String
+    values: List<String>
+}
+
+struct Block {
+    name: String
+    properties: List<Property>
+}
+
+struct World {
+    cells: Map<(i32, i32, i32), String>
+    biomes: Map<(i32, i32), String>
+    index: List<String>
+}
+
+impl World {
+    fn put(mut self, x: i32, y: i32, z: i32, state: String) {
+        self.cells.insert((x, y, z), if state.contains(":") { state.copy() } else { "minecraft:{state}" })
+    }
+
+    fn note(mut self, x: i32, z: i32, what: String) {
+        self.index.push("{x} {FLOOR + 1} {z} {what}")
+    }
+
+    // One state on the floor, with the other half of what comes in halves.
+    fn show(mut self, x: i32, z: i32, name: String, state: String) {
+        self.note(x, z, state)
+        let y = FLOOR + 1
+        if state.contains("half=lower") {
+            self.put(x, y, z, state)
+            self.put(x, y + 1, z, state.replace("half=lower", "half=upper"))
+            return
+        }
+        if name.ends_with("_bed") and state.contains("part=foot") {
+            let (dx, dz) = step(value_of(state, "facing"))
+            self.put(x, y, z, state)
+            self.put(x + dx, y, z + dz, state.replace("part=foot", "part=head"))
+            return
+        }
+        self.put(x, y, z, state)
+    }
+}
+
+fn step(facing: String) -> (i32, i32) {
+    if facing == "north" { return (0, -1) }
+    if facing == "south" { return (0, 1) }
+    if facing == "west" { return (-1, 0) }
+    if facing == "east" { return (1, 0) }
+    return (0, 0)
+}
+
+fn value_of(state: String, key: str) -> String {
+    let inside = state.split_once("[") ?? (String(), String())
+    for pair in inside.1.trim_suffix("]").split(",") {
+        if let (k, v) = pair.split_once("=") {
+            if k == key { return v.copy() }
+        }
+    }
+    return String()
+}
+
+fn text(v: own Json?) -> String {
+    return (v ?? Json.Null).as_str() ?? String()
+}
+
+fn load(path: String) -> List<Block> ! Error {
+    let root = try parse(try read_text(path) ?? String())
+    var out: List<Block> = []
+    if let Json.Array(all) = root.get("blocks") ?? Json.Null {
+        for b in all {
+            var properties: List<Property> = []
+            if let Json.Array(props) = b.at(3) ?? Json.Null {
+                for p in props {
+                    var values: List<String> = []
+                    if let Json.Array(vs) = p.at(2) ?? Json.Null {
+                        for v in vs { values.push(v.as_str() ?? String()) }
+                    }
+                    properties.push(Property { name: text(p.at(0)), values: values })
+                }
+            }
+            out.push(Block { name: text(b.at(0)), properties: properties })
+        }
+    }
+    return out
+}
+
+// Every mix of a block's properties, but for those that never change its look.
+fn mixes(b: Block, skip: List<String>) -> List<String> {
+    var out: List<String> = [String()]
+    for p in b.properties {
+        if skip.contains(p.name) { continue }
+        var next: List<String> = []
+        for start in out {
+            for v in p.values {
+                let comma = if start.is_empty() { "" } else { "," }
+                next.push("{start}{comma}{p.name}={v}")
+            }
+        }
+        out = next
+    }
+    return out.map(|m| if m.is_empty() { b.name.copy() } else { "{b.name}[{m}]" })
+}
+
+fn defaults(world: mut World, blocks: List<Block>) {
+    var i: i32 = 0
+    for b in blocks {
+        if b.name == "minecraft:air" or b.name == "minecraft:cave_air" or b.name == "minecraft:void_air" { continue }
+        var state = b.name.copy()
+        for p in b.properties {
+            if p.name == "half" and p.values.contains("lower") { state = "{b.name}[half=lower]" }
+            if p.name == "part" { state = "{b.name}[facing=north,part=foot]" }
+        }
+        world.show(17 + i % ACROSS * APART, 17 + i / ACROSS * APART, b.name, state)
+        i += 1
+    }
+}
+
+fn states(world: mut World, blocks: List<Block>) {
+    // One block for each set of properties, and more of those whose models differ all the same.
+    let more: List<String> = [
+        "cobblestone_wall", "oak_fence_gate", "glass_pane", "iron_bars", "stone_button", "lever", "hopper", "ladder",
+        "wall_torch", "redstone_wall_torch", "skeleton_wall_skull", "dragon_head", "dragon_wall_head", "piglin_head", "piglin_wall_head",
+        "player_head", "creeper_head", "zombie_head", "white_wall_banner", "oak_wall_sign", "oak_wall_hanging_sign", "shulker_box",
+        "red_shulker_box", "end_rod", "amethyst_cluster", "ender_chest", "trapped_chest", "copper_chest", "oxidized_copper_chest", "straw_bed",
+        "carved_pumpkin", "loom", "stonecutter", "anvil", "attached_melon_stem", "melon_stem", "pumpkin_stem", "carrots", "beetroots",
+        "potatoes", "sweet_berry_bush", "frosted_ice", "cave_vines", "sculk_vein", "resin_clump", "wildflowers", "chorus_plant",
+        "mushroom_stem", "rail", "detector_rail", "smoker", "blast_furnace", "lava_cauldron", "powder_snow_cauldron", "soul_fire",
+        "soul_campfire", "copper_golem_statue", "dispenser", "piston", "sticky_piston", "tube_coral_wall_fan", "ice_crystal", "pointed_dripstone",
+        "white_candle_cake", "candle_cake", "waxed_copper_golem_statue", "observer", "barrel", "chipped_anvil",
+    ]
+    let never = [
+        "waterlogged", "powered", "distance", "persistent", "triggered", "occupied", "unstable", "instrument", "note", "natural",
+        "has_record", "playlist_mode", "signal_fire", "disarmed", "enabled",
+    ]
+    let look_powered: List<String> = ["powered_rail", "lever", "stone_button", "observer", "repeater", "comparator", "lightning_rod", "oak_shelf", "acacia_shelf"]
+    let ageless: List<String> = ["fire", "kelp", "cactus", "cave_vines"]
+    var seen = Set<String>()
+    var x: i32 = 0
+    var row: i32 = 0
+    for b in blocks {
+        if b.properties.is_empty() { continue }
+        var key = String()
+        for p in b.properties { key.push_str("{p.name}{p.values} ") }
+        let short = b.name.trim_prefix("minecraft:")
+        let first = not seen.contains(key)
+        if first { seen.insert(key) }
+        if not first and not more.contains(short) { continue }
+        var skip: List<String> = []
+        for n in never { skip.push(String(n)) }
+        // What's powered looks it on these.
+        if look_powered.contains(short) { skip.retain(|s| s != "powered") }
+        if ageless.contains(short) { skip.push("age") }
+        if short == "redstone_wire" { skip.push("power") }
+        if short == "sculk_sensor" or short == "calibrated_sculk_sensor" { skip.push("power") }
+        if short == "chiseled_bookshelf" { for n in ["slot_1_occupied", "slot_2_occupied", "slot_3_occupied"] { skip.push(String(n)) } }
+        if short == "note_block" or short == "oak_leaves" { continue }
+        let all = mixes(b, skip)
+        // A long list is thinned, so a wall's 162 don't bury the rest.
+        let each = (all.len() + 95) / 96
+        // An empty place between one block's states and the next's.
+        if x != 0 { x += 1 }
+        if x >= ACROSS {
+            x = 0
+            row += 1
+        }
+        for (i, s) in all.enumerate() {
+            if i % each != 0 { continue }
+            if s.contains("half=upper") or s.contains("part=head") { continue }
+            if x >= ACROSS {
+                x = 0
+                row += 1
+            }
+            world.show(17 + x * APART, STATES_Z + row * APART, b.name, s)
+            x += 1
+        }
+    }
+    println("states: {row + 1} rows, down to z {STATES_Z + row * APART}")
+}
+
+// Water or lava running out from a spring over a flat floor.
+fn spread(world: mut World, x: i32, z: i32, fluid: str, each: i32) {
+    for dz in -7..8 {
+        for dx in -7..8 {
+            let far = (dx.abs() + dz.abs()) * each
+            if far < 8 { world.put(x + dx, FLOOR + 1, z + dz, "{fluid}[level={far}]") }
+        }
+    }
+    world.note(x, z, "scene {fluid} spreading")
+}
+
+fn scenes(world: mut World) {
+    let y = FLOOR + 1
+    let x0 = SCENES_X
+    // Chests side by side, each way round, of each kind.
+    for (k, kind) in ["chest", "trapped_chest", "copper_chest", "waxed_weathered_copper_chest"].enumerate() {
+        for (i, facing) in ["north", "east", "south", "west"].enumerate() {
+            let x = x0 + i32.wrap(i) * 5
+            let z = 18 + i32.wrap(k) * 5
+            // The other half is clockwise of the way a left half faces.
+            let (dx, dz) = step(["east", "south", "west", "north"][i])
+            world.put(x, y, z, "{kind}[facing={facing},type=left]")
+            world.put(x + dx, y, z + dz, "{kind}[facing={facing},type=right]")
+            world.note(x, z, "scene double {kind} facing {facing}")
+        }
+    }
+    // Fences, walls and panes joined in a ring with a cross in it.
+    for (k, kind) in ["oak_fence", "cobblestone_wall", "glass_pane", "iron_bars", "nether_brick_fence", "red_stained_glass_pane"].enumerate() {
+        let x = x0 + i32.wrap(k % 3) * 8
+        let z = 42 + i32.wrap(k / 3) * 8
+        let yes = if kind == "cobblestone_wall" { "low" } else { "true" }
+        let no = if kind == "cobblestone_wall" { "none" } else { "false" }
+        for dz in 0..5 {
+            for dx in 0..5 {
+                if dx % 2 == 1 and dz % 2 == 1 { continue }
+                let north = if dx % 2 == 0 and dz > 0 { yes } else { no }
+                let south = if dx % 2 == 0 and dz < 4 { yes } else { no }
+                let west = if dz % 2 == 0 and dx > 0 { yes } else { no }
+                let east = if dz % 2 == 0 and dx < 4 { yes } else { no }
+                let up = if kind == "cobblestone_wall" { ",up={dx % 2 == dz % 2}" } else { "" }
+                world.put(x + dx, y, z + dz, "{kind}[north={north},south={south},west={west},east={east}{up}]")
+            }
+        }
+        world.note(x, z, "scene ring of {kind}")
+    }
+    spread(mut world, x0 + 8, 70, "water", 1)
+    spread(mut world, x0 + 26, 70, "lava", 2)
+    // Water falling off a ledge into a pool, down steps, and a still pool beside glass, ice and slabs.
+    for dz in 0..3 {
+        for dx in 0..3 { for h in 0..4 { world.put(x0 + dx, y + h, 84 + dz, "stone") } }
+    }
+    world.put(x0 + 1, y + 4, 85, "water[level=0]")
+    for (dx, dz, level) in [(0, 0, 1), (2, 0, 1), (1, -1, 1), (1, 1, 1), (-1, 0, 2), (3, 0, 2)] {
+        let on = dx >= 0 and dx < 3 and dz >= -1 and dz < 2
+        if on { world.put(x0 + dx, y + 4, 85 + dz, "water[level={level}]") }
+    }
+    for h in 0..5 { world.put(x0 + 3, y + h, 85, "water[level={if h == 4 { 2 } else { 8 }}]") }
+    for (dx, dz, level) in [(4, 0, 1), (5, 0, 2), (6, 0, 3), (4, -1, 2), (4, 1, 2), (3, -1, 1), (3, 1, 1), (5, 1, 3), (5, -1, 3)] {
+        world.put(x0 + dx, y, 85 + dz, "water[level={level}]")
+    }
+    world.note(x0 + 3, 85, String("scene waterfall"))
+    for i in 0..8 {
+        for h in 0..8 - i { world.put(x0 + 14 + i, FLOOR + h, 85, "stone") }
+        world.put(x0 + 14 + i, FLOOR + 8 - i, 85, "water[level={if i == 0 { 0 } else { 1 }}]")
+        world.put(x0 + 14 + i, FLOOR + 8 - i, 84, "glass")
+        for h in 0..8 - i { world.put(x0 + 14 + i, FLOOR + h, 84, "stone") }
+    }
+    world.note(x0 + 14, 85, String("scene water down steps"))
+    // A pool sunk in the floor, with blocks standing in and beside it.
+    for dz in 0..9 {
+        for dx in 0..14 {
+            world.put(x0 + dx, FLOOR, 94 + dz, "water[level=0]")
+            world.put(x0 + dx, FLOOR - 1, 94 + dz, if dx < 7 { "sand" } else { "water[level=0]" })
+        }
+    }
+    let standing = [
+        "oak_stairs[waterlogged=true,facing=east]", "oak_slab[waterlogged=true,type=bottom]", "oak_slab[waterlogged=true,type=top]",
+        "glass", "ice", "oak_fence[waterlogged=true]", "chest[waterlogged=true]", "seagrass", "kelp", "sea_pickle[pickles=4,waterlogged=true]",
+        "tube_coral_fan[waterlogged=true]", "bubble_column", "oak_leaves[waterlogged=true]",
+    ]
+    for (i, s) in standing.enumerate() {
+        let x = x0 + i32.wrap(i)
+        world.put(x, FLOOR, 97, s)
+        world.note(x, 97, "scene in the pool: {s}")
+    }
+    world.put(x0 + 3, y, 100, "lily_pad")
+    world.put(x0 + 5, y, 101, "lily_pad")
+    // Waterlogged blocks out of the water, whose water shows at the sides.
+    for (i, s) in ["oak_stairs[waterlogged=true,facing=east]", "oak_slab[waterlogged=true,type=bottom]", "oak_fence[waterlogged=true]", "iron_bars[waterlogged=true]", "oak_trapdoor[waterlogged=true]", "scaffolding[waterlogged=true]"].enumerate() {
+        world.put(x0 + i32.wrap(i) * 3, y, 107, s)
+        world.note(x0 + i32.wrap(i) * 3, 107, "scene dry-land {s}")
+    }
+    // Portals.
+    for dx in 0..4 {
+        for h in 0..5 {
+            let edge = dx == 0 or dx == 3 or h == 0 or h == 4
+            world.put(x0 + dx, y + h, 113, if edge { "obsidian" } else { "nether_portal[axis=x]" })
+        }
+    }
+    world.note(x0, 113, String("scene nether portal"))
+    for dz in 0..5 {
+        for dx in 0..5 {
+            let edge_x = dx == 0 or dx == 4
+            let edge_z = dz == 0 or dz == 4
+            if edge_x and edge_z { continue }
+            if edge_x or edge_z {
+                let facing = if dz == 0 { "south" } else if dz == 4 { "north" } else if dx == 0 { "east" } else { "west" }
+                world.put(x0 + 8 + dx, y, 111 + dz, "end_portal_frame[eye=true,facing={facing}]")
+            } else {
+                world.put(x0 + 8 + dx, y, 111 + dz, "end_portal")
+            }
+        }
+    }
+    world.note(x0 + 8, 111, String("scene end portal"))
+    world.put(x0 + 17, y, 113, "bedrock")
+    world.put(x0 + 17, y + 1, 113, "end_gateway")
+    world.put(x0 + 17, y + 2, 113, "bedrock")
+    world.note(x0 + 17, 113, String("scene end gateway"))
+    // Redstone: a line with a corner, a crossing and a climb.
+    for (dx, dz, sides) in [
+        (0, 0, "east=side,west=side"), (1, 0, "east=side,west=side"), (2, 0, "east=side,west=side,north=side,south=side"), (3, 0, "east=up,west=side"),
+        (2, 1, "north=side,south=side"), (2, 2, "north=side,east=side"), (3, 2, "west=side,east=side"), (2, -1, "north=side,south=side"), (0, 3, "east=none"),
+    ] {
+        world.put(x0 + dx, y, 122 + dz, "redstone_wire[{sides},power={15 - dx.abs() - dz.abs()}]")
+    }
+    world.put(x0 + 4, y, 122, "stone")
+    world.put(x0 + 4, y + 1, 122, "redstone_wire[west=side,east=side,power=8]")
+    for p in 0..16 { world.put(x0 + 8 + p, y, 122, "redstone_wire[west=side,east=side,power={p}]") }
+    world.note(x0, 122, String("scene redstone"))
+    // Rails round a loop and up a slope.
+    for dx in 0..6 {
+        for dz in 0..4 {
+            let shape = match (dx, dz) {
+                (0, 0) => "south_east",
+                (5, 0) => "south_west",
+                (0, 3) => "north_east",
+                (5, 3) => "north_west",
+                _ => if dz == 0 or dz == 3 { "east_west" } else if dx == 0 or dx == 5 { "north_south" } else { "" },
+            }
+            if shape != "" { world.put(x0 + dx, y, 128 + dz, "rail[shape={shape}]") }
+        }
+    }
+    for i in 0..3 {
+        for h in 0..i { world.put(x0 + 10 + i, y + h, 129, "stone") }
+        world.put(x0 + 10 + i, y + i, 129, "powered_rail[shape=ascending_east,powered={i == 1}]")
+    }
+    world.note(x0, 128, String("scene rails"))
+    // What hangs, climbs or stands on more of its own kind.
+    let towers = [
+        ["dripstone_block", "pointed_dripstone[thickness=base,vertical_direction=up]", "pointed_dripstone[thickness=middle,vertical_direction=up]", "pointed_dripstone[thickness=frustum,vertical_direction=up]", "pointed_dripstone[thickness=tip,vertical_direction=up]"],
+        ["bamboo[leaves=none]", "bamboo[leaves=none]", "bamboo[leaves=small]", "bamboo[leaves=large]", "bamboo[leaves=large]"],
+        ["scaffolding[bottom=false]", "scaffolding[bottom=false]", "scaffolding[bottom=true]", "air", "air"],
+        ["air", "chorus_plant[up=true,down=true]", "chorus_plant[up=true,down=true,east=true]", "chorus_plant[up=true,down=true]", "chorus_flower"],
+        ["cave_vines[berries=true]", "cave_vines_plant[berries=true]", "cave_vines_plant", "cave_vines_plant", "stone"],
+        ["air", "pale_hanging_moss[tip=true]", "pale_hanging_moss[tip=false]", "pale_hanging_moss[tip=false]", "stone"],
+        ["sugar_cane", "sugar_cane", "sugar_cane", "air", "air"],
+        ["twisting_vines_plant", "twisting_vines_plant", "twisting_vines", "air", "air"],
+        ["air", "lantern[hanging=true]", "iron_chain", "iron_chain", "stone"],
+        ["air", "oak_hanging_sign[attached=false]", "stone", "air", "air"],
+        ["air", "bell[attachment=ceiling]", "stone", "air", "air"],
+        ["air", "vine[north=true]", "vine[north=true,up=true]", "stone", "air"],
+    ]
+    for (i, tower) in towers.enumerate() {
+        let x = x0 + i32.wrap(i) * 3
+        for (h, s) in tower.enumerate() {
+            if s != "air" { world.put(x, y + i32.wrap(h), 138, s) }
+        }
+        world.note(x, 138, "scene tower {tower[0]} {tower[1]}")
+    }
+}
+
+// The tinted blocks, once for each of a few biomes, a chunk each.
+fn tints(world: mut World) {
+    let biomes = [
+        "plains", "swamp", "dark_forest", "badlands", "jungle", "snowy_taiga", "cherry_grove", "pale_garden", "mangrove_swamp", "desert",
+        "warm_ocean", "meadow", "poplar_forest", "savanna",
+    ]
+    let tinted = [
+        "grass_block", "grass_block[snowy=true]", "short_grass", "tall_grass[half=lower]", "fern", "large_fern[half=lower]", "potted_fern", "sugar_cane",
+        "bush", "pink_petals[flower_amount=4]", "wildflowers[flower_amount=4]", "oak_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves", "mangrove_leaves",
+        "vine[up=true,north=true]", "birch_leaves", "spruce_leaves", "azalea_leaves", "cherry_leaves", "pale_oak_leaves", "red_poplar_leaves", "leaf_litter[segment_amount=4]",
+        "lily_pad", "water_cauldron[level=3]", "melon_stem[age=7]", "attached_melon_stem", "pumpkin_stem[age=3]", "water", "redstone_wire[power=15]", "firefly_bush",
+    ]
+    for (k, biome) in biomes.enumerate() {
+        let cz = 1 + i32.wrap(k)
+        for dx in 0..5 { world.biomes.insert((BIOMES_X / 16 + dx, cz), "minecraft:{biome}") }
+        for (i, s) in tinted.enumerate() {
+            let x = BIOMES_X + 2 + i32.wrap(i % 16) * 4
+            let z = cz * 16 + 4 + i32.wrap(i / 16) * 6
+            world.show(x, z, String(s), "minecraft:{s}")
+        }
+        world.note(BIOMES_X, cz * 16, "scene tints in {biome}")
+    }
+}
+
+fn entry(state: String) -> Tag {
+    let (name, rest) = state.split_once("[") ?? (state.copy(), String())
+    var out = LinkedMap<String, Tag>()
+    out.insert("id", Tag.String(name))
+    var properties = LinkedMap<String, Tag>()
+    for pair in rest.trim_suffix("]").split(",") {
+        if let (k, v) = pair.split_once("=") { properties.insert(k, Tag.String(v)) }
+    }
+    if not properties.is_empty() { out.insert("properties", Tag.Compound(properties)) }
+    return Tag.Compound(out)
+}
+
+fn packed(values: List<u32>, bits: u32) -> List<i64> {
+    let each = 64 / usize(bits)
+    var out: List<i64> = []
+    var word: u64 = 0
+    var held: usize = 0
+    for v in values {
+        word |= u64(v) << (u32.wrap(held) * bits)
+        held += 1
+        if held == each {
+            out.push(i64.wrap(word))
+            word = 0
+            held = 0
+        }
+    }
+    if held > 0 { out.push(i64.wrap(word)) }
+    return out
+}
+
+fn chunk(world: World, cx: i32, cz: i32) -> Tag {
+    var biome_name = String("minecraft:plains")
+    if let b = world.biomes.find((cx, cz)) { biome_name = b.copy() }
+    var tops: List<u32> = [u32.wrap(FLOOR + 1 - BOTTOM); 256]
+    var sections: List<Tag> = []
+    for sy in BOTTOM / 16..6 {
+        var palette: List<String> = ["minecraft:air", "minecraft:stone", "minecraft:smooth_stone"]
+        var places = Map<String, u32>()
+        for (i, p) in palette.enumerate() { places.insert(p.copy(), u32.wrap(i)) }
+        var values: List<u32> = []
+        for dy in 0..16 {
+            for dz in 0..16 {
+                for dx in 0..16 {
+                    let y = sy * 16 + dy
+                    if let s = world.cells.find((cx * 16 + dx, y, cz * 16 + dz)) {
+                        if not places.contains(s) {
+                            places.insert(s.copy(), u32.wrap(palette.len()))
+                            palette.push(s.copy())
+                        }
+                        values.push(places[s])
+                        let i = usize.wrap(dz * 16 + dx)
+                        tops[i] = tops[i].max(u32.wrap(y + 1 - BOTTOM))
+                    } else {
+                        values.push(if y < FLOOR { 1 } else if y == FLOOR { 2 } else { 0 })
+                    }
+                }
+            }
+        }
+        var bits: u32 = 4
+        while (1usize << bits) < palette.len() { bits += 1 }
+        var held = LinkedMap<String, Tag>()
+        held.insert("palette", Tag.List(palette.map(|p| entry(p))))
+        held.insert("data", Tag.LongArray(packed(values, bits)))
+        var biomes = LinkedMap<String, Tag>()
+        biomes.insert("palette", Tag.List([Tag.String(biome_name.copy())]))
+        var section = LinkedMap<String, Tag>()
+        section.insert("Y", Tag.Byte(i8.wrap(sy)))
+        section.insert("block_states", Tag.Compound(held))
+        section.insert("biomes", Tag.Compound(biomes))
+        section.insert("SkyLight", Tag.ByteArray([-1i8; 2048]))
+        sections.push(Tag.Compound(section))
+    }
+    var maps = LinkedMap<String, Tag>()
+    for name in ["MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR", "WORLD_SURFACE"] {
+        maps.insert(String(name), Tag.LongArray(packed(tops, 9)))
+    }
+    var root = LinkedMap<String, Tag>()
+    root.insert("DataVersion", Tag.Int(5141))
+    root.insert("xPos", Tag.Int(cx))
+    root.insert("yPos", Tag.Int(BOTTOM / 16))
+    root.insert("zPos", Tag.Int(cz))
+    root.insert("status", Tag.String("minecraft:full"))
+    root.insert("Heightmaps", Tag.Compound(maps))
+    root.insert("sections", Tag.List(sections))
+    root.insert("block_entities", Tag.List([]))
+    root.insert("isLightOn", Tag.Byte(1))
+    return Tag.Compound(root)
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() != 2 { fail "give data/blocks.json and a folder to make" }
+    let folder = a[1].copy()
+    if exists(folder) { fail "{folder} is there already" }
+    let blocks = try load(a[0])
+    var world = World { cells: Map(), biomes: Map(), index: [] }
+    defaults(mut world, blocks)
+    states(mut world, blocks)
+    scenes(mut world)
+    tints(mut world)
+    // A name the game doesn't have would leave a hole that looks like a block gone wrong.
+    var names = Set<String>()
+    for b in blocks { names.insert(b.name.copy()) }
+    for (_, state) in world.cells {
+      let name = (state.split_once("[") ?? (state.copy(), String())).0
+      if not names.contains(name) { fail "there's no block called {name}" }
+    }
+
+    let regions = "{folder}/dimensions/minecraft/overworld/region"
+    try make_dir_all(regions)
+    var region = try RegionFile.open("{regions}/r.0.0.mca")
+    for cz in 0..DEEP {
+        for cx in 0..WIDE { try region.write(cx, cz, chunk(world, cx, cz)) }
+    }
+    try region.close()
+
+    var data = LinkedMap<String, Tag>()
+    data.insert("LevelName", Tag.String("Every block"))
+    data.insert("SpawnX", Tag.Int(80))
+    data.insert("SpawnY", Tag.Int(FLOOR + 1))
+    data.insert("SpawnZ", Tag.Int(60))
+    var root = LinkedMap<String, Tag>()
+    root.insert("Data", Tag.Compound(data))
+    try NbtFile.new(Tag.Compound(root)).save("{folder}/level.dat")
+    try write_text("{folder}/index.txt", "{world.index.join("\n")}\n")
+    println("{blocks.len()} blocks, {world.cells.len()} placed, {WIDE * DEEP} chunks in {folder}")
+}

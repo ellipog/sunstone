@@ -1,0 +1,158 @@
+// A headless Chrome of the tests' own, and pages in it. It ends when the test does.
+import std.bytes.{from_base64}
+import std.env.{variable}
+import std.fs.{make_dir_all, write}
+import std.http.{get, put}
+import std.http.websocket.{Message, WebSocket, connect}
+import std.json.{Json, parse}
+import std.process.{Child, Command, Stdio}
+import std.thread
+import std.time.{Instant}
+
+pub struct Chrome {
+    child: Child
+    port: String
+}
+
+pub struct Page {
+    id: String
+    port: String
+    ws: WebSocket
+    next: i64
+    /// What it logged as errors and warnings, and what it threw.
+    pub errors: List<String>
+    /// Whether it stopped answering.
+    pub hung: bool
+}
+
+/// Starts it with a profile in `folder`.
+pub fn start_chrome(folder: String, more: List<String> = []) -> Chrome ! Error {
+    let port = variable("CHROME_PORT") ?? String("9346")
+    let program = variable("CHROME") ?? String("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    try make_dir_all(folder)
+    var options: List<String> = [
+        "--headless=new", "--remote-debugging-port={port}", "--user-data-dir={folder}", "--no-first-run", "--no-default-browser-check", "--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist",
+        "--hide-scrollbars", "--mute-audio", "--window-size=1200,800", "--process-per-tab", "--disable-hang-monitor",
+    ]
+    options.extend(more)
+    options.push("about:blank")
+    let child = try Command.new(program).args(options).stdout(Stdio.Null).stderr(Stdio.Null).ends_with_this().own_group().spawn()
+    for _ in 0..300 {
+        unsafe { thread.sleep(50000000) }
+        var r = get("http://127.0.0.1:{port}/json/version", [], 2000, 1 << 16)
+        match r.wait() {
+            ok(_) => return Chrome { child: child, port: port },
+            err(_) => {},
+        }
+    }
+    child.kill_tree()
+    fail "Chrome didn't start"
+}
+
+impl Chrome {
+    pub fn stop(mut self) {
+        self.child.kill_tree()
+        _ = self.child.wait()
+    }
+
+    /// A new page, empty.
+    pub fn page(self, wide: i32 = 1200, high: i32 = 800) -> Page ! Error {
+        var r = put("http://127.0.0.1:{self.port}/json/new?about:blank", [], [], 10000, 1 << 20)
+        let made = try parse(String.from_utf8((try r.wait()).body) ?? String())
+        let ws = try connect((made.get("webSocketDebuggerUrl") ?? Json.Null).as_str() ?? String())
+        var p = Page { id: (made.get("id") ?? Json.Null).as_str() ?? String(), port: self.port.copy(), ws: ws, next: 0, errors: [], hung: false }
+        for name in ["Page.enable", "Runtime.enable", "Log.enable"] { _ = try p.call(name, String("\{\}")) }
+        _ = try p.call("Emulation.setFocusEmulationEnabled", String("\{\"enabled\":true\}"))
+        try p.size(wide, high)
+        return p
+    }
+}
+
+impl Page {
+    /// Calls something of Chrome's. `null` if there's no answer in `wait` seconds, and the page counts as hung.
+    pub fn call(mut self, method: str, params: String, wait: f64 = 20.0) -> Json ! Error {
+        self.next += 1
+        let id = self.next
+        try self.ws.send_text("\{\"id\":{id},\"method\":\"{method}\",\"params\":{params}\}")
+        let start = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(start) < wait {
+            let got = try self.ws.receive(250)
+            let Message.Text(text) = got else { continue }
+            let m = try parse(text)
+            if (m.get("id") ?? Json.Null).as_i64() == some(id) {
+                if let e = m.get("error") { fail "{method}: {e}" }
+                return m.get("result") ?? Json.Null
+            }
+            self.note(m)
+        }
+        self.hung = true
+        return Json.Null
+    }
+
+    fn note(mut self, m: Json) {
+        let kind = (m.get("method") ?? Json.Null).as_str() ?? String()
+        if kind == "Runtime.exceptionThrown" {
+            let said = "{m.pointer("/params/exceptionDetails/exception/description") ?? m.pointer("/params/exceptionDetails/text") ?? Json.Null}"
+            self.errors.push("threw: {said}")
+        }
+        if kind == "Runtime.consoleAPICalled" {
+            let level = (m.pointer("/params/type") ?? Json.Null).as_str() ?? String()
+            if level == "error" or level == "warning" {
+                let what = m.pointer("/params/args/0/description") ?? m.pointer("/params/args/0/value") ?? Json.Null
+                self.errors.push("{level}: {what}")
+            }
+        }
+        if kind == "Inspector.targetCrashed" { self.errors.push("the page crashed") }
+    }
+
+    pub fn size(mut self, wide: i32, high: i32) ! Error {
+        _ = try self.call("Emulation.setDeviceMetricsOverride", "\{\"width\":{wide},\"height\":{high},\"deviceScaleFactor\":1,\"mobile\":false\}")
+    }
+
+    /// Opens an address from nothing.
+    pub fn open(mut self, address: String) ! Error {
+        self.hung = false
+        _ = try self.call("Page.navigate", String("\{\"url\":\"about:blank\"\}"))
+        _ = try self.call("Page.navigate", "\{\"url\":{Json.Str(address.copy())}\}")
+    }
+
+    /// What a script in the page gives, as text. Empty if it never answers.
+    pub fn run(mut self, script: String, wait: f64 = 20.0) -> String ! Error {
+        let r = try self.call("Runtime.evaluate", "\{\"expression\":{Json.Str(script.copy())},\"returnByValue\":true,\"awaitPromise\":true\}", wait)
+        if let e = r.pointer("/exceptionDetails/exception/description") { return "threw {e}" }
+        let v = r.pointer("/result/value") ?? Json.Null
+        return v.as_str() ?? "{v}"
+    }
+
+    /// Waits until the map has drawn all it wants, says it can't open, or `most` seconds are over.
+    pub fn settle(mut self, most: f64 = 12.0) -> String ! Error {
+        let start = unsafe { Instant.now() }
+        var state = String("nothing")
+        while unsafe { Instant.now() }.secs_since(start) < most and not self.hung {
+            state = try self.run(String("new Promise(r => setTimeout(() => \{ const m = window.sunstone; r(document.body.classList.contains('failed') ? 'failed: ' + document.getElementById('status').textContent : m && !document.body.classList.contains('loading') && m.tally.ready ? 'ready' : document.body.classList.contains('loading') ? 'loading' : 'open') \}, 150))"), 6.0)
+            if state == "ready" or state.starts_with("failed") { break }
+        }
+        return if self.hung { String("hung") } else { state }
+    }
+
+    /// Whether frames are still drawn: how many in half a second after the map is woken again and again.
+    pub fn frames(mut self) -> String ! Error {
+        return try self.run(String("new Promise(r => \{ const m = window.sunstone; if (!m) return r('no map'); const n = m.tally.drawn; const t = setInterval(() => m.wake(), 10); setTimeout(() => \{ clearInterval(t); r(String(m.tally.drawn - n)) \}, 600) \})"), 6.0)
+    }
+
+    pub fn shot(mut self, file: String) ! Error {
+        let s = try self.call("Page.captureScreenshot", String("\{\"format\":\"png\"\}"))
+        try write(file, from_base64((s.get("data") ?? Json.Null).as_str() ?? String()) ?? List<u8>())
+    }
+}
+
+impl Page {
+    /// Closes the tab, also one that hangs.
+    pub fn close(self) {
+        var r = put("http://127.0.0.1:{self.port}/json/close/{self.id}", [], [], 3000, 1 << 16)
+        match r.wait() {
+            ok(_) => {},
+            err(_) => {},
+        }
+    }
+}

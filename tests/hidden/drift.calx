@@ -1,0 +1,311 @@
+// Looks hard at how long answers take, for what one time can't tell and many can. ahead.calx asks once after
+// each hidden change; here each round asks for the same places before and after one, a changed place and one
+// left alone in turn, and only what the change added to the one over the other counts. A gap that's there in
+// nine rounds of ten can be found by anyone patient enough, however small it is.
+//
+//     calx run --release tests/hidden/drift.calx -- SERVER CLIENT.jar BLOCKS.json WORLD NEW_FOLDER PORT
+//
+// It takes about 3 minutes, and needs a quiet machine. It copies two regions of WORLD, which is only read.
+import std.env.{args}
+import std.fs.{copy, exists, make_dir_all}
+import std.http.sse.{connect}
+import std.process.{exit}
+import std.thread
+import std.time.{Instant}
+import area.{Area, Table, read_area, read_table, steps}
+import clock.{Trend, average, middle, since, time, told, trend}
+import edit.{hidden, put_blocks, read_chunk, save_chunk}
+import scene.{serve}
+import tiles.{ask}
+
+const ROUNDS: usize = 10
+const ASKS: usize = 60
+/// What a gap has to be over, in milliseconds, to count: a clock and a network card aren't steadier.
+const LEAST: f64 = 0.03
+
+struct Pair {
+    name: String
+    /// Where the hidden change is, by the round, and a place like it with none.
+    changed: List<String>
+    still: String
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[4].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let folder = "{world}/dimensions/minecraft/overworld/region"
+    try make_dir_all(folder)
+    for r in ["r.0.0.mca", "r.-1.0.mca"] { try copy("{a[3]}/dimensions/minecraft/overworld/region/{r}", "{folder}/{r}") }
+    try copy("{a[3]}/level.dat", "{world}/level.dat")
+    let area = try read_area(folder, table, 0, 0, 32)
+    let far = steps(area, table)
+    var spots: List<(i32, i32)> = []
+    for i in 0..64 {
+        let t = (i % 8, i / 8)
+        // Away from the other region, whose tiles are left alone.
+        if t.0 >= 2 and hidden(area, table, far, t.0, t.1) != none { spots.push(t) }
+    }
+    if spots.len() < 16 { fail "this region has too little rock to try this on" }
+    let url = "http://127.0.0.1:{a[5]}"
+    var bad = 0
+
+    bad += try untouched(a, world, folder, area, table, far, spots, url)
+
+    var child = try serve(a[0], a[1], world, a[5])
+    let used = spots[..5]
+    let pairs: List<Pair> = [
+        Pair { name: "a tile", changed: used.map(|t| "{url}/tile/{t.0}/{t.1}"), still: "{url}/tile/-4/3" },
+        Pair { name: "a tile of level 1", changed: used.map(|t| "{url}/tile/0/1/{t.0 >> 1}/{t.1 >> 1}"), still: "{url}/tile/0/1/-2/1" },
+        Pair { name: "a tile of level 3", changed: used.map(|_| "{url}/tile/0/3/0/0"), still: "{url}/tile/0/3/-1/0" },
+        Pair { name: "an overview", changed: used.map(|_| "{url}/overview/0/0"), still: "{url}/overview/-1/0" },
+    ]
+    {
+        println("with nobody listening to /events, {ROUNDS} rounds:")
+        var first: List<List<f64>> = [[], [], [], []]
+        var later: List<List<f64>> = [[], [], [], []]
+        var worst: List<List<f64>> = [[], [], [], []]
+        for round in 0usize..ROUNDS {
+            let k = round % used.len()
+            // Until all of it is made and kept, so that only the change can make a difference.
+            for _ in 0..2 {
+                for p in pairs {
+                    _ = try ask(p.changed[k])
+                    _ = try ask(p.still)
+                }
+                unsafe { thread.sleep(1200000000) }
+            }
+            let (b_changed, b_still) = try sample(pairs, k, 25, round)
+            let at = hidden(area, table, far, used[k].0, used[k].1)!
+            var root = try read_chunk(folder, at.0 >> 4, at.2 >> 4)
+            put_blocks(mut root, [at], ["diamond_block", "gold_block", "emerald_block"][round % 3])
+            try save_chunk(folder, at.0 >> 4, at.2 >> 4, root)
+            unsafe { thread.sleep(2600000000) }
+            let (a_changed, a_still) = try sample(pairs, k, ASKS, round)
+            for i in 0usize..4 {
+                first[i].push((a_changed[i][0] - middle(b_changed[i])) - (a_still[i][0] - middle(b_still[i])))
+                later[i].push((average(a_changed[i][1..]) - average(b_changed[i])) - (average(a_still[i][1..]) - average(b_still[i])))
+                worst[i].push(slowest(a_changed[i]) - slowest(a_still[i]))
+            }
+        }
+        for (i, p) in pairs.enumerate() {
+            for (what, list) in [("the first time it's asked for", first[i].copy()), ("asked for over and over", later[i].copy()), ("at its slowest", worst[i].copy())] {
+                let t: Trend = trend(list)
+                let there = t.is_there(LEAST)
+                if there { bad += 1 }
+                println("  {if there { "FAILS" } else { "ok   " }} {p.name}, {what}: a hidden change adds {t.said()}")
+            }
+        }
+    }
+    bad += try first_asks(spots, area, table, far, folder, url)
+    bad += try listened(pairs, used, area, table, far, folder, url)
+    child.kill()
+    _ = child.wait()
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+// The first ask for a tile after a save is what sets off making it again, so it's the one that would be held up
+// if anything is. Many tiles are tried at once, half of them changed, and which half goes by turns.
+fn first_asks(spots: List<(i32, i32)>, area: Area, table: Table, far: List<u8>, folder: String, url: String) -> i32 ! Error {
+    let n = spots.len() / 2 * 2
+    var changed: List<f64> = []
+    var still: List<f64> = []
+    var rounds: List<f64> = []
+    for round in 0usize..14 {
+        for _ in 0..2 {
+            for t in spots { _ = try ask("{url}/tile/{t.0}/{t.1}") }
+            unsafe { thread.sleep(500000000) }
+        }
+        for i in 0usize..n {
+            if i % 2 != round % 2 { continue }
+            let at = hidden(area, table, far, spots[i].0, spots[i].1)!
+            var root = try read_chunk(folder, at.0 >> 4, at.2 >> 4)
+            put_blocks(mut root, [at], ["diamond_block", "gold_block", "emerald_block"][round / 2 % 3])
+            try save_chunk(folder, at.0 >> 4, at.2 >> 4, root)
+        }
+        unsafe { thread.sleep(2600000000) }
+        _ = try time("{url}/world.json")
+        var c: List<f64> = []
+        var s: List<f64> = []
+        for k in 0usize..n {
+            // From either end by turns, so that neither half is always asked for later.
+            let i = if round / 2 % 2 == 0 { k } else { n - 1 - k }
+            let ms = (try time("{url}/tile/{spots[i].0}/{spots[i].1}")).ms
+            if i % 2 == round % 2 { c.push(ms) } else { s.push(ms) }
+            // What it sets off is over before the next one's asked for.
+            unsafe { thread.sleep(15000000) }
+        }
+        rounds.push(average(c) - average(s))
+        changed.extend(c)
+        still.extend(s)
+    }
+    let t = trend(rounds)
+    let there = t.is_there(0.01)
+    println("the first ask for a tile after a save, {changed.len()} of them changed and {still.len()} not:")
+    println("  {if there { "FAILS" } else { "ok   " }} {average(changed):.3} ms after a hidden change, {average(still):.3} ms without one; a round's average was slower in {t.over} of {t.rounds}, and one ask tells which {told(changed, still) * 100.0:.0}% of the time")
+    return if there { 1 } else { 0 }
+}
+
+// With somebody listening, a changed place is made again by itself a moment after the save. So somebody who
+// wants to know asks all the while. Rounds with a hidden change and rounds with none go by turns and are the
+// same in all else, since asking with pauses has a pace of its own.
+fn listened(pairs: List<Pair>, used: List<(i32, i32)>, area: Area, table: Table, far: List<u8>, folder: String, url: String) -> i32 ! Error {
+    println("with somebody listening to /events, {ROUNDS} rounds with a hidden change and {ROUNDS} without:")
+    let stream = try connect("{url}/events")
+    var over: List<(List<f64>, List<f64>)> = [([], []), ([], []), ([], []), ([], [])]
+    var worst: List<(List<f64>, List<f64>)> = [([], []), ([], []), ([], []), ([], [])]
+    // The slowest answer of all in a round: work done behind that holds up whoever asks just then tells that
+    // something was saved, though not where.
+    var any: (List<f64>, List<f64>) = ([], [])
+    for round in 0usize..2 * ROUNDS {
+        // Longer than an overview is left alone for after it's made.
+        unsafe { thread.sleep(3000000000) }
+        for p in pairs { for c in p.changed { _ = try ask(c) } }
+        for p in pairs { _ = try ask(p.still) }
+        unsafe { thread.sleep(300000000) }
+        let is_changed = round % 2 == 0
+        let k = round / 2 % used.len()
+        if is_changed {
+            let at = hidden(area, table, far, used[k].0, used[k].1)!
+            var root = try read_chunk(folder, at.0 >> 4, at.2 >> 4)
+            put_blocks(mut root, [at], ["redstone_block", "copper_block", "netherite_block"][round / 2 % 3])
+            try save_chunk(folder, at.0 >> 4, at.2 >> 4, root)
+        }
+        var changed: List<List<f64>> = [[], [], [], []]
+        var still: List<List<f64>> = [[], [], [], []]
+        let start = unsafe { Instant.now() }
+        while since(start) < 2500.0 {
+            let (c, s) = try sample(pairs, k, 1, round / 2 + changed[0].len())
+            for i in 0usize..4 {
+                changed[i].extend(c[i])
+                still[i].extend(s[i])
+            }
+            unsafe { thread.sleep(3000000) }
+        }
+        var most = 0.0
+        for i in 0usize..4 {
+            for t in changed[i] { most = most.max(t) }
+            for t in still[i] { most = most.max(t) }
+        }
+        if is_changed { any.0.push(most) } else { any.1.push(most) }
+        for i in 0usize..4 {
+            let a = average(changed[i]) - average(still[i])
+            let w = slowest(changed[i]) - slowest(still[i])
+            if is_changed {
+                over[i].0.push(a)
+                worst[i].0.push(w)
+            } else {
+                over[i].1.push(a)
+                worst[i].1.push(w)
+            }
+        }
+    }
+    stream.close()
+    var bad = 0
+    let share_any = told(any.0, any.1)
+    let adds_any = middle(any.0) - middle(any.1)
+    let there_any = share_any >= 0.9 and adds_any > 0.5
+    if there_any { bad += 1 }
+    println("  {if there_any { "FAILS" } else { "ok   " }} the slowest answer of all: {middle(any.0):.2} ms in a round with a hidden change and {middle(any.1):.2} ms in one without, which tells {share_any * 100.0:.0}% of the time")
+    for (i, p) in pairs.enumerate() {
+        for (what, t) in [("asked for over and over", over[i].copy()), ("at its slowest", worst[i].copy())] {
+            let share = told(t.0, t.1)
+            let adds = middle(t.0) - middle(t.1)
+            let there = share >= 0.9 and adds > LEAST
+            if there { bad += 1 }
+            println("  {if there { "FAILS" } else { "ok   " }} {p.name}, {what}: a hidden change adds {adds:.3} ms, and a whole round of asking tells which {share * 100.0:.0}% of the time")
+        }
+    }
+    return bad
+}
+
+fn slowest(list: List<f64>) -> f64 {
+    var sorted = list.copy()
+    sorted.sort_by(|a, b| b.total_cmp(a))
+    return middle(sorted[..5usize.min(sorted.len())])
+}
+
+// Times each place of each pair so many times, the two of a pair right after each other, and whichever comes
+// first and which pair is first changing from round to round.
+fn sample(pairs: List<Pair>, k: usize, times: usize, round: usize) -> (List<List<f64>>, List<List<f64>>) ! Error {
+    var changed: List<List<f64>> = [[], [], [], []]
+    var still: List<List<f64>> = [[], [], [], []]
+    for n in 0usize..times {
+        for j in 0usize..pairs.len() {
+            let i = (j + round) % pairs.len()
+            if (round + n) % 2 == 0 {
+                changed[i].push((try time(pairs[i].changed[k])).ms)
+                still[i].push((try time(pairs[i].still)).ms)
+            } else {
+                still[i].push((try time(pairs[i].still)).ms)
+                changed[i].push((try time(pairs[i].changed[k])).ms)
+            }
+        }
+    }
+    return (changed, still)
+}
+
+// Places nobody has asked for yet. What they're made of may be kept already, as the far view is made ahead,
+// and then the first answer is quick unless something there was saved since. Each can tell that once.
+fn untouched(a: List<String>, world: String, folder: String, area: Area, table: Table, far: List<u8>, spots: List<(i32, i32)>, url: String) -> i32 ! Error {
+    var fine: (List<f64>, List<f64>) = ([], [])
+    var coarse: (List<f64>, List<f64>) = ([], [])
+    for run in 0usize..3 {
+        var child = try serve(a[0], a[1], world, a[5])
+        // Long enough for all that's made ahead here.
+        unsafe { thread.sleep(7000000000) }
+        // Every other one of the spots, the other way round in the next run.
+        var touched = Set<(i32, i32)>()
+        for (i, t) in spots.enumerate() {
+            if i % 2 != run % 2 { continue }
+            touched.insert((t.0 >> 1, t.1 >> 1))
+            let at = hidden(area, table, far, t.0, t.1)!
+            var root = try read_chunk(folder, at.0 >> 4, at.2 >> 4)
+            put_blocks(mut root, [at], ["lapis_block", "coal_block", "iron_block"][run])
+            try save_chunk(folder, at.0 >> 4, at.2 >> 4, root)
+        }
+        unsafe { thread.sleep(3500000000) }
+        for (i, t) in spots.enumerate() {
+            let ms = (try time("{url}/tile/{t.0}/{t.1}")).ms
+            if i % 2 == run % 2 { fine.0.push(ms) } else { fine.1.push(ms) }
+        }
+        child.kill()
+        _ = child.wait()
+        // A coarse tile holds four, so those are tried apart, with only some of them changed.
+        child = try serve(a[0], a[1], world, a[5])
+        unsafe { thread.sleep(7000000000) }
+        touched.clear()
+        for (i, t) in spots.enumerate() {
+            let over = (t.0 >> 1, t.1 >> 1)
+            if (over.0 + over.1 + i32.wrap(run)) % 2 != 0 or touched.contains(over) { continue }
+            touched.insert(over)
+            let at = hidden(area, table, far, t.0, t.1)!
+            var root = try read_chunk(folder, at.0 >> 4, at.2 >> 4)
+            put_blocks(mut root, [at], ["redstone_block", "copper_block", "netherite_block"][run])
+            try save_chunk(folder, at.0 >> 4, at.2 >> 4, root)
+            _ = i
+        }
+        unsafe { thread.sleep(3500000000) }
+        var asked = Set<(i32, i32)>()
+        for t in spots {
+            let over = (t.0 >> 1, t.1 >> 1)
+            if asked.contains(over) { continue }
+            asked.insert(over)
+            let ms = (try time("{url}/tile/0/1/{over.0}/{over.1}")).ms
+            if touched.contains(over) { coarse.0.push(ms) } else { coarse.1.push(ms) }
+        }
+        child.kill()
+        _ = child.wait()
+    }
+    var bad = 0
+    println("places nobody has asked for since the server started, once each:")
+    for (name, t) in [("a tile", fine.copy()), ("a tile of level 1", coarse.copy())] {
+        let share = told(t.0, t.1)
+        let there = share >= 0.8 and middle(t.0) > middle(t.1)
+        if there { bad += 1 }
+        println("  {if there { "FAILS" } else { "ok   " }} {name}: {middle(t.0):.2} ms after a hidden change, {middle(t.1):.2} ms without one, and one answer tells which {share * 100.0:.0}% of the time ({t.0.len()} and {t.1.len()})")
+    }
+    return bad
+}

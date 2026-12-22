@@ -1,0 +1,348 @@
+/// A world's chunks, read from its region files and never written, while a running server may be
+/// writing them.
+///
+/// The game writes a chunk to a free place in the file, and only then changes the header to say where it
+/// is. So a header read again after a chunk, with the same place and time for it, says the chunk was
+/// whole. One that's moved in between is read again from its new place. No file is kept open, so one
+/// that's replaced or removed is noticed too.
+module server.world
+
+import std.bytes.{i32_be, u32_be}
+import std.fs.{File, FsError, metadata, open_read, read_part}
+import std.lz4.{decompress_into as lz4_into}
+import std.thread
+import std.time.{Timestamp}
+import std.zlib.{Format, decompress_into}
+import server.chunk.{Chunk, Memo, Trouble, is_finished, read_chunk, is_old}
+import server.states.{States}
+
+const SECTOR: usize = 4096
+/// A region file's header: where each chunk is, then when each was saved.
+pub const HEADER: usize = 8192
+/// The most a chunk may unpack to. The biggest real ones are a few megabytes.
+const MOST: usize = 33554432
+/// How many times a chunk that can't be read is tried, over about 30 ms.
+const TRIES: u32 = 5
+/// How many seconds after it was saved a broken chunk may still be one that's being written.
+const YOUNG: i64 = 10
+/// How many seconds after it was saved a chunk can't have been saved again with the same time.
+const SETTLED: i64 = 3
+
+/// What a set of chunks came to.
+pub struct Got {
+    /// Each chunk asked for, in order. One that isn't there has nothing in it.
+    pub chunks: List<Shared<Chunk>>
+    /// Which of them were read just now, by their places in `chunks`.
+    pub read: List<usize>
+    /// Whether an older version of a chunk stands in for one that couldn't be read just now.
+    pub late: bool
+    /// Whether a chunk that's there couldn't be read just now, and there was no older version.
+    pub torn: bool
+}
+
+/// Reads chunks for one thread.
+pub struct Reader {
+    states: Shared<States>
+    pub memo: Memo
+    nothing: Shared<Chunk>
+    // What the person running the server has been told, and what they haven't yet.
+    said: Set<String>
+    new_notes: List<String>
+    told_unknown: usize
+    flat: List<u8>
+}
+
+impl Reader {
+    pub fn new(states: Shared<States>) -> Reader {
+        return Reader { states: states.copy(), memo: Memo.new(), nothing: Shared(Chunk.nothing()), said: Set(), new_notes: [], told_unknown: 0, flat: [] }
+    }
+
+    /// The chunks at `wanted`, from the region files in `folder`. `held` has the version of each that's
+    /// known already, if any, which is used again if the header says it's still the one on disk.
+    pub fn chunks(mut self, folder: String, wanted: List<(i32, i32)>, held: List<Shared<Chunk>?>) -> Got {
+        var got = Got { chunks: [], read: [], late: false, torn: false }
+        got.chunks.reserve(wanted.len())
+        for _ in wanted { got.chunks.push(self.nothing.copy()) }
+        var done: List<bool> = [false; wanted.len()]
+        for i in 0..wanted.len() {
+            if done[i] { continue }
+            let at = (wanted[i].0 >> 5, wanted[i].1 >> 5)
+            var here: List<usize> = []
+            for k in i..wanted.len() {
+                if not done[k] and wanted[k].0 >> 5 == at.0 and wanted[k].1 >> 5 == at.1 {
+                    done[k] = true
+                    here.push(k)
+                }
+            }
+            self.region(folder, at, wanted, held, here, mut got)
+        }
+        return got
+    }
+
+    // Reads the chunks at `here`, all of one region.
+    fn region(mut self, folder: String, at: (i32, i32), wanted: List<(i32, i32)>, held: List<Shared<Chunk>?>, here: own List<usize>, got: mut Got) {
+        let path = "{folder}/r.{at.0}.{at.1}.mca"
+        var left = here
+        var last: List<u8> = []
+        var why = String()
+        for attempt in 0..TRIES {
+            if attempt > 0 { unsafe { thread.sleep(1000000u64 << attempt) } }
+            let now = seconds()
+            let file = match open_read(path) {
+                ok(f) => f,
+                err(FsError.NotFound) => return,
+                err(e) => {
+                    why = "{e}"
+                    continue
+                },
+            }
+            let header = match file.read_part(0, HEADER) {
+                ok(h) => h,
+                err(e) => {
+                    why = "{e}"
+                    close(file)
+                    continue
+                },
+            }
+            var again: List<usize> = []
+            var read: List<(usize, Chunk)> = []
+            for i in left {
+                let (x, z) = wanted[i]
+                let (place, saved) = entry(header, x, z)
+                if not is_place(place) { continue }
+                if let old = held[i] {
+                    if old.value.place == place and old.value.saved == saved and old.value.settled {
+                        got.chunks[i] = old.copy()
+                        continue
+                    }
+                }
+                match self.one(file, folder, place, x, z) {
+                    ok(c) => {
+                        var chunk = c
+                        chunk.place = place
+                        chunk.saved = saved
+                        let age = now - i64(saved)
+                        chunk.settled = age >= SETTLED
+                        read.push((i, chunk))
+                    },
+                    err(e) => {
+                        why = e
+                        again.push(i)
+                    },
+                }
+            }
+            if not read.is_empty() {
+                let after = match file.read_part(0, HEADER) {
+                    ok(h) => h,
+                    err(_) => [],
+                }
+                while let (i, c) = read.pop() {
+                    let (x, z) = wanted[i]
+                    if entry(after, x, z) == (c.place, c.saved) {
+                        got.chunks[i] = Shared(c)
+                        got.read.push(i)
+                    } else {
+                        again.push(i)
+                    }
+                }
+            }
+            close(file)
+            last = header
+            left = again
+            if left.is_empty() { return }
+        }
+        let now = seconds()
+        for i in left {
+            let (x, z) = wanted[i]
+            let (place, saved) = entry(last, x, z)
+            // Without a header, nothing says whether the chunk is there.
+            let being_written = last.is_empty() or (now - i64(saved)).abs() <= YOUNG
+            if let old = held[i] {
+                got.chunks[i] = old.copy()
+                if being_written { got.late = true }
+            } else if being_written {
+                got.torn = true
+            } else {
+                // Broken for good, so it's a hole until it's saved again.
+                var gone = Chunk.nothing()
+                gone.place = place
+                gone.saved = saved
+                got.chunks[i] = Shared(gone)
+                got.read.push(i)
+                self.note("A chunk in r.{at.0}.{at.1}.mca can't be read, so it's left out: {why}.")
+            }
+        }
+    }
+
+    // One chunk from its place in an open file.
+    fn one(mut self, file: File, folder: String, place: u32, x: i32, z: i32) -> Chunk ! String {
+        let bytes = match file.read_part(u64(place >> 8) * u64(SECTOR), usize(place & 255) * SECTOR) {
+            ok(b) => b,
+            err(e) => fail "{e}",
+        }
+        if bytes.len() < 5 { fail "the file ends before it" }
+        let length = i32_be(bytes, 0)
+        let how = bytes[4]
+        self.flat.clear()
+        if how & 128 != 0 {
+            // Too long for the region file, so it's in one of its own.
+            let path = "{folder}/c.{x}.{z}.mcc"
+            let size = match metadata(path) {
+                ok(m) => m.size,
+                err(e) => fail "its own file: {e}",
+            }
+            if size > u64(MOST) { fail "its own file is too long" }
+            let own_bytes = match read_part(path, 0, MOST) {
+                ok(b) => b,
+                err(e) => fail "its own file: {e}",
+            }
+            try unpack(how & 127, own_bytes, 0, own_bytes.len(), mut self.flat)
+        } else {
+            if length < 1 { fail "it has no length" }
+            let end = 4 + usize.wrap(length)
+            if end > bytes.len() { fail "it's cut short" }
+            try unpack(how, bytes, 5, end, mut self.flat)
+        }
+        match read_chunk(self.flat, self.states.value, mut self.memo, x, z) {
+            ok(c) => return c,
+            err(Trouble.Broken(what)) => fail String(what),
+            err(Trouble.Other) => fail "another chunk is in its place",
+        }
+    }
+
+    /// What's new for the person running the server to know since this was last asked.
+    pub fn take_notes(mut self) -> List<String> {
+        for name in self.memo.unknown[self.told_unknown..] {
+            self.new_notes.push("The map doesn't know the block {name}, so it leaves a hole where one is.")
+        }
+        self.told_unknown = self.memo.unknown.len()
+        if self.memo.old { self.note(String(OLD)) }
+        let out = self.new_notes.copy()
+        self.new_notes.clear()
+        return out
+    }
+
+    fn note(mut self, text: own String) {
+        if self.said.len() >= 100 or self.said.contains(text) { return }
+        self.said.insert(text.copy())
+        self.new_notes.push(text)
+    }
+}
+
+/// What to tell of a world, or a part of one, that's too old.
+pub const OLD: str = "Some of this world was last saved before Minecraft 1.18, so the map leaves it out. Opening the world in 1.18 or later brings each part up to date once someone goes there. Starting a server with --forceUpgrade does it all at once."
+
+/// Whether a region's first chunk was saved before 1.18.
+pub fn has_old(folder: String, rx: i32, rz: i32) -> bool {
+    var flat: List<u8> = []
+    let header = match read_part("{folder}/r.{rx}.{rz}.mca", 0, HEADER) {
+        ok(h) => h,
+        err(_) => return false,
+    }
+    for i in 0..1024 {
+        let (place, _) = entry(header, i % 32, i / 32)
+        if not is_place(place) { continue }
+        let bytes = match read_part("{folder}/r.{rx}.{rz}.mca", u64(place >> 8) * u64(SECTOR), usize(place & 255) * SECTOR) {
+            ok(b) => b,
+            err(_) => return false,
+        }
+        if bytes.len() < 5 { return false }
+        let end = 4 + usize.wrap(i32_be(bytes, 0).max(1))
+        if end > bytes.len() { return false }
+        return match unpack(bytes[4], bytes, 5, end, mut flat) {
+            ok => is_old(flat),
+            err(_) => false,
+        }
+    }
+    return false
+}
+
+/// Whether any chunk of a region is generated in full. One with none has nothing to show, and says only that
+/// someone has been near it. `only` has the chunks to look at, by their places in the region, or is empty
+/// for all of them.
+pub fn has_finished(folder: String, rx: i32, rz: i32, only: List<u16> = []) -> bool {
+    let file = match open_read("{folder}/r.{rx}.{rz}.mca") {
+        ok(f) => f,
+        err(_) => return false,
+    }
+    let found = finished_in(file, only)
+    close(file)
+    return found
+}
+
+fn finished_in(file: File, only: List<u16>) -> bool {
+    let header = match file.read_part(0, HEADER) {
+        ok(h) => h,
+        err(_) => return false,
+    }
+    var flat: List<u8> = []
+    for k in 0u16..1024 {
+        // From the middle out to the edges, more or less, as the edges are finished last.
+        let i = (k + 528) % 1024
+        if not only.is_empty() and not only.contains(i) { continue }
+        let (place, _) = entry(header, i32(i) % 32, i32(i) / 32)
+        if not is_place(place) { continue }
+        let bytes = match file.read_part(u64(place >> 8) * u64(SECTOR), usize(place & 255) * SECTOR) {
+            ok(b) => b,
+            err(_) => continue,
+        }
+        if bytes.len() < 5 { continue }
+        let length = i32_be(bytes, 0)
+        // One in a file of its own is so big that it's surely finished.
+        if bytes[4] & 128 != 0 { return true }
+        if length < 1 or 4 + usize.wrap(length) > bytes.len() { continue }
+        flat.clear()
+        match unpack(bytes[4], bytes, 5, 4 + usize.wrap(length), mut flat) {
+            ok => {},
+            err(_) => continue,
+        }
+        if is_finished(flat) { return true }
+    }
+    return false
+}
+
+fn unpack(how: u8, bytes: List<u8>, from: usize, to: usize, out: mut List<u8>) ! String {
+    match how {
+        1 | 2 => {
+            match decompress_into(bytes, from, to, if how == 1 { Format.Gzip } else { Format.Zlib }, MOST, mut out) {
+                ok(ended) => if not ended { fail "it unpacks to too much" },
+                err(e) => fail "{e}",
+            }
+        },
+        3 => out.extend(bytes[from..to]),
+        4 => {
+            match lz4_into(bytes, from, to, MOST, mut out) {
+                ok(ended) => if not ended { fail "it unpacks to too much" },
+                err(e) => fail "{e}",
+            }
+        },
+        127 => fail "it's packed by a mod's own compression",
+        _ => fail "it's packed in a way the game doesn't use",
+    }
+}
+
+fn close(file: own File) {
+    match file.close() {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+/// Where a region file's header says a chunk is, and when it was saved. Both are 0 for one that isn't
+/// there, or is past the end of a header cut short.
+pub fn entry(header: List<u8>, x: i32, z: i32) -> (u32, u32) {
+    let i = usize.wrap((x & 31) + (z & 31) * 32) * 4
+    let place = if i + 4 <= header.len() { u32_be(header, i) } else { 0 }
+    let saved = if i + 4100 <= header.len() { u32_be(header, 4096 + i) } else { 0 }
+    return (place, saved)
+}
+
+/// Whether a chunk can be there: past the header, and at least a sector long.
+pub fn is_place(place: u32) -> bool {
+    return place >> 8 >= 2 and place & 255 != 0
+}
+
+/// The time now, in seconds since 1970, as region files keep it.
+pub fn seconds() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms / 1000
+}

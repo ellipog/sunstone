@@ -1,0 +1,176 @@
+/// How the page and what's the same for everyone are sent, so that a browser asks for as little as it
+/// can and never twice. What's made from the jar has an address that changes when it does, and may be
+/// kept for good. So may the page's own files, which the page names with their version.
+module server.front
+
+import std.fs.{metadata, read}
+import std.http.server.{Request, Response}
+import std.path
+import std.zlib.{Format, compress}
+import server.ready.{Ready}
+import server.store.{mark_of}
+
+/// Something that never changes at its address.
+struct Lasting {
+    path: String
+    kind: str
+    body: List<u8>
+}
+
+pub struct Front {
+    tables: Lasting
+    pixels: Lasting
+    moving: Lasting
+    models: Lasting
+    // What mobs are drawn with, a second or two after the start.
+    outfits: List<Lasting>
+    // The page's files packed, by their marks.
+    packed: Map<u64, List<u8>>
+    // What tells this build of the page from another, and the times and sizes of the files it was made from.
+    version: String
+    stamps: [(i64, u64); 4]
+}
+
+/// How many packed files are kept. There are a handful, and as many again each time the page is built.
+const MOST: usize = 32
+
+/// The page's files that carry its version, as index.html and style.css name them.
+const VERSIONED: [str; 3] = ["/main.js", "/style.css", "/familjen-grotesk.woff2"]
+
+fn lasting(name: str, end: str, kind: str, bytes: List<u8>) -> Lasting {
+    return Lasting { path: "/assets/{name}-{mark_of(bytes)}.{end}", kind: kind, body: compress(bytes, Format.Gzip, 9) }
+}
+
+impl Front {
+    pub fn new(r: Ready) -> Front {
+        return Front {
+            tables: lasting("blocks", "bin", "application/octet-stream", r.tables), pixels: lasting("textures", "bin", "application/octet-stream", r.pixels),
+            moving: lasting("moving", "bin", "application/octet-stream", r.moving),
+            models: lasting("models", "json", "application/json", r.models), outfits: [], packed: Map(), version: String(), stamps: [(0, 0); 4],
+        }
+    }
+
+    /// Takes in what mobs are drawn with, both packed with gzip.
+    pub fn dress(mut self, shapes: own List<u8>, skins: own List<u8>) {
+        self.outfits = [
+            Lasting { path: "/assets/shapes-{mark_of(shapes)}.json", kind: "application/json", body: shapes },
+            Lasting { path: "/assets/mobs-{mark_of(skins)}.bin", kind: "application/octet-stream", body: skins },
+        ]
+    }
+
+    /// Where the page finds them, as world.json says it. The mobs' two are left out until they're made.
+    pub fn addresses(self) -> String {
+        let mobs = if self.outfits.len() == 2 { ",\"shapes\":\"{self.outfits[0].path}\",\"mobs\":\"{self.outfits[1].path}\"" } else { String() }
+        return "\{\"blocks\":\"{self.tables.path}\",\"textures\":\"{self.pixels.path}\",\"moving\":\"{self.moving.path}\",\"models\":\"{self.models.path}\"{mobs}\}"
+    }
+
+    /// The answer to a request for one of them, or nothing if it's for something else.
+    pub fn find(self, req: Request) -> Response? {
+        if req.path == self.tables.path { return some(answer(self.tables)) }
+        if req.path == self.pixels.path { return some(answer(self.pixels)) }
+        if req.path == self.moving.path { return some(answer(self.moving)) }
+        if req.path == self.models.path { return some(answer(self.models)) }
+        for f in self.outfits {
+            if req.path == f.path { return some(answer(f)) }
+        }
+        return none
+    }
+
+    /// Looks at whether the page in the folder `web` has been built again. The files are only read if so.
+    pub fn look(mut self, web: String) {
+        let now = stamps_of(web)
+        if now == self.stamps and not self.version.is_empty() { return }
+        self.version = version_of(web)
+        self.stamps = now
+    }
+
+    /// Keeps a file that `page` packed, so that it isn't packed again.
+    pub fn keep(mut self, made: own (u64, List<u8>)) {
+        if self.packed.len() >= MOST { self.packed.clear() }
+        self.packed.insert(made.0, made.1.copy())
+    }
+
+    /// One of the page's files, given as `res`, packed and with its version, and the packed file for `keep`
+    /// if it's new. It changes nothing by itself, so it can be stopped halfway.
+    pub fn page(self, req: Request, res: own Response) -> (Response, (u64, List<u8>)?) {
+        let kind = kind_of(req.path)
+        let is_page = kind == "text/html; charset=utf-8"
+        // Only an address with the version it has now may be kept: under any other it could be out of date.
+        let asks = req.query.starts_with("v=")
+        var body = res.body.copy()
+        if is_page or req.path.ends_with(".css") {
+            var text = String.from_utf8(body.copy()) ?? String()
+            for f in VERSIONED { text = text.replace("{f}\"", "{f}?v={self.version}\"") }
+            body = text.to_bytes()
+        }
+        let mark = mark_of(body)
+        let tag = "\"{mark}\""
+        let keeps = asks and req.query[2..] == self.version
+        let cache = if keeps { String("public, max-age=31536000, immutable") } else { String("no-cache") }
+        var out = Response { status: 200, headers: [], body: [] }
+        if let given = req.header("If-None-Match") {
+            if given.contains(tag) { out.status = 304 }
+        }
+        out = out.with_header(String("Cache-Control"), cache).with_header(String("ETag"), tag).with_header(String("X-Content-Type-Options"), String("nosniff"))
+        if is_page {
+            // What the page asks for first, whatever it shows, asked for before it's even read.
+            let first = [String("/world.json"), self.tables.path.copy()].map(|p| "<{p}>; rel=preload; as=fetch; crossorigin")
+            out = out.with_header(String("Link"), "{first[0]}, {first[1]}, <{self.pixels.path}>; rel=preload; as=fetch; crossorigin; fetchpriority=low")
+        }
+        if out.status == 304 { return (out, none) }
+        out = out.with_header(String("Content-Type"), if kind.is_empty() { type_of(res) } else { String(kind) })
+        // Fonts and pictures are packed as they are.
+        if kind.is_empty() {
+            out.body = body
+            return (out, none)
+        }
+        out = out.with_header(String("Content-Encoding"), String("gzip"))
+        if let had = self.packed.find(mark) {
+            out.body = had.copy()
+            return (out, none)
+        }
+        let made = compress(body, Format.Gzip, 9)
+        out.body = made.copy()
+        return (out, some((mark, made)))
+    }
+}
+
+fn answer(f: Lasting) -> Response {
+    return Response.new(200, String(f.kind), f.body.copy()).with_header(String("Content-Encoding"), String("gzip")).with_header(String("Cache-Control"), String("public, max-age=31536000, immutable")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+}
+
+// The kind of file an answer says it is.
+fn type_of(res: Response) -> String {
+    for h in res.headers {
+        if h.name == "Content-Type" { return h.value.copy() }
+    }
+    return String("application/octet-stream")
+}
+
+// The kinds of file that get smaller when they're packed.
+fn kind_of(at: String) -> str {
+    if at == "/" or at.ends_with(".html") { return "text/html; charset=utf-8" }
+    if at.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if at.ends_with(".css") { return "text/css; charset=utf-8" }
+    if at.ends_with(".map") { return "application/json" }
+    return ""
+}
+
+// The files that make up a build of the page.
+const BUILT: [str; 4] = ["main.js", "worker.js", "style.css", "familjen-grotesk.woff2"]
+
+fn stamps_of(web: String) -> [(i64, u64); 4] {
+    return BUILT.map(|f| match metadata(path.join(web, f)) {
+        ok(m) => (m.modified.unix_ms, m.size),
+        err(_) => (0i64, 0u64),
+    })
+}
+
+// What tells one build of the page from another.
+fn version_of(web: String) -> String {
+    var all: List<u8> = []
+    for f in BUILT {
+        if let ok(bytes) = read(path.join(web, f)) { all.extend(bytes) }
+    }
+    return "{mark_of(all)}"
+}

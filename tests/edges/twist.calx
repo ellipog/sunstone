@@ -1,0 +1,164 @@
+// Real chunks and real mobs with parts of their data swapped for something odd at random. The server must live
+// through all of it, and every list of mobs must still be JSON.
+//
+//     calx run --release tests/edges/twist.calx -- SERVER CLIENT.jar WORLD CHUNK_X CHUNK_Z NEW_FOLDER PORT SEED ROUNDS [keep]
+//
+// WORLD is only read. It takes 16 x 16 chunks of its Overworld from CHUNK_X, CHUNK_Z, which should be a multiple of 32.
+// With `keep`, the server is left out and the last round's world stays, for the page to be tried on.
+import std.env.{args}
+import std.fs.{absolute, copy, exists, make_dir_all}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+import std.nbt.region.{Compression, RegionFile}
+import std.process.{exit}
+import std.random.{Random}
+import make.{OVERWORLD, age, compound, level}
+import run.{Setup, start}
+
+const SIDE: i32 = 16
+
+// Something that has no business being where it's put.
+fn odd(r: mut Random) -> Tag {
+    let numbers: List<i64> = [0, 1, -1, 7, 127, -128, 255, 32767, -32768, 65536, 2147483647, -2147483648, 9007199254740993, -9223372036854775807]
+    let n = r.pick(numbers) ?? 0
+    return match r.below(16) {
+        0 => Tag.Byte(i8.wrap(n)),
+        1 => Tag.Short(i16.wrap(n)),
+        2 | 3 => Tag.Int(i32.wrap(n)),
+        4 => Tag.Long(n),
+        5 => Tag.Float(f32.NAN),
+        6 => Tag.Double(r.pick([f64.NAN, f64.INFINITY, -f64.INFINITY, 1e308, -1e30, 1e-320, 29999999.9, -0.0]) ?? 0.0),
+        7 => Tag.String(String()),
+        8 => Tag.String("x".repeat(r.index(9000))),
+        9 => Tag.String(r.pick(["\"\\\n\u{0}\u{1f}", "مرحبا\u{202e}", "minecraft:", ":", "a:b:c", "\{\"text\":\"\{\}", "[[[[[[[[[[", "../../..", "🌍", "minecraft:air", "\{text:\"a\",extra:[1,2,\{\}]\}"]) ?? String()),
+        10 => Tag.List([]),
+        11 => Tag.List([Tag.Double(1.5), Tag.String("two"), Tag.List([Tag.Byte(0)])]),
+        12 => compound(),
+        13 => Tag.ByteArray([1, 2, 3]),
+        14 => Tag.IntArray([i32.wrap(n)]),
+        _ => Tag.LongArray([n, n]),
+    }
+}
+
+// The same tag with about one in `rare` of its parts swapped, left out or doubled.
+fn twist(t: Tag, r: mut Random, rare: u64, count: mut usize) -> Tag {
+    if r.below(rare) == 0 {
+        count += 1
+        return odd(mut r)
+    }
+    return match t {
+        Compound(parts) => {
+            var out = compound()
+            for (k, v) in parts {
+                if r.below(rare * 2) == 0 {
+                    count += 1
+                    continue
+                }
+                _ = out.insert(k.copy(), twist(v, mut r, rare, mut count))
+            }
+            out
+        },
+        List(all) => {
+            var out: List<Tag> = []
+            for v in all {
+                out.push(twist(v, mut r, rare, mut count))
+                if r.below(rare * 4) == 0 { out.push(v.copy()) }
+            }
+            Tag.List(out)
+        },
+        _ => t.copy(),
+    }
+}
+
+fn main() ! Error {
+    let a = args()
+    let s = Setup { server: try absolute(a[0]), jar: a[1].copy(), port: a[6].copy() }
+    let base = "{a[2]}/dimensions/minecraft/overworld"
+    let cx = i32.parse(a[3]) ?? 0
+    let cz = i32.parse(a[4]) ?? 0
+    let out = try absolute(a[5])
+    let seed = u64.parse(a[7]) ?? 1
+    let rounds = u64.parse(a[8]) ?? 1
+    let keep = a.len() > 9
+    var found: usize = 0
+    for k in 0..rounds {
+        var r = Random.new(seed + k)
+        // Blocks and mobs in turn, so that odd blocks don't hide the mobs.
+        let mobs = keep or k % 2 == 1
+        let world = "{out}/{seed + k}"
+        if exists(world) { fail "{world} is there already; name a new folder" }
+        try level(world, "Twisted {seed + k}", cx * 16 + 64, 80, cz * 16 + 64)
+        try make_dir_all("{world}/{OVERWORLD}")
+        try make_dir_all("{world}/dimensions/minecraft/overworld/entities")
+        let name = "r.{cx >> 5}.{cz >> 5}.mca"
+        var count: usize = 0
+        for (folder, twisted) in [("region", not mobs), ("entities", mobs)] {
+            let from = "{base}/{folder}/{name}"
+            let to = "{world}/dimensions/minecraft/overworld/{folder}/{name}"
+            if not exists(from) { continue }
+            if not twisted {
+                try copy(from, to)
+                continue
+            }
+            let old = try RegionFile.open_read(from)
+            var new = try RegionFile.open(to)
+            new.compression = if k % 4 < 2 { Compression.Lz4 } else { Compression.Zlib }
+            for z in cz..cz + SIDE {
+                for x in cx..cx + SIDE {
+                    let root = match old.read(x, z) {
+                        ok(some(t)) => t,
+                        _ => continue,
+                    }
+                    try new.write(x, z, twist_all(root, mut r, if mobs { 60 } else { 1500 }, mut count))
+                }
+            }
+            try new.close()
+        }
+        try age("{world}/{OVERWORLD}")
+        println("{seed + k}: {count} parts of {if mobs { "mobs" } else { "chunks" }} are odd")
+        if keep { continue }
+        let got = try start(s, world, "{world}.log")
+        var site = got else { fail "it didn't start; see {world}.log" }
+        var answers = Map<i32, usize>()
+        var many: usize = 0
+        for z in cz >> 2..(cz + SIDE) >> 2 {
+            for x in cx >> 2..(cx + SIDE) >> 2 {
+                for p in ["/tile/0/{x}/{z}", "/entities/0/{x}/{z}", "/tile/0/1/{x >> 1}/{z >> 1}", "/tile/0/2/{x >> 2}/{z >> 2}", "/tile/0/3/{x >> 3}/{z >> 3}", "/overview/0/{x >> 3}/{z >> 3}"] {
+                    let said = site.ask(p)
+                    answers.insert(said.status, (answers.get(said.status) ?? 0) + 1)
+                    if said.status != 200 or not p.starts_with("/entities") { continue }
+                    match parse(String.from_utf8(said.body) ?? String()) {
+                        ok(Json.Array(all)) => many += all.len(),
+                        ok(_) => {
+                            found += 1
+                            println("FOUND {p} isn't a list")
+                        },
+                        err(e) => {
+                            found += 1
+                            println("FOUND {p} isn't JSON: {e}")
+                        },
+                    }
+                }
+            }
+        }
+        var each: List<String> = []
+        for (status, n) in answers { each.push("{n} of {status}") }
+        println("  {each.join(", ")}, {many} mobs, {site.memory()} MB")
+        if not site.alive() {
+            found += 1
+            println("FOUND the server stopped: {site.said()}")
+        }
+        site.stop()
+    }
+    if found > 0 { exit(1) }
+}
+
+// A chunk's own place and state are left, or most would only be left out.
+fn twist_all(root: Tag, r: mut Random, rare: u64, count: mut usize) -> Tag {
+    var out = twist(root, mut r, rare, mut count)
+    if out.id() != 10 { out = root.copy() }
+    for key in ["xPos", "zPos", "status", "Status", "Position"] {
+        if let v = root.get(key) { _ = out.insert(String(key), v) }
+    }
+    return out
+}

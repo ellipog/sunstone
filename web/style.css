@@ -1,0 +1,254 @@
+/* Pale slabs of calcite over the map, with ink the blue of deep water. Only the sun is yellow.
+   Every slab is cut at the corner that faces the middle of the map. Only the sunstone is cut all
+   the way round. */
+@font-face {
+  font-family: "Familjen Grotesk";
+  src: url("/familjen-grotesk.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+:root {
+  --spar: #e9f1f3;
+  --spar-clear: rgb(233 241 243 / 0.94);
+  --facet: #c5d7dd;
+  --line: #748e9a;
+  --ink: #17384a;
+  --ink-soft: #46636f;
+  --sun: #f2b134;
+  --edge: 16px;
+  --press: 40px;
+  --stone: 156px;
+  /* Clear of a phone's notch, its round corners and its home bar. */
+  --top: max(var(--edge), env(safe-area-inset-top));
+  --right: max(var(--edge), env(safe-area-inset-right));
+  --bottom: max(var(--edge), env(safe-area-inset-bottom));
+  --left: max(var(--edge), env(safe-area-inset-left));
+}
+
+/* At night the slabs are lit by the moon, so they don't glare over a dark world. */
+.night {
+  --spar: #cfdde3;
+  --spar-clear: rgb(207 221 227 / 0.94);
+  --facet: #aec3cc;
+  --line: #5f7a87;
+  --ink-soft: #38535f;
+}
+
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+html, body { height: 100%; overflow: hidden; background: #c3dbe8; overscroll-behavior: none; }
+body {
+  font: 500 15px/1.35 "Familjen Grotesk", system-ui, sans-serif;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+}
+
+#map { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; outline: none; transition: opacity 0.5s; }
+#map.dragging { cursor: grabbing; }
+#map:focus-visible { box-shadow: inset 0 0 0 3px var(--ink), inset 0 0 0 6px var(--spar); }
+#map:focus-visible::after { content: ""; }
+
+/* A slab. Its cut corner shows the edge of the crystal. */
+.slab {
+  --cut: 15px;
+  --tr: 0px;
+  --br: 0px;
+  background: var(--spar-clear);
+  clip-path: polygon(0 0, calc(100% - var(--tr)) 0, 100% var(--tr), 100% calc(100% - var(--br)), calc(100% - var(--br)) 100%, 0 100%);
+  touch-action: manipulation;
+}
+#place, #notice { --br: var(--cut); background-image: linear-gradient(315deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
+#hint, #more, #buttons, #pick { --tr: var(--cut); background-image: linear-gradient(225deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
+
+/* Buttons, fields and choices. */
+button, input, summary { font: inherit; color: inherit; }
+button {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  min-width: var(--press);
+  min-height: var(--press);
+  padding: 0 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+button svg { width: 16px; height: 16px; display: block; margin: auto; fill: none; stroke: currentColor; stroke-width: 2.25; }
+.strong, [aria-expanded="true"] { background: var(--ink); color: var(--spar); }
+.close { padding: 0; }
+.close svg { width: 13px; height: 13px; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: -3px; }
+.strong:focus-visible, [aria-expanded="true"]:focus-visible { outline-color: var(--spar); outline-offset: -6px; }
+@media (hover: hover) {
+  button:not(.strong, [aria-expanded="true"]):hover, .choice label:hover, summary:hover { background-color: var(--facet); }
+}
+button:not(.strong, [aria-expanded="true"]):active { background-color: var(--facet); }
+
+.choice { display: flex; box-shadow: inset 0 0 0 1px var(--line); }
+.choice label { position: relative; flex: 1; display: grid; place-items: center; min-height: var(--press); padding: 0 12px; cursor: pointer; white-space: nowrap; }
+.choice input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.choice label:has(:checked) { background: var(--ink); color: var(--spar); }
+.choice label:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; z-index: 1; }
+
+/* Where you are. */
+#where { position: fixed; top: var(--top); left: var(--left); display: grid; gap: 8px; justify-items: start; width: min(340px, calc(100vw - var(--left) - var(--right))); pointer-events: none; }
+#where > * { pointer-events: auto; }
+#place { padding: 12px 16px 14px; min-width: 216px; max-width: 100%; }
+#world { font-size: 25px; font-weight: 700; line-height: 1.1; letter-spacing: -0.015em; overflow-wrap: anywhere; }
+#biome, #pretend { color: var(--ink-soft); min-height: 1.35em; }
+#dimensions { margin-top: 10px; }
+#goto { display: flex; margin-top: 10px; box-shadow: inset 0 0 0 1px var(--line); }
+#goto button { padding: 0 11px; }
+#at {
+  flex: 1; width: 0; min-width: max(112px, calc(var(--long, 0) * 1ch + 22px)); height: var(--press); padding: 0 10px;
+  border: 0; border-radius: 0; background: none; box-shadow: inset -1px 0 0 var(--line);
+  font-variant-numeric: tabular-nums; cursor: text;
+}
+@media (hover: hover) { #at:not(:focus):hover { background: var(--facet); } }
+#at:focus { outline: none; background: #fff; box-shadow: inset 0 0 0 2px var(--ink); }
+#at::selection { background: var(--ink); color: #fff; }
+#at-wrong { margin-top: 8px; width: 0; min-width: 100%; }
+#notice { background-color: var(--ink); color: var(--spar); padding: 11px 24px 12px 16px; background-image: none; }
+
+/* How it's shown. */
+#controls { position: fixed; left: var(--left); bottom: var(--bottom); display: grid; gap: 8px; justify-items: start; pointer-events: none; }
+#controls > * { pointer-events: auto; }
+#buttons { display: flex; }
+#show-more { padding-right: 22px; }
+#closer, #further { width: 44px; }
+#above { display: grid; place-items: center; }
+#above span { grid-area: 1 / 1; }
+#above span:last-child, #above.on span:first-child { visibility: hidden; }
+#above.on span:last-child { visibility: visible; }
+
+#more { background-color: var(--spar); width: 320px; padding: 14px 16px 8px; max-height: calc(100dvh - var(--top) - var(--bottom) - var(--press) - 8px); overflow-y: auto; }
+.row { display: flex; align-items: center; gap: 12px; min-height: 44px; }
+.row > :first-child { flex: 0 0 68px; }
+.row .choice { flex: 1; }
+.row .choice label { flex: auto; padding: 0 8px; }
+#reach { flex: 1; min-width: 0; accent-color: var(--ink); height: var(--press); cursor: pointer; }
+#reach-blocks { min-width: 74px; text-align: right; color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+label.row { cursor: pointer; }
+#shadows { width: 20px; height: 20px; accent-color: var(--ink); cursor: inherit; }
+.row.links { margin: 6px -16px 0; gap: 0; border-top: 1.5px solid var(--facet); padding: 6px 4px 0; }
+.row.links > button { flex: none; }
+summary { min-height: var(--press); display: flex; align-items: center; gap: 8px; margin: 0 -12px; padding: 0 12px; cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary::after { content: ""; width: 7px; height: 7px; border: solid currentColor; border-width: 0 2px 2px 0; rotate: 45deg; translate: 0 -2px; }
+details[open] summary::after { rotate: 225deg; translate: 0 2px; }
+#speed dl { display: grid; gap: 4px; padding: 2px 0 10px; }
+#speed dl div { display: flex; justify-content: space-between; gap: 16px; }
+#speed dt { color: var(--ink-soft); }
+#speed dd { font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* The three ways to move. */
+#hint { display: flex; align-items: flex-start; padding: 8px 16px 8px 14px; }
+.more #hint { display: none; }
+#hint ul { list-style: none; padding: 0; }
+#hint li { display: flex; align-items: center; gap: 10px; min-height: 30px; }
+#hint b { font-weight: 500; }
+#hint small { font-size: inherit; color: var(--ink-soft); }
+#hint li svg { flex: none; width: 24px; height: 24px; fill: none; stroke: var(--ink); stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+#hint .fill { fill: var(--ink); stroke: none; }
+#hint .touch, #hint .tick, #hint.touch .mouse { display: none; }
+#hint.touch g.touch { display: inline; }
+#hint .done { color: var(--ink-soft); }
+#hint .done g { display: none !important; }
+#hint .done .tick { display: inline; stroke-width: 2.5; }
+#hint-close { margin: -4px -8px 0 4px; }
+
+/* The block someone pressed. */
+#mark { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#mark path { fill: rgb(233 241 243 / 0.2); stroke: var(--spar); stroke-width: 2.5; stroke-linejoin: round; paint-order: stroke; filter: drop-shadow(0 0 1.5px var(--ink)) drop-shadow(0 0 1px var(--ink)); }
+#pick {
+  position: fixed; left: 0; top: 0; display: grid; grid-template-columns: 1fr auto; column-gap: 8px; align-items: center;
+  min-width: 176px; max-width: min(300px, calc(100vw - 16px)); padding: 2px 4px 4px 14px; will-change: transform;
+}
+#pick strong { font-size: 17px; line-height: 1.2; overflow-wrap: anywhere; }
+#pick-close { margin: 4px 6px 0 0; }
+#pick span { grid-column: 1 / -1; color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+#pick-copy { grid-column: 1 / -1; justify-self: start; margin-left: -12px; font-weight: 700; }
+
+/* The sunstone. */
+#dial { position: fixed; right: var(--right); bottom: var(--bottom); width: var(--stone); aspect-ratio: 156 / 190; clip-path: polygon(29.5% 0, 70.5% 0, 100% 24.2%, 100% 75.8%, 70.5% 100%, 29.5% 100%, 0 75.8%, 0 24.2%); touch-action: none; user-select: none; -webkit-user-select: none; }
+#dial svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+#facets { fill: var(--facet); stroke: var(--spar); stroke-width: 0.75; stroke-linejoin: round; }
+#face { fill: var(--spar); }
+#hours polygon { fill: var(--facet); transition: opacity 0.25s; }
+#needle .north { fill: var(--ink); }
+#needle .north-lit { fill: #2d5a72; }
+#needle .south { fill: #9db5bf; }
+#needle .south-lit { fill: #b6cad2; }
+#n text { font-size: 15px; font-weight: 700; text-anchor: middle; fill: var(--ink); }
+#sun rect { fill: var(--sun); stroke: var(--ink); stroke-width: 2.5; }
+#sun.moon rect { fill: #f4f8fb; }
+.way { fill: none; stroke: var(--ink); stroke-width: 2.75; stroke-linecap: round; stroke-linejoin: round; }
+.way.on-dark { stroke: var(--spar); }
+#clock { position: absolute; left: 0; right: 0; bottom: 6.5%; text-align: center; font-weight: 700; font-size: 21px; line-height: 1; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; pointer-events: none; }
+#time { position: absolute; left: 0; right: 0; top: 0; aspect-ratio: 1; cursor: grab; touch-action: none; outline: none; }
+.dragging #time { cursor: grabbing; }
+#north { position: absolute; left: 50%; top: 41.05%; width: 64%; aspect-ratio: 1; translate: -50% -50%; border-radius: 50%; padding: 0; min-width: 0; min-height: 0; touch-action: none; }
+#dial #north:hover { background: rgb(197 215 221 / 0.35); }
+#north:focus-visible { outline-offset: 0; }
+#dial:has(#time:focus-visible) #sun rect { stroke-width: 5; }
+#dial:has(#time:focus-visible) #face { stroke: var(--ink); stroke-width: 3; }
+.no-sky #sun, .no-sky .way { display: none; }
+.no-sky #clock { font-size: 15px; bottom: 8%; color: var(--ink-soft); }
+
+/* Until someone has dragged the sun, it stirs once after the arrival, to show it can be. */
+.unused #light { animation: stir 1.5s ease-in-out 1.6s 1; }
+@keyframes stir { 25% { transform: rotate(13deg); } 65% { transform: rotate(-9deg); } }
+
+/* While it loads the stone is in the middle, and the day goes round once. Then it takes its corner. */
+#dial { transition: transform 0.9s cubic-bezier(0.5, 0, 0.1, 1); }
+#where, #controls { transition: opacity 0.4s 0.5s; }
+.loading #map { opacity: 0; }
+.loading #where, .loading #controls { opacity: 0; visibility: hidden; transition: none; }
+.loading #dial { transform: translate(calc(var(--right) + var(--stone) / 2 - 50vw), calc(var(--bottom) + var(--stone) * 0.609 - 50dvh - 14px)) scale(1.25); pointer-events: none; }
+.loading #compass, .loading .way { opacity: 0; }
+#compass, .way { transition: opacity 0.4s; }
+#status { position: fixed; left: 16px; right: 16px; top: calc(50% + var(--stone) * 0.76 + 4px); text-align: center; font-size: 17px; pointer-events: none; }
+.failed #dial { display: none; }
+.failed #status { top: auto; bottom: calc(50% + 12px); max-width: 44ch; margin: 0 auto; text-wrap: balance; }
+#again { position: fixed; left: 50%; top: calc(50% + 12px); translate: -50% 0; padding: 0 20px; }
+
+@media (max-width: 620px), (max-height: 520px) {
+  :root { --edge: 12px; --press: 44px; --stone: 122px; }
+  #world { font-size: 22px; }
+  #place { padding: 10px 14px 12px; }
+  #at { font-size: 16px; }
+  #clock { font-size: 18px; }
+  .no-sky #clock { font-size: 14px; }
+  #buttons button { padding: 0 8px; }
+  #buttons #show-more { padding-right: 12px; }
+  #buttons #closer, #buttons #further { width: 40px; min-width: 40px; padding: 0; }
+  #hint { padding: 6px 10px 6px 12px; }
+  #hint li { min-height: 29px; }
+}
+
+/* On a phone the open panel takes the width, and the stone makes room for it. */
+@media (max-width: 620px) {
+  #more { width: calc(100vw - var(--left) - var(--right)); }
+  .more #dial { visibility: hidden; }
+}
+
+/* On a phone on its side the panel needs the height too. */
+@media (max-height: 520px) { .more #where { visibility: hidden; } }
+
+/* The narrowest phones. The last of them zoom with two fingers only. */
+@media (max-width: 384px) {
+  :root { --stone: 114px; }
+  #buttons button { padding: 0 5px; }
+  #buttons #show-more { padding-right: 12px; }
+  #buttons #closer, #buttons #further { width: 34px; min-width: 34px; }
+}
+@media (max-width: 350px) { #closer, #further { display: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}

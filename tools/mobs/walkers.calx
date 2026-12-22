@@ -1,0 +1,35 @@
+// Lets made-up players walk for a while on a world's ground, with nobody watching, and checks them:
+// how far each got, how often one stood still that should have walked, and whether any was ever inside
+// the ground, over water, or above the ground without having jumped.
+//
+//     calx run --release tools/mobs/walkers.calx -- REGION_FOLDER BLOCKS.json X Z [COUNT] [SECONDS]
+module tools.mobs.walkers
+
+import std.env.{args}
+import std.random.{Random}
+import std.time.{Instant}
+import server.mobs.{Crowd}
+import server.states.{load_states}
+
+fn main() ! Error {
+    let a = args()
+    let states = Shared(try load_states(a[1]))
+    let count = if a.len() > 4 { usize.parse(a[4]) ?? 12 } else { 12usize }
+    let seconds = if a.len() > 5 { i32.parse(a[5]) ?? 120 } else { 120 }
+    let start = unsafe { Instant.now() }
+    var crowd = Crowd.new(states, a[0], (i64.parse(a[2]) ?? 0, i64.parse(a[3]) ?? 0), count, Random.new(7))
+    println("ready in {f64.nearest(unsafe { Instant.now() }.nanos_since(start)) / 1000000.0:.0} ms")
+    var slowest: u64 = 0
+    var all: u64 = 0
+    for _ in 0..seconds * 20 {
+        let t = unsafe { Instant.now() }
+        crowd.tick()
+        crowd.check()
+        let took = unsafe { Instant.now() }.nanos_since(t)
+        slowest = slowest.max(took)
+        all += took
+    }
+    println(crowd.report())
+    println("a tick took {f64.nearest(all) / f64(seconds * 20) / 1000.0:.0} microseconds, and at most {f64.nearest(slowest) / 1000000.0:.1} ms")
+    println(crowd.told(0)[..300])
+}

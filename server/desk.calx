@@ -1,0 +1,980 @@
+/// What's been asked for, what's being made, and what's been made already. The main thread has one, and it
+/// knows nothing of HTTP. A client gets its turn beside every other, so one that asks for a lot holds up
+/// itself alone.
+module server.desk
+
+import std.fs.{is_file}
+import std.net.{Ip}
+import std.time.{Instant}
+import server.chunk.{Chunk}
+import server.dimensions.{Dimension, regions_in}
+import server.levels.{COARSEST, parts_across}
+import server.store.{Marks, Store, mark_of}
+import server.watch.{News}
+import server.work.{Done, Job, PATCH, Want, chunks_of, own_chunks}
+
+// The kinds of things a key can name, in its top bits.
+const TILE: u64 = 0
+const OVERVIEW: u64 = 4
+const SUMMARY: u64 = 5
+const PATCHES: u64 = 6
+/// Asked for as a level, a tile's mobs.
+pub const MOBS: u64 = 7
+// Parts are named by this and their own kind: a summary's level, or `PATCH`.
+const PART: u64 = 8
+const PATCH_PART: u64 = PART + u64(PATCH)
+const CHUNK: u64 = 15
+
+/// How many tiles and overviews are remembered as sent, to tell which have changed since.
+const REMEMBERED: usize = 200000
+/// How long an overview is good for while its chunks go on changing, in nanoseconds, since each time it's
+/// made again takes a while.
+const OVERVIEW_REST: u64 = 5000000000
+/// The least time between making a list of mobs twice, since it takes as long to make as a tile.
+const MOBS_REST: u64 = 2000000000
+/// How long to wait before something that couldn't be read is tried again.
+const AGAIN: u64 = 1000000000
+/// The most tiles in one event.
+const EVENT_TILES: usize = 1000
+/// How many of a client's requests are looked through for one that isn't beside a tile being made, since
+/// two made side by side would each read the chunks between them.
+const LOOK_THROUGH: usize = 12
+// What a client's line of near tiles starts its name with.
+const NEAR: str = "near "
+// The same for tiles asked for in one list, which are wanted in its order. Whoever asked says so when they
+// aren't any more.
+const IN_ORDER: str = "near in order "
+// The line of what's made ahead, before anyone asks.
+const AHEAD: str = "ahead"
+// The line of what someone has been sent an old version of, made again behind their back.
+const BEHIND: str = "behind"
+/// How long a changed tile waits to be told, at most, for the coarser tiles over it to be made again too.
+const HELD_BACK: u64 = 3000000000
+/// How far around the spawn, and around where someone looks, coarse tiles and overviews are made ahead, in
+/// regions. The coarsest is drawn out to 6.
+pub const AHEAD_SPAWN: i32 = 6
+const AHEAD_NEAR: i32 = 2
+
+// How the room for the parts of coarser tiles and overviews is shared, in 24ths. Each kind has its own, so that the
+// big ones for level 1 don't push out the small ones that the far view is made of.
+const PART_SHARES: [usize; 4] = [11, 5, 2, 6]
+/// The most room for unpacked chunks. They're large, and only of use while the tiles beside are made.
+const MOST_CHUNKS: usize = 20 << 20
+/// The least room there is for chunks and parts together, or a third of all there is if that's less. Finished answers
+/// may have all the rest, and what they don't need yet is lent to these. They're small next to what they're made of,
+/// everyone who looks at a place needs the same ones, and sending one that's kept takes a hundredth of making it
+/// again. A view is some 11 MB of them, and a far one 20.
+const LEAST_FOR_MAKING: usize = 30 << 20
+
+/// How many megabytes the server may use unless it's told, not counting the 30 to 50 it needs for itself.
+pub const MEMORY: usize = 192
+
+/// How many megabytes of what's been read and made to keep, so that all of it together comes to about `memory` and
+/// 30 to 50 more at its busiest. Measured on a world of 62,500 chunks: what's kept takes nearly a third more
+/// than it holds, as it's in many small pieces, and each thread works in some 16.
+pub fn to_keep(memory: usize, threads: usize) -> usize {
+    let whole = memory + 30
+    let used = 50 + threads * 16
+    return (if whole > used { (whole - used) * 10 / 13 } else { 0 }).max(12)
+}
+
+/// An answer, ready to be sent.
+pub struct Answer {
+    /// Packed with gzip, or empty if there's nothing there.
+    pub body: List<u8>
+    pub raw: usize
+    pub mark: u64
+    /// What it took, for the page to show.
+    pub timing: String
+}
+
+/// What to tell whoever asked.
+pub enum Reply {
+    Ready(Shared<Answer>)
+    /// It was made before, and is as good as new.
+    Kept(Shared<Answer>)
+    /// It can't be read just now.
+    Later
+    /// A mistake in the server keeps it from being made.
+    Failed
+}
+
+/// The tiles and overviews of a dimension to fetch again.
+pub struct Changes {
+    pub dimension: usize
+    pub tiles: List<(i32, i32)>
+    pub regions: List<(i32, i32)>
+}
+
+struct Task {
+    kind: u64
+    d: usize
+    x: i32
+    z: i32
+    // Who asked first, whose turn it's made in. Nobody for a tile that's made to see if it's changed.
+    by: String
+    askers: List<u32>
+    started: bool
+    // Something it's made of has changed since it was started.
+    again: bool
+    // It's made of something that's being looked at again. If that turns out to look different, this is made again then.
+    dated: bool
+    torn: bool
+    // How many of its parts are still to come, and the ones that have.
+    missing: usize
+    parts: List<Shared<List<u8>>?>
+    // The tasks that wait for this one's parts: which, where it goes in it, and which kind of part.
+    part_of: List<(u64, usize, usize)>
+    asked: Instant
+}
+
+struct Place {
+    dimension: Shared<Dimension>
+    // Those with a file, and those of them with something finished to show, which are the ones that are told.
+    regions: Set<(i32, i32)>
+    listed: Set<(i32, i32)>
+    // What's changed and hasn't been told yet.
+    tiles: Map<(i32, i32), Instant>
+    overviews: Set<(i32, i32)>
+}
+
+pub struct Desk {
+    places: List<Place>
+    // How many bytes there's room for in all, and how much of that answers always leave to what they're made of.
+    room: usize
+    making: usize
+    chunks: Store<Chunk>
+    // The summaries of each level, and the patches of overviews, by their kinds. Each kind has room of its
+    // own, so that the big ones for level 1 don't push out the small ones that the far view is made of.
+    parts: List<Store<List<u8>>>
+    answers: Store<Answer>
+    // The answers and parts made of chunks that have changed since, or that were read half-written. They're
+    // sent and used all the same, and made again behind. If they weren't, how long an answer takes would tell
+    // where chunks are being saved, and so where someone is underground.
+    old: Set<u64>
+    // What a mistake in the server stopped, which isn't tried again until its chunks change.
+    failed: Set<u64>
+    // When each overview was last made.
+    made_at: Map<u64, Instant>
+    // A mark of each answer and each tile's summaries when last made, for those anyone may have.
+    sent: Marks
+    // Those that may have changed while nobody was listening.
+    unchecked: Set<u64>
+    // Old answers that were sent, to be made again at the next tick. Not at once, so that sending an old one is no
+    // slower than sending one that's as good as new.
+    asked_old: Set<u64>
+    // The coarser tiles that are made again because of a change that shows. Nobody's told of it before they're done.
+    telling: Set<u64>
+    tasks: Map<u64, Task>
+    running: Map<u32, u64>
+    next_id: u32
+    // Each client's requests in order, and whose turn it is.
+    // The tiles nearest to someone go before all else, so those have lines and turns of their own.
+    lines: Map<String, List<u64>>
+    near_turns: Deque<String>
+    turns: Deque<String>
+    // The regions to make coarse tiles and overviews of when there's nothing else to do, and those that
+    // have been in it.
+    ahead: Deque<(usize, i32, i32)>
+    was_ahead: Set<(usize, i32, i32)>
+    // Tasks whose parts have all come.
+    ready: Deque<u64>
+    // What to make again, and when.
+    later: List<(Instant, u64, u64)>
+    /// Whether there are other regions or dimensions than when this was last set to `false`.
+    pub has_news: bool
+    /// Whether things are made before anyone asks for them.
+    pub makes_ahead: bool
+    /// Whether anyone is listening for changes.
+    pub listening: bool
+    told_at: Instant
+    // Which dimension's changes go next.
+    turn: usize
+    /// What the person running the server should know.
+    pub notes: List<String>
+}
+
+impl Desk {
+    /// With room for about `memory` bytes of what's been read and made.
+    pub fn new(dimensions: List<Shared<Dimension>>, finished: List<List<(i32, i32)>>, memory: usize) -> Desk {
+        let now = unsafe { Instant.now() }
+        let making = (memory / 3).min(LEAST_FOR_MAKING)
+        var desk = Desk {
+            places: [], room: memory, making: making, chunks: Store.new(making), parts: [], answers: Store.new(memory - making), old: Set(), failed: Set(), made_at: Map(),
+            sent: Marks.new(REMEMBERED), unchecked: Set(), asked_old: Set(), telling: Set(), tasks: Map(), running: Map(), next_id: 0, lines: Map(), near_turns: Deque(), turns: Deque(), ahead: Deque(), was_ahead: Set(), ready: Deque(),
+            later: [], has_news: false, makes_ahead: false, listening: false, told_at: now, turn: 0, notes: [],
+        }
+        for _ in PART_SHARES { desk.parts.push(Store.new(making)) }
+        desk.share_room()
+        for (i, d) in dimensions.enumerate() { desk.add(d, finished[i]) }
+        return desk
+    }
+
+    // Lends the room that finished answers don't need yet to what they're made of, and takes it back as they need it.
+    fn share_room(mut self) {
+        let held = self.answers.weight()
+        let making = if held < self.room { (self.room - held).max(self.making) } else { self.making }
+        let chunks = (making / 2).min(MOST_CHUNKS)
+        self.chunks.set_limit(chunks)
+        for (i, share) in PART_SHARES.enumerate() { self.parts[i].set_limit((making - chunks) / 24 * share) }
+    }
+
+    fn add(mut self, d: Shared<Dimension>, finished: List<(i32, i32)>) {
+        var regions = Set<(i32, i32)>()
+        var listed = Set<(i32, i32)>()
+        for at in finished { listed.insert(at) }
+        for at in regions_in(d.value.folder) { regions.insert(at) }
+        self.places.push(Place { dimension: d.copy(), regions: regions, listed: listed, tiles: Map(), overviews: Set() })
+    }
+
+    pub fn dimensions(self) -> usize {
+        return self.places.len()
+    }
+
+    pub fn dimension(self, d: usize) -> Shared<Dimension> {
+        return self.places[d].dimension.copy()
+    }
+
+    /// The regions of a dimension with something to show, in order.
+    pub fn regions(self, d: usize) -> List<(i32, i32)> {
+        var out: List<(i32, i32)> = []
+        for r in self.places[d].listed { out.push(r) }
+        out.sort()
+        return out
+    }
+
+    /// How many tasks a reader has been given and not finished.
+    pub fn busy(self) -> usize {
+        return self.running.len()
+    }
+
+    /// How many bytes are kept of chunks, of parts, and of answers.
+    pub fn weights(self) -> (usize, usize, usize) {
+        var parts: usize = 0
+        for p in self.parts { parts += p.weight() }
+        return (self.chunks.weight(), parts, self.answers.weight())
+    }
+
+    // Asking.
+
+    /// Asks for a tile of `level`, or an overview. Gives the answer if it's known, and otherwise `asker`
+    /// is told when it's `done`.
+    pub fn ask(mut self, d: usize, level: usize, overview: bool, x: i32, z: i32, asker: u32, client: String, in_order: bool = false) -> Reply? {
+        let kind = if overview { OVERVIEW } else { u64(level) }
+        let k = key(kind, d, x, z)
+        if let a = self.answers.find(k) {
+            let rests = (overview or kind == MOBS) and self.is_resting(k)
+            if self.old.contains(k) and not rests { self.asked_old.insert(k) }
+            // One that was made before anyone asked is someone's from now on, so they're told when it changes.
+            if kind != MOBS and self.sent.get(k) == none { self.sent.set(k, a.value.mark) }
+            return some(Reply.Kept(a))
+        }
+        if not self.has_region(d, kind, x, z) {
+            return some(Reply.Ready(Shared(Answer { body: [], raw: 0, mark: 0, timing: String() })))
+        }
+        if self.failed.contains(k) { return some(Reply.Failed) }
+        self.look_ahead(d, kind, x, z)
+        if self.tasks.contains(k) {
+            self.bring_forward(k, client)
+        } else {
+            self.add_task(k, client, in_order)
+        }
+        self.tasks[k].askers.push(asker)
+        return none
+    }
+
+    // Makes something again that someone was sent an old version of. A coarser tile is only made again once something
+    // under it turns out to look different, so here what's under it is looked at.
+    fn refresh(mut self, k: u64) {
+        if is_coarse(k >> 56) {
+            if self.unchecked.contains(k) {
+                self.unchecked.remove(k)
+                self.remake(k)
+                return
+            }
+            var waits = self.tasks.contains(k)
+            for u in under(k) {
+                if self.unchecked.contains(u) {
+                    self.unchecked.remove(u)
+                    self.refresh(u)
+                }
+                if self.tasks.contains(u) { waits = true }
+            }
+            if not waits { self.old.remove(k) }
+            return
+        }
+        if self.tasks.contains(k) {
+            if self.tasks[k].by != BEHIND { self.bring_forward(k, BEHIND) }
+        } else {
+            self.add_task(k, BEHIND)
+        }
+    }
+
+    // Makes a kept coarser tile again, before anything that's only being looked at.
+    fn remake(mut self, k: u64) {
+        if let t = mut self.tasks.find(k) {
+            // It's being made of what was there before.
+            if t.started or t.missing > 0 { t.again = true }
+            return
+        }
+        self.insert_task(k, String())
+        self.gather(k)
+        if self.tasks[k].missing == 0 { self.ready.push_last(k) }
+    }
+
+    // Gives something nobody had asked for yet to a client, with what it's made of. It would wait behind
+    // everyone where it is.
+    fn bring_forward(mut self, k: u64, client: String) {
+        if self.tasks[k].started or not is_nobody(self.tasks[k].by) { return }
+        var all: List<u64> = [k]
+        if self.tasks[k].missing > 0 {
+            all.clear()
+            for (part, t) in self.tasks {
+                if not t.started and t.part_of.any(|p| p.0 == k) { all.push(part) }
+            }
+            self.tasks[k].by = client.copy()
+        }
+        for part in all {
+            self.tasks[part].by = client.copy()
+            self.line_up(client, part)
+        }
+    }
+
+    /// Has the coarse tiles and the overviews around a place made when there's nothing else to do, the
+    /// nearest first.
+    pub fn plan_ahead(mut self, d: usize, rx: i32, rz: i32, reach: i32) {
+        if not self.makes_ahead { return }
+        var near: List<(i32, i32, i32)> = []
+        for z in -reach..reach + 1 {
+            for x in -reach..reach + 1 {
+                if self.places[d].regions.contains((rx + x, rz + z)) and not self.was_ahead.contains((d, rx + x, rz + z)) { near.push((x * x + z * z, rx + x, rz + z)) }
+            }
+        }
+        near.sort()
+        for (_, x, z) in near {
+            self.was_ahead.insert((d, x, z))
+            self.ahead.push_last((d, x, z))
+        }
+    }
+
+    fn look_ahead(mut self, d: usize, kind: u64, x: i32, z: i32) {
+        if kind == MOBS { return }
+        let shift = if kind == OVERVIEW { 0u32 } else { 3 - u32.wrap(kind) }
+        if not self.was_ahead.contains((d, x >> shift, z >> shift)) { self.plan_ahead(d, x >> shift, z >> shift, AHEAD_NEAR) }
+    }
+
+    // The next thing to make ahead, if there's room to keep it. What it's made of needn't be kept, once it's made.
+    fn next_ahead(mut self) -> bool {
+        while not self.lines.contains(AHEAD) {
+            if self.answers.is_filling() { return false }
+            let (d, x, z) = self.ahead.pop_first() else return false
+            for k in [key(u64(COARSEST), d, x, z), key(OVERVIEW, d, x, z)] {
+                if not self.answers.contains(k) and not self.tasks.contains(k) { self.add_task(k, AHEAD) }
+            }
+        }
+        return true
+    }
+
+    /// Lets go of something `asker` no longer wants. It isn't made if nobody else wants it and it hasn't been
+    /// started, and nor is what it's made of.
+    pub fn forget(mut self, d: usize, level: usize, overview: bool, x: i32, z: i32, asker: u32) {
+        let k = key(if overview { OVERVIEW } else { u64(level) }, d, x, z)
+        if let t = mut self.tasks.find(k) { t.askers.retain(|a| a != asker) } else { return }
+        self.drop_unwanted(k)
+    }
+
+    fn drop_unwanted(mut self, k: u64) {
+        var waited = false
+        if let t = self.tasks.find(k) {
+            if t.started or not t.askers.is_empty() or not t.part_of.is_empty() or is_nobody(t.by) { return }
+            waited = t.missing > 0
+        } else {
+            return
+        }
+        if self.old.contains(k) and self.sent.get(k) != none {
+            // It was to be looked at anyway, to see whether it's changed.
+            self.tasks[k].by = String()
+            self.line_up(String(), k)
+            return
+        }
+        _ = self.tasks.remove(k)
+        self.telling.remove(k)
+        if not waited { return }
+        var children: List<u64> = []
+        for (child, c) in self.tasks {
+            if c.part_of.any(|p| p.0 == k) { children.push(child) }
+        }
+        for child in children {
+            if let c = mut self.tasks.find(child) { c.part_of.retain(|p| p.0 != k) }
+            self.drop_unwanted(child)
+        }
+    }
+
+    // Whether the region a tile or an overview is in has a file. One that wasn't there before is looked for
+    // again, as someone may just have gone there.
+    fn has_region(mut self, d: usize, kind: u64, x: i32, z: i32) -> bool {
+        // How many tiles of this kind there are to a region, as a shift.
+        let shift = if kind == OVERVIEW { 0u32 } else if kind == MOBS { 3u32 } else { 3 - u32.wrap(kind) }
+        let (rx, rz) = (x >> shift, z >> shift)
+        if self.places[d].regions.contains((rx, rz)) { return true }
+        if not is_file("{self.places[d].dimension.value.folder}/r.{rx}.{rz}.mca") { return false }
+        self.places[d].regions.insert((rx, rz))
+        return true
+    }
+
+    // Takes in a region that had nothing to show before. Which regions there are is known to all, and a tile asked
+    // for here before was never made, so it isn't remembered. All of them may have something now.
+    fn found_region(mut self, d: usize, x: i32, z: i32) {
+        self.places[d].regions.insert((x, z))
+        self.places[d].listed.insert((x, z))
+        self.places[d].overviews.insert((x, z))
+        let now = unsafe { Instant.now() }
+        for i in 0..64 { self.places[d].tiles.insert((x * 8 + i % 8, z * 8 + i / 8), now) }
+        self.has_news = true
+    }
+
+    fn is_resting(self, k: u64) -> bool {
+        if let at = self.made_at.get(k) { return unsafe { Instant.now() }.nanos_since(at) < (if k >> 56 == MOBS { MOBS_REST } else { OVERVIEW_REST }) }
+        return false
+    }
+
+    fn add_task(mut self, k: u64, by: String, in_order: bool = false) {
+        self.insert_task(k, by)
+        self.line_up(by, k, in_order)
+    }
+
+    fn insert_task(mut self, k: u64, by: String) {
+        let (kind, d, x, z) = unkey(k)
+        self.tasks.insert(k, Task {
+            kind: kind, d: d, x: x, z: z, by: by.copy(), askers: [], started: false, again: false, dated: false, torn: false, missing: 0, parts: [], part_of: [],
+            asked: unsafe { Instant.now() },
+        })
+    }
+
+    fn line_up(mut self, client: String, k: u64, in_order: bool = false) {
+        let (kind, _, _, _) = unkey(k)
+        let near = kind == TILE and not is_nobody(client)
+        let by = if near and in_order { "{IN_ORDER}{client}" } else if near { "{NEAR}{client}" } else { client.copy() }
+        if let line = mut self.lines.find(by) {
+            line.push(k)
+            return
+        }
+        self.lines.insert(by.copy(), [k])
+        // What's made ahead has no turn. It's only looked at when nobody else has one.
+        if near { self.near_turns.push_last(by) } else if by != AHEAD { self.turns.push_last(by) }
+    }
+
+    // Whose turn it is.
+    fn next_turn(mut self) -> String? {
+        if let by = self.near_turns.pop_first() { return some(by) }
+        if let by = self.turns.pop_first() { return some(by) }
+        if self.running.is_empty() and self.next_ahead() { return some(String(AHEAD)) }
+        return none
+    }
+
+    // Making.
+
+    /// The next thing for a reader to make, if there's anything.
+    pub fn next(mut self) -> Job? {
+        while self.near_turns.is_empty() {
+            let k = self.ready.pop_first() else break
+            if self.tasks.contains(k) and not self.tasks[k].started { return some(self.start(k)) }
+        }
+        while let by = self.next_turn() {
+            let k = self.pick(by)
+            if self.lines[by].is_empty() { _ = self.lines.remove(by) } else if by.starts_with(NEAR) { self.near_turns.push_last(by) } else if by != AHEAD { self.turns.push_last(by) }
+            if not self.tasks.contains(k) or self.tasks[k].started { continue }
+            if is_made_of_parts(self.tasks[k].kind) {
+                if self.tasks[k].missing > 0 { continue }
+                self.gather(k)
+                if self.tasks[k].missing > 0 { continue }
+            }
+            return some(self.start(k))
+        }
+        return none
+    }
+
+    // Takes a client's next request: the first that isn't beside a tile being made, or else the first. Of
+    // near tiles it's the newest first. A browser that moves on drops what it asked for and asks for
+    // something else, and nothing here can tell that it has, so what's oldest is what's least wanted.
+    fn pick(mut self, by: String) -> u64 {
+        let n = self.lines[by].len()
+        let newest = by.starts_with(NEAR) and not by.starts_with(IN_ORDER)
+        var at = if newest { n - 1 } else { 0 }
+        for i in 0..n.min(LOOK_THROUGH) {
+            let k = if newest { n - 1 - i } else { i }
+            if not self.is_beside_running(self.lines[by][k]) {
+                at = k
+                break
+            }
+        }
+        if let line = mut self.lines.find(by) { return line.remove(at) }
+        return 0
+    }
+
+    fn is_beside_running(self, k: u64) -> bool {
+        let (kind, d, x, z) = unkey(k)
+        if is_made_of_parts(kind) { return false }
+        for (_, r) in self.running {
+            let (other, rd, rx, rz) = unkey(r)
+            if not is_made_of_parts(other) and rd == d and (rx - x).abs() <= 1 and (rz - z).abs() <= 1 { return true }
+        }
+        return false
+    }
+
+    // Finds the parts a coarser tile or an overview is made of, and asks for those that aren't known.
+    fn gather(mut self, k: u64) {
+        let (kind, d, x, z) = unkey(k)
+        let sky = self.places[d].dimension.value.shape.sky
+        let overview = kind == OVERVIEW
+        let which = if overview { PATCH } else { usize.wrap(kind) }
+        let across = if overview { 8 } else { i32.wrap(parts_across(usize.wrap(kind))) }
+        let (left, top) = if overview { (x * 8, z * 8) } else { (x * (across - 2) - 1, z * (across - 2) - 1) }
+        let by = self.tasks[k].by.copy()
+        // Whoever waits for something gets it from what there is, and then it's made again. An overview that nobody waits
+        // for has only parts that are as good as new. A coarser tile needn't, as it's made again once one of them
+        // turns out to look different.
+        let is_patient = is_nobody(by) and overview
+        var has_old = false
+        var parts: List<Shared<List<u8>>?> = []
+        var missing: usize = 0
+        for pz in top..top + across {
+            for px in left..left + across {
+                let slot = parts.len()
+                parts.push(none)
+                if not self.places[d].regions.contains((px >> 3, pz >> 3)) { continue }
+                let part = key(PART + u64(which), d, px, pz)
+                let is_old = self.old.contains(part)
+                if let known = self.parts[which - 1].find(part) {
+                    if not is_old or not is_patient {
+                        if not known.value.is_empty() { parts[slot] = some(known) }
+                        if is_old { has_old = true }
+                        continue
+                    }
+                }
+                missing += 1
+                // A tile that's being made has its summaries too.
+                let tile = key(TILE, d, px, pz)
+                let summary = key(SUMMARY, d, px, pz)
+                // One that's about to be made anyway gives its patch as well.
+                let from = if not overview or not sky {
+                    if self.tasks.contains(tile) { tile } else { summary }
+                } else if self.is_to_come(tile) {
+                    tile
+                } else if self.is_to_come(summary) {
+                    summary
+                } else {
+                    key(PATCHES, d, px, pz)
+                }
+                if not self.tasks.contains(from) { self.add_task(from, by) }
+                self.tasks[from].part_of.push((k, slot, which))
+            }
+        }
+        self.tasks[k].parts = parts
+        self.tasks[k].missing = missing
+        if has_old and overview { self.tasks[k].again = true }
+        if has_old and not overview { self.tasks[k].dated = true }
+    }
+
+    fn is_to_come(self, k: u64) -> bool {
+        if let t = self.tasks.find(k) { return not t.started }
+        return false
+    }
+
+    fn start(mut self, k: u64) -> Job {
+        let (kind, d, x, z) = unkey(k)
+        let id = self.next_id
+        self.next_id = self.next_id.wrapping_add(1)
+        self.running.insert(id, k)
+        var parts: List<Shared<List<u8>>?> = []
+        var patch = false
+        var asked = unsafe { Instant.now() }
+        if let t = mut self.tasks.find(k) {
+            patch = t.part_of.any(|p| p.2 == PATCH)
+            t.started = true
+            // What its parts were made of has been looked after already.
+            parts = t.parts.copy()
+            t.parts.clear()
+            asked = t.asked
+        }
+        var held: List<Shared<Chunk>?> = []
+        if not is_made_of_parts(kind) {
+            for (cx, cz) in if kind == PATCHES { own_chunks(x, z) } else { chunks_of(x, z) } { held.push(self.chunks.find(key(CHUNK, d, cx, cz))) }
+        }
+        let want = match kind {
+            TILE => Want.Tile,
+            SUMMARY => Want.Summary,
+            PATCHES => Want.Patch,
+            OVERVIEW => Want.Overview,
+            MOBS => Want.Mobs,
+            _ => Want.Level(usize.wrap(kind)),
+        }
+        // An overview takes patches of the same chunks as the coarse tile over it.
+        if self.old.contains(key(PATCH_PART, d, x, z)) or not self.parts[PATCH - 1].contains(key(PATCH_PART, d, x, z)) { patch = true }
+        if (kind != TILE and kind != SUMMARY) or not self.places[d].dimension.value.shape.sky { patch = false }
+        return Job { patch: patch, id: id, want: want, dimension: self.places[d].dimension.copy(), x: x, z: z, chunks: held, parts: parts, asked: asked }
+    }
+
+    /// Takes in what a reader made, and gives what to tell each who asked for it.
+    pub fn done(mut self, made: own Done) -> List<(u32, Reply)> {
+        var out: List<(u32, Reply)> = []
+        self.notes.extend(made.notes)
+        let k = self.running.remove(made.id) else { return out }
+        let (kind, d, x, z) = unkey(k)
+        // What's kept is copied here, on the one thread that keeps things. Among all that a reader makes and
+        // lets go of, each would hold on to a page of memory of its own. A patch's chunks aren't, as it's the only thing
+        // made of them, and an overview takes a thousand.
+        if kind != PATCHES {
+            for (cx, cz, c) in made.chunks {
+                let own_copy = Shared(c.value.copy())
+                let weight = own_copy.value.weight()
+                self.chunks.insert(key(CHUNK, d, cx, cz), own_copy, weight)
+            }
+        }
+        let t = self.tasks.remove(k) else { return out }
+        let torn = made.torn or t.torn
+        let stale = torn or made.late or t.again
+        if is_coarse(kind) {
+            if torn { self.make_again(k, AGAIN) } else if t.again { self.remake(k) }
+            if not t.again or torn { self.telling.remove(k) }
+        } else if stale and kind != MOBS {
+            self.make_again(k, AGAIN)
+        }
+        if made.failed { self.failed.insert(k) }
+
+        // What it's part of can go on, once this was the last it waited for.
+        for (which, part) in made.parts {
+            let part_key = key(PART + u64(which), d, x, z)
+            if torn { continue }
+            self.parts[which - 1].insert(part_key, Shared(part.value.copy()), part.value.len() + 120)
+            if stale { self.old.insert(part_key) } else { self.old.remove(part_key) }
+        }
+        for (parent, slot, which) in t.part_of {
+            if let p = mut self.tasks.find(parent) {
+                for (w, part) in made.parts {
+                    if w == which and not part.value.is_empty() { p.parts[slot] = some(part.copy()) }
+                }
+                if torn { p.torn = true }
+                if stale and p.kind == OVERVIEW { p.again = true }
+                if stale and p.kind != OVERVIEW { p.dated = true }
+                p.missing -= 1
+                if p.missing == 0 { self.ready.push_last(parent) }
+            }
+        }
+        // A coarser tile or an overview is made without what failed, which leaves a hole there.
+        if made.failed and not is_made_of_parts(kind) and kind != MOBS {
+            for which in 1..PATCH + 1 {
+                if (kind == PATCHES) == (which == PATCH) {
+                    self.parts[which - 1].insert(key(PART + u64(which), d, x, z), Shared(List<u8>()), 120)
+                    self.old.remove(key(PART + u64(which), d, x, z))
+                }
+            }
+        }
+        if kind == TILE or kind == SUMMARY {
+            if not torn and not made.failed {
+                var marks: u64 = 0
+                for (which, part) in made.parts {
+                    if which != PATCH { marks = marks.wrapping_mul(31) ^ mark_of(part.value) }
+                }
+                self.compare(key(SUMMARY, d, x, z), marks, d, x, z)
+            }
+        }
+        if kind == SUMMARY or kind == PATCHES { return out }
+
+        if torn or made.failed {
+            let last = self.answers.find(k)
+            for asker in t.askers { out.push((asker, if let a = last { Reply.Ready(a.copy()) } else if made.failed { Reply.Failed } else { Reply.Later })) }
+            return out
+        }
+        let mark: u64 = if made.raw == 0 { 0 } else { mark_of(made.body) }
+        // It rests after a change that shows. If it did after every save, how late the next change is told would say
+        // that there had been one.
+        if kind == OVERVIEW and self.sent.get(k) != some(mark) { self.made_at.insert(k, unsafe { Instant.now() }) }
+        // One nobody has isn't remembered, so that a client can't fill the memory with what isn't there.
+        if kind != MOBS and (not t.askers.is_empty() or self.sent.get(k) != none) { self.compare(k, mark, d, x, z) }
+        let answer = Shared(Answer { body: made.body.copy(), raw: made.raw, mark: mark, timing: made.timing })
+        let weight = answer.value.body.len() + 300
+        // What's made ahead, or again, never pushes out what someone has asked for since.
+        if t.askers.is_empty() { self.answers.insert_unasked(k, answer.copy(), weight) } else { self.answers.insert(k, answer.copy(), weight) }
+        self.share_room()
+        if stale or t.dated { self.old.insert(k) } else { self.old.remove(k) }
+        if kind == MOBS { self.made_at.insert(k, unsafe { Instant.now() }) }
+        for asker in t.askers { out.push((asker, Reply.Ready(answer.copy()))) }
+        return out
+    }
+
+    // Remembers what an answer is now, and if it's not what it was, that it's to be fetched again.
+    fn compare(mut self, k: u64, mark: u64, d: usize, x: i32, z: i32) {
+        let (kind, _, _, _) = unkey(k)
+        self.unchecked.remove(k)
+        let known = self.sent.get(k)
+        // Its mark was let go of long ago, so whatever's kept over it may be of something else.
+        if known == none and kind == SUMMARY {
+            for over in self.kept_over(d, x, z) { self.remake(over) }
+        }
+        if let was = known {
+            if was != mark {
+                let now = unsafe { Instant.now() }
+                if kind == OVERVIEW {
+                    self.places[d].overviews.insert((x, z))
+                } else if kind == TILE or kind == SUMMARY {
+                    // The page works out for itself which coarser tiles are over a tile.
+                    self.places[d].tiles.insert((x, z), now)
+                    if kind == SUMMARY {
+                        for over in self.kept_over(d, x, z) {
+                            self.telling.insert(over)
+                            self.remake(over)
+                        }
+                    }
+                } else if is_coarse(kind) {
+                    // As a rule the tile that changed under it is still to be told, and it's told with that. If
+                    // not, one that's under it stands for it.
+                    let l = u32.wrap(kind)
+                    if not self.is_changed_under(d, l, x, z) { self.places[d].tiles.insert((x << l, z << l), now) }
+                }
+            }
+        }
+        self.sent.set(k, mark)
+    }
+
+    // Whether a tile under a coarser one, or beside it, is still to be told of.
+    fn is_changed_under(self, d: usize, l: u32, x: i32, z: i32) -> bool {
+        for (t, _) in self.places[d].tiles {
+            if ((t.0 >> l) - x).abs() <= 1 and ((t.1 >> l) - z).abs() <= 1 { return true }
+        }
+        return false
+    }
+
+    // The coarser tiles that are kept and that a tile, or its edge, is in.
+    fn kept_over(self, d: usize, x: i32, z: i32) -> List<u64> {
+        var out: List<u64> = []
+        for level in 1..COARSEST + 1 {
+            let l = u32.wrap(level)
+            for dz in -1..2 {
+                for dx in -1..2 {
+                    let k = key(u64(level), d, (x + dx) >> l, (z + dz) >> l)
+                    if self.answers.contains(k) and not out.contains(k) { out.push(k) }
+                }
+            }
+        }
+        return out
+    }
+
+    // Changes.
+
+    /// Takes in what the watcher saw.
+    pub fn hear(mut self, news: News) {
+        match news {
+            Found(d) => {
+                // What's finished in it comes in the watcher's next look.
+                self.add(d, [])
+                self.has_news = true
+            },
+            Saved { dimension, x, z, chunks, fresh, gone } => {
+                if gone and self.places[dimension].regions.contains((x, z)) {
+                    self.places[dimension].regions.remove((x, z))
+                    self.places[dimension].listed.remove((x, z))
+                    self.has_news = true
+                }
+                if fresh and not self.places[dimension].listed.contains((x, z)) { self.found_region(dimension, x, z) }
+                self.changed(dimension, x, z, chunks)
+            },
+            Moved { dimension, x, z, chunks } => {
+                for i in chunks { self.outdate(key(MOBS, dimension, (x * 32 + i32(i) % 32) >> 2, (z * 32 + i32(i) / 32) >> 2)) }
+            },
+        }
+    }
+
+    // Everything that shows one of these chunks, or the edge beside it, is to be made again.
+    fn changed(mut self, d: usize, rx: i32, rz: i32, chunks: List<u16>) {
+        var tiles = Set<(i32, i32)>()
+        for i in chunks {
+            let (cx, cz) = (rx * 32 + i32(i) % 32, rz * 32 + i32(i) / 32)
+            for dz in [-1, 1] {
+                for dx in [-1, 1] { tiles.insert(((cx + dx) >> 2, (cz + dz) >> 2)) }
+            }
+        }
+        if chunks.is_empty() { return }
+        self.outdate(key(OVERVIEW, d, rx, rz))
+        for (x, z) in tiles {
+            for which in 1..PATCH + 1 {
+                let part = key(PART + u64(which), d, x, z)
+                if self.parts[which - 1].contains(part) { self.old.insert(part) }
+            }
+            self.outdate(key(MOBS, d, x, z))
+            for kind in [SUMMARY, PATCHES] {
+                self.failed.remove(key(kind, d, x, z))
+                if let t = mut self.tasks.find(key(kind, d, x, z)) {
+                    if t.started { t.again = true }
+                }
+            }
+            let tile = key(TILE, d, x, z)
+            self.outdate(tile)
+            // A coarser tile's edge depends on the tiles around it.
+            for level in 1..COARSEST + 1 {
+                let l = u32.wrap(level)
+                for dz in -1..2 {
+                    for dx in -1..2 { self.outdate(key(u64(level), d, (x + dx) >> l, (z + dz) >> l)) }
+                }
+            }
+            if self.sent.get(tile) != none { self.check(tile) } else if self.sent.get(key(SUMMARY, d, x, z)) != none or not self.kept_over(d, x, z).is_empty() { self.check(key(SUMMARY, d, x, z)) }
+        }
+        if self.sent.get(key(OVERVIEW, d, rx, rz)) != none { self.check(key(OVERVIEW, d, rx, rz)) }
+    }
+
+    fn outdate(mut self, k: u64) {
+        self.failed.remove(k)
+        if self.answers.contains(k) { self.old.insert(k) }
+        if let t = mut self.tasks.find(k) {
+            if t.started or t.missing > 0 {
+                if is_coarse(k >> 56) { t.dated = true } else { t.again = true }
+            }
+        }
+    }
+
+    // Makes something again, to see whether what's sent has changed. A save alone isn't told to anyone:
+    // it would say where someone is busy underground.
+    fn check(mut self, k: u64) {
+        if not self.listening {
+            self.unchecked.insert(k)
+            return
+        }
+        let (kind, _, _, _) = unkey(k)
+        if is_coarse(kind) {
+            self.remake(k)
+            return
+        }
+        if kind == OVERVIEW and self.is_resting(k) {
+            self.make_again(k, OVERVIEW_REST)
+            return
+        }
+        if not self.tasks.contains(k) { self.add_task(k, String()) } else if self.tasks[k].by == AHEAD { self.bring_forward(k, String()) }
+    }
+
+    fn make_again(mut self, k: u64, wait: u64) {
+        if self.later.any(|l| l.2 == k) { return }
+        self.later.push((unsafe { Instant.now() }, wait, k))
+    }
+
+    /// Checks all that changed while nobody was listening, now that someone is.
+    pub fn listen(mut self) {
+        self.listening = true
+        var all: List<u64> = []
+        for k in self.unchecked { all.push(k) }
+        self.unchecked.clear()
+        for k in all { self.check(k) }
+    }
+
+    /// Does what was put off until now. Call it about once a second.
+    pub fn tick(mut self) {
+        let now = unsafe { Instant.now() }
+        var asked: List<u64> = []
+        for k in self.asked_old { asked.push(k) }
+        self.asked_old.clear()
+        for k in asked { self.refresh(k) }
+        var due: List<u64> = []
+        for (at, wait, k) in self.later {
+            if now.nanos_since(at) >= wait { due.push(k) }
+        }
+        self.later.retain(|l| now.nanos_since(l.0) < l.1)
+        for k in due {
+            // Without anyone listening it's made when it's next asked for.
+            if self.sent.get(k) != none { self.check(k) }
+        }
+        // A mistake that hits a great many isn't worth remembering one by one.
+        if self.failed.len() > REMEMBERED { self.failed.clear() }
+        // Those let go of to save memory needn't be remembered as old.
+        var kept = self.answers.len()
+        for p in self.parts { kept += p.len() }
+        if self.old.len() > kept + 1000 {
+            var gone: List<u64> = []
+            for k in self.old {
+                if not self.keeps(k) { gone.push(k) }
+            }
+            for k in gone {
+                self.old.remove(k)
+                _ = self.made_at.remove(k)
+            }
+        }
+    }
+
+    // Whether an answer or a part is kept.
+    fn keeps(self, k: u64) -> bool {
+        let kind = k >> 56
+        return if kind > PART and kind <= PART + u64(PATCH) { self.parts[usize.wrap(kind - PART) - 1].contains(k) } else { self.answers.contains(k) }
+    }
+
+    /// What's changed since it was last asked, for one dimension at a time, and at most once a second.
+    pub fn changes(mut self) -> Changes? {
+        let now = unsafe { Instant.now() }
+        if now.nanos_since(self.told_at) < 1000000000 { return none }
+        for i in 0..self.places.len() {
+            let d = (self.turn + i) % self.places.len()
+            var out = Changes { dimension: d, tiles: [], regions: [] }
+            for (t, since) in self.places[d].tiles {
+                if out.tiles.len() == EVENT_TILES { break }
+                // Whoever's told asks for the coarser tiles over it too, so those are made first.
+                if now.nanos_since(since) < HELD_BACK and self.kept_over(d, t.0, t.1).any(|k| self.telling.contains(k)) { continue }
+                out.tiles.push(t)
+            }
+            if out.tiles.is_empty() and self.places[d].overviews.is_empty() { continue }
+            for t in out.tiles { _ = self.places[d].tiles.remove(t) }
+            for r in self.places[d].overviews { out.regions.push(r) }
+            self.places[d].overviews.clear()
+            out.tiles.sort()
+            out.regions.sort()
+            self.told_at = now
+            self.turn = d + 1
+            return some(out)
+        }
+        return none
+    }
+}
+
+/// Whom an address counts as. A whole IPv6 network of the smallest kind is one visitor's, and they can have
+/// as many addresses in it as they like.
+pub fn network_of(address: String) -> String {
+    if let Ip.V6(b, _) = Ip.parse(address) {
+        // One that's an IPv4 address in IPv6's form counts as that.
+        if b[10] == 255 and b[11] == 255 and b[..10].all(|x| x == 0) { return "{b[12]}.{b[13]}.{b[14]}.{b[15]}" }
+        return "network {b[..8].map(|x| "{x}").join(".")}"
+    }
+    return address.copy()
+}
+
+// Whether a line is of what's made without anyone waiting for it.
+fn is_nobody(by: String) -> bool {
+    return by.is_empty() or by == AHEAD or by == BEHIND
+}
+
+// Whether it's a tile of one of the coarser levels.
+fn is_coarse(kind: u64) -> bool {
+    return kind >= 1 and kind <= u64(COARSEST)
+}
+
+// What's looked at to see whether the tiles under a coarser one, or beside it, have changed.
+fn under(k: u64) -> List<u64> {
+    let (kind, d, x, z) = unkey(k)
+    let across = 1i32 << u32.wrap(kind)
+    var out: List<u64> = []
+    for tz in z * across - 1..(z + 1) * across + 1 {
+        for tx in x * across - 1..(x + 1) * across + 1 {
+            out.push(key(TILE, d, tx, tz))
+            out.push(key(SUMMARY, d, tx, tz))
+        }
+    }
+    return out
+}
+
+fn is_made_of_parts(kind: u64) -> bool {
+    return kind > TILE and kind <= OVERVIEW
+}
+
+// A tile, a part, a chunk or an overview as one number: its kind, its dimension and where it is.
+fn key(kind: u64, d: usize, x: i32, z: i32) -> u64 {
+    return kind << 56 | u64(d) << 48 | u64.wrap(x & 0xFFFFFF) << 24 | u64.wrap(z & 0xFFFFFF)
+}
+
+fn unkey(k: u64) -> (u64, usize, i32, i32) {
+    return (k >> 56, usize.wrap((k >> 48) & 255), i32.wrap(k >> 24 & 0xFFFFFF) << 8 >> 8, i32.wrap(k & 0xFFFFFF) << 8 >> 8)
+}

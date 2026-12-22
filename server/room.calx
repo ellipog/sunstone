@@ -1,0 +1,46 @@
+/// Long lists in room that's used again. Each tile is worked out in lists of megabytes, as long as it's
+/// high, and no two are quite the same. Made anew each time, the ones let go of fit nothing that comes
+/// after and pile up, to several times what's in use.
+module server.room
+
+/// How much room to make for `n` things: one of a few sizes, so what one job lets go of fits the next.
+pub fn roomy(n: usize) -> usize {
+    var size: usize = 4096
+    while size < n { size *= 2 }
+    return if size / 4 * 3 >= n { size / 4 * 3 } else { size }
+}
+
+/// Makes a list `n` long with `value` everywhere, in the room it has if there's enough.
+pub fn refill<T: Copy>(list: mut List<T>, value: T, n: usize) {
+    list.clear()
+    if list.capacity() < n {
+        // The old room goes before there's new.
+        list = []
+        list.reserve(roomy(n))
+    }
+    unsafe {
+        let to = list.as_mut_ptr()
+        for i in 0..n { to.write_at(i, value) }
+        list.set_len(n)
+    }
+}
+
+pub fn filled<T: Copy>(value: T, n: usize) -> List<T> {
+    var out: List<T> = []
+    refill(mut out, value, n)
+    return out
+}
+
+/// Takes the first `n` things off a list, and keeps its room.
+pub fn drop_first<T: Copy>(list: mut List<T>, n: usize) {
+    if n >= list.len() {
+        list.clear()
+        return
+    }
+    let left = list.len() - n
+    unsafe {
+        let at = list.as_mut_ptr()
+        for i in 0..left { at.write_at(i, at.read_at(i + n)) }
+    }
+    list.truncate(left)
+}

@@ -1,0 +1,125 @@
+// Builds and runs the edge tests against a built server and page, and says what they found. It takes under two
+// minutes on a quiet machine. Two things run at once: those that only need the server, and those with a browser.
+//
+//     calx run --release tests/edges/all.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [full]
+//
+// Run it from the project's folder, with the page built. WORLD is a real world, and only read. It uses PORT and
+// the two after it, and starts a Chrome of its own on CHROME_PORT, or 9346. With `full` everything runs, which
+// takes about five minutes. Each test has what it's about at its top, and can be run by itself.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all, write}
+import std.process.{Command, exit, output_all}
+import std.thread.{Task}
+
+const PARTS: [str; 10] = ["worlds", "requests", "logs", "twist", "borders", "storm", "page", "mobs", "packs", "views"]
+
+struct Step {
+    name: String
+    options: List<String>
+}
+
+struct Said {
+    name: String
+    code: i32
+    text: String
+}
+
+// Runs its steps one after another, as they share a port.
+struct Lane {
+    out: String
+    steps: List<Step>
+    to: Sender<Said>
+}
+
+impl Task for Lane {
+    fn run(own self) {
+        var to = self.to
+        for s in self.steps {
+            // None takes this long unless something hangs.
+            match Command.new("{self.out}/bin/{s.name}").args(s.options).timeout(180000).output() {
+                ok(o) => {
+                    var all: List<u8> = o.stdout.copy()
+                    all.extend(o.stderr)
+                    to.send(Said { name: s.name.copy(), code: o.status.code ?? -1, text: String.from_utf8(all) ?? String("(not text)") })
+                }
+                err(e) => to.send(Said { name: s.name.copy(), code: -1, text: "{e}" }),
+            }
+        }
+    }
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER PORT, and may take `full`" }
+    let (server, jar, world, out) = (try absolute(a[0]), try absolute(a[1]), try absolute(a[2]), try absolute(a[3]))
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    let full = a.len() > 5 and a[5] == "full"
+    let first = u16.parse(a[4]) ?? 8140
+    let (p, q, r) = ("{first}", "{first + 1}", "{first + 2}")
+    try make_dir_all("{out}/bin")
+    var builds: List<Command> = []
+    for name in PARTS { builds.push(Command.new("calx").args(["build", "--release", "tests/edges/{name}.calx", "-o", "{out}/bin/{name}"])) }
+    for (i, o) in (try output_all(builds, 3)).enumerate() {
+        if not o.status.success() { fail "{PARTS[i]}.calx doesn't build:\n{String.from_utf8(o.stdout.copy()) ?? "?"}{String.from_utf8(o.stderr.copy()) ?? "?"}" }
+    }
+    let blocks = String("data/blocks.json")
+    let alone: List<Step> = [
+        Step { name: "borders", options: with(server, jar, [blocks.copy(), "{out}/borders", p.copy()], []) },
+        Step { name: "worlds", options: with(server, jar, [blocks.copy(), "{out}/worlds", p.copy()], []) },
+        Step { name: "requests", options: with(server, jar, [world.copy(), "{out}/requests", p.copy()], []) },
+        Step { name: "twist", options: with(server, jar, [world.copy(), "0", "0", "{out}/twist", p.copy(), "1", if full { "12" } else { "4" }], []) },
+        Step { name: "logs", options: with(server, jar, ["{out}/logs", p.copy()], []) },
+        Step { name: "storm", options: with(server, jar, ["{out}/storm", p.copy(), if full { "30" } else { "8" }], []) },
+    ]
+    var browser: List<Step> = [
+        Step { name: "mobs", options: with(server, jar, ["{out}/mobs", q.copy()], quick(full, ["text-lines", "code-words", "crowd", "names"])) },
+        Step { name: "packs", options: with(server, jar, ["{out}/packs", q.copy()], quick(full, ["no-jar", "png-broken", "json-broken", "two"])) },
+        Step { name: "page", options: with(server, jar, [world.copy(), "{out}/page", q.copy(), r.copy()], quick(full, ["links", "typed", "lost", "gone", "bad-line"])) },
+    ]
+    // The patches at the world's border are the ones `borders` leaves behind, which is long done by now.
+    if full { browser.push(Step { name: "views", options: with(server, jar, ["{out}/views", q.copy(), "{out}/borders/world"], []) }) }
+
+    var said = Receiver<Said>()
+    let count = alone.len() + browser.len()
+    _ = unsafe { Thread.spawn(Lane { out: out.copy(), steps: alone, to: said.sender() }) }
+    _ = unsafe { Thread.spawn(Lane { out: out.copy(), steps: browser, to: said.sender() }) }
+    var bad: List<String> = []
+    for _ in 0..count {
+        let s = said.wait() else { break }
+        try write("{out}/{s.name}.txt", s.text.to_bytes())
+        if s.code == 0 {
+            println("ok    {s.name}")
+            continue
+        }
+        bad.push(s.name.copy())
+        println("FOUND {s.name}{if s.code < 0 { ", which didn't end by itself" } else { "" }}")
+        let lines = s.text.lines()
+        let named = lines.filter(|l| l.starts_with("FOUND"))
+        // One that stopped before it found anything says why at its end.
+        for l in if named.is_empty() { lines[lines.len().max(6) - 6..] } else { named[..named.len().min(12)] } { println("        {short(l)}") }
+    }
+    println("{bad.len()} of {count} found something{if bad.is_empty() { String() } else { ": {bad.join(", ")}" }}. What each said is in {out}.")
+    if not bad.is_empty() { exit(1) }
+}
+
+// The tests to name for a short run, or none at all for everything.
+fn quick(full: bool, all: List<String>) -> List<String> {
+    return if full { List<String>() } else { all.copy() }
+}
+
+fn with(server: String, jar: String, more: List<String>, tests: List<String>) -> List<String> {
+    var out: List<String> = [server.copy(), jar.copy()]
+    out.extend(more)
+    out.extend(tests)
+    return out
+}
+
+// A line's first 300 letters.
+fn short(line: String) -> String {
+    var out = String()
+    for c in line.runes() {
+        if out.len() > 300 { return "{out}..." }
+        out.push(c)
+    }
+    return out
+}

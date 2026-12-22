@@ -1,0 +1,201 @@
+// Checks `POST /tiles`, which gives many tiles in one stream (docs/tiles.md): that it gives just what asking
+// for each alone gives, and that neither the order nor the time of its parts tells where a chunk was saved.
+//
+//     calx run --release tests/hidden/lists.calx -- SERVER CLIENT.jar BLOCKS.json WORLD NEW_FOLDER PORT
+//
+// It copies two regions of WORLD, which is only read, and needs a quiet machine.
+import std.bytes.{u32_le, u64_le}
+import std.env.{args}
+import std.fs.{copy, exists, make_dir_all}
+import std.http.{Header, stream_post}
+import std.process.{exit}
+import std.thread
+import std.time.{Instant}
+import area.{read_area, read_table, steps}
+import clock.{average, middle, since, told}
+import edit.{hidden, put_blocks, read_chunk, save_chunk}
+import scene.{serve}
+import tiles.{ask}
+
+const ROUNDS: usize = 10
+
+struct Record {
+    index: usize
+    status: u32
+    tag: String
+    body: List<u8>
+    /// When it had come whole, in milliseconds from the asking.
+    at: f64
+}
+
+fn want(url: String, items: List<String>) -> (u32, List<Record>, f64) ! Error {
+    let body = "[{items.join(",")}]"
+    let start = unsafe { Instant.now() }
+    var s = stream_post("{url}/tiles", [Header { name: "Content-Type", value: "application/json" }], body.to_bytes())
+    let status = (try s.head()).status
+    var got: List<u8> = []
+    var from: usize = 0
+    var out: List<Record> = []
+    while let more = try s.read() {
+        let at = since(start)
+        got.extend(more)
+        while got.len() >= from + 20 {
+            let n = usize(u32_le(got, from + 8))
+            if got.len() < from + 20 + n { break }
+            out.push(Record { index: usize(u32_le(got, from)), status: u32_le(got, from + 4), tag: "{u64_le(got, from + 12)}", body: got[from + 20..from + 20 + n], at: at })
+            from += 20 + n
+        }
+    }
+    let whole = since(start)
+    if status == 200 and from != got.len() { fail "the stream ended in the middle of a tile" }
+    return (status, out, whole)
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[4].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let folder = "{world}/dimensions/minecraft/overworld/region"
+    try make_dir_all(folder)
+    for r in ["r.0.0.mca", "r.-1.0.mca"] { try copy("{a[3]}/dimensions/minecraft/overworld/region/{r}", "{folder}/{r}") }
+    try copy("{a[3]}/level.dat", "{world}/level.dat")
+    let area = try read_area(folder, table, 0, 0, 32)
+    let far = steps(area, table)
+    var child = try serve(a[0], a[1], world, a[5])
+    let url = "http://127.0.0.1:{a[5]}"
+    var bad = 0
+
+    // The same as one by one, with places that aren't there among them.
+    let places: List<(String, String)> = [
+        ("[0,0,3,3]", "tile/0/0/3/3"), ("[0,1,1,1]", "tile/0/1/1/1"), ("[0,2,0,1]", "tile/0/2/0/1"), ("[0,3,0,0]", "tile/0/3/0/0"), ("[0,4,0,0]", "overview/0/0/0"),
+        ("[0,0,40,40]", "tile/0/0/40/40"), ("[9,0,0,0]", "tile/9/0/0/0"), ("[0,5,0,0]", "tile/0/5/0/0"), ("[0,-1,0,0]", "tile/0/-1/0/0"), ("[0,0,-3,2]", "tile/0/0/-3/2"), ("[0,0,999999999,0]", "tile/0/0/999999999/0"),
+    ]
+    let (_, all, _) = try want(url, places.map(|p| p.0.copy()))
+    var seen = Set<usize>()
+    for r in all {
+        seen.insert(r.index)
+        let alone = try ask("{url}/{places[r.index].1}")
+        let tag = (alone.header("etag") ?? "\"0\"").trim_prefix("\"").trim_suffix("\"")
+        let bytes: List<u8> = if alone.status == 200 { alone.body.copy() } else { [] }
+        if r.status != alone.status or r.body != bytes or (alone.status == 200 and r.tag != tag) {
+            println("  FAILS {places[r.index].0} gives {r.status}, tag {r.tag} and {r.body.len()} bytes in a list, and {alone.status}, tag {tag} and {bytes.len()} bytes alone")
+            bad += 1
+        }
+    }
+    if seen.len() != places.len() or all.len() != places.len() {
+        println("  FAILS {all.len()} parts came for {places.len()} tiles")
+        bad += 1
+    }
+    if bad == 0 { println("  ok    {places.len()} places give the same in a list as alone, those that aren't there too") }
+
+    // Lists nobody should send.
+    for (body, wanted) in [("", 400u32), ("[]", 400), ("\{\}", 400), ("[[0,0,0]]", 400), ("[[0.5,0,0,0]]", 400), ("[[\"a\",0,0,0]]", 400), ("[[0,0,99999999999999999999,0]]", 400), ("null", 400)] {
+        let s = stream_post("{url}/tiles", [Header { name: "Content-Type", value: "application/json" }], String(body).to_bytes())
+        let status = (try s.head()).status
+        s.close()
+        if status != wanted { println("  note  a body of {if body.is_empty() { "nothing" } else { body }} gives {status}, not {wanted}") }
+    }
+    var many: List<String> = []
+    for i in 0..1025 { many.push("[0,0,{i},0]") }
+    let (too_many, _, _) = try want(url, many)
+    if too_many != 400 {
+        println("  FAILS 1,025 tiles give {too_many}, not 400")
+        bad += 1
+    }
+    if (try ask("{url}/world.json")).status != 200 {
+        println("  FAILS the server no longer answers")
+        bad += 1
+    }
+
+    // A whole region, all of it kept, before and after a hidden change in one of its tiles, against a region
+    // that's left alone. Then the same with tags, where nothing but the news that nothing's new is sent.
+    var near: List<String> = []
+    var other: List<String> = []
+    var spots: List<(i32, i32)> = []
+    for i in 0..64 {
+        near.push("[0,0,{i % 8},{i / 8}]")
+        other.push("[0,0,{i % 8 - 8},{i / 8}]")
+        if i % 8 >= 2 and hidden(area, table, far, i % 8, i / 8) != none { spots.push((i % 8, i / 8)) }
+    }
+    for (x, wide) in [(0, "[0,3,0,0]"), (0, "[0,4,0,0]"), (-1, "[0,3,-1,0]"), (-1, "[0,4,-1,0]")] { if x == 0 { near.push(String(wide)) } else { other.push(String(wide)) } }
+    for tagged in [false, true] {
+        var lists = (near.copy(), other.copy())
+        if tagged {
+            lists.0 = try with_tags(url, near)
+            lists.1 = try with_tags(url, other)
+        }
+        // Rounds with a hidden change and rounds with none, by turns, and the same in all else: whatever is asked
+        // for first after a pause is slower by itself.
+        var first: (List<f64>, List<f64>) = ([], [])
+        var later: (List<f64>, List<f64>) = ([], [])
+        var gaps: List<f64> = []
+        var orders = 0
+        var news = 0
+        for round in 0usize..2 * ROUNDS {
+            let is_changed = round % 2 == 0
+            let near_first = round / 2 % 2 == 0
+            for _ in 0..2 {
+                _ = try want(url, near)
+                _ = try want(url, other)
+                unsafe { thread.sleep(1300000000) }
+            }
+            let spot = spots[round / 2 * 5 % spots.len()]
+            if is_changed {
+                let at = hidden(area, table, far, spot.0, spot.1)!
+                var root = try read_chunk(folder, at.0 >> 4, at.2 >> 4)
+                put_blocks(mut root, [at], ["diamond_block", "gold_block", "emerald_block"][round / 2 % 3])
+                try save_chunk(folder, at.0 >> 4, at.2 >> 4, root)
+            }
+            unsafe { thread.sleep(2600000000) }
+            var after: (List<f64>, List<f64>) = ([], [])
+            for n in 0..12 {
+                if not near_first { after.1.push((try want(url, lists.1)).2) }
+                let (_, records, whole) = try want(url, lists.0)
+                if near_first { after.1.push((try want(url, lists.1)).2) }
+                after.0.push(whole)
+                for (i, r) in records.enumerate() {
+                    if r.index != i { orders += 1 }
+                    if tagged and r.status != 304 { news += 1 }
+                }
+                // How much later the changed tile came than the one before it, the first time.
+                let i = usize.wrap(spot.1 * 8 + spot.0)
+                if is_changed and n == 0 and records.len() > i and i > 0 { gaps.push(records[i].at - records[i - 1].at) }
+            }
+            let one = after.0[0] - after.1[0]
+            let over = average(after.0[1..]) - average(after.1[1..])
+            if is_changed {
+                first.0.push(one)
+                later.0.push(over)
+            } else {
+                first.1.push(one)
+                later.1.push(over)
+            }
+        }
+        let what = if tagged { "with tags" } else { "without tags" }
+        for (when, t) in [("the first time", first.copy()), ("over and over", later.copy())] {
+            let share = told(t.0, t.1)
+            let adds = middle(t.0) - middle(t.1)
+            let there = share >= 0.9 and adds > 0.03
+            if there { bad += 1 }
+            println("  {if there { "FAILS" } else { "ok   " }} a list of a region {what}, {when}: a hidden change adds {adds:.3} ms, and it tells which {share * 100.0:.0}% of the time")
+        }
+        println("  {if orders == 0 { "ok   " } else { "FAILS" }} {orders} tiles came out of their order after a hidden change; the changed one came {middle(gaps):.3} ms after the one before it")
+        if orders > 0 { bad += 1 }
+        if news > 0 {
+            println("  FAILS {news} tiles were sent as new, and nothing that shows had changed")
+            bad += 1
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+fn with_tags(url: String, items: List<String>) -> List<String> ! Error {
+    let (_, records, _) = try want(url, items)
+    var out = items.copy()
+    for r in records { out[r.index] = "{items[r.index].trim_suffix("]")},\"{r.tag}\"]" }
+    return out
+}

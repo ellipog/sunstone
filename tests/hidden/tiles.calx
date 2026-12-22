@@ -1,0 +1,131 @@
+// A client of the server that keeps everything a tile and an overview hold, as web/src/tile.ts reads them.
+import std.bytes.{u16_le, u32_le}
+import std.http.{Request, Response, get}
+import std.thread
+import std.zlib.{Format, decompress}
+
+pub struct Sent {
+    pub x: usize
+    pub y: i32
+    pub z: usize
+    pub id: u16
+    pub mask: u8
+    /// The first of its lights and corners among the tile's.
+    pub light: usize
+    pub corner: usize
+}
+
+pub struct Tile {
+    pub floor: i32
+    pub high: usize
+    pub blocks: List<Sent>
+    pub palette: List<u16>
+    pub lights: List<u8>
+    pub corners: List<u8>
+    pub biomes: List<u8>
+    pub biome_names: List<String>
+    /// Bytes after the last thing a client reads.
+    pub left: usize
+    pub raw: List<u8>
+}
+
+fn names(b: List<u8>, start: usize) -> (List<String>, usize) {
+    var out: List<String> = []
+    var at = start + 1
+    for _ in 0u8..b[start] {
+        let n = usize(b[at])
+        out.push(String.from_utf8(b[at + 1..at + 1 + n]) ?? "?")
+        at += 1 + n
+    }
+    return (out, at)
+}
+
+pub fn unpack(body: List<u8>) -> List<u8> ! Error {
+    if body.len() > 2 and body[0] == 0x1f and body[1] == 0x8b { return try decompress(body, Format.Gzip, 1 << 27) }
+    return body.copy()
+}
+
+pub fn read_tile(raw: own List<u8>, kinds: List<u8>) -> Tile ! Error {
+    if raw.len() < 28 or u32_le(raw, 0) != 0x314e5553 { fail "this isn't a tile" }
+    let high = usize(u32_le(raw, 8))
+    let n = usize(u32_le(raw, 12))
+    let faces = usize(u32_le(raw, 16))
+    let lit = usize(u32_le(raw, 20))
+    let used = usize(u32_le(raw, 24))
+    let floor = i32.wrap(u32_le(raw, 4))
+    let palette_at = 28 + high * 4
+    let kinds_at = palette_at + used * 2
+    let spots_at = kinds_at + n * 2
+    let masks_at = spots_at + n * 2
+    let lights_at = masks_at + n
+    let corners_at = lights_at + lit
+    let biomes_at = corners_at + faces
+    var palette: List<u16> = []
+    for i in 0usize..used { palette.push(u16_le(raw, palette_at + i * 2)) }
+    var blocks: List<Sent> = []
+    var i: usize = 0
+    var light: usize = 0
+    var corner: usize = 0
+    for y in 0usize..high {
+        for _ in 0u32..u32_le(raw, 28 + y * 4) {
+            let id = palette[usize(u16_le(raw, kinds_at + i * 2))]
+            let spot = usize(u16_le(raw, spots_at + i * 2))
+            let mask = raw[masks_at + i]
+            blocks.push(Sent { x: spot % 64, y: floor + i32.wrap(y), z: spot / 64, id: id, mask: mask, light: light, corner: corner })
+            if kinds[usize(id)] == 2 {
+                for d in 0u32..6 {
+                    if (u32(mask) >> d) & 1 == 1 {
+                        light += 1
+                        corner += 1
+                    }
+                }
+            } else {
+                light += 1
+            }
+            i += 1
+        }
+    }
+    if light != lit or corner != faces { fail "a tile says it has {lit} lights and {faces} corners, but its blocks use {light} and {corner}" }
+    let (biome_names, end) = names(raw, biomes_at + 576)
+    return Tile {
+        floor: floor, high: high, blocks: blocks, palette: palette,
+        lights: raw[lights_at..corners_at], corners: raw[corners_at..biomes_at], biomes: raw[biomes_at..biomes_at + 576],
+        biome_names: biome_names, left: raw.len() - end, raw: raw,
+    }
+}
+
+pub struct Overview {
+    pub tops: List<u16>
+    pub heights: List<i32>
+    pub depths: List<u8>
+    pub biomes: List<u8>
+    pub biome_names: List<String>
+    pub left: usize
+}
+
+pub fn read_overview(raw: List<u8>) -> Overview ! Error {
+    if raw.len() < 4 or u32_le(raw, 0) != 0x314f5553 { fail "this isn't an overview" }
+    let n: usize = 512 * 512
+    var o = Overview { tops: [], heights: [], depths: raw[4 + n * 4..4 + n * 5], biomes: raw[4 + n * 5..4 + n * 6], biome_names: [], left: 0 }
+    for i in 0usize..n {
+        o.tops.push(u16_le(raw, 4 + i * 2))
+        o.heights.push(i32(i16.wrap(u16_le(raw, 4 + n * 2 + i * 2))))
+    }
+    let (found, end) = names(raw, 4 + n * 6)
+    o.biome_names = found
+    o.left = raw.len() - end
+    return o
+}
+
+/// The answer at `url`. A chunk being saved gives 503, which is neither empty nor failed, so that's asked
+/// again for up to 15 seconds.
+pub fn ask(url: String) -> Response ! Error {
+    var tries = 0
+    loop {
+        var r: Request = get(url, [], 30000, 1 << 27)
+        let res = try r.wait()
+        if res.status != 503 or tries == 60 { return res }
+        tries += 1
+        unsafe { thread.sleep(250000000) }
+    }
+}

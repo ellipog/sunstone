@@ -1,0 +1,126 @@
+// Changes a saved chunk where it is, as the game would by saving it again.
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import area.{Area, Table, FLOOR, HIGH, NEVER, SOLID, look_at}
+
+/// The chunk at `x`, `z` of a region folder.
+pub fn read_chunk(folder: String, x: i32, z: i32) -> Tag ! Error {
+    var region = try RegionFile.open_read("{folder}/r.{x >> 5}.{z >> 5}.mca")
+    let found = try region.read(x, z)
+    try region.close()
+    return found ?? Tag.End
+}
+
+/// Saves a chunk at `x`, `z` of a region folder.
+pub fn save_chunk(folder: String, x: i32, z: i32, root: Tag) ! Error {
+    var region = try RegionFile.open("{folder}/r.{x >> 5}.{z >> 5}.mca")
+    try region.write(x, z, root)
+    try region.close()
+}
+
+/// Puts a block, named as chunks name one with no properties, at each of some places of the world. All
+/// have to be in this chunk.
+pub fn put_blocks(root: mut Tag, places: List<(i32, i32, i32)>, name: str) {
+    let Tag.List(sections) = root.get("sections") ?? Tag.End else { return }
+    var out: List<Tag> = []
+    for s in sections {
+        let y = i32.wrap((s.get("Y") ?? Tag.End).as_int() ?? -100)
+        let here = places.filter(|p| p.1 >> 4 == y)
+        if here.is_empty() {
+            out.push(s.copy())
+            continue
+        }
+        let held = s.get("block_states") ?? Tag.End
+        let Tag.List(old) = held.get("palette") ?? Tag.End else { continue }
+        var palette = old.copy()
+        var indexes: List<usize> = [0; 4096]
+        if let Tag.LongArray(longs) = held.get("data") ?? Tag.End {
+            let bits = bits_for(palette.len())
+            let each = usize(64 / bits)
+            for i in 0usize..4096 { indexes[i] = usize.wrap((u64.wrap(longs[i / each]) >> (u32.wrap(i % each) * bits)) & ((1u64 << bits) - 1)) }
+        }
+        palette.push(Tag.String("minecraft:{name}"))
+        for (x, py, z) in here { indexes[usize.wrap(((py & 15) * 16 + (z & 15)) * 16 + (x & 15))] = palette.len() - 1 }
+        let bits = bits_for(palette.len())
+        let each = usize(64 / bits)
+        var longs: List<i64> = [0; (4096 + each - 1) / each]
+        for (i, p) in indexes.enumerate() { longs[i / each] |= i64.wrap(u64(p) << (u32.wrap(i % each) * bits)) }
+        var states = Tag.Compound(LinkedMap())
+        _ = states.insert("palette", Tag.List(palette))
+        _ = states.insert("data", Tag.LongArray(longs))
+        var section = s.copy()
+        _ = section.insert("block_states", states)
+        out.push(section)
+    }
+    _ = root.insert("sections", Tag.List(out))
+}
+
+/// Says that block light is as bright as can be in the sections from `low` to `high`.
+pub fn light_up(root: mut Tag, low: i32, high: i32) {
+    let Tag.List(sections) = root.get("sections") ?? Tag.End else { return }
+    var out: List<Tag> = []
+    for s in sections {
+        let y = i32.wrap((s.get("Y") ?? Tag.End).as_int() ?? -100)
+        var section = s.copy()
+        if y >= low and y <= high { _ = section.insert("BlockLight", Tag.ByteArray([-1i8; 2048])) }
+        out.push(section)
+    }
+    _ = root.insert("sections", Tag.List(out))
+}
+
+/// Sets how high the maps of what's in a mob's way are in a column, as when a hole is dug under a carpet.
+pub fn lower_ground(root: mut Tag, x: i32, z: i32, top: i32) {
+    var maps = root.get("Heightmaps") ?? Tag.End
+    let i = usize.wrap((z & 15) * 16 + (x & 15))
+    for name in ["MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR"] {
+        let Tag.LongArray(old) = maps.get(name) ?? Tag.End else { continue }
+        var longs = old.copy()
+        let shift = u32.wrap(i % 7) * 9
+        longs[i / 7] = i64.wrap((u64.wrap(longs[i / 7]) & ~(511u64 << shift)) | (u64.wrap(i64(top + 64)) << shift))
+        _ = maps.insert(String(name), Tag.LongArray(longs))
+    }
+    _ = root.insert("Heightmaps", maps)
+}
+
+fn bits_for(n: usize) -> u32 {
+    var bits: u32 = 4
+    while (1usize << bits) < n { bits += 1 }
+    return bits
+}
+
+/// A full cube at the top of a column in the middle of a tile, away from the tiles around it.
+pub fn surface(a: Area, table: Table, tx: i32, tz: i32) -> (i32, i32, i32)? {
+    for z in tz * 64 + 20..tz * 64 + 44 {
+        for x in tx * 64 + 20..tx * 64 + 44 {
+            var y = HIGH
+            while y > 0 {
+                y -= 1
+                let i = (y * a.side + usize.wrap(z)) * a.side + usize.wrap(x)
+                if a.ids[i] == 0 { continue }
+                if table.kinds[usize(a.ids[i])] == SOLID { return some((x, i32.wrap(y) + FLOOR, z)) }
+                break
+            }
+        }
+    }
+    return none
+}
+
+/// A full cube deep in the middle of a tile, with nothing but hidden ones for 3 blocks around.
+pub fn hidden(a: Area, table: Table, far: List<u8>, tx: i32, tz: i32) -> (i32, i32, i32)? {
+    for y in 20i32..60 {
+        for z in tz * 64 + 20..tz * 64 + 44 {
+            for x in tx * 64 + 20..tx * 64 + 44 {
+                var good = true
+                for k in 0i32..343 {
+                    let i = (usize.wrap(y + k / 49 - 3) * a.side + usize.wrap(z + k / 7 % 7 - 3)) * a.side + usize.wrap(x + k % 7 - 3)
+                    if table.kinds[usize(a.ids[i])] != SOLID or look_at(a, table, far, i).steps != NEVER {
+                        good = false
+                        break
+                    }
+                }
+                if good { return some((x, y + FLOOR, z)) }
+            }
+        }
+    }
+    return none
+}

@@ -1,0 +1,185 @@
+// Tries to stop the server, or fill its memory, with requests alone: odd paths and methods, many connections,
+// answers nobody reads, streams nobody listens to, and two servers on one port.
+//
+//     calx run --release tests/edges/requests.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT
+//
+// WORLD is only read.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all}
+import std.json.{Json, parse}
+import std.net.{Conn, Event, Net}
+import std.process.{Command, Stdio, exit}
+import std.random.{Random}
+import std.thread
+import std.time.{Instant}
+import run.{Setup, Site, said, start}
+
+struct Check {
+    found: usize
+}
+
+impl Check {
+    fn want(mut self, fine: bool, what: String) {
+        println("{if fine { "ok   " } else { "FOUND" }} {what}")
+        if not fine { self.found += 1 }
+    }
+}
+
+fn main() ! Error {
+    let a = args()
+    let out = try absolute(a[3])
+    if exists(out) { fail "{out} is there already; name a new folder" }
+    try make_dir_all(out)
+    let s = Setup { server: try absolute(a[0]), jar: a[1].copy(), port: a[4].copy() }
+    let port = u16.parse(a[4]) ?? 8140
+    var c = Check { found: 0 }
+    var site = (try start(s, a[2], "{out}/server.log")) else { fail "it didn't start; see {out}/server.log" }
+
+    let (answered, silent) = try odd_ones(port)
+    c.want(silent.is_empty(), "{answered} odd requests are answered{if silent.is_empty() { String() } else { ", but not these: {silent[..silent.len().min(6)].join(" , ")}" }}")
+    c.want(site.alive(), "it lives through odd requests")
+
+    // Everything the page asks for once, asked for by many who never read it.
+    let before = site.memory()
+    let about = try parse(site.text("/world.json"))
+    let textures = (about.pointer("/assets/textures") ?? Json.Null).as_str() ?? String("/assets/look.bin")
+    c.want(site.ask(textures).status == 200, "the textures are at {textures}")
+    for (what, path, n, each) in [("the textures", textures.copy(), 40, 1), ("the textures, asked for 40 times on one connection", textures.copy(), 1, 40), ("an overview", String("/overview/0/0/0"), 60, 1)] {
+        let start_at = site.memory()
+        let most = try deaf(port, path, n, each, site)
+        c.want(most - start_at < 150, "{what} for {n} who never read it: from {start_at} to {most} MB")
+    }
+    unsafe { thread.sleep(4000000000) }
+    println("      memory was {before} MB before and is {site.memory()} MB once they've gone")
+    c.want(site.alive(), "it lives through those who never read")
+
+    // Many connections that say nothing, or half of something.
+    let quick = try crowd(port, 600, site)
+    c.want(quick >= 0.0 and quick < 2.0, "with 600 idle connections world.json takes {quick:.3} s")
+    c.want(site.alive(), "it lives through 600 connections")
+
+    // A second server on the same port.
+    let second = try Command.new(s.server).args([a[2].copy(), "--jar", s.jar.copy(), "--port", s.port.copy()]).stdout(Stdio.File("{out}/second.log")).stderr(Stdio.Stdout).timeout(20000).status()
+    let words = said("{out}/second.log")
+    c.want(not second.success() and not words.contains("panic") and words.contains(s.port), "a second server on the port says: {words}")
+    c.want(site.ask("/world.json").status == 200, "the first one goes on")
+
+    // Stopped by the system's own way, as a terminal or a service does it.
+    let t = unsafe { Instant.now() }
+    try site.child.signal(15)
+    let ended = site.child.wait_timeout(5000)
+    c.want(ended != none, "asked to stop, it's gone after {unsafe { Instant.now() }.secs_since(t):.2} s")
+    site.stop()
+    if c.found > 0 { exit(1) }
+}
+
+// Sends requests nobody should send, each on a connection of its own, and gives how many were answered, and
+// the ones that weren't.
+fn odd_ones(port: u16) -> (usize, List<String>) ! Error {
+    let paths: List<String> = [
+        "/tile/99999999999999999999/0", "/tile/-0/+0", "/tile/1e3/0", "/tile/0x10/0", "/tile/9223372036854775807/9223372036854775807", "/tile/-9223372036854775808/0", "/tile/0/-1/0/0", "/tile/0/4/0/0", "/tile/255/0/0", "/tile/256/0/0",
+        "/tile/4294967296/0/0", "/tile", "/tile/", "/tile//", "/tile/0", "/tile/0/0/0/0/0/0", "/overview/0/0/0/0", "/entities/0/0", "/entities/0/1/0/0", "/overview/58594/58594", "/tile/468750/468750", "/tile/-468750/-468750",
+        "/entities/0/468750/468750", "/tile/0/3/468750/468750", "/tile/%30/%30", "/tile/0/0?x=1", "/tile/0/0#x", "/%", "/%zz", "/%00", "/a%00b", "/..", "/../", "/%2e%2e/%2e%2e/etc/passwd", "//", "///", "/index.html/", "/index.html/x",
+        "/{"a".repeat(60000)}", "/{"a/".repeat(20000)}", "/world.json/", "/world.json?", "/events?x", "/assets", "/assets/", "/assets/nothing", "*", "http://elsewhere/world.json", "world.json", "", "/\u{1f600}",
+    ]
+    var all: List<String> = []
+    for p in paths { all.push("GET {p} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n") }
+    for m in ["POST", "PUT", "DELETE", "OPTIONS", "TRACE", "CONNECT", "HEAD", "get", "PATCH", "FOO", "G\u{0}T"] { all.push("{m} /tile/0/0 HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") }
+    let ends: List<String> = [
+        "GET /world.json HTTP/1.0\r\n\r\n", "GET /world.json HTTP/9.9\r\nHost: a\r\n\r\n", "GET /world.json\r\n\r\n", "GET /world.json HTTP/1.1\r\nHost\r\n\r\n", "GET /world.json HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\nConnection: close\r\n\r\n",
+        "GET /world.json HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999\r\nConnection: close\r\n\r\n", "GET /world.json HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nzz\r\n",
+        "GET /world.json HTTP/1.1\r\nHost: a\r\nIf-None-Match: {",".repeat(50000)}\r\nConnection: close\r\n\r\n", "GET /events HTTP/1.1\r\nHost: a\r\nLast-Event-ID: 1-99999999999999999999999\r\nConnection: close\r\n\r\n",
+        "GET /events HTTP/1.1\r\nHost: a\r\nLast-Event-ID: ---\r\nConnection: close\r\n\r\n", "GET /style.css HTTP/1.1\r\nHost: a\r\nRange: bytes=9-1\r\nConnection: close\r\n\r\n", "GET /style.css HTTP/1.1\r\nHost: a\r\nRange: bytes=-99999999999999999999\r\nConnection: close\r\n\r\n",
+        "GET /world.json HTTP/1.1\r\n{"X: y\r\n".repeat(500)}\r\n",
+    ]
+    for e in ends { all.push(e.copy()) }
+    var r = Random.new(5)
+    for _ in 0..150 {
+        // A good request with a few of its bytes changed.
+        var bytes = "GET /tile/0/{r.below(4)}/{r.range(-9, 9)}/{r.range(-9, 9)} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".to_bytes()
+        for _ in 0..r.below(4) {
+            let i = r.index(bytes.len() - 4)
+            bytes[i] = u8.wrap(r.below(128))
+        }
+        if let text = String.from_utf8(bytes) { all.push(text) }
+    }
+    var silent: List<String> = []
+    let net = try Net.new()
+    var from: usize = 0
+    while from < all.len() {
+        // Forty at a time, and two seconds for all of them.
+        let to = (from + 40).min(all.len())
+        var conns: List<Conn> = []
+        var got: List<bool> = []
+        for _ in from..to {
+            conns.push(try net.connect("127.0.0.1", port))
+            got.push(false)
+        }
+        let t = unsafe { Instant.now() }
+        var events: List<Event> = []
+        while got.any(|g| not g) and unsafe { Instant.now() }.secs_since(t) < 2.0 {
+            net.poll(50, mut events)
+            for e in events {
+                match e {
+                    Connected(k) => {
+                        if let i = conns.position(|x| x == k) { net.write(k, all[from + i].to_bytes()) }
+                    },
+                    Received(k) => {
+                        var into: List<u8> = []
+                        _ = net.read(k, mut into)
+                        if let i = conns.position(|x| x == k) { got[i] = true }
+                    },
+                    // Hung up on is an answer too.
+                    Closed(k) => {
+                        if let i = conns.position(|x| x == k) { got[i] = true }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for (i, k) in conns.enumerate() {
+            net.abort(k)
+            if not got[i] { silent.push("{all[from + i][..all[from + i].len().min(70)].lines()[0]}") }
+        }
+        from = to
+    }
+    return (all.len() - silent.len(), silent)
+}
+
+// Asks for something on `n` connections, `each` times on every one, reads nothing, and gives the most memory
+// the server had meanwhile.
+fn deaf(port: u16, path: String, n: i32, each: i32, site: Site) -> i64 ! Error {
+    let net = try Net.new()
+    var conns: List<Conn> = []
+    for _ in 0..n { conns.push(try net.connect("127.0.0.1", port)) }
+    var most: i64 = 0
+    var events: List<Event> = []
+    for turn in 0..25 {
+        net.poll(100, mut events)
+        for e in events {
+            if let Connected(k) = e { net.write(k, "GET {path} HTTP/1.1\r\nHost: a\r\n\r\n".repeat(usize.wrap(each)).to_bytes()) }
+        }
+        if turn % 4 == 0 { most = most.max(site.memory()) }
+    }
+    for k in conns { net.abort(k) }
+    return most
+}
+
+// How long world.json takes while many others are connected, or -1 if it isn't answered.
+fn crowd(port: u16, n: i32, site: Site) -> f64 ! Error {
+    let net = try Net.new()
+    var conns: List<Conn> = []
+    for _ in 0..n { conns.push(try net.connect("127.0.0.1", port)) }
+    var events: List<Event> = []
+    for _ in 0..10 {
+        net.poll(50, mut events)
+        for e in events {
+            if let Connected(k) = e { net.write(k, "GET /wor".to_bytes()) }
+        }
+    }
+    let t = unsafe { Instant.now() }
+    let status = site.ask("/world.json").status
+    let took = unsafe { Instant.now() }.secs_since(t)
+    for k in conns { net.abort(k) }
+    return if status == 200 { took } else { -1.0 }
+}

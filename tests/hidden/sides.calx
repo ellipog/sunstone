@@ -1,0 +1,120 @@
+// Tries the rule for closed sides on every block there is. Each block, in each set of sides it can close,
+// is put in six places: in the ground over a small hollow, under a hollow with a way in from below, and in
+// a pit's four walls with a hollow behind each. What the server sends has to be what the rule says, to the
+// block.
+//
+//     calx run --release tests/hidden/sides.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT
+import std.env.{args}
+import std.fs.{exists}
+import std.process.{exit}
+import area.{Table, AIR, read_area, read_table}
+import compare.{AROUND, compare}
+import scene.{SIDE, Scene, flat, serve, write_world}
+
+/// How many scenes lie side by side, and how many blocks fit in one for each kind of place.
+const WIDE: usize = 3
+const LIDS: usize = 1000
+const WALLS: usize = 3072
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[3].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let tried = pick(table)
+    var scenes: List<Scene> = []
+    let lids = (tried.len() + LIDS - 1) / LIDS
+    let walls = (tried.len() + WALLS - 1) / WALLS
+    // What's right behind each is hollow at first, and then a block that may show past one that leaves a strip.
+    for first in ["air", "diamond_block"] {
+        for n in 0..lids { scenes.push(lids_of(tried, n, place(scenes.len()), first)) }
+        for n in 0..walls { scenes.push(walls_of(tried, n, place(scenes.len()), first)) }
+    }
+    println("{tried.len()} blocks and sets of closed sides, in {scenes.len()} scenes")
+    try write_world(scenes, world, table)
+    let rows = (scenes.len() + WIDE - 1) / WIDE
+    let chunks = WIDE.max(rows) * SIDE / 16
+    let area = try read_area("{world}/dimensions/minecraft/overworld/region", table, -i32.wrap(AROUND), -i32.wrap(AROUND), chunks + 2 * AROUND)
+    var child = try serve(a[0], a[1], world, a[4])
+    let good = try compare(area, table, "http://127.0.0.1:{a[4]}")
+    child.kill()
+    _ = child.wait()
+    if not good { exit(1) }
+}
+
+fn place(n: usize) -> (i32, i32) {
+    return (i32.wrap(n % WIDE) * 2, i32.wrap(n / WIDE) * 2)
+}
+
+// Each block in the first state it has with each set of closed and covered sides, as the game writes it.
+fn pick(table: Table) -> List<String> {
+    var names: List<String> = []
+    for (name, _) in table.blocks { names.push(name.copy()) }
+    names.sort()
+    var out: List<String> = []
+    for name in names {
+        let b = table.blocks[name].copy()
+        var states: u32 = 1
+        for p in b.props { states *= u32.wrap(p.values.len()) }
+        var had: List<(u8, u8)> = []
+        for s in b.first..b.first + states {
+            let sides = (table.closes[usize(s)], table.covers[usize(s)])
+            if table.kinds[usize(s)] == AIR or had.contains(sides) { continue }
+            had.push(sides)
+            var props: List<String> = []
+            for p in b.props { props.push("{p.name}={p.values[usize((s - b.first) / p.stride) % p.values.len()]}") }
+            out.push(if props.is_empty() { name.copy() } else { "{name} {props.join(",")}" })
+        }
+    }
+    return out
+}
+
+fn ground(name: str, at: (i32, i32)) -> Scene {
+    var s = flat(name, at.0, at.1)
+    s.fill(0, 127, 0, 63, 0, 127, "stone")
+    return s
+}
+
+// Every 5 blocks one way and 3 the other: a block in the ground with a hollow under it, and beside a
+// shaft, further down, one with a hollow over it that's looked at from below.
+fn lids_of(tried: List<String>, n: usize, at: (i32, i32), first: str) -> Scene {
+    var s = ground("lids", at)
+    for k in 0..LIDS {
+        let i = n * LIDS + k
+        if i >= tried.len() { break }
+        let x = 1 + i32.wrap(k % 25) * 5
+        let z = 1 + i32.wrap(k / 25) * 3
+        s.fill(x, x, 61, 62, z, z, "air")
+        s.put(x, 62, z, first)
+        s.put(x, 60, z, "gold_block")
+        s.set(x, 63, z, tried[i])
+        s.fill(x + 2, x + 2, 50, 63, z, z, "air")
+        s.fill(x, x + 1, 50, 50, z, z, "air")
+        s.set(x, 51, z, tried[i])
+        s.fill(x, x, 52, 53, z, z, "air")
+        s.put(x, 52, z, first)
+        s.put(x, 54, z, "lapis_block")
+    }
+    return s
+}
+
+// Pits every 8 blocks both ways, with a block in each of their four walls every 3 layers, and a hollow of
+// two places behind each.
+fn walls_of(tried: List<String>, n: usize, at: (i32, i32), first: str) -> Scene {
+    var s = ground("walls", at)
+    for k in 0..WALLS {
+        let i = n * WALLS + k
+        if i >= tried.len() { break }
+        let x = 4 + i32.wrap(k / 12 % 16) * 8
+        let z = 4 + i32.wrap(k / 12 / 16) * 8
+        let y = 26 + i32.wrap(k % 12) * 3
+        if k % 12 == 0 { s.fill(x, x, 24, 63, z, z, "air") }
+        for (dx, dz) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+            s.set(x + dx, y, z + dz, tried[i])
+            s.put(x + dx * 2, y, z + dz * 2, first)
+            s.put(x + dx * 3, y, z + dz * 3, "air")
+            s.put(x + dx * 3, y - 1, z + dz * 3, "gold_block")
+        }
+    }
+    return s
+}

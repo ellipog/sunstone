@@ -1,0 +1,249 @@
+// Checks the coarser tiles, levels 1 to 3, against level 0 and against the region files:
+//
+// - A cell's block is one level 0 sends for that place, and the topmost of those a cell may hold.
+// - A side marked as showing has a place within the rule's reach beside it.
+// - No light is brighter than what level 0 sends for the cell and the ones around it.
+// It also counts cells that have something to show and weren't sent, though the contract allows them.
+//
+//     calx run --release tests/hidden/levels.calx -- REGION_FOLDER URL BLOCKS.json CHUNK_X CHUNK_Z CHUNKS
+//
+// CHUNKS is 32, or a multiple of it, from a chunk that's a multiple of 32, so level 3's tiles fit.
+import std.env.{args}
+import std.process.{exit}
+import area.{Area, Table, FLOOR, HIGH, LIMIT, SOLID, read_area, read_table, steps}
+import tiles.{Tile, ask, read_tile, unpack}
+
+/// What level 0 sends for each place: the state, 0 for none, and the brightest sky and block light.
+struct Near {
+    ids: List<u16>
+    sky: List<u8>
+    lamp: List<u8>
+}
+
+fn main() ! Error {
+    let a = args()
+    let url = a[1].copy()
+    let table = try read_table(a[2])
+    let cx = i32.parse(a[3]) ?? 0
+    let cz = i32.parse(a[4]) ?? 0
+    let n = usize.parse(a[5]) ?? 32
+    let probe = try ask("{url}/tile/0/1/{cx >> 3}/{cz >> 3}")
+    if probe.status != 200 and probe.status != 204 {
+        println("this server has no levels past 0: it gave {probe.status}")
+        exit(2)
+    }
+    let area = try read_area(a[0], table, cx - 1, cz - 1, n + 2)
+    let far = steps(area, table)
+    let near = try level_0(area, table, url, cx, cz, n)
+    var bad = 0
+    for level in 1u32..4 { bad += try check(area, table, far, near, url, cx, cz, n, level) }
+    println("{bad} leaks in levels 1 to 3")
+    if bad > 0 { exit(1) }
+}
+
+fn level_0(area: Area, table: Table, url: String, cx: i32, cz: i32, n: usize) -> Near ! Error {
+    let size = area.ids.len()
+    var near = Near { ids: [0; size], sky: [0; size], lamp: [0; size] }
+    for i in 0usize..(n / 4) * (n / 4) {
+        let tx = i % (n / 4)
+        let tz = i / (n / 4)
+        let res = try ask("{url}/tile/{(cx >> 2) + i32.wrap(tx)}/{(cz >> 2) + i32.wrap(tz)}")
+        if res.status == 204 { continue }
+        if res.status != 200 { fail "a tile gave {res.status}" }
+        let t = try read_tile(try unpack(res.body), table.kinds)
+        for b in t.blocks {
+            let at = (usize.wrap(b.y - FLOOR) * area.side + tz * 64 + b.z + 16) * area.side + tx * 64 + b.x + 16
+            near.ids[at] = b.id
+            for k in 0usize..lights_of(table, b.id, b.mask) {
+                let l = t.lights[b.light + k]
+                near.sky[at] = near.sky[at].max(l / 16)
+                near.lamp[at] = near.lamp[at].max(l & 15)
+            }
+        }
+    }
+    return near
+}
+
+fn lights_of(table: Table, id: u16, mask: u8) -> usize {
+    if table.kinds[usize(id)] != SOLID { return 1 }
+    var n: usize = 0
+    for d in 0u32..6 { n += usize((u32(mask) >> d) & 1) }
+    return n
+}
+
+/// Whether a coarse cell may hold a state: a full cube, leaves, water or lava.
+fn may_hold(table: Table, id: u16) -> bool {
+    if table.kinds[usize(id)] == SOLID { return true }
+    let name = table.name(id)
+    return name.ends_with("_leaves") or name.ends_with("glass") or ["minecraft:ice", "minecraft:frosted_ice", "minecraft:water", "minecraft:lava", "minecraft:bubble_column"].any(|k| name == k)
+}
+
+/// Whether a state is the full form of one level 0 sends, the one change the contract allows: a double slab
+/// for a slab or stairs, eight layers for snow, dirt for a path or a field, wool for a carpet and moss for a
+/// moss carpet. All are full cubes.
+fn stands_in(table: Table, id: u16, sent: List<u16>) -> bool {
+    if table.kinds[usize(id)] != SOLID { return false }
+    let name = table.name(id)
+    for k in sent {
+        let from = table.name(k)
+        let stem = from.trim_suffix("_stairs").trim_suffix("_slab")
+        if stem != from and name == "{stem}_slab" { return true }
+        if from == "minecraft:snow" and name == from { return true }
+        if (from == "minecraft:dirt_path" or from == "minecraft:farmland") and name == "minecraft:dirt" { return true }
+        if from == "minecraft:moss_carpet" and name == "minecraft:moss_block" { return true }
+        if from == "minecraft:pale_moss_carpet" and name == "minecraft:pale_moss_block" { return true }
+        let wool = from.trim_suffix("_carpet")
+        if wool != from and name == "{wool}_wool" { return true }
+    }
+    return false
+}
+
+struct Cell {
+    /// The states level 0 sends in it, of those a coarse cell may hold, from the top layer that has any.
+    top: List<u16>
+    /// Whether level 0 sends the state asked about.
+    has: bool
+    any: bool
+    /// Every state level 0 sends in it.
+    all: List<u16>
+    open: bool
+    sky: u8
+    lamp: u8
+}
+
+// What's in the cell whose lowest corner is at a place in the area, or nothing for one outside it.
+fn look(area: Area, table: Table, far: List<u8>, near: Near, x: i64, y: i64, z: i64, s: i64, id: u16) -> Cell {
+    var c = Cell { top: [], has: false, any: false, all: [], open: false, sky: 0, lamp: 0 }
+    let side = i64.wrap(u64(area.side))
+    if x < 0 or z < 0 or x + s > side or z + s > side { return c }
+    for up in 0..s {
+        let layer = y + s - 1 - up
+        // Above the world is open sky.
+        if layer >= i64.wrap(u64(HIGH)) {
+            c.open = true
+            c.sky = 15
+            continue
+        }
+        if layer < 0 { continue }
+        let closed = c.top.is_empty()
+        for dz in 0..s {
+            for dx in 0..s {
+                let i = usize.wrap((layer * side + z + dz) * side + x + dx)
+                if far[i] <= LIMIT { c.open = true }
+                let held = near.ids[i]
+                if held == 0 { continue }
+                c.any = true
+                if not c.all.contains(held) { c.all.push(held) }
+                // A cell may show leaves in another state, such as ones that don't say how far their log is.
+                if held == id or (table.name(held) == table.name(id) and table.name(id).ends_with("_leaves")) { c.has = true }
+                c.sky = c.sky.max(near.sky[i])
+                c.lamp = c.lamp.max(near.lamp[i])
+                if closed and may_hold(table, held) and not c.top.contains(held) { c.top.push(held) }
+            }
+        }
+    }
+    return c
+}
+
+const WAYS: [(i64, i64, i64); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+
+fn check(area: Area, table: Table, far: List<u8>, near: Near, url: String, cx: i32, cz: i32, n: usize, level: u32) -> i32 ! Error {
+    let s = i64(1i32 << level)
+    let across = n / 4 >> level
+    var cells: u64 = 0
+    var foreign = 0
+    var stand_ins = 0
+    var nothing = 0
+    var small = 0
+    var lower = 0
+    var sides = 0
+    var bright = 0
+    var missing = 0
+    var said: List<String> = []
+    var gaps: List<String> = []
+    for i in 0usize..across * across {
+        let tx = (cx >> 2 >> level) + i32.wrap(i % across)
+        let tz = (cz >> 2 >> level) + i32.wrap(i / across)
+        let res = try ask("{url}/tile/0/{level}/{tx}/{tz}")
+        if res.status == 204 { continue }
+        if res.status != 200 { fail "/tile/0/{level}/{tx}/{tz} gave {res.status}" }
+        let t: Tile = try read_tile(try unpack(res.body), table.kinds)
+        if i64(t.floor) % s != 0 { said.push("tile {tx} {tz}'s floor, {t.floor}, isn't a multiple of {s}") }
+        var sent = Map<(i64, i64, i64), u16>()
+        // Where the tile starts in the area.
+        let x0 = i64(tx) * 64 * s - i64(area.cx) * 16
+        let z0 = i64(tz) * 64 * s - i64(area.cz) * 16
+        let y0 = i64(t.floor) - i64(FLOOR)
+        for b in t.blocks { sent.insert((x0 + i64.wrap(u64(b.x)) * s, y0 + i64(b.y - t.floor) * s, z0 + i64.wrap(u64(b.z)) * s), b.id) }
+        for b in t.blocks {
+            cells += 1
+            let x = x0 + i64.wrap(u64(b.x)) * s
+            let y = y0 + i64(b.y - t.floor) * s
+            let z = z0 + i64.wrap(u64(b.z)) * s
+
+            let c = look(area, table, far, near, x, y, z, s, b.id)
+            let place = "level {level}, {x + i64(area.cx) * 16} {y + i64(FLOOR)} {z + i64(area.cz) * 16} {table.name(b.id)}"
+            if not c.any {
+                nothing += 1
+                if said.len() < 12 { said.push("LEAK: {place}, where level 0 sends nothing") }
+            } else if not c.has and stands_in(table, b.id, c.all) {
+                stand_ins += 1
+            } else if not c.has {
+                foreign += 1
+                if said.len() < 12 { said.push("LEAK: {place}, where level 0 sends only {c.all.map(|k| table.name(k).trim_prefix("minecraft:")).join(", ")}") }
+            } else if not may_hold(table, b.id) {
+                small += 1
+                if said.len() < 12 { said.push("WRONG: {place} is no full cube, leaves, water or lava") }
+            } else if not c.top.any(|k| table.name(k) == table.name(b.id)) { lower += 1 }
+            var k: usize = 0
+            for d in 0usize..6 {
+                let shows = (u32(b.mask) >> u32.wrap(d)) & 1 == 1
+                let way = WAYS[d]
+                let next = look(area, table, far, near, x + way.0 * s, y + way.1 * s, z + way.2 * s, s, b.id)
+                let inside = x + way.0 * s >= 0 and z + way.2 * s >= 0 and x + (way.0 + 1) * s <= i64.wrap(u64(area.side)) and z + (way.2 + 1) * s <= i64.wrap(u64(area.side))
+                // One more chunk around the tiles is known, so what's past that can't be judged.
+                // Beside lava that's sent itself, a side shows over its edge, though nothing looks out of lava.
+                let by_lava = if let k_id = sent.get((x + way.0 * s, y + way.1 * s, z + way.2 * s)) { table.name(k_id) == "minecraft:lava" } else { false }
+                if shows and inside and not next.open and not c.open and not by_lava {
+                    sides += 1
+                    if said.len() < 12 { said.push("LEAK: {place}, side {d} shows with nothing open beside it") }
+                }
+                if table.kinds[usize(b.id)] != SOLID and d > 0 { continue }
+                if table.kinds[usize(b.id)] == SOLID and not shows { continue }
+                let l = t.lights[b.light + k]
+                k += 1
+                if not inside { continue }
+                if l / 16 > c.sky.max(next.sky) or l & 15 > c.lamp.max(next.lamp) {
+                    bright += 1
+                    if said.len() < 12 { said.push("LEAK: {place}, side {d} has light {l / 16} and {l & 15}, and level 0 has {c.sky.max(next.sky)} and {c.lamp.max(next.lamp)} at most") }
+                }
+            }
+        }
+        // What level 0 shows of a full cube, leaves or a fluid has to be in some cell, unless cells hide it.
+        for cy in 0i64..i64.wrap(u64(HIGH)) / s {
+            for z in 0i64..64 {
+                for x in 0i64..64 {
+                    let at = (x0 + x * s, cy * s, z0 + z * s)
+                    if sent.contains(at) { continue }
+                    let c = look(area, table, far, near, at.0, at.1, at.2, s, 0)
+                    if c.top.is_empty() { continue }
+                    // It shows if a cell beside it is open and holds nothing of its own. A cave narrower than
+                    // a cell closes up, and that's no hole.
+                    var closed = true
+                    for way in WAYS {
+                        let next = look(area, table, far, near, at.0 + way.0 * s, at.1 + way.1 * s, at.2 + way.2 * s, s, 0)
+                        if next.open and next.top.is_empty() { closed = false }
+                    }
+                    if closed { continue }
+                    missing += 1
+                    if gaps.len() < 4 { gaps.push("HOLE: level {level}, {at.0 + i64(area.cx) * 16} {at.1 + i64(FLOOR)} {at.2 + i64(area.cz) * 16}, where level 0 sends {table.name(c.top[0])}") }
+                }
+            }
+        }
+    }
+    println("level {level}: {cells} cells sent, {nothing} where level 0 sends nothing, {foreign} of a block it doesn't send there, {stand_ins} the full form of one it does, {small} of a small block, {sides} sides open to nothing, {bright} lights too bright, {missing} holes; {lower} of a block below the topmost")
+    for line in said { println("  {line}") }
+    for line in gaps { println("  {line}") }
+    // Holes are said but don't count: the contract lets a coarse tile leave small openings closed.
+    return nothing + foreign + small + sides + bright
+}

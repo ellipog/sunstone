@@ -1,0 +1,280 @@
+/// Watches a world's region files, and says which chunks a running server has saved.
+///
+/// A look asks the system for each file's time and size, and reads the header of those that have changed:
+/// 8 KB, with when each chunk was saved. So a look over thousands of files that haven't changed is cheap.
+module server.watch
+
+import std.bytes.{u32_be}
+import std.fs.{metadata, read_part}
+import std.net.{Waker}
+import std.panic.{isolate, isolate_owned}
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
+import server.dimensions.{Dimension, dimension_folders, make_dimension, open_packs, regions_in}
+import server.mobs.{entities_beside}
+import server.store.{mark_of}
+import server.world.{HEADER, entry, has_finished, is_place}
+
+/// The least time between looks, in nanoseconds, and how many times as long as a look took to wait at
+/// least, so that looking takes no more than 2% of one thread.
+const PAUSE: u64 = 1000000000
+const REST: u64 = 50
+/// How long a file must have been left alone, in milliseconds, before its time can be relied on to
+/// change with the next save.
+const QUIET: i64 = 2000
+/// How many looks go by between looks for new dimensions.
+const NEW_DIMENSIONS: u32 = 15
+/// How long the header of a file that's no longer changing is kept, in milliseconds.
+const KEEP: i64 = 300000
+
+/// Something that changed.
+pub enum News {
+    /// Chunks were saved in a region, by their places in it: `x + z * 32`. `fresh` if nothing in the
+    /// region was finished before, and `gone` if its file was removed.
+    Saved { dimension: usize, x: i32, z: i32, chunks: List<u16>, fresh: bool, gone: bool }
+    /// The mobs of some chunks were saved, by their places in the region.
+    Moved { dimension: usize, x: i32, z: i32, chunks: List<u16> }
+    /// There's a new dimension, which goes last.
+    Found(Shared<Dimension>)
+}
+
+// What a region file was like at the last look.
+struct Seen {
+    x: i32
+    z: i32
+    modified: i64
+    size: u64
+    looked: i64
+    mark: u64
+    // Whether it's changed since its header last did.
+    odd: bool
+    // Its header, while it's changing.
+    header: List<u8>
+}
+
+/// What's known of one dimension's files.
+pub struct Files {
+    folder: String
+    // Whether they're of its mobs, and not of its blocks.
+    of_mobs: bool
+    seen: Map<(i32, i32), Seen>
+    listed: i64
+    first: bool
+    // The regions with something finished in them.
+    finished: Set<(i32, i32)>
+}
+
+pub struct Watcher {
+    pub world: String
+    pub jars: List<String>
+    /// Whether dimensions with a roof are shown.
+    pub roofed: bool
+    pub dimensions: List<Shared<Dimension>>
+    /// The regions of each that have something finished in them.
+    pub finished: List<List<(i32, i32)>>
+    pub out: Sender<News>
+    pub waker: Waker
+}
+
+impl Task for Watcher {
+    fn run(own self) {
+        var out = self.out
+        var ids: List<String> = []
+        // Each dimension's region files, and then those of its mobs.
+        var files: List<Files> = []
+        for (i, d) in self.dimensions.enumerate() {
+            ids.push(d.value.id.copy())
+            files.push(Files.new(d.value.folder, self.finished[i]))
+            files.push(Files.mobs_beside(d.value.folder))
+        }
+        // Those with a roof, which aren't shown.
+        var hidden = Set<String>()
+        var looks: u32 = 0
+        loop {
+            let start = unsafe { Instant.now() }
+            var told = false
+            if looks % NEW_DIMENSIONS == NEW_DIMENSIONS - 1 {
+                for (id, folder) in dimension_folders(self.world) {
+                    // One with nothing finished in it yet isn't told of.
+                    if ids.contains(id) or hidden.contains(id) or finished_regions(folder).is_empty() { continue }
+                    // The jars are only opened again for a dimension that's new, which is rare.
+                    let packs = match open_packs(self.jars, self.world) {
+                        ok(p) => p,
+                        err(_) => break,
+                    }
+                    let made = make_dimension(id, folder, packs)
+                    if not made.shape.sky and not self.roofed {
+                        hidden.insert(id.copy())
+                        continue
+                    }
+                    ids.push(id.copy())
+                    var new_files = Files.new(folder, [])
+                    // Everything in it is news.
+                    new_files.first = false
+                    files.push(new_files)
+                    files.push(Files.mobs_beside(folder))
+                    out.send(News.Found(Shared(made)))
+                    told = true
+                }
+            }
+            for i in 0..files.len() {
+                // A mistake over one dimension's files starts that one's anew, and leaves the rest alone.
+                let mine = files.remove(i)
+                let (folder, of_mobs) = (mine.folder.copy(), mine.of_mobs)
+                var news: List<News> = []
+                match isolate_owned((mine, i / 2), look_once) {
+                    ok((back, all)) => {
+                        files.insert(i, back)
+                        news = all
+                    },
+                    err(p) => {
+                        eprintln("A mistake in the server stopped a look over {folder}, at {p.location}: {p.message}.")
+                        files.insert(i, if of_mobs { Files { folder: folder, of_mobs: true, seen: Map(), listed: 0, first: true, finished: Set() } } else { Files.new(folder, finished_regions(folder)) })
+                    },
+                }
+                for n in news {
+                    out.send(n.copy())
+                    told = true
+                }
+            }
+            if told { self.waker.wake() }
+            looks += 1
+            let took = unsafe { Instant.now() }.nanos_since(start)
+            unsafe { thread.sleep(PAUSE.max(took * REST)) }
+        }
+    }
+}
+
+fn look_once(given: own (Files, usize)) -> (Files, List<News>) {
+    var files = given.0
+    let news = files.look(given.1)
+    return (files, news)
+}
+
+impl Files {
+    pub fn new(folder: String, finished: List<(i32, i32)>) -> Files {
+        var all = Set<(i32, i32)>()
+        for at in finished { all.insert(at) }
+        return Files { folder: folder.copy(), of_mobs: false, seen: Map(), listed: 0, first: true, finished: all }
+    }
+
+    /// The files of the mobs beside a dimension's region files.
+    pub fn mobs_beside(regions: String) -> Files {
+        return Files { folder: entities_beside(regions), of_mobs: true, seen: Map(), listed: 0, first: true, finished: Set() }
+    }
+
+    /// What's changed since the last look. The first one finds what's there, and gives nothing.
+    pub fn look(mut self, dimension: usize) -> List<News> {
+        var news: List<News> = []
+        let now = unsafe { Timestamp.now() }.unix_ms
+        let first = self.first
+        self.first = false
+        // A folder's own time changes when a file is added or removed.
+        let folder_time = match metadata(self.folder) {
+            ok(m) => m.modified.unix_ms,
+            // The disk may be gone for now, so nothing's taken to be removed.
+            err(_) => return news,
+        }
+        if folder_time > self.listed - QUIET {
+            self.listed = now
+            var there = Set<(i32, i32)>()
+            for at in regions_in(self.folder) {
+                there.insert(at)
+                if not self.seen.contains(at) { self.seen.insert(at, Seen { x: at.0, z: at.1, modified: -1, size: 0, looked: 0, mark: 0, odd: false, header: [] }) }
+            }
+            var gone: List<(i32, i32)> = []
+            for (at, _) in self.seen {
+                if not there.contains(at) { gone.push(at) }
+            }
+            for at in gone {
+                _ = self.seen.remove(at)
+                self.finished.remove(at)
+                var all: List<u16> = []
+                for i in 0u16..1024 { all.push(i) }
+                news.push(if self.of_mobs { News.Moved { dimension: dimension, x: at.0, z: at.1, chunks: all } } else { News.Saved { dimension: dimension, x: at.0, z: at.1, chunks: all, fresh: false, gone: true } })
+            }
+        }
+        for s in mut self.seen.values() {
+            let path = "{self.folder}/r.{s.x}.{s.z}.mca"
+            let m = match metadata(path) {
+                ok(m) => m,
+                err(_) => continue,
+            }
+            let modified = m.modified.unix_ms
+            if modified == s.modified and m.size == s.size and s.looked - modified > QUIET {
+                if s.odd {
+                    // Something else may have been there for a moment, and been read.
+                    s.odd = false
+                    if let ok(header) = read_part(path, 0, HEADER) {
+                        let all = changed(header, header, 0, true, true)
+                        news.push(if self.of_mobs { News.Moved { dimension: dimension, x: s.x, z: s.z, chunks: all } } else { News.Saved { dimension: dimension, x: s.x, z: s.z, chunks: all, fresh: false, gone: false } })
+                    }
+                }
+                if s.header.len() > 0 and now - modified > KEEP { s.header = [] }
+                continue
+            }
+            let header = match read_part(path, 0, HEADER) {
+                ok(h) => h,
+                err(_) => continue,
+            }
+            let mark = mark_of(header)
+            let is_new = s.modified < 0 and not first
+            // Two saves in one second can leave the same time and place, so a chunk saved just before
+            // the last look counts as changed too.
+            let chunks = if first { List<u16>() } else { changed(s.header, header, s.looked / 1000 - 1, mark == s.mark, is_new) }
+            // A file that's put back as it was says nothing of having been otherwise. In a save the header comes a moment
+            // after the rest, and then this is taken back.
+            if not first and not is_new and mark == s.mark and chunks.is_empty() and (modified != s.modified or m.size != s.size) { s.odd = true } else if not chunks.is_empty() { s.odd = false }
+            s.modified = modified
+            s.size = m.size
+            s.looked = now
+            s.mark = mark
+            s.header = if chunks.is_empty() and s.header.is_empty() { List<u8>() } else { header }
+            if self.of_mobs and not chunks.is_empty() {
+                news.push(News.Moved { dimension: dimension, x: s.x, z: s.z, chunks: chunks })
+            } else if not chunks.is_empty() {
+                let fresh = not self.finished.contains((s.x, s.z)) and has_finished(self.folder, s.x, s.z, chunks)
+                if fresh { self.finished.insert((s.x, s.z)) }
+                news.push(News.Saved { dimension: dimension, x: s.x, z: s.z, chunks: chunks, fresh: fresh, gone: false })
+            }
+        }
+        return news
+    }
+}
+
+/// The regions in a folder with something finished in them, a few looked at side by side.
+pub fn finished_regions(folder: String) -> List<(i32, i32)> {
+    let all = regions_in(folder)
+    var has: List<bool> = [false; all.len()]
+    parallel for i in 0usize..all.len() { 
+        has[i] = match isolate(|| has_finished(folder, all[i].0, all[i].1)) {
+            ok(found) => found,
+            err(_) => false,
+        }
+    }
+    var out: List<(i32, i32)> = []
+    for (i, at) in all.enumerate() {
+        if has[i] { out.push(at) }
+    }
+    return out
+}
+
+/// Which chunks a region's header says were saved, by their places in it: those with another place or
+/// time than in the header from `before`, and those saved since `since`. Without a header from before, it
+/// goes by the times alone, and if none of them explains why the header isn't the same, it's all of them.
+pub fn changed(before: List<u8>, now: List<u8>, since: i64, same: bool, fresh: bool) -> List<u16> {
+    var out: List<u16> = []
+    for i in 0u16..1024 {
+        let (x, z) = (i32(i) % 32, i32(i) / 32)
+        let e = entry(now, x, z)
+        let was = if before.is_empty() { e } else { entry(before, x, z) }
+        if (fresh and is_place(e.0)) or e != was or (is_place(e.0) and i64(e.1) >= since) { out.push(i) }
+    }
+    if out.is_empty() and before.is_empty() and not same {
+        for i in 0u16..1024 {
+            if now.len() >= usize(i) * 4 + 4 and is_place(u32_be(now, usize(i) * 4)) { out.push(i) }
+        }
+    }
+    return out
+}

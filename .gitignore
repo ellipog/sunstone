@@ -1,0 +1,4 @@
+node_modules/
+web/dist*/
+*.dSYM/
+.DS_Store

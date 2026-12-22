@@ -1,0 +1,135 @@
+// Makes a world for looking at what mobs wear, hold and say, and a pack with items, armour and a skin of its own.
+// Each row of mobs is in a tile of its own, 128 blocks from the next.
+//
+//     calx run tests/edges/looks.calx -- NEW_FOLDER
+import std.env.{args}
+import std.fs.{absolute, exists, write}
+import std.image.{Image, Kind}
+import std.nbt.{Tag, parse_snbt}
+import std.zip.{Writer}
+import make.{OVERWORLD, age, compound, land, level, put}
+
+const PATTERNS: str = "\"minecraft:banner_patterns\":[\{pattern:\"minecraft:stripe_bottom\",color:\"red\"\},\{pattern:\"minecraft:gradient\",color:\"blue\"\},\{pattern:\"minecraft:creeper\",color:\"yellow\"\},\{pattern:\"minecraft:border\",color:\"black\"\}]"
+
+fn mob(kind: str, x: f64, z: f64, more: String) -> Tag ! Error {
+    return try parse_snbt("\{id:\"minecraft:{kind}\",Pos:[{x}d,64.0d,{z}d],Rotation:[0f,0f]{if more.is_empty() { "" } else { "," }}{more}\}")
+}
+
+fn holds(right: String, left: String, head: String) -> String {
+    var out: List<String> = []
+    for (place, what) in [("mainhand", right.copy()), ("offhand", left.copy()), ("head", head.copy())] {
+        if not what.is_empty() { out.push("{place}:{what}") }
+    }
+    return "equipment:\{{out.join(",")}\}"
+}
+
+fn row(i: usize, x: f64) -> List<Tag> ! Error {
+    var out: List<Tag> = []
+    let z = 32.5
+    let banner = "\{id:\"minecraft:white_banner\",count:1,components:\{{PATTERNS}\}\}"
+    let shield = "\{id:\"minecraft:shield\",count:1,components:\{\"minecraft:base_color\":\"lime\",{PATTERNS}\}\}"
+    match i {
+        // Banners and shields, plain and with patterns.
+        0 => {
+            for (k, h) in [holds(banner, "", ""), holds("", shield, ""), holds("\{id:\"minecraft:shield\",count:1\}", "\{id:\"minecraft:shield\",count:1\}", ""), holds("\{id:\"minecraft:trident\",count:1\}", "\{id:\"minecraft:torch\",count:1\}", ""), holds("", "", banner)].enumerate() {
+                out.push(try mob(if k == 4 { "pillager" } else { "zombie" }, x - 8.0 + f64(i32.wrap(k)) * 2.5, z, h))
+            }
+            out.push(try mob("item_display", x + 5.0, z, "item:{banner},transformation:\{translation:[0f,1f,0f],scale:[1f,1f,1f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f]\}"))
+        },
+        // Items the game draws by code, and flat ones cut from a block's texture.
+        1 => {
+            for (k, id) in ["chest", "red_shulker_box", "skeleton_skull", "player_head", "dragon_head", "conduit", "decorated_pot", "copper_golem_statue", "torch", "ladder", "oak_sapling", "diamond_sword"].enumerate() {
+                let at = x - 9.0 + f64(i32.wrap(k % 6)) * 2.5
+                let back = z - f64(i32.wrap(k / 6)) * 4.0
+                out.push(try mob("item_display", at, back, "item:\{id:\"minecraft:{id}\",count:1\},transformation:\{translation:[0f,1f,0f],scale:[1.5f,1.5f,1.5f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f]\}"))
+            }
+        },
+        // Text and names from right to left.
+        2 => {
+            for (k, t) in ["שלום עולם", "שלום Steve, יש לך 25 (מתוך 100) מטבעות", "مرحبا بك في السيرفر", "Shop: متجر الأسلحة (50%)", "أهلا Alex 12:30", "漢字かな交じり文", "Ünïcödé café"].enumerate() {
+                out.push(try mob("text_display", x - 6.0 + f64(i32.wrap(k % 2)) * 9.0, z - 1.0, "text:\"{t}\",Pos:[{x - 6.0 + f64(i32.wrap(k % 2)) * 9.0}d,{65.0 + f64(i32.wrap(k / 2)) * 1.6}d,{z}d],line_width:150,transformation:\{translation:[0f,0f,0f],scale:[2f,2f,2f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f]\}"))
+            }
+            out.push(try mob("text_display", x + 6.0, z + 3.0, "text:[\{text:\"ברוכים \",color:\"red\"\},\{text:\"הבאים \",color:\"green\"\},\{text:\"Player1\",color:\"gold\"\},\{text:\"!\",color:\"aqua\"\}],transformation:\{translation:[0f,0f,0f],scale:[2f,2f,2f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f]\}"))
+        },
+        // A text that would once have taken a picture of 14 GB, with a cow beside it.
+        3 => {
+            out.push(try mob("cow", x - 4.0, z, String()))
+            out.push(try mob("text_display", x, z, "line_width:2147483647,text:\"{"\\n".repeat(8000)}{"m".repeat(7500)}\""))
+            out.push(try mob("text_display", x, z + 1.0, "line_width:2147483647,text:\"{"m".repeat(7500)}{"\\n".repeat(8000)}\""))
+        },
+        // Far more text than there's room for.
+        4 => {
+            out.push(try mob("cow", x - 4.0, z, String()))
+            for k in 0..400 { out.push(try mob("text_display", x - 20.0 + f64(k % 20) * 2.0, z - f64(k / 20), "line_width:2147483647,text:\"{k} {"many words ".repeat(700)}\",transformation:\{translation:[0f,0f,0f],scale:[0.1f,0.1f,0.1f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f]\}")) }
+        },
+        // Bigger and smaller, with a name, in armour, holding things.
+        5 => {
+            let gear = "equipment:\{mainhand:\{id:\"minecraft:diamond_sword\",count:1\},head:\{id:\"minecraft:golden_helmet\",count:1\},chest:\{id:\"minecraft:leather_chestplate\",count:1\},legs:\{id:\"minecraft:iron_leggings\",count:1\},feet:\{id:\"minecraft:turtle_helmet\",count:1\}\}"
+            for (k, a) in ["base:0.5d", "base:1.0d", "base:1.0d,modifiers:[\{id:\"a\",amount:0.5d,operation:\"add_value\"\},\{id:\"b\",amount:1.0d,operation:\"add_multiplied_total\"\}]"].enumerate() {
+                out.push(try mob("zombie", x - 6.0 + f64(i32.wrap(k)) * 3.5, z, "attributes:[\{id:\"minecraft:scale\",{a}\}],CustomName:\"Size {k}\",CustomNameVisible:1b,{gear}"))
+            }
+            out.push(try mob("armor_stand", x + 5.0, z, "attributes:[\{id:\"minecraft:scale\",base:1.5d\}],ShowArms:1b,equipment:\{chest:\{id:\"minecraft:elytra\",count:1\},head:\{id:\"minecraft:creeper_head\",count:1\},offhand:{shield}\}"))
+        },
+        // What only the pack has: a flat item and a solid one by their numbers, an item by its model, armour, and a skin.
+        _ => {
+            let hand = "\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:custom_model_data\":\{floats:[7f]\}\}\}"
+            let solid = "\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:item_model\":\"ruby:lamp\"\}\}"
+            out.push(try mob("zombie", x - 6.0, z, holds(hand, solid, "")))
+            out.push(try mob("zombie", x - 3.0, z, holds("\{id:\"minecraft:stick\",count:1,components:\{\"minecraft:item_model\":\"ruby:broken\"\}\}", "", solid)))
+            out.push(try mob("zombie", x, z, "equipment:\{chest:\{id:\"minecraft:iron_chestplate\",count:1,components:\{\"minecraft:equippable\":\{slot:\"chest\",asset_id:\"ruby:ruby\"\}\}\},head:\{id:\"minecraft:paper\",count:1,components:\{\"minecraft:equippable\":\{slot:\"head\",asset_id:\"ruby:ruby\"\}\}\}\}"))
+            out.push(try mob("mannequin", x + 3.0, z, String("profile:\{texture:\"ruby:people/red\",model:\"slim\"\}")))
+            out.push(try mob("mannequin", x + 5.0, z, String("profile:\{texture:\"minecraft:entity/player/slim/alex\",model:\"slim\"\}")))
+            out.push(try mob("item_display", x + 7.0, z, "item:{solid},transformation:\{translation:[0f,1f,0f],scale:[1f,1f,1f],left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f]\}"))
+        },
+    }
+    return out
+}
+
+// A picture of one colour, darker at each other pixel, with a clear edge if it's an item's.
+fn plain(wide: usize, high: usize, r: u8, g: u8, b: u8, edge: usize) -> List<u8> {
+    var pixels: List<u8> = []
+    for y in 0..high {
+        for x in 0..wide {
+            let there = x >= edge and y >= edge and x + edge < wide and y + edge < high
+            let by: u8 = if (x + y) % 2 == 0 { 1 } else { 2 }
+            pixels.extend([r / by, g / by, b / by, if there { 255 } else { 0 }])
+        }
+    }
+    return Image.from_pixels(wide, high, Kind.Rgba, pixels).encode_png(1)
+}
+
+fn main() ! Error {
+    let out = try absolute(args()[0])
+    if exists(out) { fail "{out} is there already; name a new folder" }
+    try level("{out}/world", "Looks", 32, 64, 32)
+    var chunks: List<(i32, i32, Tag)> = []
+    var all: List<(i32, i32, Tag)> = []
+    for i in 0..7 {
+        chunks.extend(land().square(i * 8, 0, 4))
+        let x = i * 8 + 2
+        var root = compound()
+        _ = root.insert("DataVersion", Tag.Int(5141))
+        _ = root.insert("Position", Tag.IntArray([x, 2]))
+        _ = root.insert("Entities", Tag.List(try row(usize.wrap(i), f64(i) * 128.0 + 40.5)))
+        all.push((x, 2, root))
+    }
+    try put("{out}/world/{OVERWORLD}", chunks)
+    try age("{out}/world/{OVERWORLD}")
+    try put("{out}/world/dimensions/minecraft/overworld/entities", all)
+
+    var w = Writer.new()
+    w.add("pack.mcmeta", "\{\"pack\":\{\"pack_format\":80,\"description\":\"A test\"\}\}".to_bytes())
+    w.add("assets/minecraft/items/stick.json", "\{\"model\":\{\"type\":\"minecraft:range_dispatch\",\"property\":\"minecraft:custom_model_data\",\"entries\":[\{\"threshold\":7,\"model\":\{\"type\":\"minecraft:model\",\"model\":\"ruby:tools/wand\"\}\}],\"fallback\":\{\"type\":\"minecraft:model\",\"model\":\"minecraft:item/stick\"\}\}\}".to_bytes())
+    w.add("assets/ruby/models/tools/wand.json", "\{\"parent\":\"minecraft:item/handheld\",\"textures\":\{\"layer0\":\"ruby:tools/wand\"\}\}".to_bytes())
+    w.add("assets/ruby/textures/tools/wand.png", plain(16, 16, 230, 20, 60, 3))
+    w.add("assets/ruby/items/lamp.json", "\{\"model\":\{\"type\":\"minecraft:model\",\"model\":\"ruby:lamp\"\}\}".to_bytes())
+    w.add("assets/ruby/models/lamp.json", "\{\"textures\":\{\"a\":\"ruby:lamp\",\"b\":\"minecraft:block/gold_block\"\},\"elements\":[\{\"from\":[4,0,4],\"to\":[12,4,12],\"faces\":\{{["north", "south", "east", "west", "up", "down"].map(|f| "\"{f}\":\{\"texture\":\"#b\"\}").join(",")}\}\},\{\"from\":[5,4,5],\"to\":[11,14,11],\"faces\":\{{["north", "south", "east", "west", "up", "down"].map(|f| "\"{f}\":\{\"texture\":\"#a\"\}").join(",")}\}\}]\}".to_bytes())
+    w.add("assets/ruby/textures/lamp.png", plain(32, 32, 60, 220, 240, 0))
+    w.add("assets/ruby/items/broken.json", "\{\"model\":\{\"type\":\"minecraft:model\",\"model\":\"ruby:broken\"\}\}".to_bytes())
+    w.add("assets/ruby/models/broken.json", "\{\"parent\":\"minecraft:item/generated\",\"textures\":\{\"layer0\":\"ruby:broken\"\}\}".to_bytes())
+    w.add("assets/ruby/textures/broken.png", "not a picture".to_bytes())
+    w.add("assets/ruby/equipment/ruby.json", "\{\"layers\":\{\"humanoid\":[\{\"texture\":\"ruby:ruby\"\}]\}\}".to_bytes())
+    w.add("assets/ruby/textures/entity/equipment/humanoid/ruby.png", plain(64, 32, 220, 30, 60, 0))
+    w.add("assets/ruby/textures/people/red.png", plain(64, 64, 240, 120, 40, 0))
+    try write("{out}/pack.zip", w.finish())
+}

@@ -1,0 +1,140 @@
+/// What the server has made and read, kept in memory up to a limit. The least used goes first.
+module server.store
+
+struct Held<T: Send> {
+    value: Shared<T>
+    weight: usize
+    used: u64
+}
+
+/// Values by a number, no heavier in all than `limit` bytes.
+pub struct Store<T: Send> {
+    held: Map<u64, Held<T>>
+    total: usize
+    limit: usize
+    // Goes up by one each time something's used.
+    clock: u64
+}
+
+impl<T: Send> Store<T> {
+    pub fn new(limit: usize) -> Store<T> {
+        return Store { held: Map(), total: 0, limit: limit, clock: 0 }
+    }
+
+    /// Gives it more room, or less, and lets go of what doesn't fit any more.
+    pub fn set_limit(mut self, limit: usize) {
+        self.limit = limit
+        if self.total > limit { self.trim() }
+    }
+
+    pub fn len(self) -> usize {
+        return self.held.len()
+    }
+
+    /// How many bytes it holds.
+    pub fn weight(self) -> usize {
+        return self.total
+    }
+
+    /// Whether it's full enough that more would soon push something out.
+    pub fn is_filling(self) -> bool {
+        return self.total > self.limit / 4 * 3 - self.limit / 8
+    }
+
+    pub fn contains(self, key: u64) -> bool {
+        return self.held.contains(key)
+    }
+
+    pub fn find(mut self, key: u64) -> Shared<T>? {
+        self.clock += 1
+        let now = self.clock
+        if let h = mut self.held.find(key) {
+            h.used = now
+            return some(h.value.copy())
+        }
+        return none
+    }
+
+    pub fn insert(mut self, key: u64, value: own Shared<T>, weight: usize) {
+        self.clock += 1
+        let now = self.clock
+        self.put(key, value, weight, now)
+    }
+
+    /// Keeps something nobody asked for just now. It's as old as what was there before it, and if nothing was, it goes
+    /// before everything that's ever been used.
+    pub fn insert_unasked(mut self, key: u64, value: own Shared<T>, weight: usize) {
+        let used = if let h = self.held.find(key) { h.used } else { 0 }
+        self.put(key, value, weight, used)
+    }
+
+    fn put(mut self, key: u64, value: own Shared<T>, weight: usize, used: u64) {
+        self.remove(key)
+        self.total += weight
+        self.held.insert(key, Held { value: value, weight: weight, used: used })
+        if self.total > self.limit { self.trim() }
+    }
+
+    pub fn remove(mut self, key: u64) {
+        if let old = self.held.remove(key) { self.total -= old.weight }
+    }
+
+    // Lets go of the least used until an eighth of the room is free, so this isn't done each time.
+    fn trim(mut self) {
+        var all: List<(u64, u64)> = []
+        for (key, h) in self.held { all.push((h.used, key)) }
+        all.sort()
+        for (_, key) in all {
+            if self.total <= self.limit / 8 * 7 { return }
+            self.remove(key)
+        }
+    }
+}
+
+/// A number remembered for each of the last `limit` keys that were new.
+pub struct Marks {
+    held: Map<u64, u64>
+    order: Deque<u64>
+    limit: usize
+}
+
+impl Marks {
+    pub fn new(limit: usize) -> Marks {
+        return Marks { held: Map(), order: Deque(), limit: limit }
+    }
+
+    pub fn get(self, key: u64) -> u64? {
+        return self.held.get(key)
+    }
+
+    pub fn set(mut self, key: u64, mark: u64) {
+        if not self.held.contains(key) {
+            self.order.push_last(key)
+            if self.order.len() > self.limit {
+                if let old = self.order.pop_first() { _ = self.held.remove(old) }
+            }
+        }
+        self.held.insert(key, mark)
+    }
+}
+
+/// A mark for some bytes, which two different ones all but never share.
+pub fn mark_of(bytes: List<u8>) -> u64 {
+    var h: u64 = 0xCBF29CE484222325 ^ u64(bytes.len())
+    var i: usize = 0
+    let whole = bytes.len() / 8 * 8
+    unsafe {
+        let words = bytes.as_ptr().cast<u64>()
+        while i < whole {
+            h = (h ^ words.read_at(i / 8)).wrapping_mul(0x9E3779B97F4A7C15)
+            h = h ^ (h >> 29)
+            i += 8
+        }
+    }
+    while i < bytes.len() {
+        h = (h ^ u64(bytes[i])).wrapping_mul(0x100000001B3)
+        i += 1
+    }
+    h = (h ^ (h >> 32)).wrapping_mul(0xD6E8FEB86659FD93)
+    return h ^ (h >> 32)
+}

@@ -1,0 +1,109 @@
+// Checks that a mob in plain sight says nothing of what it carries out of sight. Each kind that can carry
+// something stands on open ground with a secret in every pocket it has: in chests, bundles and books, in
+// trades, names, owners and maps. None of the secrets may be in what's sent.
+//
+//     calx run --release tests/hidden/pockets.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT
+import std.env.{args}
+import std.fs.{exists, make_dir_all}
+import std.json.{Json, parse}
+import std.nbt.{Tag, parse_snbt}
+import std.process.{exit}
+import area.{read_table}
+import scene.{flat, serve, write_chunks, write_world}
+import tiles.{ask, unpack}
+
+/// Things only a pocket holds here. If one's in an answer, a pocket was emptied out.
+const SECRETS: [str; 14] = ["dragon_egg", "nether_star", "sniffer_egg", "heart_of_the_sea", "secret", "12345", "54321", "777123", "987654", "enchantments", "container", "lodestone", "profile", "recipes"]
+
+// An item with every pocket an item can have.
+const FULL: str = #"components:{"minecraft:container":[{slot:0,item:{id:"minecraft:dragon_egg",count:3}}],"minecraft:bundle_contents":[{id:"minecraft:nether_star",count:5}],"minecraft:custom_name":"SECRET name","minecraft:lore":["SECRET lore"],"minecraft:custom_data":{owner:"SECRET owner",home:[12345,67,54321]},"minecraft:lodestone_tracker":{target:{pos:[I;12345,67,54321],dimension:"minecraft:overworld"}},"minecraft:map_id":777123,"minecraft:written_book_content":{title:"SECRET title",author:"SECRET author",pages:["SECRET page"]},"minecraft:enchantments":{"minecraft:mending":1},"minecraft:stored_enchantments":{"minecraft:silk_touch":1},"minecraft:profile":{name:"SECRET player",id:[I;987654,1,2,3]},"minecraft:damage":77}"#
+
+// Who's there, what's in their pockets, and whether they should be seen at all.
+fn people() -> List<(String, bool)> {
+    var out: List<(String, bool)> = []
+    for hand in ["shulker_box", "bundle", "written_book", "compass", "filled_map", "player_head", "diamond_sword"] {
+        out.push(("id:\"minecraft:zombie\",equipment:\{mainhand:\{id:\"minecraft:{hand}\",count:1,{FULL}\},head:\{id:\"minecraft:iron_helmet\",count:1,{FULL}\}\}", true))
+    }
+    let extra = #"{id:"minecraft:dragon_egg",count:9}"#
+    for who in ["donkey", "llama"] { out.push(("id:\"minecraft:{who}\",ChestedHorse:1b,Tame:1b,Owner:[I;987654,1,2,3],Items:[\{Slot:2b,id:\"minecraft:dragon_egg\",count:9\}]", true)) }
+    out.push(("id:\"minecraft:villager\",VillagerData:\{level:5,profession:\"minecraft:librarian\",type:\"minecraft:plains\"\},Offers:\{Recipes:[\{buy:\{id:\"minecraft:sniffer_egg\",count:1\},sell:\{id:\"minecraft:heart_of_the_sea\",count:1\}\}]\},Inventory:[{extra}],Gossips:[\{Type:\"trading\",Value:25,Target:[I;987654,1,2,3]\}],Brain:\{memories:\{\"minecraft:home\":\{value:\{pos:[I;12345,67,54321],dimension:\"minecraft:overworld\"\}\}\}\}", true))
+    out.push(("id:\"minecraft:allay\",Inventory:[{extra}],equipment:\{mainhand:\{id:\"minecraft:diamond\",count:1,{FULL}\}\}", true))
+    for cart in ["chest_minecart", "hopper_minecart", "oak_chest_boat"] { out.push(("id:\"minecraft:{cart}\",Items:[\{Slot:0b,id:\"minecraft:dragon_egg\",count:9\}],LootTable:\"minecraft:secret\",CustomName:\"SECRET cart\"", true)) }
+    out.push((String(#"id:"minecraft:command_block_minecart",Command:"say SECRET",LastOutput:"SECRET output",SuccessCount:12345"#), true))
+    out.push((String(#"id:"minecraft:spawner_minecart",SpawnData:{entity:{id:"minecraft:secret",Pos:[12345.0d,1.0d,1.0d]}},SpawnPotentials:[]"#), true))
+    out.push(("id:\"minecraft:item\",Item:\{id:\"minecraft:shulker_box\",count:1,{FULL}\},Thrower:[I;987654,1,2,3],Owner:[I;987654,1,2,3],Age:12345s", true))
+    out.push(("id:\"minecraft:item_display\",item:\{id:\"minecraft:chest\",count:1,{FULL}\}", true))
+    out.push(("id:\"minecraft:block_display\",block_state:\{Name:\"minecraft:chest\"\},data:\{Items:[{extra}]\}", true))
+    out.push(("id:\"minecraft:falling_block\",BlockState:\{Name:\"minecraft:chest\"\},TileEntityData:\{Items:[{extra}],CustomName:\"SECRET chest\"\},Time:1", true))
+    out.push(("id:\"minecraft:wolf\",Owner:[I;987654,1,2,3],CollarColor:4b,CustomName:\"SECRET dog\",CustomNameVisible:0b", true))
+    out.push(("id:\"minecraft:fox\",Trusted:[[I;987654,1,2,3]],equipment:\{mainhand:\{id:\"minecraft:apple\",count:1,{FULL}\}\}", true))
+    out.push(("id:\"minecraft:armor_stand\",equipment:\{chest:\{id:\"minecraft:diamond_chestplate\",count:1,{FULL}\}\},Tags:[\"SECRET tag\"]", true))
+    out.push(("id:\"minecraft:enderman\",carriedBlockState:\{Name:\"minecraft:grass_block\"\},AngryAt:[I;987654,1,2,3]", true))
+    out.push(("id:\"minecraft:bee\",hive_pos:[I;12345,67,54321],flower_pos:[I;12345,67,54321],HasNectar:1b", true))
+    out.push(("id:\"minecraft:turtle\",home_pos:[I;12345,67,54321],has_egg:1b", true))
+    // Nobody sees these in the game either.
+    out.push((String(#"id:"minecraft:pig",active_effects:[{id:"minecraft:invisibility",duration:99999,amplifier:0b}]"#), false))
+    out.push((String(#"id:"minecraft:armor_stand",Invisible:1b,CustomName:"SECRET stand",CustomNameVisible:0b"#), false))
+    out.push((String(#"id:"minecraft:marker",data:{note:"SECRET"}"#), false))
+    out.push((String(#"id:"minecraft:interaction",width:1.0f,height:1.0f"#), false))
+    return out
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[3].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    try write_world([flat("a field", 2, 2)], world, table)
+    let folder = "{world}/dimensions/minecraft/overworld/entities"
+    try make_dir_all(folder)
+    let all = people()
+    var mobs: List<Tag> = []
+    for (i, p) in all.enumerate() {
+        // Two blocks apart in one chunk's 16 × 16, on the grass.
+        let x = 128 + 32 + i32.wrap(i % 8) * 2
+        let z = 128 + 32 + i32.wrap(i / 8) * 2
+        let text = "\{{p.0},Pos:[{x}.5d,64.0d,{z}.5d],Rotation:[0.0f,0.0f],UUID:[I;{1000 + i},2,3,4],Health:12345.0f\}"
+        mobs.push(try parse_snbt(text).context("mob {i}"))
+    }
+    var root = Tag.Compound(LinkedMap())
+    _ = root.insert("Position", Tag.IntArray([10, 10]))
+    _ = root.insert("DataVersion", Tag.Int(5141))
+    _ = root.insert("Entities", Tag.List(mobs))
+    try write_chunks([(10, 10, root)], folder)
+
+    var child = try serve(a[0], a[1], world, a[4])
+    let res = try ask("http://127.0.0.1:{a[4]}/entities/0/2/2")
+    let text = String.from_utf8(try unpack(res.body)) ?? String()
+    child.kill()
+    _ = child.wait()
+    let Json.Array(sent) = try parse(text) else { fail "the answer isn't a list: {text[..100usize.min(text.len())]}" }
+    var bad = 0
+    for (i, p) in all.enumerate() {
+        let x = 160.5 + f64.nearest(i % 8) * 2.0
+        let z = 160.5 + f64.nearest(i / 8) * 2.0
+        let id = p.0.split("\"")[1].trim_prefix("minecraft:")
+        let found = sent.find(|e| place(e, 0) == x and place(e, 2) == z)
+        if let e = found {
+            let said = "{e}"
+            if not p.1 {
+                bad += 1
+                println("  FAILS nobody sees the {id} in the game, and it's sent: {said[..200usize.min(said.len())]}")
+            }
+            for s in SECRETS {
+                if said.to_lower_root().contains(s) {
+                    bad += 1
+                    println("  FAILS a {id} tells '{s}': {said[..300usize.min(said.len())]}")
+                }
+            }
+        } else if p.1 { println("  note  the {id} isn't sent") }
+    }
+    println("  {sent.len()} of {all.len()} sent; such as {sent[0]}")
+    // A heap on the ground looks the same from 2 to 16, and so on: how many are in it can't be seen.
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+fn place(e: Json, i: usize) -> f64 {
+    return ((e.get("at") ?? Json.Null).at(i) ?? Json.Null).as_f64() ?? -1.0
+}

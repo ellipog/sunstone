@@ -1,0 +1,290 @@
+// Everything at once: many visitors who ask for the same tiles and hang up halfway, lists of tiles that aren't
+// what they should be, streams of events opened and closed all the time, and a world whose chunks and files
+// change, vanish and come back meanwhile. Afterwards the server must still be there, hold no more memory than
+// it should, and soon give the very answers it gave before.
+//
+//     calx run --release tests/edges/storm.calx -- SERVER CLIENT.jar NEW_FOLDER PORT [SECONDS] [SEED]
+import std.env.{args}
+import std.fs.{absolute, copy, exists, make_dir_all, read, remove_file, rename, write}
+import std.nbt.{Tag}
+import std.net.{Conn, Event, Net}
+import std.process.{exit}
+import std.random.{Random}
+import std.thread
+import std.time.{Instant, Timestamp}
+import make.{Land, OVERWORLD, age, land, level, put}
+import run.{Setup, said, start}
+
+// Someone on a connection, and what they'll do.
+struct Visitor {
+    conn: Conn
+    asks: List<u8>
+    // For how long they stay, in seconds, unless their answer ends first, and whether they read it.
+    stays: f64
+    reads: bool
+    since: Instant
+    got: usize
+    status: String
+}
+
+fn number(r: mut Random) -> String {
+    return r.pick(["0", "1", "-1", "2", "3", "7", "4", "5", "-9", "468750", "468751", "-468751", "2147483648", "-9223372036854775808", "9223372036854775807", "1e3", "0.5", "-0", "\"1\"", "null", "99999999999999999999999"]) ?? String("0")
+}
+
+fn near(r: mut Random) -> String {
+    return "{r.range(-8, 8)}"
+}
+
+// The body of a list, mostly good, and now and then nothing like one.
+fn list_of(r: mut Random) -> String {
+    match r.below(24) {
+        0 => return String(),
+        1 => return String("[]"),
+        2 => return String("[[]]"),
+        3 => return String("[[0,0,1]]"),
+        4 => return String("[[0,0,1,2,3,4,5]]"),
+        5 => return String("\{\"a\":[[0,0,0,0]]\}"),
+        6 => return "[{"[".repeat(600)}",
+        7 => return String("[[0,0,0,0],"),
+        8 => return "[{"[0,0,0,0],".repeat(1024)}[0,0,0,0]]",
+        9 => return "[{"[0,0,3,3],".repeat(1023)}[0,0,3,3]]",
+        10 => return String("[[0,0,0,0,7],[0,0,0,0,\"x\"],[0,0,0,0,null],[0,0,1,1,\"99999999999999999999999\"]]"),
+        11 => return String("nul\u{0}l"),
+        _ => {},
+    }
+    var all: List<String> = []
+    let odd_ones = r.below(5) == 0
+    for _ in 0..1 + r.below(200) {
+        if odd_ones and r.below(4) == 0 { all.push("[{number(mut r)},{number(mut r)},{number(mut r)},{number(mut r)}]") } else { all.push("[0,{r.below(5)},{near(mut r)},{near(mut r)}]") }
+    }
+    return "[{all.join(",")}]"
+}
+
+fn request(r: mut Random) -> List<u8> {
+    let head = "Host: a\r\n"
+    let ids: List<String> = [String(), "1-1", "x", "-", "9-9-9", "18446744073709551615-18446744073709551616"]
+    let since = r.pick(ids) ?? String()
+    let text = match r.below(12) {
+        0 | 1 => "GET /events HTTP/1.1\r\n{head}Last-Event-ID: {since}\r\n\r\n",
+        2 => "GET /tile/0/{near(mut r)}/{near(mut r)} HTTP/1.1\r\n{head}\r\n",
+        3 => "GET /tile/0/{r.below(5)}/{near(mut r)}/{near(mut r)} HTTP/1.1\r\n{head}\r\n",
+        4 => "GET /overview/0/{r.range(-2, 2)}/{r.range(-2, 2)} HTTP/1.1\r\n{head}\r\n",
+        5 => "GET /entities/0/{near(mut r)}/{near(mut r)} HTTP/1.1\r\n{head}\r\n",
+        6 => "GET /tile/0/0/0 HTTP/1.1\r\n{head}\r\n".repeat(1 + usize.wrap(r.below(30))),
+        _ => {
+            let body = list_of(mut r)
+            // Some say their list is longer or shorter than it is.
+            let says = match r.below(12) {
+                0 => body.len() + 50,
+                1 => body.len() / 2,
+                _ => body.len(),
+            }
+            "POST /tiles HTTP/1.1\r\n{head}Content-Type: application/json\r\nContent-Length: {says}\r\n\r\n{body}"
+        },
+    }
+    return text.to_bytes()
+}
+
+// Changes something on the disk, as a game or its owner might.
+fn change(r: mut Random, world: String, spare: String) ! Error {
+    let folder = "{world}/{OVERWORLD}"
+    let (rx, rz) = (i32.wrap(r.range(-1, 1)), i32.wrap(r.range(-1, 1)))
+    let file = "{folder}/r.{rx}.{rz}.mca"
+    match r.below(12) {
+        0 => { if exists(file) { try remove_file(file) } }
+        1 => try copy("{spare}/r.{rx}.{rz}.mca", file),
+        2 => {
+            // Cut short, as by a full disk.
+            if exists(file) {
+                let all = try read(file)
+                try write(file, all[..r.index(all.len() + 1)])
+            }
+        }
+        3 => {
+            if exists(file) {
+                try rename(file, "{file}.new")
+                try rename("{file}.new", file)
+            }
+        }
+        4 => {
+            let n = r.index(20000)
+            try write(file, r.bytes(n))
+        }
+        5 => {
+            let at = "{world}/dimensions/minecraft/overworld/entities/r.{rx}.{rz}.mca"
+            if exists(at) { try write(at, r.bytes(9000)) } else { try copy("{spare}/entities.{rx}.{rz}.mca", at) }
+        }
+        _ => {
+            // A few chunks saved again, some of them with other ground.
+            var l = land()
+            l.ground = i32.wrap(r.range(40, 90))
+            l.top = r.pick(["grass_block", "sand", "snow_block", "glowstone", "water"]) ?? String("sand")
+            try put_if_whole(folder, l.square(rx * 32 + i32.wrap(r.below(30)), rz * 32 + i32.wrap(r.below(30)), 2))
+        }
+    }
+}
+
+// The library that writes regions won't take a file that's only noise, and then the game wouldn't either.
+fn put_if_whole(folder: String, chunks: List<(i32, i32, Tag)>) ! Error {
+    match put(folder, chunks) {
+        ok => {},
+        err(_) => {},
+    }
+}
+
+fn main() ! Error {
+    let a = args()
+    let out = try absolute(a[2])
+    if exists(out) { fail "{out} is there already; name a new folder" }
+    let port = u16.parse(a[3]) ?? 8140
+    let seconds = if a.len() > 4 { f64.parse(a[4]) ?? 25.0 } else { 25.0 }
+    let seed = if a.len() > 5 { u64.parse(a[5]) ?? 1 } else { 1 }
+    var r = Random.new(seed)
+    let world = "{out}/world"
+    let spare = "{out}/spare"
+    try level(world, "Storm", 0, 64, 0)
+    let l: Land = land()
+    try put(spare, l.square(-32, -32, 64))
+    var mobs: List<(i32, i32, Tag)> = []
+    for z in -8..8 {
+        for x in -8..8 {
+            var root = Tag.Compound(LinkedMap())
+            _ = root.insert("Position", Tag.IntArray([x, z]))
+            var cow = Tag.Compound(LinkedMap())
+            _ = cow.insert("id", Tag.String("minecraft:cow"))
+            _ = cow.insert("Pos", Tag.List([Tag.Double(f64(x) * 16.0 + 8.0), Tag.Double(64.0), Tag.Double(f64(z) * 16.0 + 8.0)]))
+            _ = root.insert("Entities", Tag.List([cow]))
+            mobs.push((x, z, root))
+        }
+    }
+    try put("{world}/dimensions/minecraft/overworld/entities", mobs)
+    try make_dir_all("{world}/{OVERWORLD}")
+    for (x, z) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+        try copy("{spare}/r.{x}.{z}.mca", "{world}/{OVERWORLD}/r.{x}.{z}.mca")
+        try copy("{world}/dimensions/minecraft/overworld/entities/r.{x}.{z}.mca", "{spare}/entities.{x}.{z}.mca")
+    }
+    let s = Setup { server: try absolute(a[0]), jar: a[1].copy(), port: a[3].copy() }
+    var site = (try start(s, world, "{out}/server.log", ["--pretend", "20"])) else { fail "it didn't start; see {out}/server.log" }
+    // What it should give again once the storm is over.
+    var paths: List<String> = []
+    for z in -8..8 { for x in -8..8 { paths.push("/tile/0/{x}/{z}") } }
+    for (x, z) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+        for p in ["/overview/0/{x}/{z}", "/tile/0/1/{x}/{z}", "/tile/0/2/{x}/{z}", "/tile/0/3/{x}/{z}", "/entities/0/{x}/{z}"] { paths.push(p.copy()) }
+    }
+    var right: List<List<u8>> = []
+    for p in paths { right.push(site.ask(p).body) }
+    unsafe { thread.sleep(2000000000) }
+    let before = site.memory()
+
+    let net = try Net.new()
+    var here: List<Visitor> = []
+    var events: List<Event> = []
+    var answers = Map<String, usize>()
+    var (came, changes, most) = (0usize, 0usize, before)
+    let began = unsafe { Instant.now() }
+    var changed_at = began
+    var looked_at = began
+    loop {
+        let now = unsafe { Instant.now() }
+        if now.secs_since(began) > seconds { break }
+        while here.len() < 150 {
+            let c = try net.connect("127.0.0.1", port)
+            let stays = if r.below(3) == 0 { r.float() * 0.05 } else { r.float() * 1.5 }
+            here.push(Visitor { conn: c, asks: request(mut r), stays: stays, reads: r.below(6) != 0, since: now, got: 0, status: String() })
+            came += 1
+        }
+        net.poll(10, mut events)
+        for e in events {
+            match e {
+                Connected(k) => {
+                    if let i = here.position(|v| v.conn == k) { net.write(k, here[i].asks) }
+                }
+                Received(k) => {
+                    let i = here.position(|v| v.conn == k) ?? here.len()
+                    if i == here.len() or not here[i].reads { continue }
+                    var bytes: List<u8> = []
+                    _ = net.read(k, mut bytes)
+                    if here[i].got == 0 and bytes.len() > 12 { here[i].status = String.from_utf8(bytes[9..12]) ?? String("?") }
+                    here[i].got += bytes.len()
+                }
+                Closed(k) => {
+                    if let i = here.position(|v| v.conn == k) { here[i].stays = 0.0 }
+                }
+                _ => {}
+            }
+        }
+        for v in here {
+            if now.secs_since(v.since) < v.stays { continue }
+            net.abort(v.conn)
+            let what = if v.status.is_empty() { String("no answer yet") } else { v.status.copy() }
+            let n = (answers.get(what) ?? 0) + 1
+            answers.insert(what, n)
+        }
+        here.retain(|v| now.secs_since(v.since) < v.stays)
+        if now.secs_since(changed_at) > 0.07 {
+            changed_at = now
+            changes += 1
+            try change(mut r, world, spare)
+        }
+        if now.secs_since(looked_at) > 1.0 {
+            looked_at = now
+            most = most.max(site.memory())
+            if site.child.try_wait() != none { break }
+        }
+    }
+    for v in here { net.abort(v.conn) }
+    _ = net.drain(1000)
+
+    var each: List<String> = []
+    for (what, n) in answers { each.push("{n} x {what}") }
+    each.sort()
+    var found: usize = 0
+    let words = site.said()
+    let slips = words.lines().filter(|w| w.contains("mistake in the server"))
+    eprintln("      {came} visitors and {changes} changes in {seconds:.0} s: {each.join(", ")}. Memory from {before} to {most} MB.")
+    for w in slips[..slips.len().min(5)] {
+        found += 1
+        eprintln("FOUND {w}")
+    }
+    if not site.alive() {
+        eprintln("FOUND the server stopped: {words.lines()[words.lines().len().max(8) - 8..].join(" ")}")
+        exit(1)
+    }
+    // All as it was, with new times for every chunk, as a game that saves them gives them. A file put back just as it
+    // was between two of the server's looks at it isn't noticed.
+    for (x, z) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+        try write("{world}/{OVERWORLD}/r.{x}.{z}.mca", try read("{spare}/r.{x}.{z}.mca"))
+        try write("{world}/dimensions/minecraft/overworld/entities/r.{x}.{z}.mca", try read("{spare}/entities.{x}.{z}.mca"))
+    }
+    try age("{world}/{OVERWORLD}", u32.wrap(unsafe { Timestamp.now() }.unix_ms / 1000))
+    // A look at the files takes longer on a busy machine, and the next one waits for fifty times as long.
+    let t = unsafe { Instant.now() }
+    var wrong: List<String> = paths.copy()
+    var took = 0.0
+    while not wrong.is_empty() and took < 60.0 {
+        unsafe { thread.sleep(500000000) }
+        var still: List<String> = []
+        for p in wrong {
+            let i = paths.position(|q| q == p) ?? 0
+            if site.ask(p).body != right[i] { still.push(p.copy()) }
+        }
+        wrong = still
+        took = unsafe { Instant.now() }.secs_since(t)
+    }
+    let after = site.memory()
+    if not wrong.is_empty() {
+        found += 1
+        eprintln("FOUND a minute after all is as it was, {wrong.len()} of {paths.len()} answers still aren't: {wrong[..wrong.len().min(6)].join(", ")}")
+    }
+    if after > before + 200 {
+        found += 1
+        eprintln("FOUND it holds {after} MB once all is quiet, and {before} MB before the storm")
+    }
+    if not site.alive() {
+        found += 1
+        eprintln("FOUND the server stopped: {said("{out}/server.log")}")
+    }
+    site.stop()
+    if found > 0 { exit(1) }
+    eprintln("ok    it lives through the storm, all {paths.len()} answers are right again {took:.1} s after the files are, and it holds {after} MB")
+}

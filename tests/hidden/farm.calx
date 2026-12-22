@@ -1,0 +1,212 @@
+// Asks how many mobs in solid rock it takes before anyone can tell they're there. None of them is ever sent,
+// but the server reads them along with the rest. A list of mobs nobody has asked for before goes out on a beat
+// of 50 ms, so that how long it took doesn't show, unless it takes longer than one.
+//
+//     calx run --release tests/hidden/farm.calx -- SERVER CLIENT.jar BLOCKS.json WORLD BIG_WORLD NEW_FOLDER PORT
+//
+// It copies four regions of WORLD, and takes mobs as the game saves them from BIG_WORLD, the one with the
+// platform of mobs. Both are only read. Then it tries to get round the beat: whoever asks for many new tiles
+// first has the list wait in line until just before the beat, and then little is needed to miss it.
+import std.env.{args}
+import std.fs.{copy, exists, make_dir_all}
+import std.http.{Request, get}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.process.{exit}
+import std.time.{Instant}
+import clock.{middle, since}
+import scene.{serve, stock, write_chunks}
+import tiles.{ask, unpack}
+
+struct Kind {
+    name: String
+    mob: Tag
+    many: List<i32>
+    /// How many of them in one place somebody may really have.
+    real: i32
+}
+
+const EACH: usize = 4
+const TRIES: usize = 6
+
+// A saved mob of a kind from the world with the platform.
+fn sample(world: String, kind: str) -> Tag ! Error {
+    var region = try RegionFile.open_read("{world}/dimensions/minecraft/overworld/entities/r.0.1.mca")
+    for (x, z) in region.chunks() {
+        let root = (try region.read(x, z)) ?? Tag.End
+        let Tag.List(list) = root.get("Entities") ?? Tag.End else { continue }
+        for e in list {
+            if (e.get("id") ?? Tag.End).as_str() == some("minecraft:{kind}") {
+                try region.close()
+                return e.copy()
+            }
+        }
+    }
+    fail "{world} has no {kind}"
+}
+
+// Ten trades, as a villager that's been traded with to the last has: books with something written in them.
+fn trades() -> Tag {
+    var all: List<Tag> = []
+    for i in 0..10 {
+        var stored = Tag.Compound(LinkedMap())
+        _ = stored.insert("minecraft:efficiency", Tag.Int(1 + i % 5))
+        _ = stored.insert("minecraft:unbreaking", Tag.Int(3))
+        var components = Tag.Compound(LinkedMap())
+        _ = components.insert("minecraft:stored_enchantments", stored)
+        var sell = item("enchanted_book", 1)
+        _ = sell.insert("components", components)
+        var t = Tag.Compound(LinkedMap())
+        _ = t.insert("buy", item("emerald", 10 + i))
+        _ = t.insert("buyB", item("book", 1))
+        _ = t.insert("sell", sell)
+        for (k, v) in [("uses", i), ("maxUses", 12), ("xp", 5), ("demand", i * 3), ("specialPrice", -i)] { _ = t.insert(String(k), Tag.Int(v)) }
+        _ = t.insert("priceMultiplier", Tag.Float(0.2))
+        _ = t.insert("rewardExp", Tag.Byte(1))
+        all.push(t)
+    }
+    var out = Tag.Compound(LinkedMap())
+    _ = out.insert("Recipes", Tag.List(all))
+    return out
+}
+
+fn item(name: str, count: i32) -> Tag {
+    var t = Tag.Compound(LinkedMap())
+    _ = t.insert("id", Tag.String("minecraft:{name}"))
+    _ = t.insert("count", Tag.Int(count))
+    return t
+}
+
+// A minecart with a chest of 27 shulker boxes, each full. People stack hundreds of these in one block.
+fn cart() -> Tag {
+    let Tag.List(chests) = stock(1, true) else { return Tag.End }
+    var t = Tag.Compound(LinkedMap())
+    _ = t.insert("id", Tag.String("minecraft:chest_minecart"))
+    _ = t.insert("Items", chests[0].get("Items") ?? Tag.End)
+    _ = t.insert("Rotation", Tag.List([Tag.Float(0.0), Tag.Float(0.0)]))
+    return t
+}
+
+// The tile that has so many of a kind in the rock under it.
+fn place(kind: usize, many: usize) -> (i32, i32) {
+    return (i32.wrap(many) - 8, i32.wrap(kind * 2) - 8)
+}
+
+fn main() ! Error {
+    let a = args()
+    let world = a[5].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let port = a[6].copy()
+    let base = "{world}/dimensions/minecraft/overworld"
+    for f in ["region", "entities"] { try make_dir_all("{base}/{f}") }
+    for r in ["r.0.0", "r.-1.0", "r.0.-1", "r.-1.-1"] { try copy("{a[3]}/dimensions/minecraft/overworld/region/{r}.mca", "{base}/region/{r}.mca") }
+    try copy("{a[3]}/level.dat", "{world}/level.dat")
+    var villager = try sample(a[4], "villager")
+    _ = villager.insert("Offers", trades())
+    let usual: List<i32> = [0, 250, 500, 1000, 2000, 4000, 8000]
+    let kinds: List<Kind> = [
+        Kind { name: "cows", mob: try sample(a[4], "cow"), many: usual.copy(), real: 2000 },
+        Kind { name: "item frames", mob: try sample(a[4], "item_frame"), many: usual.copy(), real: 4000 },
+        Kind { name: "villagers with all their trades", mob: villager, many: usual.copy(), real: 500 },
+        Kind { name: "chest minecarts full of full shulker boxes", mob: cart(), many: [0, 10, 25, 50, 100, 200, 400], real: 200 },
+    ]
+    for (k, kind) in kinds.enumerate() {
+        for (m, many) in kind.many.enumerate() {
+            if many == 0 { continue }
+            let (tx, tz) = place(k, m)
+            var mobs: List<Tag> = []
+            for i in 0..many {
+                var e = kind.mob.copy()
+                _ = e.insert("Pos", Tag.List([Tag.Double(f64(tx * 64 + 32 + i % 16) + 0.5), Tag.Double(-60.0), Tag.Double(f64(tz * 64 + 32 + i / 16 % 16) + 0.5)]))
+                _ = e.insert("UUID", Tag.IntArray([i, tx, tz, 7]))
+                mobs.push(e)
+            }
+            var root = Tag.Compound(LinkedMap())
+            let (cx, cz) = (tx * 4 + 2, tz * 4 + 2)
+            _ = root.insert("Position", Tag.IntArray([cx, cz]))
+            _ = root.insert("DataVersion", Tag.Int(5141))
+            _ = root.insert("Entities", Tag.List(mobs))
+            try write_chunks([(cx, cz, root)], "{base}/entities")
+        }
+    }
+
+    let url = "http://127.0.0.1:{port}"
+    var bad = 0
+    var took: List<List<List<f64>>> = []
+    for _ in kinds { took.push([[], [], [], [], [], [], []]) }
+    // Each list tells once, so the server is started again for each time.
+    for _ in 0usize..EACH {
+        var child = try serve(a[0], a[1], world, port, ["--on-demand"])
+        _ = try ask("{url}/entities/0/5/7")
+        for (k, kind) in kinds.enumerate() {
+            for m in 0usize..kind.many.len() {
+                let (tx, tz) = place(k, m)
+                // The tile first, as anyone would, so that its chunks are known already.
+                _ = try ask("{url}/tile/{tx}/{tz}")
+                let start = unsafe { Instant.now() }
+                let res = try ask("{url}/entities/0/{tx}/{tz}")
+                took[k][m].push(since(start))
+                let text = String.from_utf8(try unpack(res.body)) ?? String()
+                if text != "[]" {
+                    println("  FAILS mobs in the rock were sent: {text[..200usize.min(text.len())]}")
+                    bad += 1
+                }
+            }
+        }
+        child.kill()
+        _ = child.wait()
+    }
+    println("how long the first answer takes:")
+    for (k, kind) in kinds.enumerate() {
+        let none_there = middle(took[k][0])
+        for (m, many) in kind.many.enumerate() {
+            let shows = took[k][m].count(|t| t > none_there + 35.0) * 2 >= EACH
+            let real = many <= kind.real
+            if shows and real { bad += 1 }
+            println("  {if shows and real { "FAILS" } else if shows { "note " } else { "ok   " }} {many:>5} {kind.name}: {took[k][m].map(|t| "{t:.0}").join(" ")} ms")
+        }
+    }
+
+    // Round the beat. Tiles nobody has asked for go before a list, so asking for some first makes it wait.
+    println("a list asked for right behind so many new tiles, and how often it missed the first beat:")
+    var most = 0.0
+    var best = String()
+    let farms: [(usize, usize, str); 3] = [(0, 0, "nothing"), (0, 4, "2000 cows"), (3, 3, "50 chest minecarts")]
+    for ahead in [24usize, 32, 40, 48, 56] {
+        var late: [usize; 3] = [0; 3]
+        for n in 0usize..TRIES {
+            for f in 0usize..3 {
+                // Another order each time, and a new server, as each tile is new only once.
+                let (k, m, _) = farms[(f + n) % 3]
+                var child = try serve(a[0], a[1], world, port, ["--on-demand"])
+                _ = try ask("{url}/world.json")
+                let (tx, tz) = place(k, m)
+                _ = try ask("{url}/tile/{tx}/{tz}")
+                var flying: List<Request> = []
+                for i in 0usize..ahead { flying.push(get("{url}/tile/{i32.wrap(i % 8)}/{i32.wrap(i / 8)}", [], 20000, 1 << 26)) }
+                let start = unsafe { Instant.now() }
+                _ = try ask("{url}/entities/0/{tx}/{tz}")
+                if since(start) > 75.0 { late[(f + n) % 3] += 1 }
+                while not flying.is_empty() {
+                    var r = flying.remove(0)
+                    _ = try r.wait()
+                }
+                child.kill()
+                _ = child.wait()
+            }
+        }
+        println("  {ahead} tiles: {farms[0].2} {late[0]} of {TRIES}, {farms[1].2} {late[1]} of {TRIES}, {farms[2].2} {late[2]} of {TRIES}")
+        for f in 1usize..3 {
+            let share = (f64.nearest(late[f]) + f64.nearest(TRIES - late[0].min(TRIES))) / f64.nearest(TRIES * 2)
+            if share > most {
+                most = share
+                best = "{farms[f].2} behind {ahead} tiles"
+            }
+        }
+    }
+    let round_it = most >= 0.9
+    if round_it { bad += 1 }
+    println("  {if round_it { "FAILS" } else { "ok   " }} at best, one try tells {best} from nothing {most * 100.0:.0}% of the time")
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}

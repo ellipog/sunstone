@@ -1,0 +1,22 @@
+// Checks every tile of a world against the rule in docs/contract.md, worked out from the region files
+// on their own. Exact both ways: a block sent that the rule hides is a leak, and one the rule shows
+// that wasn't sent is a hole. Block light mustn't be more than the glowing blocks that show give.
+//
+//     calx run --release tests/hidden/world.calx -- REGION_FOLDER URL BLOCKS.json CHUNK_X CHUNK_Z CHUNKS
+//
+// The chunks named are the ones checked. Two more on every side are read, as the rule reaches past them.
+import std.env.{args}
+import std.process.{exit}
+import area.{read_area, read_table}
+import compare.{AROUND, compare}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let cx = i32.parse(a[3]) ?? 0
+    let cz = i32.parse(a[4]) ?? 0
+    let n = usize.parse(a[5]) ?? 32
+    let area = try read_area(a[0], table, cx - i32.wrap(AROUND), cz - i32.wrap(AROUND), n + 2 * AROUND)
+    println("{area.there.count(|t| t)} of {area.there.len()} chunks are finished")
+    if not (try compare(area, table, a[1])) { exit(1) }
+}

@@ -1,0 +1,20 @@
+// Writes the shapes a jar gives to a file, and says what they took, and which classes of the game could
+// not be run in full. A few that nothing drawn needs are to be expected.
+//
+//     calx run --release tools/mobs/shapes.calx -- CLIENT.jar OUT.json
+module tools.mobs.shapes
+
+import std.env.{args}
+import std.fs.{write_text}
+import std.time.{Instant}
+import std.zlib.{Format, compress}
+import server.shapes.{shapes}
+
+fn main() ! Error {
+    let a = args()
+    let start = unsafe { Instant.now() }
+    let text = try shapes(a[0], says: true)
+    let made = unsafe { Instant.now() }
+    println("{text.len() / 1024} KB, {compress(text.to_bytes(), Format.Gzip, 6).len() / 1024} KB packed, {f64.nearest(made.nanos_since(start)) / 1000000.0:.0} ms")
+    try write_text(a[1], text)
+}

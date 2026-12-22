@@ -1,0 +1,245 @@
+// Takes a real region, changes everything the rule hides, and checks that the server's answers stay the
+// same. Every block out of reach becomes something else at random: ore, stone, air, glass or lava. If a
+// tile or an overview changes at all, some of what's hidden got into it.
+//
+//     calx run --release tests/hidden/scramble.calx -- SERVER CLIENT.jar BLOCKS.json WORLD NEW_FOLDER PORT CHUNK_X CHUNK_Z CHUNKS
+//
+// What is one step past the reach is left alone, as a wall there would rightly show.
+// The changed world also says it's as light as can be from blocks, everywhere, and has any sky light at all
+// where nothing shows. So light that comes from anything hidden shows up too.
+import std.env.{args}
+import std.fs.{copy, exists, list, make_dir_all}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.path
+import std.pool.{set_workers}
+import std.process.{exit}
+import area.{Area, Table, FLOOR, LIMIT, SOLID, look_at, read_area, read_table, steps}
+import scene.{serve, write_chunks}
+import tiles.{Sent, Tile, ask, read_tile, unpack}
+
+const SWAPS: [str; 8] = ["stone", "diamond_ore", "glowstone", "gold_ore", "air", "glass", "lava", "chest"]
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let real = "{a[3]}/dimensions/minecraft/overworld/region"
+    let world = a[4].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let cx = i32.parse(a[6]) ?? 0
+    let cz = i32.parse(a[7]) ?? 0
+    let n = usize.parse(a[8]) ?? 16
+    set_workers(4)
+    // Two more chunks on every side: one the tiles reach into, and one that chunk's own caves reach into.
+    let area = try read_area(real, table, cx - 2, cz - 2, n + 4)
+    let far = steps(area, table)
+    var made: List<(i32, i32, Tag)> = []
+    var changed: u64 = 0
+    for row in 1usize..n + 3 {
+        var line: List<(Tag, u64)> = []
+        for _ in 0usize..n + 2 { line.push((Tag.End, 0)) }
+        parallel for i in 0usize..n + 2 {
+            if let ok(done) = scramble(real, area, table, far, i + 1, row) { line[i] = done }
+        }
+        for i in 0usize..n + 2 {
+            let (root, count) = line[i].copy()
+            if root == Tag.End { continue }
+            changed += count
+            made.push((area.cx + i32.wrap(i + 1), area.cz + i32.wrap(row), root))
+        }
+    }
+    let folder = "{world}/dimensions/minecraft/overworld/region"
+    try make_dir_all(folder)
+    // The coarser tiles reach further than what's changed, so the rest is there too.
+    for file in try list(real) { try copy("{real}/{path.file_name(file) ?? file.copy()}", "{folder}/{path.file_name(file) ?? file.copy()}") }
+    try write_chunks(made, folder)
+    try copy("{a[3]}/level.dat", "{world}/level.dat")
+    println("{made.len()} chunks, with {changed} hidden blocks changed")
+
+    let real_ones = try fetch(a[0], a[1], a[3], a[5], cx, cz, n)
+    let changed_ones = try fetch(a[0], a[1], world, a[5], cx, cz, n)
+    let before = real_ones.tiles.copy()
+    let after = changed_ones.tiles.copy()
+    var same: usize = 0
+    var kinds: List<i32> = [0; 5]
+    var shown: List<String> = []
+    for i in 0usize..before.len() {
+        if before[i] == after[i] {
+            same += 1
+            continue
+        }
+        if before[i].is_empty() or after[i].is_empty() { fail "tile {i} came from one world only" }
+        let p = try read_tile(before[i].copy(), table.kinds)
+        let q = try read_tile(after[i].copy(), table.kinds)
+        let x0 = ((cx >> 2) + i32.wrap(i % (n / 4))) * 64
+        let z0 = ((cz >> 2) + i32.wrap(i / (n / 4))) * 64
+        compare(p, q, table, x0, z0, area, far, mut kinds, mut shown)
+    }
+    println("{same} of {before.len()} tiles are the same, byte for byte")
+    var alike: usize = 0
+    for (p, bytes) in real_ones.others {
+        let other = changed_ones.others.find(p) else { continue }
+        if bytes == other { alike += 1 } else { println("  {p} isn't the same") }
+    }
+    println("{alike} of {real_ones.others.len()} overviews and coarser tiles are the same, byte for byte")
+    if same < before.len() or alike < real_ones.others.len() {
+        println("in the others: {kinds[0]} blocks in one world only, {kinds[1]} of another state, {kinds[2]} with other sides showing, {kinds[3]} with other light, {kinds[4]} with other corner shading")
+        shown.sort()
+        for s in shown {
+            let more = s.split("+").len() - 1
+            println("  {s.replace("+", "")}({more} more)")
+        }
+        exit(1)
+    }
+}
+
+// A chunk with every hidden block changed, and how many were.
+fn scramble(real: String, area: Area, table: Table, far: List<u8>, i: usize, row: usize) -> (Tag, u64) ! Error {
+    let x = area.cx + i32.wrap(i)
+    let z = area.cz + i32.wrap(row)
+    var region = try RegionFile.open_read("{real}/r.{x >> 5}.{z >> 5}.mca")
+    let found = try region.read(x, z)
+    try region.close()
+    var root = found else { return (Tag.End, 0) }
+    if not area.there[row * area.chunks + i] { return (root, 0) }
+    let Tag.List(sections) = root.get("sections") ?? Tag.End else { return (root, 0) }
+    var out: List<Tag> = []
+    var count: u64 = 0
+    // The same numbers on every run, different for each chunk.
+    var dice = u64.wrap(i64(x) * 341873128712 + i64(z) * 132897987541) | 1
+    for s in sections {
+        let y = (s.get("Y") ?? Tag.End).as_int() ?? -100
+        let held = s.get("block_states") ?? Tag.End
+        let Tag.List(old) = held.get("palette") ?? Tag.End else {
+            out.push(s.copy())
+            continue
+        }
+        if y < -4 or y > 19 {
+            out.push(s.copy())
+            continue
+        }
+        var palette = old.copy()
+        let ids: List<u16> = old.map(|e| table.state(e))
+        let start = palette.len()
+        for k in SWAPS { palette.push(Tag.String("minecraft:{k}")) }
+        var indexes: List<u16> = []
+        var sky = if let Tag.ByteArray(l) = s.get("SkyLight") ?? Tag.End { l } else { List<i8>() }
+        for b in 0usize..4096 {
+            let at = ((usize.wrap(y + 4) * 16 + b / 256) * area.side + row * 16 + b / 16 % 16) * area.side + i * 16 + b % 16
+            let id = area.ids[at]
+            let kept = ids.position(|k| k == id) ?? 0
+            // One step past the reach is left alone, as a wall there would rightly show.
+            // So is what's right behind a strip, where even air is seen to be there.
+            let hidden = not look_at(area, table, far, at).may and far[at] != LIMIT + 1
+            if not hidden {
+                indexes.push(u16.wrap(kept))
+                continue
+            }
+            dice ^= dice << 13
+            dice ^= dice >> 7
+            dice ^= dice << 17
+            let pick = usize.wrap(dice % 8)
+            indexes.push(u16.wrap(start + pick))
+            count += 1
+            if sky.len() == 2048 {
+                let low = b % 2 == 0
+                let old_sky = u32(u8.wrap(sky[b / 2]))
+                let new_sky = u32.wrap(dice >> 20) & 15
+                sky[b / 2] = i8.wrap(if low { (old_sky & 0xF0) | new_sky } else { (old_sky & 15) | (new_sky << 4) })
+            }
+        }
+        var bits: u32 = 4
+        while (1usize << bits) < palette.len() { bits += 1 }
+        let each = usize(64 / bits)
+        var longs: List<i64> = [0; (4096 + each - 1) / each]
+        for (k, p) in indexes.enumerate() { longs[k / each] |= i64.wrap(u64(p) << (u32.wrap(k % each) * bits)) }
+        var states = Tag.Compound(LinkedMap())
+        _ = states.insert("palette", Tag.List(palette))
+        _ = states.insert("data", Tag.LongArray(longs))
+        var section = s.copy()
+        _ = section.insert("block_states", states)
+        _ = section.insert("BlockLight", Tag.ByteArray([-1i8; 2048]))
+        if sky.len() == 2048 { _ = section.insert("SkyLight", Tag.ByteArray(sky)) }
+        out.push(section)
+    }
+    _ = root.insert("sections", Tag.List(out))
+    return (root, count)
+}
+
+struct Got {
+    tiles: List<List<u8>>
+    /// Overviews and coarser tiles, by their paths.
+    others: LinkedMap<String, List<u8>>
+}
+
+fn fetch(server: String, jar: String, world: String, port: String, cx: i32, cz: i32, n: usize) -> Got ! Error {
+    var child = try serve(server, jar, world, port)
+    let url = "http://127.0.0.1:{port}"
+    var out = Got { tiles: [], others: LinkedMap() }
+    for i in 0usize..(n / 4) * (n / 4) {
+        let res = try ask("{url}/tile/{(cx >> 2) + i32.wrap(i % (n / 4))}/{(cz >> 2) + i32.wrap(i / (n / 4))}")
+        out.tiles.push(if res.status == 200 { try unpack(res.body) } else { [] })
+    }
+    var paths: List<String> = ["/overview/{cx >> 5}/{cz >> 5}"]
+    let probe = try ask("{url}/tile/0/1/{cx >> 3}/{cz >> 3}")
+    if probe.status == 200 {
+        for level in 1u32..4 {
+            let across = n / 4 >> level
+            for i in 0usize..across * across { paths.push("/tile/0/{level}/{(cx >> 2 >> level) + i32.wrap(i % across)}/{(cz >> 2 >> level) + i32.wrap(i / across)}") }
+        }
+    }
+    for p in paths {
+        let res = try ask("{url}{p}")
+        let body: List<u8> = if res.status == 200 { try unpack(res.body) } else { [] }
+        out.others.insert(p.copy(), body)
+    }
+    child.kill()
+    _ = child.wait()
+    return out
+}
+
+fn compare(p: Tile, q: Tile, table: Table, x0: i32, z0: i32, area: Area, far: List<u8>, kinds: mut List<i32>, shown: mut List<String>) {
+    var other = Map<(usize, i32, usize), usize>()
+    for (i, b) in q.blocks.enumerate() { other.insert((b.x, b.y, b.z), i) }
+    for b in p.blocks {
+        let i = other.remove((b.x, b.y, b.z)) else {
+            kinds[0] += 1
+            note(mut shown, "only in the real one", b, table, x0, z0, area, far)
+            continue
+        }
+        let c = q.blocks[i]
+        var what: usize = 9
+        if c.id != b.id { what = 1 } else if c.mask != b.mask { what = 2 } else {
+            var k: usize = 0
+            let solid = table.kinds[usize(b.id)] == SOLID
+            for d in 0u32..6 {
+                if solid and (u32(b.mask) >> d) & 1 == 0 { continue }
+                if not solid and d > 0 { break }
+                if p.lights[b.light + k] != q.lights[c.light + k] { what = 3 }
+                if solid and p.corners[b.corner + k] != q.corners[c.corner + k] { what = 4 }
+                k += 1
+            }
+        }
+        if what == 9 { continue }
+        kinds[what] += 1
+        note(mut shown, ["", "another state", "other sides showing", "other light", "other corner shading"][what], b, table, x0, z0, area, far)
+    }
+    kinds[0] += i32.wrap(other.len())
+    for i in other.values() { note(mut shown, "only in the changed one", q.blocks[i], table, x0, z0, area, far) }
+}
+
+// Keeps the first of each kind of difference at each number of steps, and counts the rest.
+fn note(shown: mut List<String>, what: str, b: Sent, table: Table, x0: i32, z0: i32, area: Area, far: List<u8>) {
+    let x = x0 + i32.wrap(b.x)
+    let z = z0 + i32.wrap(b.z)
+    let at = (usize.wrap(b.y - FLOOR) * area.side + usize.wrap(z - area.cz * 16)) * area.side + usize.wrap(x - area.cx * 16)
+    let kind = if table.kinds[usize(b.id)] == SOLID { "a solid block" } else { "a see-through block" }
+    let key = "{what}, {kind} {look_at(area, table, far, at).steps} steps in"
+    for s in mut shown {
+        if s.starts_with(key) {
+            s.push('+')
+            return
+        }
+    }
+    shown.push("{key}, such as {table.name(b.id)} at {x} {b.y} {z} ")
+}

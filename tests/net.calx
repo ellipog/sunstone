@@ -1,0 +1,85 @@
+/// What a mistake in the server costs: one answer, and never the server. From the project's folder:
+///
+///     calx test tests/net.calx --release
+///
+/// A caught panic never frees what it was working in, and a debug build counts that as a failure of the
+/// test, so these are apart from the rest and run as the server does.
+module tests.net
+
+import std.fs.{remove_dir_all}
+import server.desk.{Desk, Reply}
+import server.dimensions.{Dimension}
+import server.watch.{News}
+import server.work.{CarefulMaker, Done, Want}
+import tests.ground.{Ground, SKY, job, spoil, table}
+
+fn is_failed(r: Reply) -> bool {
+    return match r {
+        Failed => true,
+        _ => false,
+    }
+}
+
+fn is_ready(r: Reply) -> bool {
+    return match r {
+        Ready(_) => true,
+        _ => false,
+    }
+}
+
+@test
+fn a_job_that_panics_costs_one_answer() {
+    let states = Shared(table())
+    let world = Ground.new().world()
+    var maker = CarefulMaker.new(states)
+    let good = maker.make(job(world, Want.Tile))
+    // A summary that isn't one, as a mistake somewhere else might leave it.
+    var bad = job(world, Want.Level(1))
+    bad.parts = [some(Shared([1u8, 2, 3]))]
+    let done = maker.make(bad)
+    assert(done.failed and done.raw == 0 and done.notes.len() == 1 and done.notes[0].contains("level 1 tile 0 0 in minecraft:overworld"), "{done.notes}")
+    // And the same thread goes on as before.
+    let after = maker.make(job(world, Want.Tile))
+    assert(not after.failed and after.body == good.body)
+
+    // The desk doesn't try it again until its chunks change, and nothing else is held up by it.
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    var desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 26)
+    assert(desk.ask(0, 0, false, 0, 0, 1, "one") == none and desk.ask(0, 1, false, 0, 0, 2, "one") == none)
+    var said: List<(u32, bool, bool)> = []
+    while let j = desk.next() {
+        let made_it = if j.want == Want.Tile {
+            Done { id: j.id, body: [], raw: 0, timing: String(), took: 0, chunks: [], parts: [], late: false, torn: false, failed: true, notes: [] }
+        } else {
+            maker.make(j)
+        }
+        for (asker, r) in desk.done(made_it) { said.push((asker, is_failed(r), is_ready(r))) }
+    }
+    said.sort()
+    assert(said == [(1u32, true, false), (2, false, true)], "{said}")
+    let again = desk.ask(0, 0, false, 0, 0, 3, "one") else panic("it was tried again")
+    assert(is_failed(again))
+    desk.hear(News.Saved { dimension: 0, x: 0, z: 0, chunks: [33], fresh: false, gone: false })
+    assert(desk.ask(0, 0, false, 0, 0, 4, "one") == none)
+    remove_dir_all(world)!
+}
+
+
+// In six parts, as they run at the same time.
+@test
+fn random_bytes_are_never_a_crash_1() { spoil(8, 200) }
+
+@test
+fn random_bytes_are_never_a_crash_2() { spoil(9, 200) }
+
+@test
+fn random_bytes_are_never_a_crash_3() { spoil(10, 200) }
+
+@test
+fn random_bytes_are_never_a_crash_4() { spoil(11, 200) }
+
+@test
+fn random_bytes_are_never_a_crash_5() { spoil(12, 200) }
+
+@test
+fn random_bytes_are_never_a_crash_6() { spoil(13, 200) }

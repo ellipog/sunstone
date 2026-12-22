@@ -1,0 +1,95 @@
+// Reads as much of a tile as says whether it shows the right thing: which blocks, how many, and how high.
+import std.bytes.{u16_le, u32_le}
+import std.fs.{read_text}
+import std.json.{Json, parse}
+
+pub struct Names {
+    firsts: List<i64>
+    names: List<String>
+}
+
+pub struct Seen {
+    pub blocks: Map<String, usize>
+    pub count: usize
+    /// The height of the lowest and of the highest block in it.
+    pub low: i32
+    pub top: i32
+}
+
+pub fn read_names(path: String) -> Names ! Error {
+    let root = try parse(try read_text(path) ?? String())
+    var out = Names { firsts: [], names: [] }
+    if let Json.Array(all) = root.get("blocks") ?? Json.Null {
+        for b in all {
+            out.firsts.push((b.at(1) ?? Json.Null).as_i64() ?? 0)
+            out.names.push(((b.at(0) ?? Json.Null).as_str() ?? String()).trim_prefix("minecraft:"))
+        }
+    }
+    return out
+}
+
+impl Names {
+    pub fn of(self, id: u16) -> String {
+        var found = String("?")
+        for (i, first) in self.firsts.enumerate() {
+            if first <= i64(id) { found = self.names[i].copy() }
+        }
+        return found
+    }
+}
+
+/// What's in a tile, or `none` if it isn't one.
+pub fn look(raw: List<u8>, names: Names) -> Seen? {
+    if raw.len() < 28 or u32_le(raw, 0) != 0x314E5553 { return none }
+    let floor = i32.wrap(u32_le(raw, 4))
+    let high = usize(u32_le(raw, 8))
+    let n = usize(u32_le(raw, 12))
+    let used = usize(u32_le(raw, 24))
+    var s = Seen { blocks: Map(), count: n, low: 0, top: 0 }
+    var each: List<usize> = [0; used]
+    var i: usize = 0
+    var first = true
+    for y in 0..high {
+        let row = u32_le(raw, 28 + y * 4)
+        if row == 0 { continue }
+        if first { s.low = floor + i32.wrap(y) }
+        first = false
+        s.top = floor + i32.wrap(y)
+        for _ in 0..row {
+            each[usize(u16_le(raw, 28 + high * 4 + used * 2 + i * 2))] += 1
+            i += 1
+        }
+    }
+    for (k, count) in each.enumerate() { s.blocks.insert(names.of(u16_le(raw, 28 + high * 4 + k * 2)), count) }
+    return some(s)
+}
+
+/// The heights in an overview of its columns that are there, the lowest and the highest, and how many are.
+pub fn heights(raw: List<u8>) -> (i32, i32, usize) {
+    let n: usize = 512 * 512
+    if raw.len() < 4 + n * 6 or u32_le(raw, 0) != 0x314F5553 { return (0, 0, 0) }
+    var low = i32.MAX
+    var top = i32.MIN
+    var count: usize = 0
+    for i in 0..n {
+        let h = i32(i16.wrap(u16_le(raw, 4 + n * 2 + i * 2)))
+        if h == -32768 or u16_le(raw, 4 + i * 2) == 0 { continue }
+        low = low.min(h)
+        top = top.max(h)
+        count += 1
+    }
+    return (low, top, count)
+}
+
+impl Seen {
+    pub fn has(self, name: str) -> usize {
+        return self.blocks.get(name) ?? 0
+    }
+
+    pub fn said(self) -> String {
+        var parts: List<String> = []
+        for (name, n) in self.blocks { parts.push("{n} {name}") }
+        parts.sort()
+        return "{self.count} blocks from y {self.low} to {self.top}: {parts.join(", ")}"
+    }
+}

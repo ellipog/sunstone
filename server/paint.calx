@@ -1,0 +1,371 @@
+/// Block textures made ready for the graphics card: cut to one size, shrunk to every smaller one, and
+/// the moving ones' frames with them. A browser used to do this for each visitor, so what comes out is
+/// what its canvas gave, pixel for pixel.
+module server.paint
+
+import std.image.png.{decode}
+import std.json.{Json}
+import server.assets.{Texture}
+import server.bake.{CUTOUT, Layers, OPAQUE, TRANSLUCENT}
+import server.figures.{Window, skins, window_name, windows}
+
+// The pixels of a texture, RGBA, from the first of its files that can be read.
+struct Pixels {
+    wide: usize
+    high: usize
+    meta: Json
+    // Whether its file has no way to say that something in it is clear.
+    solid: bool
+    rgba: List<u8>
+}
+
+/// A texture that moves.
+pub struct Moving {
+    pub layer: usize
+    /// How many ticks each step stays, and which frame each step shows.
+    pub every: usize
+    pub order: List<usize>
+    /// Each frame at every size, the largest first.
+    pub frames: List<List<u8>>
+}
+
+pub struct Paints {
+    pub layers: Layers
+    /// How many pixels wide a layer is, and each layer at every size, the largest first.
+    pub size: usize
+    pub shrunk: List<List<u8>>
+    /// Each layer's names. Windows that look the same share one.
+    pub names: List<String>
+    pub moving: List<Moving>
+    pub grass: List<u8>
+    pub foliage: List<u8>
+    pub dry: List<u8>
+}
+
+impl Paints {
+    /// A layer's average colour and how much of it is there, which is its smallest size.
+    pub fn average(self, layer: i32, channel: usize) -> f64 {
+        let at = self.shrunk[usize.wrap(layer)].len() - 4 + channel
+        return f64(self.shrunk[usize.wrap(layer)][at])
+    }
+}
+
+/// The colour maps are 256 pixels wide.
+const MAP: usize = 256
+/// The most pixels a texture is wide. Every one of them goes to each visitor's graphics card, about 160 MB
+/// in all at this size, and four times that at twice it.
+const SHARPEST: usize = 128
+
+// What one layer is made of: a part of a picture, and whether its look may be shared.
+struct Job {
+    name: String
+    picture: usize
+    window: Window?
+    wide: f64
+    shares: bool
+}
+
+struct Made {
+    kind: u8
+    frames: List<List<u8>>
+}
+
+/// The longest a frame may last, in twentieths of a second.
+const SLOWEST: i64 = 1000000
+
+/// Makes every texture's layers. One with no file that can be read is left out, and what's drawn with it falls
+/// back as for one that isn't there.
+pub fn paint(pictures: List<Texture>) -> Paints {
+    var all: List<Pixels> = []
+    for _ in pictures { all.push(Pixels { wide: 0, high: 0, meta: Json.Null, solid: true, rgba: [] }) }
+    parallel for i in 0usize..all.len() { all[i] = read_picture(pictures[i]) }
+
+    // The size most of the textures have, so a sharper resource pack stays sharp, up to a limit.
+    var widths = LinkedMap<usize, usize>()
+    for p in all {
+        if p.wide > 0 { widths.insert(p.wide, (widths.get(p.wide) ?? 0) + 1) }
+    }
+    var common: usize = 16
+    var most: usize = 0
+    for (wide, n) in widths {
+        if n > most {
+            most = n
+            common = wide
+        }
+    }
+    var size: usize = 16
+    // To the nearest power of two, as a logarithm rounds.
+    while size < SHARPEST and f64.nearest(u64(common)) >= f64.nearest(u64(size)) * 2.0.sqrt() { size *= 2 }
+
+    let cuts = skins()
+    var jobs: List<Job> = []
+    for (i, p) in pictures.enumerate() {
+        if p.name.contains(":colormap/") or all[i].wide == 0 { continue }
+        if let cut = windows(p.name, cuts) {
+            for w in cut.at { jobs.push(Job { name: window_name(p.name, w), picture: i, window: some(w), wide: cut.wide, shares: true }) }
+        } else {
+            jobs.push(Job { name: p.name.copy(), picture: i, window: none, wide: 0.0, shares: false })
+        }
+    }
+    var made: List<Made> = []
+    for _ in jobs { made.push(Made { kind: 0, frames: [] }) }
+    parallel for i in 0usize..jobs.len() { made[i] = make(jobs[i], all[jobs[i].picture], size) }
+
+    var out = Paints { layers: Layers { by_name: Map(), kinds: [], skins: cuts }, size: size, shrunk: [], names: [], moving: [], grass: [], foliage: [], dry: [] }
+    // Windows on wide textures that look the same, such as a shulker box's sides, share a layer.
+    var seen = Map<List<u8>, usize>()
+    for (i, job) in jobs.enumerate() {
+        let alone = job.shares and made[i].frames.len() == 1
+        if alone {
+            if let same = seen.get(made[i].frames[0]) {
+                out.layers.by_name.insert(job.name.copy(), same)
+                out.names[same].push_str("|{job.name}")
+                continue
+            }
+        }
+        let layer = out.shrunk.len()
+        if alone { seen.insert(made[i].frames[0].copy(), layer) }
+        out.layers.by_name.insert(job.name.copy(), layer)
+        out.layers.kinds.push(made[i].kind)
+        out.names.push(job.name.copy())
+        out.shrunk.push(made[i].frames[0].copy())
+        let count = made[i].frames.len()
+        if count < 2 { continue }
+        let moves = all[job.picture].meta.get("animation") ?? Json.Null
+        var order: List<usize> = []
+        if let Json.Array(steps) = moves.get("frames") ?? Json.Null {
+            for s in steps {
+                let k = usize.wrap(s.as_i64() ?? (s.get("index") ?? Json.Null).as_i64() ?? 0)
+                if k < count { order.push(k) }
+            }
+        }
+        // A pack may name only frames that aren't there, and then it's all of them in turn.
+        if order.is_empty() {
+            for k in 0..count { order.push(k) }
+        }
+        let every = usize.wrap(((moves.get("frametime") ?? Json.Null).as_i64() ?? 1).max(1).min(SLOWEST))
+        out.moving.push(Moving { layer: layer, every: every, order: order, frames: made[i].frames.copy() })
+    }
+    out.grass = color_map(pictures, all, "grass")
+    out.foliage = color_map(pictures, all, "foliage")
+    out.dry = color_map(pictures, all, "dry_foliage")
+    return out
+}
+
+// The topmost of a texture's files that's a picture, or nothing where none is.
+fn read_picture(t: Texture) -> Pixels {
+    for take in t.takes {
+        match decode(take.png) {
+            err(e) => eprintln("{take.file} can't be read: {e}"),
+            ok(d) => {
+                if d.channels == 4 { return Pixels { wide: d.width, high: d.height, meta: take.meta.copy(), solid: false, rgba: d.pixels.copy() } }
+                var rgba: List<u8> = []
+                rgba.reserve(d.width * d.height * 4)
+                let color = d.channels >= 3
+                for i in 0..d.width * d.height {
+                    let at = i * d.channels
+                    rgba.push(d.pixels[at])
+                    rgba.push(d.pixels[if color { at + 1 } else { at }])
+                    rgba.push(d.pixels[if color { at + 2 } else { at }])
+                    rgba.push(if d.channels == 2 { d.pixels[at + 1] } else { 255 })
+                }
+                return Pixels { wide: d.width, high: d.height, meta: take.meta.copy(), solid: d.channels != 2, rgba: rgba }
+            },
+        }
+    }
+    return Pixels { wide: 0, high: 0, meta: Json.Null, solid: true, rgba: [] }
+}
+
+fn color_map(pictures: List<Texture>, all: List<Pixels>, name: str) -> List<u8> {
+    for (i, p) in pictures.enumerate() {
+        if p.name == "minecraft:colormap/{name}" and all[i].wide > 0 { return part(all[i], 0.0, 0.0, f64.nearest(u64(all[i].wide)), f64.nearest(u64(all[i].high)), MAP) }
+    }
+    // Without one, everything it colours is white.
+    return [255; MAP * MAP * 4]
+}
+
+fn make(job: Job, p: Pixels, size: usize) -> Made {
+    let moves = p.meta.get("animation") != none
+    let high = if moves { p.wide.min(p.high) } else { p.high }
+    let count = if moves { p.high / high } else { 1 }
+    var out = Made { kind: OPAQUE, frames: [] }
+    for k in 0..count {
+        let top = f64.nearest(u64(k * high))
+        var full: List<u8> = []
+        if let w = job.window {
+            let scale = f64.nearest(u64(p.wide)) / job.wide
+            full = part(p, w.u * scale, top + w.v * scale, w.size * scale, w.size * scale, size)
+            // What a window doesn't use is left clear.
+            let across = (w.right - w.u) * f64.nearest(u64(size)) / w.size
+            let down = (w.bottom - w.v) * f64.nearest(u64(size)) / w.size
+            for i in 0..size * size {
+                if f64.nearest(u64(i % size)) < across and f64.nearest(u64(i / size)) < down { continue }
+                for c in 0usize..4 { full[i * 4 + c] = 0 }
+            }
+        } else {
+            full = part(p, 0.0, top, f64.nearest(u64(p.wide)), f64.nearest(u64(high)), size)
+        }
+        if k == 0 { out.kind = kind_of(full) }
+        out.frames.push(shrink(full, size, out.kind))
+    }
+    return out
+}
+
+// A canvas keeps colours multiplied by how solid they are, in bytes, and divides them again when
+// they're read, which moves half-clear ones a little.
+fn settled(r: f32, g: f32, b: f32, a: f32) -> [u8; 4] {
+    let kept_a = even(a * 255.0f32)
+    if kept_a == 0 { return [0, 0, 0, 0] }
+    let back = 1.0f32 / (f32(kept_a) * ONE)
+    var out: [u8; 4] = [0, 0, 0, kept_a]
+    for (i, c) in [r, g, b].enumerate() {
+        let kept = f32(even(c * a * 255.0f32)) * ONE
+        out[i] = even((kept * back).min(1.0f32) * 255.0f32)
+    }
+    return out
+}
+
+const ONE: f32 = 0.003921569
+
+// The nearest whole number, and the even one of two as near.
+fn even(v: f32) -> u8 {
+    let low = v.floor()
+    let rest = v - low
+    let n = i32.saturate(low)
+    return u8.wrap(if rest > 0.5f32 or (rest == 0.5f32 and n % 2 != 0) { n + 1 } else { n })
+}
+
+// A part of a picture at `size` pixels wide and high. One that's smaller keeps its hard pixels, and one
+// that's larger is smoothed.
+fn part(p: Pixels, x: f64, y: f64, wide: f64, high: f64, size: usize) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(size * size * 4)
+    let across = wide / f64.nearest(u64(size))
+    let down = high / f64.nearest(u64(size))
+    let smooth = wide > f64.nearest(u64(size))
+    for j in 0..size {
+        let sy = y + (f64.nearest(u64(j)) + 0.5) * down
+        for i in 0..size {
+            let sx = x + (f64.nearest(u64(i)) + 0.5) * across
+            if not smooth or (across == 1.0 and down == 1.0) {
+                let c = pixel(p, i64.saturate(sx.floor()), i64.saturate(sy.floor()))
+                out.extend(settled(c[0], c[1], c[2], c[3]))
+                continue
+            }
+            if across > 2.0 or down > 2.0 {
+                out.extend(averaged(p, x + f64.nearest(u64(i)) * across, y + f64.nearest(u64(j)) * down, across, down))
+                continue
+            }
+            let left = (sx - 0.5).floor()
+            let top = (sy - 0.5).floor()
+            let fx = sx - 0.5 - left
+            let fy = sy - 0.5 - top
+            let last_x = i64.saturate(x + wide) - 1
+            let last_y = i64.saturate(y + high) - 1
+            let x0 = i64.saturate(left).max(i64.saturate(x)).min(last_x)
+            let x1 = (i64.saturate(left) + 1).max(i64.saturate(x)).min(last_x)
+            let y0 = i64.saturate(top).max(i64.saturate(y)).min(last_y)
+            let y1 = (i64.saturate(top) + 1).max(i64.saturate(y)).min(last_y)
+            // The four around it are mixed as they are, before what's half clear is settled. A canvas cuts
+            // the rest off for a picture with nothing clear in it, and rounds for the others.
+            var mixed: [f64; 4] = [0.0; 4]
+            for (c, w) in [(pixel(p, x0, y0), (1.0 - fx) * (1.0 - fy)), (pixel(p, x1, y0), fx * (1.0 - fy)), (pixel(p, x0, y1), (1.0 - fx) * fy), (pixel(p, x1, y1), fx * fy)] {
+                for k in 0usize..4 { mixed[k] += f64(even(c[k] * 255.0f32)) * w }
+            }
+            let near = mixed.map(|v| i32.saturate((v + (if p.solid { 0.0 } else { 0.5 })).floor()))
+            if near[3] == 0 {
+                out.extend([0u8, 0u8, 0u8, 0u8])
+                continue
+            }
+            let back = 1.0f32 / (f32.nearest(near[3]) * ONE)
+            for k in 0usize..3 {
+                let m = near[k] * near[3] + 128
+                out.push(even((f32.nearest((m + (m >> 8)) >> 8) * ONE * back).min(1.0f32) * 255.0f32))
+            }
+            out.push(u8.wrap(near[3]))
+        }
+    }
+    return out
+}
+
+// A pixel, each part from 0 to 1, or a clear one outside the picture.
+fn pixel(p: Pixels, x: i64, y: i64) -> [f32; 4] {
+    if x < 0 or y < 0 or x >= i64.wrap(p.wide) or y >= i64.wrap(p.high) { return [0.0f32; 4] }
+    let at = (usize.wrap(y) * p.wide + usize.wrap(x)) * 4
+    return [f32(p.rgba[at]) * ONE, f32(p.rgba[at + 1]) * ONE, f32(p.rgba[at + 2]) * ONE, f32(p.rgba[at + 3]) * ONE]
+}
+
+// The average of a part of a picture much larger than one pixel, with each colour counting by how solid it is.
+fn averaged(p: Pixels, x: f64, y: f64, wide: f64, high: f64) -> [u8; 4] {
+    var sum: [f64; 4] = [0.0; 4]
+    var count = 0.0
+    var sy = i64.saturate(y.floor())
+    while sy < i64.saturate((y + high).ceil()) {
+        var sx = i64.saturate(x.floor())
+        while sx < i64.saturate((x + wide).ceil()) {
+            let c = pixel(p, sx, sy)
+            for k in 0usize..3 { sum[k] += f64(c[k]) * f64(c[3]) }
+            sum[3] += f64(c[3])
+            count += 1.0
+            sx += 1
+        }
+        sy += 1
+    }
+    if sum[3] <= 0.0 { return [0, 0, 0, 0] }
+    return settled(f32.nearest(sum[0] / sum[3]), f32.nearest(sum[1] / sum[3]), f32.nearest(sum[2] / sum[3]), f32.nearest(sum[3] / count))
+}
+
+fn kind_of(p: List<u8>) -> u8 {
+    var clear: usize = 0
+    var partly: usize = 0
+    for i in 0..p.len() / 4 {
+        let a = p[i * 4 + 3]
+        if a < 8 { clear += 1 } else if a < 248 { partly += 1 }
+    }
+    if partly * 10 > p.len() / 4 { return TRANSLUCENT }
+    return if clear + partly > 0 { CUTOUT } else { OPAQUE }
+}
+
+// The texture with itself at half the size after it, again and again down to one pixel. Colours count
+// by how solid they are, and a cut-out texture keeps the share of it that shows.
+fn shrink(full: List<u8>, size: usize, kind: u8) -> List<u8> {
+    var out = full.copy()
+    out.reserve(size * size * 2)
+    var shows: usize = 0
+    for i in 0..size * size {
+        if full[i * 4 + 3] > 127 { shows += 1 }
+    }
+    let share = f64.nearest(u64(shows)) / f64.nearest(u64(size * size))
+    var from: usize = 0
+    var s = size / 2
+    while s >= 1 {
+        let to = out.len()
+        for y in 0..s {
+            for x in 0..s {
+                var sum: [u32; 4] = [0; 4]
+                for (dx, dy) in [(0usize, 0usize), (1usize, 0usize), (0usize, 1usize), (1usize, 1usize)] {
+                    let i = from + ((y * 2 + dy) * s * 2 + x * 2 + dx) * 4
+                    let w = u32(out[i + 3])
+                    for k in 0usize..3 { sum[k] += u32(out[i + k]) * w }
+                    sum[3] += w
+                }
+                for k in 0usize..3 { out.push(if sum[3] > 0 { u8.wrap(sum[k] / sum[3]) } else { 0 }) }
+                out.push(u8.wrap(sum[3] / 4))
+            }
+        }
+        if kind == CUTOUT and s > 1 {
+            var alphas: List<u8> = []
+            for i in 0..s * s { alphas.push(out[to + i * 4 + 3]) }
+            alphas.sort()
+            alphas.reverse()
+            let n = i64.saturate((share * f64.nearest(u64(alphas.len())) + 0.5).floor()) - 1
+            let edge = u32(alphas[usize.wrap(n.max(0)).min(alphas.len() - 1)])
+            if edge > 0 {
+                for i in 0..s * s { out[to + i * 4 + 3] = u8.wrap((u32(out[to + i * 4 + 3]) * 140 / edge).min(255)) }
+            }
+        }
+        from = to
+        s /= 2
+    }
+    return out
+}

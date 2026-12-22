@@ -1,0 +1,202 @@
+// Flat land with one kind of odd mob in each tile, looked at one tile at a time in a browser. Whatever stands
+// there, the map must go on drawing.
+//
+//     calx run --release tests/edges/mobs.calx -- SERVER CLIENT.jar NEW_FOLDER PORT [TEST]...
+//
+// It starts a Chrome of its own on CHROME_PORT, or 9346, and leaves a picture of each tile in NEW_FOLDER.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all}
+import std.nbt.{Tag}
+import std.process.{exit}
+import chrome.{Page, start_chrome}
+import make.{OVERWORLD, age, compound, land, level, put}
+import run.{Setup, start}
+
+const TESTS: [str; 18] = [
+    "plain", "crowd", "unknown", "riders", "scale", "names", "long-name", "text", "text-wide", "text-lines", "displays", "huge", "no-item", "slimes", "poses", "gear", "tags", "code-words",
+]
+
+/// How many tiles from one test to the next, so that none sees another's mobs.
+const APART: i32 = 12
+
+fn mob(kind: str, x: f64, z: f64, y: f64 = 64.0) -> Tag {
+    var e = compound()
+    _ = e.insert("id", Tag.String(if kind.contains(":") { String(kind) } else { "minecraft:{kind}" }))
+    _ = e.insert("Pos", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+    _ = e.insert("Rotation", Tag.List([Tag.Float(0.0), Tag.Float(0.0)]))
+    return e
+}
+
+fn with(e: own Tag, key: str, value: own Tag) -> Tag {
+    var out = e
+    _ = out.insert(String(key), value)
+    return out
+}
+
+fn named(e: own Tag, name: String) -> Tag {
+    return with(with(e, "CustomName", Tag.String(name.copy())), "CustomNameVisible", Tag.Byte(1))
+}
+
+fn floats(all: List<f64>) -> Tag {
+    return Tag.List(all.map(|v| Tag.Float(f32.nearest(v))))
+}
+
+fn shown(kind: str, x: f64, z: f64, move: List<f64>, scale: List<f64>, left: List<f64>) -> Tag {
+    var t = compound()
+    _ = t.insert("translation", floats(move))
+    _ = t.insert("scale", floats(scale))
+    _ = t.insert("left_rotation", floats(left))
+    _ = t.insert("right_rotation", floats([0.0, 0.0, 0.0, 1.0]))
+    let e = with(mob(kind, x, z, 65.0), "transformation", t)
+    return if kind == "text_display" { with(e, "text", Tag.String("Hello")) } else { with(e, "block_state", with(compound(), "Name", Tag.String("minecraft:gold_block"))) }
+}
+
+fn item(id: str) -> Tag {
+    return with(with(compound(), "id", Tag.String(String(id))), "count", Tag.Int(1))
+}
+
+// The mobs of a test, around the middle of the tile whose west side is at `x`.
+fn those(name: str, x: f64) -> List<Tag> {
+    var out: List<Tag> = []
+    let (mx, mz) = (x + 32.5, 32.5)
+    // One that must always be drawn, beside the odd ones.
+    out.push(mob("cow", mx - 4.0, mz))
+    match name {
+        "crowd" => { for _ in 0..5000 { out.push(mob("chicken", mx, mz)) } }
+        "unknown" => { for (i, id) in ["mod:dragon", "minecraft:nothing", "", ":", "a:b:c"].enumerate() { out.push(with(mob("cow", mx + f64(i32.wrap(i)), mz), "id", Tag.String(String(id)))) } }
+        "riders" => {
+            var top = mob("chicken", mx, mz)
+            for i in 0..40 {
+                let y = 104.0 - f64(i)
+                top = with(mob(if i % 2 == 0 { "pig" } else { "zombie" }, mx, mz, y), "Passengers", Tag.List([top]))
+            }
+            out.push(top)
+        }
+        "scale" => {
+            for (i, v) in [0.0625, 1.0, 4.0, 16.0].enumerate() {
+                let a = with(with(compound(), "id", Tag.String("minecraft:scale")), "base", Tag.Double(v))
+                out.push(with(mob("pig", mx + f64(i32.wrap(i)) * 6.0, mz), "attributes", Tag.List([a])))
+            }
+        }
+        "names" => { for (i, n) in ["", " ", "مرحبا بالعالم", "\u{202e}drawkcab", "漢字かな交じり文", "🌍👩‍👩‍👧‍👦", "line\nbreak\n\n", "<b>bold</b><img src=x onerror=alert(1)>", "a\u{0}b", "Z̸̢a̷l̶g̴o̵"].enumerate() { out.push(named(mob("pig", mx + f64(i32.wrap(i % 5)) * 3.0 - 4.0, mz - f64(i32.wrap(i / 5)) * 5.0), n)) } }
+        "long-name" => out.push(named(mob("pig", mx, mz), "long name ".repeat(3200))),
+        "text" => {
+            let t = with(mob("text_display", mx, mz, 66.0), "text", Tag.String("Shop\nBuy: 5\nSell: 3"))
+            out.push(t)
+        }
+        // A hologram that shouldn't wrap, with lines and lines of text.
+        "text-wide" => out.push(with(with(mob("text_display", mx, mz, 66.0), "text", Tag.String("word ".repeat(1200))), "line_width", Tag.Int(2147483647))),
+        "text-lines" => out.push(with(with(mob("text_display", mx, mz, 66.0), "text", Tag.String("{"word ".repeat(400)}{"\n".repeat(500)}")), "line_width", Tag.Int(2147483647))),
+        "displays" => {
+            let one: List<f64> = [1.0, 1.0, 1.0]
+            let none_at: List<f64> = [0.0, 0.0, 0.0]
+            let still: List<f64> = [0.0, 0.0, 0.0, 1.0]
+            out.push(shown("block_display", mx, mz, none_at, one, still))
+            out.push(shown("block_display", mx + 2.0, mz, none_at, [0.0, 0.0, 0.0], still))
+            out.push(shown("block_display", mx + 2.0, mz, none_at, [-1.0, 1.0, 1.0], still))
+            out.push(shown("block_display", mx + 2.0, mz, none_at, one, [0.0, 0.0, 0.0, 0.0]))
+            out.push(shown("block_display", mx + 2.0, mz, [f64.NAN, 0.0, 0.0], one, still))
+            out.push(shown("block_display", mx + 2.0, mz, [1e30, 0.0, 0.0], [1e30, 1e30, 1e30], still))
+            out.push(shown("block_display", mx + 2.0, mz, [], [1.0], [0.0]))
+            out.push(shown("text_display", mx - 2.0, mz, [], [], []))
+            out.push(with(mob("block_display", mx + 2.0, mz), "transformation", floats([1.0, 2.0])))
+            out.push(with(mob("block_display", mx + 2.0, mz), "transformation", Tag.String("none")))
+            out.push(mob("block_display", mx + 2.0, mz))
+            out.push(mob("item_display", mx + 2.0, mz))
+            out.push(mob("text_display", mx + 2.0, mz))
+        }
+        "huge" => out.push(shown("block_display", mx + 2.0, mz, [0.0, 0.0, 0.0], [100000.0, 100000.0, 100000.0], [0.0, 0.0, 0.0, 1.0])),
+        "no-item" => {
+            for (i, kind) in ["item", "item_frame", "glow_item_frame", "item_display", "snowball", "falling_block", "tnt", "enderman", "painting", "chest_minecart"].enumerate() {
+                let at = mx + f64(i32.wrap(i % 5)) * 2.0
+                out.push(mob(kind, at, mz))
+                out.push(with(mob(kind, at, mz + 2.0), "Item", compound()))
+                out.push(with(with(mob(kind, at, mz + 4.0), "Item", item("mod:gem")), "variant", Tag.String("mod:art")))
+                out.push(with(mob(kind, at, mz + 6.0), "Item", with(item("minecraft:diamond_sword"), "components", with(compound(), "minecraft:item_model", Tag.String("mod:none")))))
+            }
+        }
+        "slimes" => { for (i, n) in [-5, 0, 126, 100000].enumerate() { out.push(with(mob("slime", mx + f64(i32.wrap(i)) * 3.0, mz), "Size", Tag.Int(n))) } }
+        "poses" => {
+            for (i, v) in ([floats([]), floats([1.0]), floats([f64.NAN, 1e30, -1e30]), Tag.String("up")]).enumerate() {
+                out.push(with(with(mob("armor_stand", mx + f64(i32.wrap(i)) * 2.0, mz), "Pose", with(with(compound(), "Head", v.copy()), "Tail", v.copy())), "ShowArms", Tag.Byte(1)))
+                out.push(with(mob("zombie", mx + f64(i32.wrap(i)) * 2.0, mz + 3.0), "Rotation", v.copy()))
+            }
+        }
+        "gear" => {
+            for (i, id) in ["", ":", "minecraft:air", "mod:helmet", "minecraft:leather_helmet", "minecraft:mod_helmet", "minecraft:dragon_head"].enumerate() {
+                var worn = compound()
+                for place in ["head", "chest", "legs", "feet", "mainhand", "offhand", "saddle", "body", "elbow"] { _ = worn.insert(String(place), item(id)) }
+                for (k, kind) in ["zombie", "horse", "wolf", "llama", "player", "villager", "mannequin"].enumerate() { out.push(with(mob(kind, mx + f64(i32.wrap(i)) * 2.0, mz + f64(i32.wrap(k)) * 2.0), "equipment", worn.copy())) }
+            }
+        }
+        // Names that mean something in the page's own language.
+        "code-words" => {
+            for (i, id) in ["constructor", "__proto__", "toString"].enumerate() {
+                out.push(with(mob("cow", mx + f64(i32.wrap(i)) * 2.0, mz), "id", Tag.String(String(id))))
+                out.push(with(mob("zombie", mx + f64(i32.wrap(i)) * 2.0, mz + 3.0), "equipment", with(compound(), "head", item(id))))
+            }
+        }
+        "tags" => { for i in 0..600 { out.push(named(mob("bat", mx + f64(i % 30) * 0.5 - 6.0, mz + f64(i / 30) * 0.5 - 6.0), "Bat number {i}")) } }
+        _ => {}
+    }
+    return out
+}
+
+fn main() ! Error {
+    let a = args()
+    let out = try absolute(a[2])
+    if exists(out) { fail "{out} is there already; name a new folder" }
+    let world = "{out}/world"
+    try level(world, "Odd mobs", 32, 64, 32)
+    let n = i32.wrap(TESTS.len())
+    var chunks: List<(i32, i32, Tag)> = []
+    for i in 0..n { chunks.extend(land().square(i * APART * 4, 0, 4)) }
+    try put("{world}/{OVERWORLD}", chunks)
+    try age("{world}/{OVERWORLD}")
+    var all: List<(i32, i32, Tag)> = []
+    for (i, name) in TESTS.enumerate() {
+        let x = i32.wrap(i) * APART * 4 + 2
+        var root = compound()
+        _ = root.insert("DataVersion", Tag.Int(5141))
+        _ = root.insert("Position", Tag.IntArray([x, 2]))
+        _ = root.insert("Entities", Tag.List(those(name, f64(i32.wrap(i) * APART * 64))))
+        all.push((x, 2, root))
+    }
+    try put("{world}/dimensions/minecraft/overworld/entities", all)
+    var site = (try start(Setup { server: try absolute(a[0]), jar: a[1].copy(), port: a[3].copy() }, world, "{out}/server.log")) else { fail "it didn't start; see {out}/server.log" }
+    var chrome = try start_chrome("{out}/chrome")
+    try make_dir_all("{out}/pictures")
+    var found: usize = 0
+    var left: List<usize> = []
+    for (i, name) in TESTS.enumerate() { if a.len() <= 4 or a[4..].contains(name) { left.push(i) } }
+    while not left.is_empty() {
+        // Four at a time, each in a tab of its own.
+        var now: List<(usize, Page)> = []
+        while now.len() < 4 and not left.is_empty() {
+            let i = left.remove(0)
+            var p = try chrome.page(900, 600)
+            try p.open("http://t{i}.localhost:{a[3]}/#{i32.wrap(i) * APART * 64 + 32}/64/32/26/0/25/12")
+            now.push((i, p))
+        }
+        for one in mut now {
+            let name = TESTS[one.0]
+            let sent = site.ask("/entities/0/{i32.wrap(one.0) * APART}/0").body.len() / 1024
+            let state = try one.1.settle(12.0)
+            // Until the mobs have come and been drawn, or it's clear they won't.
+            let mobs = if one.1.hung { String() } else { try one.1.run(String("new Promise(r => \{ let n = 0; const t = setInterval(() => \{ if (mobs.tally.mobs > 0 || ++n > 80) \{ clearInterval(t); setTimeout(() => r(JSON.stringify(mobs.tally)), 400) \} \}, 100) \})"), 12.0) }
+            let frames = if one.1.hung { String("no") } else { try one.1.frames() }
+            let fine = state == "ready" and not one.1.hung and (i32.parse(frames) ?? 0) > 0 and not one.1.errors.any(|e| e.starts_with("threw")) and mobs.contains("\"models\"") and not mobs.contains("\"models\":0")
+            if not fine { found += 1 }
+            eprintln("{if fine { "ok   " } else { "FOUND" }} {name}: {if one.1.hung { String("hung") } else { state.copy() }}, {sent} KB sent, {frames} frames in 0.6 s {mobs} {one.1.errors[..one.1.errors.len().min(2)].join(" | ")}")
+            if not one.1.hung { try one.1.shot("{out}/pictures/{name}.png") }
+            one.1.close()
+        }
+    }
+    chrome.stop()
+    if not site.alive() {
+        found += 1
+        eprintln("FOUND the server stopped: {site.said()}")
+    }
+    site.stop()
+    if found > 0 { exit(1) }
+}

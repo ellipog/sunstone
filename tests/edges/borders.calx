@@ -1,0 +1,164 @@
+// Whether blocks look the same wherever they stand. A patch of random blocks of every kind, water and lava and
+// what's in water too, is put in the middle of a tile, over a tile's corner, over a region's corner, over 0, 0,
+// at the world's border, and in the middle of a tile again far off. The server must send every block of it with
+// the same sides and light each time.
+//
+//     calx run --release tests/edges/borders.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT [SEED]
+import std.bytes.{u16_le, u32_le}
+import std.env.{args}
+import std.fs.{absolute, exists, read_text}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+import std.process.{exit}
+import std.random.{Random}
+import look.{Names, read_names}
+import make.{OVERWORLD, age, land, level, put}
+import run.{Setup, Site, start}
+
+const WIDE: i32 = 32
+const TALL: i32 = 6
+
+// A block that's sent: its state, its sides, and the light at them.
+struct Seen {
+    id: u16
+    mask: u8
+    lights: List<u8>
+}
+
+// Every block's name with a random mix of its properties, now and then a plain one.
+fn kinds_of(path: String, r: mut Random) -> List<String> ! Error {
+    let root = try parse(try read_text(path) ?? String())
+    var out: List<String> = []
+    if let Json.Array(all) = root.get("blocks") ?? Json.Null {
+        for b in all {
+            let name = (b.at(0) ?? Json.Null).as_str() ?? String()
+            var props: List<String> = []
+            if let Json.Array(list) = b.at(3) ?? Json.Null {
+                for p in list {
+                    if let Json.Array(values) = p.at(2) ?? Json.Null {
+                        let v = r.pick(values) ?? Json.Null
+                        props.push("{(p.at(0) ?? Json.Null).as_str() ?? String()}={v.as_str() ?? String()}")
+                    }
+                }
+            }
+            out.push(if props.is_empty() { name } else { "{name} {props.join(",")}" })
+        }
+    }
+    return out
+}
+
+fn main() ! Error {
+    let a = args()
+    let out = try absolute(a[3])
+    if exists(out) { fail "{out} is there already; name a new folder" }
+    var r = Random.new(if a.len() > 5 { u64.parse(a[5]) ?? 1 } else { 1 })
+    let names: Names = try read_names(a[2])
+    var flags: List<u8> = []
+    if let Json.Array(all) = (try parse(try read_text(a[2]) ?? String())).get("flags") ?? Json.Null { for f in all { flags.push(u8.wrap(f.as_i64() ?? 0)) } }
+    let kinds = try kinds_of(a[2], mut r)
+    // The patch: mostly air, so that much of it shows, and a good deal of water, lava and glass.
+    var patch: List<(i32, i32, i32, String)> = []
+    let common = ["water", "water level=3", "lava", "lava level=2", "glass", "oak_leaves", "stone", "ice", "glowstone", "oak_slab type=bottom,waterlogged=true"]
+    for y in 0..TALL {
+        for z in 0..WIDE {
+            for x in 0..WIDE {
+                let what = match r.below(10) {
+                    0 | 1 => r.pick(kinds) ?? String("stone"),
+                    2 | 3 => String(common[r.index(common.len())]),
+                    _ => continue,
+                }
+                patch.push((x, y, z, what))
+            }
+        }
+    }
+    // Where its north-west corner goes. Far enough apart that none is near another.
+    let places: List<(String, i32, i32)> = [
+        ("in the middle of a tile", 1040, 1040), ("over a tile's corner", 1328, 1328), ("over a region's corner", 2032, 2032), ("over a region's side", 2544, 1808), ("over 0, 0", -16, -16),
+        ("at the border", 29999632, 29999632), ("at the other border", -29999856, 29999888), ("far off", -200176, 100368),
+    ]
+    let world = "{out}/world"
+    try level(world, "Borders", 1040, 64, 1040)
+    var chunks: List<(i32, i32, Tag)> = []
+    for (_, px, pz) in places {
+        // Two chunks more on every side, whole tiles of them, or the edge of the world would show.
+        for cz in (pz >> 4) - 6..(pz >> 4) + 8 {
+            for cx in (px >> 4) - 6..(px >> 4) + 8 {
+                var l = land()
+                for (x, y, z, what) in patch {
+                    if (px + x) >> 4 == cx and (pz + z) >> 4 == cz { l.edits.push(((px + x) & 15, 64 + y, (pz + z) & 15, what.copy())) }
+                }
+                chunks.push((cx, cz, l.chunk(cx, cz)))
+            }
+        }
+    }
+    try put("{world}/{OVERWORLD}", chunks)
+    try age("{world}/{OVERWORLD}")
+    var site = (try start(Setup { server: try absolute(a[0]), jar: a[1].copy(), port: a[4].copy() }, world, "{out}/server.log")) else { fail "it didn't start; see {out}/server.log" }
+    var found: usize = 0
+    var first = Map<(i32, i32, i32), Seen>()
+    for (k, (what, px, pz)) in places.enumerate() {
+        let here = try patch_at(site, flags, px, pz)
+        if k == 0 {
+            first = here
+            eprintln("      {patch.len()} blocks put down, {first.len()} places sent")
+            continue
+        }
+        var wrong: List<String> = []
+        for (at, s) in first {
+            let t = here.find(at) else {
+                wrong.push("{names.of(s.id)} at {at} isn't sent")
+                continue
+            }
+            if t.id != s.id { wrong.push("{names.of(s.id)} at {at} is {names.of(t.id)}") } else if t.mask != s.mask { wrong.push("{names.of(s.id)} at {at} shows sides {t.mask:08b}, not {s.mask:08b}") } else if t.lights != s.lights { wrong.push("{names.of(s.id)} at {at} has light {t.lights}, not {s.lights}") }
+        }
+        for (at, s) in here { if not first.contains(at) { wrong.push("{names.of(s.id)} at {at} is sent, and shouldn't be") } }
+        if wrong.is_empty() { eprintln("ok    {what}") } else {
+            found += 1
+            eprintln("FOUND {what}, {wrong.len()} blocks aren't as they are in the middle of a tile: {wrong[..wrong.len().min(4)].join("; ")}")
+        }
+    }
+    site.stop()
+    if found > 0 { exit(1) }
+}
+
+// The blocks of a patch as they're sent, by their places in it.
+fn patch_at(site: Site, flags: List<u8>, px: i32, pz: i32) -> Map<(i32, i32, i32), Seen> ! Error {
+    var out = Map<(i32, i32, i32), Seen>()
+    for tz in pz >> 6..((pz + WIDE - 1) >> 6) + 1 {
+        for tx in px >> 6..((px + WIDE - 1) >> 6) + 1 {
+            let b = site.ask("/tile/0/{tx}/{tz}").body
+            if b.len() < 28 { fail "/tile/0/{tx}/{tz} isn't a tile" }
+            let floor = i32.wrap(u32_le(b, 4))
+            let high = usize(u32_le(b, 8))
+            let n = usize(u32_le(b, 12))
+            let used = usize(u32_le(b, 24))
+            let kinds_at = 28 + high * 4 + used * 2
+            var i: usize = 0
+            var light = kinds_at + n * 5
+            let lit = usize(u32_le(b, 20))
+
+            for y in 0..high {
+                for _ in 0..u32_le(b, 28 + y * 4) {
+                    let id = u16_le(b, 28 + high * 4 + usize(u16_le(b, kinds_at + i * 2)) * 2)
+                    let spot = i32(u16_le(b, kinds_at + n * 2 + i * 2))
+                    let mask = b[kinds_at + n * 4 + i]
+                    i += 1
+                    // Only a solid block has a light for each side.
+                    let each = lights_of(flags, id, mask)
+                    let at = (tx * 64 + spot % 64 - px, floor + i32.wrap(y) - 64, tz * 64 + spot / 64 - pz)
+                    if at.0 >= 0 and at.0 < WIDE and at.2 >= 0 and at.2 < WIDE and at.1 >= 0 and at.1 < TALL { out.insert(at, Seen { id: id, mask: mask, lights: b[light..light + each] }) }
+                    light += each
+                }
+            }
+            if light != kinds_at + n * 5 + lit { fail "the lights of /tile/0/{tx}/{tz} don't add up" }
+        }
+    }
+    return out
+}
+
+fn lights_of(flags: List<u8>, id: u16, mask: u8) -> usize {
+    if flags[usize(id)] & 4 == 0 { return 1 }
+    var n: usize = 0
+    for d in 0u32..6 { if (u32(mask) >> d) & 1 == 1 { n += 1 } }
+    return n
+}

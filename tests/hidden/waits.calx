@@ -1,0 +1,101 @@
+// Asks whether something hidden can hold up the news of something that shows. `/events` waits until the
+// coarser tiles over a change are made again, for up to 3 seconds. If saves deep down keep those busy, then how
+// late a change on the ground is announced tells that somebody is at work underground nearby.
+//
+//     calx run --release tests/hidden/waits.calx -- SERVER CLIENT.jar BLOCKS.json WORLD NEW_FOLDER PORT
+//
+// Each round changes a block on the ground, by turns alone and with chunks being saved deep down in other
+// tiles of the same region all the while. It copies a region of WORLD, which is only read.
+import std.env.{args}
+import std.fs.{copy, exists, make_dir_all}
+import std.http.sse.{connect}
+import std.process.{exit}
+import std.thread
+import std.time.{Instant}
+import area.{read_area, read_table, steps}
+import clock.{middle, since, told}
+import edit.{hidden, put_blocks, read_chunk, save_chunk, surface}
+import scene.{serve}
+import tiles.{ask}
+
+const ROUNDS: usize = 32
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[4].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let folder = "{world}/dimensions/minecraft/overworld/region"
+    try make_dir_all(folder)
+    try copy("{a[3]}/dimensions/minecraft/overworld/region/r.0.0.mca", "{folder}/r.0.0.mca")
+    try copy("{a[3]}/level.dat", "{world}/level.dat")
+    let area = try read_area(folder, table, 0, 0, 32)
+    let far = steps(area, table)
+    var dry: List<(i32, i32)> = []
+    var rock: List<(i32, i32)> = []
+    for i in 0..64 {
+        let t = (i % 8, i / 8)
+        if dry.is_empty() and surface(area, table, t.0, t.1) != none { dry.push(t) } else if rock.len() < 6 and hidden(area, table, far, t.0, t.1) != none { rock.push(t) }
+    }
+    if dry.is_empty() or rock.len() < 6 { fail "this region has too little land to try this on" }
+    var child = try serve(a[0], a[1], world, a[5])
+    let url = "http://127.0.0.1:{a[5]}"
+    let ground = surface(area, table, dry[0].0, dry[0].1)!
+    let name = "[{dry[0].0},{dry[0].1}]"
+    // Someone has all of it on the screen.
+    for i in 0..64 { _ = try ask("{url}/tile/{i % 8}/{i / 8}") }
+    for i in 0..16 { _ = try ask("{url}/tile/0/1/{i % 4}/{i / 4}") }
+    for i in 0..4 { _ = try ask("{url}/tile/0/2/{i % 2}/{i / 2}") }
+    _ = try ask("{url}/tile/0/3/0/0")
+    _ = try ask("{url}/overview/0/0")
+    var stream = try connect("{url}/events")
+    var alone: List<f64> = []
+    var busy: List<f64> = []
+    for round in 0usize..ROUNDS {
+        // Until it's quiet: nothing said for as long as anything can be held back, and a bit.
+        var still = unsafe { Instant.now() }
+        while since(still) < 3600.0 {
+            if try stream.ready() {
+                _ = try stream.next()
+                still = unsafe { Instant.now() }
+            }
+            unsafe { thread.sleep(20000000) }
+        }
+        let is_busy = round % 2 == 1
+        var root = try read_chunk(folder, ground.0 >> 4, ground.2 >> 4)
+        put_blocks(mut root, [ground], ["gold_block", "iron_block", "diamond_block"][round % 3])
+        try save_chunk(folder, ground.0 >> 4, ground.2 >> 4, root)
+        let start = unsafe { Instant.now() }
+        var saves: usize = 0
+        var next_save = 0.0
+        var took = -1.0
+        while took < 0.0 and since(start) < 15000.0 {
+            if is_busy and since(start) >= next_save {
+                let t = rock[saves % rock.len()]
+                let at = hidden(area, table, far, t.0, t.1)!
+                var deep = try read_chunk(folder, at.0 >> 4, at.2 >> 4)
+                put_blocks(mut deep, [at], ["lapis_block", "coal_block"][saves / rock.len() % 2])
+                try save_chunk(folder, at.0 >> 4, at.2 >> 4, deep)
+                saves += 1
+                next_save = since(start) + 250.0
+            }
+            if try stream.ready() {
+                let e = (try stream.next()) else { break }
+                if e.data.contains(name) { took = since(start) }
+                continue
+            }
+            unsafe { thread.sleep(10000000) }
+        }
+        if took < 0.0 { fail "a change on the ground wasn't announced in 15 seconds" }
+        if is_busy { busy.push(took) } else { alone.push(took) }
+    }
+    stream.close()
+    child.kill()
+    _ = child.wait()
+    let share = told(busy, alone)
+    let there = share >= 0.85 and middle(busy) - middle(alone) > 200.0
+    println("  {if there { "FAILS" } else { "ok   " }} a change on the ground is announced after {middle(alone):.0} ms alone, and {middle(busy):.0} ms while chunks are saved deep down nearby: one tells which {share * 100.0:.0}% of the time")
+    println("    alone: {alone.map(|t| "{t:.0}").join(" ")}; with saves deep down: {busy.map(|t| "{t:.0}").join(" ")}")
+    println("{if there { 1 } else { 0 }} problems")
+    if there { exit(1) }
+}

@@ -1,0 +1,101 @@
+// Checks the files that are made as the server starts, for blocks, textures and mobs: they're the same for
+// every world, byte for byte and in their addresses, and say nothing of the world or the machine.
+//
+//     calx run --release tests/hidden/ready.calx -- SERVER CLIENT.jar BLOCKS.json WORLD NEW_FOLDER PORT
+import std.bytes.{find}
+import std.env.{args, user_name}
+import std.fs.{absolute, exists, real_path}
+import std.json.{Json, parse}
+import std.process.{exit}
+import std.thread
+import area.{read_table}
+import scene.{flat, serve, write_world}
+import tiles.{ask, unpack}
+
+const FILES: [str; 6] = ["blocks", "textures", "moving", "models", "shapes", "mobs"]
+
+struct Made {
+    name: String
+    address: String
+    head: String
+    body: List<u8>
+}
+
+fn files(server: String, jar: String, world: String, port: String) -> List<Made> ! Error {
+    var child = try serve(server, jar, world, port)
+    let url = "http://127.0.0.1:{port}"
+    var assets = Json.Null
+    // The mobs' come a little later.
+    for _ in 0..200 {
+        assets = (try parse(String.from_utf8(try unpack((try ask("{url}/world.json")).body)) ?? String())).get("assets") ?? Json.Null
+        if assets.len() >= FILES.len() { break }
+        unsafe { thread.sleep(100000000) }
+    }
+    var out: List<Made> = []
+    for name in assets.keys() {
+        let address = (assets.get(name) ?? Json.Null).as_str() ?? String()
+        let res = try ask("{url}{address}")
+        var head: List<String> = ["{res.status}"]
+        for h in res.headers { if h.name.to_lower_root() != "date" { head.push("{h.name}: {h.value}") } }
+        out.push(Made { name: name.copy(), address: address, head: head.join(", "), body: try unpack(res.body) })
+    }
+    // Addresses that aren't there mustn't say which are.
+    for path in ["/assets/", "/assets", "/assets/blocks.bin", "/assets/blocks-0.bin", "/assets/blocks.json", "/assets/look.bin", "/assets/../world.json", "/assets/blocks-1.bin?v=2"] {
+        let res = try ask("{url}{path}")
+        if res.status == 200 { println("  note  {path} gives {res.status} and {res.body.len()} bytes") }
+    }
+    child.kill()
+    _ = child.wait()
+    return out
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[4].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    var s = flat("a small world", 2, 2)
+    s.fill(20, 30, 58, 62, 20, 30, "diamond_block")
+    try write_world([s], world, table)
+    let real = try files(a[0], a[1], a[3], a[5])
+    let small = try files(a[0], a[1], world, a[5])
+    var bad = 0
+    for name in FILES {
+        if not real.any(|f| f.name == name) {
+            println("  FAILS there's no address for {name} in /world.json")
+            bad += 1
+        }
+    }
+    // What would tell of this machine or a world, if it were in one.
+    let jar = try absolute(a[1])
+    let secrets: List<String> = [String("/Users/"), String("/home/"), String(".jar"), String("level.dat"), String("region/"), user_name() ?? String("no name"), try real_path(a[3]), jar]
+    for f in real {
+        let same = small.find(|g| g.name == f.name) else {
+            println("  FAILS {f.name} is there for one world and not for the other")
+            bad += 1
+            continue
+        }
+        if same.address != f.address or same.body != f.body or same.head != f.head {
+            println("  FAILS {f.name} depends on the world: {f.address}, {f.body.len()} bytes, against {same.address}, {same.body.len()} bytes")
+            bad += 1
+        }
+        if not f.head.starts_with("200") or f.body.is_empty() {
+            println("  FAILS {f.address} gives {f.head}")
+            bad += 1
+        }
+        for word in secrets {
+            if holds(f.body, word.to_bytes()) or f.address.contains(word) {
+                println("  FAILS {f.name} has {word} in it")
+                bad += 1
+            }
+        }
+        println("  {f.name}: {f.address}, {f.body.len()} bytes")
+    }
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+fn holds(all: List<u8>, word: List<u8>) -> bool {
+    if let _ = find(all, word) { return true }
+    return false
+}

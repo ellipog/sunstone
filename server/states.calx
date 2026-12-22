@@ -1,0 +1,269 @@
+/// The game's block states, from data/blocks.json: which number each saved block has, and what the
+/// map needs to know about it.
+module server.states
+
+import std.fs.{read_text}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+
+/// The state is air.
+pub const AIR: u8 = 1
+/// The state holds water or lava.
+pub const FLUID: u8 = 2
+/// The state is a full, opaque cube, so nothing behind it shows.
+pub const SOLID: u8 = 4
+/// The state is water or lava itself, not a block standing in it.
+pub const PLAIN: u8 = 8
+/// The state closes a side or more, though it isn't `SOLID`.
+pub const CLOSER: u8 = 16
+/// It's never sent: plain air, or a place nothing is known of.
+pub const HIDDEN: u8 = 32
+/// How a state that isn't `SOLID` fills its place, in the two top bits. Nothing there is something small,
+/// such as a flower.
+pub const SIZE: u8 = 192
+/// It's leaves, which count as solid from further away.
+pub const LEAVES: u8 = 64
+/// It isn't a full cube, but fills most of its place, as stairs do.
+pub const PART: u8 = 128
+/// It's a full cube that can be seen through, such as ice or glass.
+pub const CLEAR: u8 = 192
+/// Every side is closed, as `closes` has them.
+pub const SHUT: u8 = 63
+
+/// A block the table doesn't know, such as a mod's, or a place in a chunk that isn't there. It counts
+/// as solid, so that nothing behind it shows, and leaves a hole.
+pub const UNKNOWN: u16 = 65535
+
+// How many states there can be, with `UNKNOWN` the last.
+const ALL: usize = 65536
+
+// Blocks that got a new name since 1.18, when chunks got the shape they have now.
+const RENAMED: [(str, str); 2] = [("minecraft:grass", "minecraft:short_grass"), ("minecraft:chain", "minecraft:iron_chain")]
+
+/// One property of a block, and where its value is in the block's state numbers.
+pub struct Property {
+    pub name: String
+    pub stride: u32
+    pub values: List<String>
+}
+
+/// A block, with the numbers of its first and its default state.
+pub struct Block {
+    pub first: u32
+    pub default: u32
+    pub count: u32
+    pub properties: List<Property>
+}
+
+pub struct States {
+    pub by_name: Map<String, Block>
+    /// What each state is, by its number: `AIR`, `FLUID`, `SOLID`, `PLAIN`, `CLOSER` and `HIDDEN`. There's
+    /// one for every number a `u16` holds, and those past the table's are as `UNKNOWN` is.
+    pub kinds: List<u8>
+    /// Which sides of each state are closed, a bit for each: down, up, north, south, west and east, from
+    /// the lowest. Nothing is seen through a closed side.
+    pub closes: List<u8>
+    /// Which sides each state covers whole. Past a closed side it doesn't cover whole, as beside a path,
+    /// a strip of the one block behind it shows.
+    pub covers: List<u8>
+    /// How much light each state gives, from 0 to 15.
+    pub glows: List<u8>
+    /// The state that stands for each from further away, where a cell holds a full cube, leaves or a
+    /// fluid: itself for those, and its full form for what fills most of its place or lies all over the
+    /// ground. `UNKNOWN` for the small things that are left out.
+    pub stands: List<u16>
+    // The first state of snow lying on another block, and how many there are.
+    snow: (u32, u32)
+}
+
+fn number(v: Json) -> u32 {
+    return u32.wrap(v.as_i64() ?? 0)
+}
+
+/// The table in the file at `path`.
+pub fn load_states(path: String) -> States ! Error {
+    let text = try read_text(path).context("reading {path}") ?? String()
+    return try read_states(text).context("reading {path}")
+}
+
+/// The table in `text`, the JSON of a data/blocks.json.
+pub fn read_states(text: String) -> States ! Error {
+    let root = try parse(text)
+    var kinds: List<u8> = [SOLID | HIDDEN; ALL]
+    var closes: List<u8> = [SHUT; ALL]
+    var glows: List<u8> = [0; ALL]
+    var by_name = Map<String, Block>()
+    var known: usize = 0
+    if let Json.Array(all) = root.get("flags") ?? Json.Null {
+        known = all.len()
+        if known >= ALL { fail "it has {known} block states, and the map has room for {ALL - 1}" }
+        for (i, f) in all.enumerate() {
+            kinds[i] = u8.wrap(number(f)) & (AIR | FLUID | SOLID)
+            glows[i] = u8.wrap(number(f) >> 4) & 15
+            // A table without `closes` still has the solid ones.
+            if kinds[i] & SOLID == 0 { closes[i] = 0 }
+        }
+    }
+    if let Json.Array(all) = root.get("closes") ?? Json.Null {
+        for (i, c) in all.enumerate() {
+            if i < known and kinds[i] & SOLID == 0 { closes[i] = u8.wrap(number(c)) & SHUT }
+        }
+    }
+    // A table without `covers` is an older one, and there what's closed is taken to be covered.
+    var covers = closes.copy()
+    if let Json.Array(all) = root.get("covers") ?? Json.Null {
+        for (i, c) in all.enumerate() {
+            if i < known and kinds[i] & SOLID == 0 { covers[i] = u8.wrap(number(c)) & closes[i] }
+        }
+    }
+    kinds[0] = kinds[0] | HIDDEN
+    if let Json.Array(all) = root.get("blocks") ?? Json.Null {
+        for b in all {
+            let name = (b.at(0) ?? Json.Null).as_str() ?? String()
+            let first = number(b.at(1) ?? Json.Null)
+            var count: u32 = 1
+            var properties: List<Property> = []
+            if let Json.Array(props) = b.at(3) ?? Json.Null {
+                for p in props {
+                    var values: List<String> = []
+                    if let Json.Array(vs) = p.at(2) ?? Json.Null {
+                        for v in vs { values.push(v.as_str() ?? String()) }
+                    }
+                    if values.is_empty() { continue }
+                    count *= u32.wrap(values.len())
+                    properties.push(Property { name: (p.at(0) ?? Json.Null).as_str() ?? String(), stride: number(p.at(1) ?? Json.Null).max(1), values: values })
+                }
+            }
+            if usize(first) + usize(count) > known { fail "{name} has states past the last one" }
+            for s in first..first + count {
+                if name == "minecraft:water" or name == "minecraft:lava" or name == "minecraft:bubble_column" { kinds[usize(s)] = kinds[usize(s)] | PLAIN }
+                if kinds[usize(s)] & SOLID == 0 and closes[usize(s)] != 0 { kinds[usize(s)] = kinds[usize(s)] | CLOSER }
+            }
+            by_name.insert(name, Block { first: first, default: number(b.at(2) ?? Json.Null), count: count, properties: properties })
+        }
+    }
+    if known == 0 or by_name.is_empty() { fail "it has no block states" }
+    var stands: List<u16> = [UNKNOWN; ALL]
+    for (name, b) in by_name {
+        let leaves = name.ends_with("_leaves")
+        let clear = is_clear_cube(name)
+        let form = full_form(by_name, name, b)
+        for s in b.first..b.first + b.count {
+            let i = usize(s)
+            if kinds[i] & SOLID != 0 {
+                stands[i] = u16.wrap(s)
+            } else if kinds[i] & PLAIN != 0 or leaves or clear {
+                if leaves { kinds[i] = kinds[i] | LEAVES } else if clear { kinds[i] = kinds[i] | CLEAR }
+                // However it flows, water is level from further away.
+                stands[i] = if name == "minecraft:bubble_column" { form } else { u16.wrap(b.default) }
+            } else if kinds[i] & AIR == 0 and form != UNKNOWN {
+                if name != "minecraft:snow" and not name.ends_with("carpet") { kinds[i] = kinds[i] | PART }
+                stands[i] = form
+            }
+        }
+    }
+    let snow = if let b = by_name.find("minecraft:snow") { (b.first, b.count) } else { (0u32, 0u32) }
+    return States { snow: snow, by_name: by_name, kinds: kinds, closes: closes, covers: covers, glows: glows, stands: stands }
+}
+
+fn is_clear_cube(name: String) -> bool {
+    if name.ends_with("glass") or name.ends_with("copper_grate") { return true }
+    for clear in ["ice", "frosted_ice", "slime_block", "honey_block", "mangrove_roots", "spawner", "beacon"] {
+        if name == "minecraft:{clear}" { return true }
+    }
+    return false
+}
+
+// The full cube that stands for a block that isn't one, or `UNKNOWN`: eight layers for snow, a double
+// slab for a slab or stairs, and for a path, a field or a carpet, which hide the ground they lie on, the
+// dirt, wool or moss they're made of.
+fn full_form(by_name: Map<String, Block>, name: String, b: Block) -> u16 {
+    if name == "minecraft:snow" { return u16.wrap(b.first + b.count - 1) }
+    if name.ends_with("_slab") or name.ends_with("_stairs") {
+        if let slab = by_name.find(name.replace("_stairs", "_slab")) { return doubled(slab) }
+        return UNKNOWN
+    }
+    var other = String()
+    if name == "minecraft:bubble_column" { other = "minecraft:water" }
+    if name == "minecraft:dirt_path" or name == "minecraft:farmland" { other = "minecraft:dirt" }
+    if name == "minecraft:powder_snow" { other = "minecraft:snow_block" }
+    if name.ends_with("moss_carpet") { other = name.replace("_carpet", "_block") } else if name.ends_with("_carpet") { other = name.replace("_carpet", "_wool") }
+    if let o = by_name.find(other) { return u16.wrap(o.default) }
+    return UNKNOWN
+}
+
+// A slab's state with both halves there, which is a full cube, or `UNKNOWN` for what isn't a slab.
+fn doubled(slab: Block) -> u16 {
+    var state = slab.default
+    var found = false
+    for p in slab.properties {
+        if let k = p.values.position(|v| v == "double") {
+            let now = (state - slab.first) / p.stride % u32.wrap(p.values.len())
+            state = state - now * p.stride + u32.wrap(k) * p.stride
+            found = true
+        }
+    }
+    return if found { u16.wrap(state) } else { UNKNOWN }
+}
+
+impl States {
+    /// Whether a state is snow lying on another block.
+    pub fn is_snow(self, id: u16) -> bool {
+        return u32(id) >= self.snow.0 and u32(id) < self.snow.0 + self.snow.1
+    }
+
+    /// The number of the state a chunk's palette entry names: a block's name alone, which is its
+    /// default state, or its name and properties. Both this version's keys and the older ones are
+    /// read. A block it doesn't know is `UNKNOWN`.
+    pub fn of(self, entry: Tag) -> u16 {
+        match entry {
+            String(name) => {
+                if let b = self.by_name.find(renamed(name)) { return u16.wrap(b.default) }
+                return UNKNOWN
+            },
+            Compound(parts) => {
+                // An entry in a palette of names and compounds, which NBT keeps as compounds alone.
+                if parts.len() == 1 {
+                    if let inner = parts.find("") { return self.of(inner) }
+                }
+                let b = self.by_name.find(renamed(name_of(entry))) else { return UNKNOWN }
+                var state = b.default
+                if let Tag.Compound(given) = parts.find("properties") { state = with_properties(b, given, state) }
+                if let Tag.Compound(given) = parts.find("Properties") { state = with_properties(b, given, state) }
+                return u16.wrap(state)
+            },
+            _ => return UNKNOWN,
+        }
+    }
+}
+
+/// The name of the block a palette entry names, or nothing.
+pub fn name_of(entry: Tag) -> String {
+    if let String(name) = entry { return name.copy() }
+    if let Compound(parts) = entry {
+        for key in ["id", "Name", ""] {
+            if let Tag.String(name) = parts.find(key) { return name.copy() }
+        }
+    }
+    return String()
+}
+
+fn renamed(name: String) -> String {
+    for (old, new) in RENAMED {
+        if name == old { return String(new) }
+    }
+    return name.copy()
+}
+
+fn with_properties(b: Block, given: LinkedMap<String, Tag>, start: u32) -> u32 {
+    var state = start
+    for p in b.properties {
+        if let Tag.String(value) = given.find(p.name) {
+            if let k = p.values.position(|v| v == value) {
+                let now = (state - b.first) / p.stride % u32.wrap(p.values.len())
+                state = state - now * p.stride + u32.wrap(k) * p.stride
+            }
+        }
+    }
+    return state
+}

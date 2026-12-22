@@ -1,0 +1,73 @@
+/// Compares pictures pixel by pixel: how many differ, by how much, and where the most are.
+///
+///     calx run --release tools/blocks/diff.calx -- BEFORE.png AFTER.png OUT.png [BEFORE AFTER OUT]...
+///
+/// OUT shows the second picture in grey, with what differs in red, brighter the more it does.
+import std.env.{args}
+import std.fs.{read, write}
+import std.image.png
+
+fn at(d: png.Decoded, i: usize, k: usize) -> i32 {
+    return i32(d.pixels[i * d.channels + k])
+}
+
+fn share(count: usize, all: usize) -> f64 {
+    return f64.nearest(count) * 100.0 / f64.nearest(all)
+}
+
+fn compare(before: String, after: String, out: String) ! Error {
+    let a = match png.decode(try read(before)) {
+        ok(d) => d,
+        err(e) => fail "{before}: {e}",
+    }
+    let b = match png.decode(try read(after)) {
+        ok(d) => d,
+        err(e) => fail "{after}: {e}",
+    }
+    if a.width != b.width or a.height != b.height { fail "{before} and {after} aren't the same size" }
+    let n = a.width * a.height
+    var over: [usize; 4] = [0; 4]
+    let limits: [i32; 4] = [0, 4, 16, 48]
+    var sum: u64 = 0
+    var most: i32 = 0
+    var way: [i64; 3] = [0; 3]
+    var pixels: List<u8> = []
+    pixels.reserve(n * 3)
+    // Which part of an 8 by 8 grid has the most that differ by over 16.
+    var parts: [usize; 64] = [0; 64]
+    for i in 0..n {
+        var worst: i32 = 0
+        for k in 0usize..3 {
+            way[k] += i64(at(b, i, k) - at(a, i, k))
+            let d = (at(a, i, k) - at(b, i, k)).abs()
+            sum += u64.wrap(d)
+            worst = worst.max(d)
+        }
+        most = most.max(worst)
+        for l in 0usize..4 {
+            if worst > limits[l] { over[l] += 1 }
+        }
+        if worst > 16 { parts[(i / a.width) * 8 / a.height * 8 + (i % a.width) * 8 / a.width] += 1 }
+        let grey = (at(b, i, 0) + at(b, i, 1) + at(b, i, 2)) / 6
+        let red = if worst > 4 { (grey + worst * 3 + 60).min(255) } else { grey }
+        let rest = if worst > 4 { grey / 3 } else { grey }
+        pixels.push(u8.wrap(red))
+        pixels.push(u8.wrap(rest))
+        pixels.push(u8.wrap(rest))
+    }
+    try write(out, png.encode(a.width, a.height, 3, pixels, 3))
+    var worst: usize = 0
+    for i in 1usize..64 {
+        if parts[i] > parts[worst] { worst = i }
+    }
+    println("{after}: {share(over[0], n):.3}% differ at all, {share(over[1], n):.3}% by over 4, {share(over[2], n):.3}% by over 16, {share(over[3], n):.3}% by over 48; {f64.nearest(sum) / f64.nearest(n * 3):.4} on average (red {f64.nearest(way[0]) / f64.nearest(n):+.3}, green {f64.nearest(way[1]) / f64.nearest(n):+.3}, blue {f64.nearest(way[2]) / f64.nearest(n):+.3}), {most} at most; the most in column {worst % 8 + 1} of 8, row {worst / 8 + 1}")
+}
+
+fn main() ! Error {
+    let a = args()
+    var i: usize = 0
+    while i + 2 < a.len() {
+        try compare(a[i].copy(), a[i + 1].copy(), a[i + 2].copy())
+        i += 3
+    }
+}

@@ -1,0 +1,711 @@
+/// The blocks the game draws with code instead of a model, such as chests, banners and skulls. Each is
+/// boxes hung on one another, in 16ths of a block, as the game's own models have them, and a way to
+/// place them in the block. Their textures are wider than a block's, so they're cut into windows.
+module server.figures
+
+import std.java.math.{PI, cos, sin}
+
+/// A block state: its block's name and its properties.
+pub struct State {
+    pub name: String
+    pub props: List<(String, String)>
+}
+
+impl State {
+    /// A property's value, or nothing if the block has no such property.
+    pub fn get(self, key: String) -> String? {
+        for (k, v) in self.props {
+            if k == key { return some(v.copy()) }
+        }
+        return none
+    }
+}
+
+/// A point moved, turned or stretched.
+pub enum Step {
+    Move(f64, f64, f64)
+    /// Around an axis, in degrees, about 0, 0, 0.
+    Turn(usize, f64)
+    Size(f64, f64, f64)
+}
+
+// The faces of a box, a bit each, in the order they're drawn: down, up, west, north, east and south.
+const D: u8 = 1
+const U: u8 = 2
+const W: u8 = 4
+const N: u8 = 8
+const E: u8 = 16
+const S: u8 = 32
+const ROUND: u8 = 60
+const ALL: u8 = 63
+
+// A box: where its faces start on the texture, its corner and size, how far it's blown up, and which
+// faces show.
+struct Slab {
+    uv: [f64; 2]
+    from: [f64; 3]
+    size: [f64; 3]
+    grow: f64
+    faces: u8
+    mirror: bool
+}
+
+struct Limb {
+    at: [f64; 3]
+    // Around x, y and z, in radians.
+    turn: [f64; 3]
+    scale: f64
+    boxes: List<Slab>
+    limbs: List<Limb>
+}
+
+/// Something a block has besides its model.
+pub struct Figure {
+    /// In textures/entity.
+    pub texture: String
+    /// How many pixels wide the game's own texture is.
+    pub wide: f64
+    limbs: List<Limb>
+    place: List<Step>
+    pub color: [u8; 3]?
+    /// Whether the texture has holes that show what's behind.
+    pub holes: bool
+}
+
+/// One face of a box: its corners, and where each is on the texture, in its pixels.
+pub struct Face {
+    pub corners: [[f64; 3]; 4]
+    pub uv: [f64; 8]
+}
+
+/// A window on a texture, in the pixels of the game's own: its corner, how wide it is, and how far to
+/// the right and down it's used. The rest of it is left clear.
+pub struct Window {
+    pub u: f64
+    pub v: f64
+    pub size: f64
+    pub right: f64
+    pub bottom: f64
+}
+
+pub struct Windows {
+    /// How many pixels wide the game's own texture is, whatever a pack's is.
+    pub wide: f64
+    pub at: List<Window>
+}
+
+const NOWHERE: [f64; 3] = [0.0, 0.0, 0.0]
+
+/// A point turned around an axis, by `degrees`, about `o`.
+pub fn turned(p: [f64; 3], axis: usize, degrees: f64, o: [f64; 3]) -> [f64; 3] {
+    if degrees == 0.0 { return p }
+    let r = degrees * PI / 180.0
+    let c = cos(r)
+    let s = sin(r)
+    let a = (axis + 1) % 3
+    let b = (axis + 2) % 3
+    var out = p
+    let pa = p[a] - o[a]
+    let pb = p[b] - o[b]
+    out[a] = o[a] + pa * c - pb * s
+    out[b] = o[b] + pa * s + pb * c
+    return out
+}
+
+// One step after another, the last first, as the game's stack of poses has them.
+fn placed(steps: List<Step>, start: [f64; 3]) -> [f64; 3] {
+    var p = start
+    for i in 0..steps.len() {
+        match steps[steps.len() - 1 - i] {
+            Move(x, y, z) => p = [p[0] + x, p[1] + y, p[2] + z],
+            Turn(axis, degrees) => p = turned(p, axis, degrees, NOWHERE),
+            Size(x, y, z) => p = [p[0] * x, p[1] * y, p[2] * z],
+        }
+    }
+    return p
+}
+
+fn box(u: f64, v: f64, from: [f64; 3], size: [f64; 3]) -> Slab {
+    return Slab { uv: [u, v], from: from, size: size, grow: 0.0, faces: ALL, mirror: false }
+}
+
+fn faced(u: f64, v: f64, from: [f64; 3], size: [f64; 3], faces: u8) -> Slab {
+    return Slab { uv: [u, v], from: from, size: size, grow: 0.0, faces: faces, mirror: false }
+}
+
+fn grown(u: f64, v: f64, from: [f64; 3], size: [f64; 3], grow: f64, faces: u8) -> Slab {
+    return Slab { uv: [u, v], from: from, size: size, grow: grow, faces: faces, mirror: false }
+}
+
+fn mirrored(u: f64, v: f64, from: [f64; 3], size: [f64; 3]) -> Slab {
+    return Slab { uv: [u, v], from: from, size: size, grow: 0.0, faces: ALL, mirror: true }
+}
+
+fn limb(at: [f64; 3], turn: [f64; 3], boxes: own List<Slab>) -> Limb {
+    return Limb { at: at, turn: turn, scale: 1.0, boxes: boxes, limbs: [] }
+}
+
+fn plain(boxes: own List<Slab>) -> Limb {
+    return limb(NOWHERE, NOWHERE, boxes)
+}
+
+fn holding(at: [f64; 3], turn: [f64; 3], boxes: own List<Slab>, limbs: own List<Limb>) -> Limb {
+    return Limb { at: at, turn: turn, scale: 1.0, boxes: boxes, limbs: limbs }
+}
+
+/// Every face of a figure, placed in its block.
+pub fn faces_of(f: Figure) -> List<Face> {
+    var out: List<Face> = []
+    add_faces(f.limbs, f.place, mut out)
+    return out
+}
+
+fn add_faces(limbs: List<Limb>, place: List<Step>, out: mut List<Face>) {
+    let degrees = 180.0 / PI
+    for l in limbs {
+        var here = place.copy()
+        here.push(Step.Move(l.at[0], l.at[1], l.at[2]))
+        here.push(Step.Turn(2, l.turn[2] * degrees))
+        here.push(Step.Turn(1, l.turn[1] * degrees))
+        here.push(Step.Turn(0, l.turn[0] * degrees))
+        here.push(Step.Size(l.scale, l.scale, l.scale))
+        for b in l.boxes {
+            var x0 = b.from[0] - b.grow
+            var x1 = b.from[0] + b.size[0] + b.grow
+            if b.mirror {
+                let left = x0
+                x0 = x1
+                x1 = left
+            }
+            let y0 = b.from[1] - b.grow
+            let y1 = b.from[1] + b.size[1] + b.grow
+            let z0 = b.from[2] - b.grow
+            let z1 = b.from[2] + b.size[2] + b.grow
+            let (w, h, d) = (b.size[0], b.size[1], b.size[2])
+            let (u, v) = (b.uv[0], b.uv[1])
+            for k in 0..6 {
+                if u32(b.faces) >> k & 1 == 0 { continue }
+                let (corners, part): ([[f64; 3]; 4], [f64; 4]) = match k {
+                    0 => ([[x1, y0, z1], [x0, y0, z1], [x0, y0, z0], [x1, y0, z0]], [u + d, v, u + d + w, v + d]),
+                    1 => ([[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]], [u + d + w, v + d, u + d + w + w, v]),
+                    2 => ([[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], [u, v + d, u + d, v + d + h]),
+                    3 => ([[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], [u + d, v + d, u + d + w, v + d + h]),
+                    4 => ([[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], [u + d + w, v + d, u + d + w + d, v + d + h]),
+                    _ => ([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], [u + d + w + d, v + d, u + d + w + d + w, v + d + h]),
+                }
+                let (u0, v0, u1, v1) = (part[0], part[1], part[2], part[3])
+                let at = [placed(here, corners[0]), placed(here, corners[1]), placed(here, corners[2]), placed(here, corners[3])]
+                if b.mirror {
+                    out.push(Face { corners: [at[3], at[2], at[1], at[0]], uv: [u1, v1, u0, v1, u0, v0, u1, v0] })
+                } else {
+                    out.push(Face { corners: at, uv: [u1, v0, u0, v0, u0, v1, u1, v1] })
+                }
+            }
+        }
+        add_faces(l.limbs, here, mut out)
+    }
+}
+
+// Only what shows of a closed chest: not the inside of its lid, nor where two halves meet.
+fn chest(x: f64, wide: f64, lock: f64, lock_wide: f64, sides: u8) -> List<Limb> {
+    return [
+        plain([faced(0.0, 19.0, [x, 0.0, 1.0], [wide, 10.0, 14.0], D | sides)]),
+        limb([0.0, 9.0, 1.0], NOWHERE, [
+            faced(0.0, 0.0, [x, 0.0, 0.0], [wide, 5.0, 14.0], U | sides),
+            faced(0.0, 0.0, [lock, -2.0, 14.0], [lock_wide, 4.0, 1.0], D | U | (sides & ~N)),
+        ]),
+    ]
+}
+
+fn chest_half(kind: String) -> List<Limb> {
+    if kind == "left" { return chest(0.0, 15.0, 0.0, 1.0, N | E | S) }
+    if kind == "right" { return chest(1.0, 15.0, 15.0, 1.0, W | N | S) }
+    return chest(1.0, 14.0, 7.0, 2.0, ROUND)
+}
+
+const CHESTS: [(str, str); 7] = [
+    ("chest", "normal"), ("trapped_chest", "trapped"), ("ender_chest", "ender"), ("copper_chest", "copper"), ("exposed_copper_chest", "copper_exposed"),
+    ("weathered_copper_chest", "copper_weathered"), ("oxidized_copper_chest", "copper_oxidized"),
+]
+
+// The lid's notches and the tabs of the base that fill them are one pixel for one, on the same plane.
+fn shulker() -> List<Limb> {
+    return [limb([0.0, 24.0, 0.0], NOWHERE, [
+        faced(0.0, 28.0, [-8.0, -8.0, -8.0], [16.0, 8.0, 16.0], U | ROUND),
+        faced(0.0, 0.0, [-8.0, -16.0, -8.0], [16.0, 12.0, 16.0], D | ROUND),
+    ])]
+}
+
+fn head() -> List<Limb> {
+    return [plain([box(0.0, 0.0, [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0])])]
+}
+
+fn hat() -> List<Limb> {
+    return [plain([grown(32.0, 0.0, [-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], 0.25, ALL)])]
+}
+
+fn piglin() -> List<Limb> {
+    return [holding(NOWHERE, NOWHERE, [
+        box(0.0, 0.0, [-5.0, -8.0, -4.0], [10.0, 8.0, 8.0]), box(31.0, 1.0, [-2.0, -4.0, -5.0], [4.0, 4.0, 1.0]),
+        box(2.0, 4.0, [2.0, -2.0, -5.0], [1.0, 2.0, 1.0]), box(2.0, 0.0, [-3.0, -2.0, -5.0], [1.0, 2.0, 1.0]),
+    ], [
+        limb([4.5, -6.0, 0.0], [0.0, 0.0, -0.7], [box(51.0, 6.0, [0.0, 0.0, -2.0], [1.0, 5.0, 4.0])]),
+        limb([-4.5, -6.0, 0.0], [0.0, 0.0, 0.7], [box(39.0, 6.0, [-1.0, 0.0, -2.0], [1.0, 5.0, 4.0])]),
+    ])]
+}
+
+fn dragon() -> List<Limb> {
+    return [Limb {
+        at: [0.0, -7.986666, 0.0], turn: NOWHERE, scale: 0.75,
+        boxes: [
+            box(176.0, 44.0, [-6.0, -1.0, -24.0], [12.0, 5.0, 16.0]), box(112.0, 30.0, [-8.0, -8.0, -10.0], [16.0, 16.0, 16.0]),
+            mirrored(0.0, 0.0, [-5.0, -12.0, -4.0], [2.0, 4.0, 6.0]), mirrored(112.0, 0.0, [-5.0, -3.0, -22.0], [2.0, 2.0, 4.0]),
+            box(0.0, 0.0, [3.0, -12.0, -4.0], [2.0, 4.0, 6.0]), box(112.0, 0.0, [3.0, -3.0, -22.0], [2.0, 2.0, 4.0]),
+        ],
+        limbs: [limb([0.0, 4.0, -8.0], [0.2, 0.0, 0.0], [box(176.0, 65.0, [-6.0, 0.0, -16.0], [12.0, 4.0, 16.0])])],
+    }]
+}
+
+// The mobs whose heads are blocks, each with its texture, how wide that is, and whether it has a hat.
+const SKULLS: [(str, str, f64, bool); 7] = [
+    ("skeleton_skull", "skeleton/skeleton", 64.0, false), ("wither_skeleton_skull", "skeleton/wither_skeleton", 64.0, false),
+    ("zombie_head", "zombie/zombie", 64.0, true), ("creeper_head", "creeper/creeper", 64.0, false),
+    ("player_head", "player/wide/steve", 64.0, true), ("piglin_head", "piglin/piglin", 64.0, false),
+    ("dragon_head", "enderdragon/dragon", 256.0, false),
+]
+
+fn skull(name: str) -> List<Limb> {
+    if name == "piglin_head" { return piglin() }
+    if name == "dragon_head" { return dragon() }
+    return head()
+}
+
+fn flag(y: f64, z: f64) -> List<Limb> {
+    return [limb([0.0, y, z], [-0.0125 * PI, 0.0, 0.0], [box(0.0, 0.0, [-10.0, 0.0, -2.0], [20.0, 40.0, 1.0])])]
+}
+
+fn pole() -> List<Limb> {
+    return [plain([box(44.0, 0.0, [-1.0, -42.0, -1.0], [2.0, 42.0, 2.0]), box(0.0, 42.0, [-10.0, -44.0, -1.0], [20.0, 2.0, 2.0])])]
+}
+
+fn wall_pole() -> List<Limb> {
+    return [plain([box(0.0, 42.0, [-10.0, -20.5, 9.5], [20.0, 2.0, 2.0])])]
+}
+
+// The dyes' colours, as banners take them.
+const DYES: [(str, u32); 16] = [
+    ("white", 0xF9FFFE), ("orange", 0xF9801D), ("magenta", 0xC74EBD), ("light_blue", 0x3AB3DA), ("yellow", 0xFED83D), ("lime", 0x80C71F), ("pink", 0xF38BAA), ("gray", 0x474F52),
+    ("light_gray", 0x9D9D97), ("cyan", 0x169C9C), ("purple", 0x8932B8), ("blue", 0x3C44AA), ("brown", 0x835432), ("green", 0x5E7C16), ("red", 0xB02E26), ("black", 0x1D1D21),
+]
+
+fn pot() -> List<Limb> {
+    return [
+        limb([0.0, 37.0, 16.0], [PI, 0.0, 0.0], [
+            grown(0.0, 0.0, [4.0, 17.0, 4.0], [8.0, 3.0, 8.0], -0.1, ALL), grown(0.0, 5.0, [5.0, 20.0, 5.0], [6.0, 1.0, 6.0], 0.2, ROUND),
+        ]),
+        limb([1.0, 16.0, 1.0], NOWHERE, [faced(-14.0, 13.0, NOWHERE, [14.0, 0.0, 14.0], U)]),
+        limb([1.0, 0.0, 1.0], NOWHERE, [faced(-14.0, 13.0, NOWHERE, [14.0, 0.0, 14.0], D)]),
+    ]
+}
+
+fn pot_sides() -> List<Limb> {
+    return [
+        limb([15.0, 16.0, 1.0], [0.0, 0.0, PI], [pot_side()]),
+        limb([1.0, 16.0, 1.0], [0.0, -PI / 2.0, PI], [pot_side()]),
+        limb([15.0, 16.0, 15.0], [0.0, PI / 2.0, PI], [pot_side()]),
+        limb([1.0, 16.0, 15.0], [PI, 0.0, 0.0], [pot_side()]),
+    ]
+}
+
+fn pot_side() -> Slab {
+    return faced(1.0, 0.0, NOWHERE, [14.0, 16.0, 0.0], N)
+}
+
+fn conduit() -> List<Limb> {
+    return [plain([box(0.0, 0.0, [-3.0, -3.0, -3.0], [6.0, 6.0, 6.0])])]
+}
+
+fn bell() -> List<Limb> {
+    return [holding([8.0, 12.0, 8.0], NOWHERE, [box(0.0, 0.0, [-3.0, -6.0, -3.0], [6.0, 7.0, 6.0])], [
+        limb([-8.0, -12.0, -8.0], NOWHERE, [box(0.0, 13.0, [4.0, 4.0, 4.0], [8.0, 2.0, 8.0])]),
+    ])]
+}
+
+// A book, opened as far as `open` says, with its loose pages at two places between its covers. A shut
+// one's covers are a little further apart than the game's, whose pages all but touch them.
+fn book(open: f64, first: f64, second: f64) -> List<Limb> {
+    let x = sin(open)
+    let apart = if open != 0.0 { 1.0 } else { 1.3 }
+    var out: List<Limb> = [
+        limb([0.0, 0.0, -apart], [0.0, PI + open, 0.0], [faced(0.0, 0.0, [-6.0, -5.0, 0.0], [6.0, 10.0, 0.0], N | S)]),
+        limb([0.0, 0.0, apart], [0.0, -open, 0.0], [faced(16.0, 0.0, [0.0, -5.0, 0.0], [6.0, 10.0, 0.0], N | S)]),
+        limb(NOWHERE, [0.0, PI / 2.0, 0.0], [faced(12.0, 0.0, [-1.0, -5.0, 0.0], [2.0, 10.0, 0.0], N | S)]),
+        limb([x, 0.0, 0.0], [0.0, open, 0.0], [box(0.0, 10.0, [0.0, -4.0, -0.99], [5.0, 8.0, 1.0])]),
+        limb([x, 0.0, 0.0], [0.0, -open, 0.0], [box(12.0, 10.0, [0.0, -4.0, -0.01], [5.0, 8.0, 1.0])]),
+    ]
+    if open != 0.0 {
+        for at in [first, second] {
+            out.push(limb([x, 0.0, 0.0], [0.0, open - open * 2.0 * at, 0.0], [faced(24.0, 10.0, [0.0, -4.0, 0.0], [5.0, 8.0, 0.0], N | S)]))
+        }
+    }
+    return out
+}
+
+fn golem_head(dx: f64, dy: f64, dz: f64, x: f64) -> List<Slab> {
+    return [
+        grown(0.0, 0.0, [-4.0, -5.0 + dy, -5.0 + dz], [8.0, 5.0, 10.0], 0.015, ALL), box(56.0, 0.0, [-1.0 + x, -2.0 + dy, -6.0 + dz], [2.0, 3.0, 2.0]),
+        box(37.0, 8.0, [-1.0 + x, -9.0 + dy, -1.0 + dx], [2.0, 4.0, 2.0]), box(37.0, 0.0, [-2.0, -13.0 + dy, -2.0 + dx], [4.0, 4.0, 4.0]),
+    ]
+}
+
+const ARM: [f64; 3] = [3.0, 10.0, 4.0]
+const LEG: [f64; 3] = [4.0, 5.0, 4.0]
+const POSES: [str; 4] = ["standing", "running", "sitting", "star"]
+
+fn golem(pose: String) -> List<Limb> {
+    let half = -PI / 2.0
+    if pose == "running" {
+        return [
+            holding([-1.064, -5.0, 0.0], NOWHERE, [], [
+                limb([1.1, 0.1, 0.7], [0.1204, -0.0064, -0.0779], [box(0.0, 15.0, [-4.02, -6.116, -3.5], [8.0, 6.0, 6.0])]),
+                limb([0.7, -5.6, -1.8], NOWHERE, golem_head(0.0, -0.1, 0.0, -0.02)),
+                holding([-4.0, -6.0, 0.0], NOWHERE, [], [limb([0.7, -0.248, -1.62], [1.0036, 0.0, 0.0], [box(36.0, 16.0, [-3.052, -1.11, -2.036], ARM)])]),
+                holding([4.0, -6.0, 0.0], NOWHERE, [], [limb([0.732, 0.0, 0.0], [-0.8715, -0.0535, -0.0449], [box(50.0, 16.0, [0.032, -1.1, -2.0], ARM)])]),
+            ]),
+            holding([-3.064, -5.0, 0.0], NOWHERE, [], [limb([1.048, 0.0, -0.9], [-0.8727, 0.0, 0.0], [box(0.0, 27.0, [-1.856, -0.1, -1.09], LEG)])]),
+            holding([0.936, -5.0, 0.0], NOWHERE, [], [limb([1.0, 0.0, 0.0], [0.7854, 0.0, 0.0], [box(16.0, 27.0, [-2.088, -0.1, -2.0], LEG)])]),
+        ]
+    }
+    if pose == "sitting" {
+        return [
+            holding([0.0, -3.0, 2.325], NOWHERE, [box(3.0, 19.0, [-3.0, -4.0, -4.525], [6.0, 1.0, 6.0]), box(0.0, 15.0, [-4.0, -3.0, -3.525], [8.0, 6.0, 6.0])], [
+                limb([0.0, -1.0, -4.325], [0.0, 0.0, PI], [box(3.0, 18.0, [-4.0, -3.0, -2.2], [8.0, 6.0, 3.0])]),
+                limb([0.0, -6.0, -0.2], NOWHERE, golem_head(-2.3, 2.0, -2.325, 0.0)),
+                holding([-4.0, -5.6, -1.8], [0.4363, 0.0, 0.0], [], [limb([0.0, 0.0893, 0.1198], [-1.0472, 0.0, 0.0], [box(36.0, 16.0, [-3.075, -0.9733, -1.9966], ARM)])]),
+                holding([4.0, -5.6, -1.7], [0.4363, 0.0, 0.0], [], [limb([0.0, -0.0015, -0.0808], [-1.0472, 0.0, 0.0], [box(50.0, 16.0, [0.075, -1.0443, -1.8997], ARM)])]),
+            ]),
+            holding([-2.1, -2.1, -2.075], NOWHERE, [], [limb([0.05, -1.9, 1.075], [half, 0.0, 0.0], [box(0.0, 27.0, [-2.0, 0.975, 0.0], LEG)])]),
+            holding([2.0, -2.0, -2.075], NOWHERE, [], [limb([0.05, -2.0, 1.075], [half, 0.0, 0.0], [box(16.0, 27.0, [-2.0, 0.975, 0.0], LEG)])]),
+        ]
+    }
+    let body = box(0.0, 15.0, [-4.0, -6.0, -3.0], [8.0, 6.0, 6.0])
+    let top = limb([0.0, -6.0, 0.0], NOWHERE, golem_head(0.0, 0.0, 0.0, 0.0))
+    if pose == "star" {
+        return [
+            holding([0.0, -5.0, 0.0], NOWHERE, [body], [
+                top,
+                holding([-4.0, -6.0, 0.0], NOWHERE, [], [limb([1.0, 1.0, 0.0], [0.0, 0.0, 1.9199], [box(36.0, 16.0, [-1.5, -5.0, -2.0], ARM)])]),
+                holding([4.0, -6.0, 0.0], NOWHERE, [], [limb([-1.0, 1.0, 0.0], [0.0, 0.0, -1.9199], [box(50.0, 16.0, [-1.5, -5.0, -2.0], ARM)])]),
+            ]),
+            holding([-3.0, -5.0, 0.0], NOWHERE, [], [limb([0.35, 2.0, 0.01], [0.0, 0.0, 0.2618], [box(0.0, 27.0, [-2.0, -2.5, -2.0], LEG)])]),
+            holding([1.0, -5.0, 0.0], NOWHERE, [], [limb([1.65, 2.0, 0.0], [0.0, 0.0, -0.2618], [box(16.0, 27.0, [-2.0, -2.5, -2.0], LEG)])]),
+        ]
+    }
+    return [
+        holding([0.0, -5.0, 0.0], NOWHERE, [body], [
+            top, limb([-4.0, -6.0, 0.0], NOWHERE, [box(36.0, 16.0, [-3.0, -1.0, -2.0], ARM)]), limb([4.0, -6.0, 0.0], NOWHERE, [box(50.0, 16.0, [0.0, -1.0, -2.0], ARM)]),
+        ]),
+        limb([0.0, -5.0, 0.0], NOWHERE, [box(0.0, 27.0, [-4.0, 0.0, -2.0], LEG), box(16.0, 27.0, [0.0, 0.0, -2.0], LEG)]),
+    ]
+}
+
+const AGES: [(str, str); 4] = [("", ""), ("exposed_", "_exposed"), ("weathered_", "_weathered"), ("oxidized_", "_oxidized")]
+
+// The end portal's stars, which the game draws deep behind its face. Here they lie on it, a different
+// part of them for each of four looks.
+fn portal(k: f64) -> List<Limb> {
+    return [plain([
+        faced(k * 64.0, 0.0, [0.0, 12.0, 0.0], [16.0, 0.0, 16.0], U), faced(k * 64.0, 0.0, [0.0, 6.0, 0.0], [16.0, 0.0, 16.0], D),
+    ])]
+}
+
+fn gateway() -> List<Limb> {
+    return [plain([box(0.0, 64.0, NOWHERE, [16.0, 16.0, 16.0])])]
+}
+
+const STARS: [u8; 3] = [140, 235, 220]
+
+// Degrees the game turns what looks a way, from south round by west.
+fn around(facing: String) -> f64 {
+    return if facing == "west" { 90.0 } else if facing == "north" { 180.0 } else if facing == "east" { 270.0 } else { 0.0 }
+}
+
+// How a box that opens upwards lies when it opens another way.
+fn lying(facing: String) -> List<Step> {
+    if facing == "down" { return [Step.Turn(0, 180.0)] }
+    if facing == "south" { return [Step.Turn(0, 90.0)] }
+    if facing == "north" { return [Step.Turn(0, 90.0), Step.Turn(2, 180.0)] }
+    if facing == "west" { return [Step.Turn(0, 90.0), Step.Turn(2, 90.0)] }
+    if facing == "east" { return [Step.Turn(0, 90.0), Step.Turn(2, -90.0)] }
+    return []
+}
+
+fn figure(texture: String, wide: f64, limbs: own List<Limb>, place: own List<Step>) -> Figure {
+    return Figure { texture: texture.copy(), wide: wide, limbs: limbs, place: place, color: none, holes: false }
+}
+
+/// The figures a state has besides its model, for each of the looks its place can pick, or no looks.
+pub fn figures_of(state: State) -> List<List<Figure>> {
+    let name = state.name.trim_prefix("minecraft:").trim_prefix(if state.name.starts_with("minecraft:") { "waxed_" } else { "" })
+    let facing = state.get("facing") ?? String()
+    let to = around(facing)
+    for (block, kind) in CHESTS {
+        if name != block { continue }
+        let half = state.get("type") ?? String("single")
+        let end = if half == "single" { String() } else { "_{half}" }
+        return [[figure("chest/{kind}{end}", 64.0, chest_half(half), [Step.Move(8.0, 0.0, 8.0), Step.Turn(1, -to), Step.Move(-8.0, 0.0, -8.0)])]]
+    }
+    if name.ends_with("shulker_box") {
+        let dye = name.trim_suffix("shulker_box")
+        var place: List<Step> = [Step.Move(8.0, 8.0, 8.0)]
+        for s in lying(facing) { place.push(s) }
+        place.push(Step.Size(1.0, -1.0, -1.0))
+        place.push(Step.Move(0.0, -16.0, 0.0))
+        var f = figure(if dye.is_empty() { String("shulker/shulker") } else { "shulker/shulker_{dye[..dye.len() - 1]}" }, 64.0, shulker(), place)
+        f.holes = true
+        return [[f]]
+    }
+    let wall = name.contains("_wall_")
+    let standing = if let (a, b) = name.split_once("_wall_") { "{a}_{b}" } else { name.copy() }
+    for (block, texture, wide, has_hat) in SKULLS {
+        if standing != block { continue }
+        let (dx, dz) = if not wall { (0.0, 0.0) } else if facing == "south" { (0.0, 1.0) } else if facing == "west" { (-1.0, 0.0) } else if facing == "north" { (0.0, -1.0) } else { (1.0, 0.0) }
+        let turn = if wall { to + 180.0 } else { number(state, "rotation") * 22.5 }
+        let place: List<Step> = [Step.Move(8.0 - dx * 4.0, if wall { 4.0 } else { 0.0 }, 8.0 - dz * 4.0), Step.Turn(1, -turn), Step.Size(-1.0, -1.0, 1.0)]
+        var first = figure(texture, wide, skull(block), place.copy())
+        first.holes = wide == 256.0
+        var out: List<Figure> = [first]
+        if has_hat {
+            var over = figure(texture, wide, hat(), place)
+            over.holes = true
+            out.push(over)
+        }
+        return [out]
+    }
+    if name.ends_with("_banner") {
+        let hangs = name.ends_with("_wall_banner")
+        let dye = name.trim_suffix(if hangs { "_wall_banner" } else { "_banner" })
+        for (called, n) in DYES {
+            if dye != called { continue }
+            let share = 2.0 / 3.0
+            let place: List<Step> = [Step.Move(8.0, 0.0, 8.0), Step.Turn(1, -(if hangs { to } else { number(state, "rotation") * 22.5 })), Step.Size(share, -2.0 / 3.0, -2.0 / 3.0)]
+            var cloth = figure("banner/base", 64.0, if hangs { flag(-20.5, 10.5) } else { flag(-44.0, 0.0) }, place.copy())
+            cloth.color = some([u8.wrap(n >> 16), u8.wrap(n >> 8), u8.wrap(n)])
+            return [[figure("banner/banner_base", 64.0, if hangs { wall_pole() } else { pole() }, place), cloth]]
+        }
+    }
+    if name.ends_with("copper_golem_statue") {
+        let start = name.trim_suffix("copper_golem_statue")
+        var age = ""
+        for (called, end) in AGES {
+            if start == called { age = end }
+        }
+        var f = figure("copper_golem/copper_golem{age}", 64.0, golem(state.get("copper_golem_pose") ?? String()), [Step.Move(8.0, 0.0, 8.0), Step.Turn(1, -to - 180.0), Step.Turn(2, 180.0)])
+        f.holes = true
+        return [[f]]
+    }
+    if name == "decorated_pot" {
+        let place: List<Step> = [Step.Move(8.0, 0.0, 8.0), Step.Turn(1, 180.0 - to), Step.Move(-8.0, 0.0, -8.0)]
+        return [[figure("decorated_pot/decorated_pot_base", 32.0, pot(), place.copy()), figure("decorated_pot/decorated_pot_side", 16.0, pot_sides(), place)]]
+    }
+    if name == "conduit" { return [[figure("conduit/base", 32.0, conduit(), [Step.Move(8.0, 8.0, 8.0)])]] }
+    if name == "bell" { return [[figure("bell/bell_body", 32.0, bell(), [])]] }
+    if name == "enchanting_table" { return [[figure("enchantment/enchanting_table_book", 64.0, book(0.0, 0.0, 0.0), [Step.Move(8.0, 13.6, 8.0), Step.Turn(2, 80.0)])]] }
+    if name == "lectern" and state.get("has_book") == some(String("true")) {
+        let place: List<Step> = [Step.Move(8.0, 17.0, 8.0), Step.Turn(1, -to - 90.0), Step.Turn(2, 67.5), Step.Move(0.0, -2.0, 0.0)]
+        return [[figure("enchantment/enchanting_table_book", 64.0, book(1.5, 0.1, 0.9), place)]]
+    }
+    if name == "end_portal" or name == "end_gateway" {
+        var looks: List<List<Figure>> = []
+        for k in 0..(if name == "end_portal" { 4 } else { 1 }) {
+            var f = figure("end_portal/end_portal", 256.0, if name == "end_portal" { portal(f64(k)) } else { gateway() }, [])
+            f.color = some(STARS)
+            looks.push([f])
+        }
+        return looks
+    }
+    return []
+}
+
+fn number(state: State, key: str) -> f64 {
+    return f64.parse(state.get(key) ?? String("0")) ?? 0.0
+}
+
+/// Every texture the figures take, with the windows that cover all their faces.
+pub fn skins() -> Map<String, Windows> {
+    var out = Map<String, Windows>()
+    let whole = cover(chest_half(String("single")), 64.0)
+    let left = cover(chest_half(String("left")), 64.0)
+    let right = cover(chest_half(String("right")), 64.0)
+    for (_, kind) in CHESTS {
+        put(mut out, "chest/{kind}", 64.0, whole)
+        if kind != "ender" {
+            put(mut out, "chest/{kind}_left", 64.0, left)
+            put(mut out, "chest/{kind}_right", 64.0, right)
+        }
+    }
+    let shut = cover(shulker(), 64.0)
+    put(mut out, "shulker/shulker", 64.0, shut)
+    for (dye, _) in DYES { put(mut out, "shulker/shulker_{dye}", 64.0, shut) }
+    for (block, texture, wide, has_hat) in SKULLS {
+        var limbs = skull(block)
+        if has_hat {
+            for l in hat() { limbs.push(l.copy()) }
+        }
+        put(mut out, texture, wide, cover(limbs, wide))
+    }
+    var golems: List<Limb> = []
+    for pose in POSES {
+        for l in golem(pose) { golems.push(l.copy()) }
+    }
+    let statue = cover(golems, 64.0)
+    for (_, age) in AGES { put(mut out, "copper_golem/copper_golem{age}", 64.0, statue) }
+    var poles = pole()
+    for l in wall_pole() { poles.push(l.copy()) }
+    put(mut out, "banner/banner_base", 64.0, cover(poles, 64.0))
+    put(mut out, "banner/base", 64.0, cover(flag(-44.0, 0.0), 64.0))
+    put(mut out, "decorated_pot/decorated_pot_base", 32.0, cover(pot(), 32.0))
+    put(mut out, "decorated_pot/decorated_pot_side", 16.0, cover(pot_sides(), 16.0))
+    put(mut out, "conduit/base", 32.0, cover(conduit(), 32.0))
+    put(mut out, "bell/bell_body", 32.0, cover(bell(), 32.0))
+    put(mut out, "enchantment/enchanting_table_book", 64.0, cover(book(1.5, 0.1, 0.9), 64.0))
+    var ends: List<Limb> = []
+    for k in 0..4 {
+        for l in portal(f64(k)) { ends.push(l.copy()) }
+    }
+    for l in gateway() { ends.push(l.copy()) }
+    put(mut out, "end_portal/end_portal", 256.0, cover(ends, 256.0))
+    return out
+}
+
+fn put(out: mut Map<String, Windows>, texture: String, wide: f64, at: List<Window>) {
+    out.insert("minecraft:entity/{texture}", Windows { wide: wide, at: at.copy() })
+}
+
+/// Whether a window has all of a part of a texture.
+pub fn has(w: Window, u0: f64, v0: f64, u1: f64, v1: f64) -> bool {
+    return u0 >= w.u - 0.01 and v0 >= w.v - 0.01 and u1 <= w.right + 0.01 and v1 <= w.bottom + 0.01
+}
+
+// As few windows as a simple search finds that together have every face's part of the texture.
+fn cover(limbs: List<Limb>, wide: f64) -> List<Window> {
+    var faces: List<Face> = []
+    add_faces(limbs, [], mut faces)
+    var left: List<[f64; 4]> = []
+    for f in faces {
+        let u0 = f.uv[0].min(f.uv[2]).min(f.uv[4])
+        let v0 = f.uv[1].min(f.uv[3]).min(f.uv[5])
+        let u1 = f.uv[0].max(f.uv[2]).max(f.uv[4])
+        let v1 = f.uv[1].max(f.uv[3]).max(f.uv[5])
+        var v = v0
+        while v < v1 {
+            var u = u0
+            while u < u1 {
+                left.push([u, v, u1.min(u + 16.0), v1.min(v + 16.0)])
+                u += 16.0
+            }
+            v += 16.0
+        }
+    }
+    // A plain grid does better where the faces are large.
+    var grid: List<Window> = []
+    var gv = 0.0
+    while gv < wide {
+        var gu = 0.0
+        while gu < wide {
+            if left.any(|r| r[0] < gu + 16.0 and r[2] > gu and r[1] < gv + 16.0 and r[3] > gv) { grid.push(Window { u: gu, v: gv, size: 16.0, right: gu + 16.0, bottom: gv + 16.0 }) }
+            gu += 16.0
+        }
+        gv += 16.0
+    }
+    let most_start = (wide - 16.0).max(0.0)
+    var out: List<Window> = []
+    while not left.is_empty() {
+        left.sort_by_key(|r| (i64.round(r[1] * 1024.0), i64.round(r[0] * 1024.0)))
+        let first = left[0]
+        let start_u = first[0].floor().max(0.0).min(most_start)
+        let start_v = first[1].floor().max(0.0).min(most_start)
+        var best = Window { u: start_u, v: start_v, size: 16.0, right: start_u + 16.0, bottom: start_v + 16.0 }
+        var most: usize = 0
+        for a in left {
+            for b in left {
+                for u in [a[0], a[2] - 16.0] {
+                    for v in [b[1], b[3] - 16.0] {
+                        let wu = u.floor().max(0.0).min(most_start)
+                        let wv = v.floor().max(0.0).min(most_start)
+                        let w = Window { u: wu, v: wv, size: 16.0, right: wu + 16.0, bottom: wv + 16.0 }
+                        if not has(w, first[0], first[1], first[2], first[3]) { continue }
+                        let n = left.count(|r| has(w, r[0], r[1], r[2], r[3]))
+                        if n > most {
+                            most = n
+                            best = w
+                        }
+                    }
+                }
+            }
+        }
+        var right = -f64.INFINITY
+        var bottom = -f64.INFINITY
+        var rest: List<[f64; 4]> = []
+        for r in left {
+            if most > 0 and has(best, r[0], r[1], r[2], r[3]) {
+                right = right.max(r[2])
+                bottom = bottom.max(r[3])
+            } else {
+                rest.push(r)
+            }
+        }
+        // A face that no window can have would be tried for ever.
+        if rest.len() == left.len() { _ = rest.remove(0) }
+        left = rest
+        best.right = right.ceil()
+        best.bottom = bottom.ceil()
+        out.push(best)
+    }
+    return if grid.len() < out.len() { grid } else { out }
+}
+
+// Flowing water and lava: the sides' part, the top's where it runs straight, and where it runs askew.
+const FLOWS: [[f64; 5]; 3] = [[0.0, 0.0, 16.0, 16.0, 16.0], [8.0, 8.0, 16.0, 24.0, 24.0], [4.0, 4.0, 24.0, 28.0, 28.0]]
+
+/// The windows a texture is cut into, none for one that isn't used, or nothing for one that's kept whole.
+pub fn windows(texture: String, known: Map<String, Windows>) -> Windows? {
+    if texture.starts_with("minecraft:entity/") {
+        if let w = known.find(texture) { return some(w.copy()) }
+        return some(Windows { wide: 16.0, at: [] })
+    }
+    let block = if texture.starts_with("minecraft:block/") { texture["minecraft:block/".len()..] } else { return none }
+    if block == "water_flow" or block == "lava_flow" {
+        var flows: List<Window> = []
+        for w in FLOWS { flows.push(Window { u: w[0], v: w[1], size: w[2], right: w[3], bottom: w[4] }) }
+        return some(Windows { wide: 32.0, at: flows })
+    }
+    // The cracks of a block being broken, which a map never shows.
+    if block.starts_with("destroy_") or block.starts_with("debug") { return some(Windows { wide: 16.0, at: [] }) }
+    let wide = if block == "straw_bed" { 64.0 } else if is_wide(block) { 32.0 } else { return none }
+    var at: List<Window> = []
+    var v = 0.0
+    while v < wide {
+        var u = 0.0
+        while u < wide {
+            at.push(Window { u: u, v: v, size: 16.0, right: u + 16.0, bottom: v + 16.0 })
+            u += 16.0
+        }
+        v += 16.0
+    }
+    return some(Windows { wide: wide, at: at })
+}
+
+fn is_wide(block: String) -> bool {
+    if block.contains("/") or block.contains("-") or block.contains(".") { return false }
+    for end in ["_sign", "_shelf", "_tentacles"] {
+        if block.ends_with(end) and block.len() > end.len() { return true }
+    }
+    let stage = block.trim_prefix("shelf_mushroom_stage")
+    return stage.len() == 1 and block.len() > 1 and stage.byte_at(0) >= 48 and stage.byte_at(0) <= 57
+}
+
+/// The name of a window's layer.
+pub fn window_name(texture: String, w: Window) -> String {
+    return "{texture}#{i64.round(w.u)},{i64.round(w.v)},{i64.round(w.size)}"
+}

@@ -1,0 +1,345 @@
+/// The overview of a region: the top block, its height, the water over it and the biome of each of
+/// its 512 × 512 columns, for the map from far away. It's put together from patches, one for each tile,
+/// so a chunk that's saved changes one patch alone.
+module server.overview
+
+import std.bytes.{put_u16_le, put_u32_le, u16_le}
+import std.zlib.{Format, compress, decompress}
+import server.chunk.{Chunk}
+import server.states.{AIR, PLAIN, SOLID, States, UNKNOWN}
+import server.tile.{LAYER, MARGIN, TILE, Volume, WIDE, place_of}
+
+const SIDE: usize = 512
+/// The height of a column that isn't there.
+pub const NOWHERE: i32 = -32768
+/// The height of a column of a chunk that is there, but with nothing open in it: rock, as far as anyone is told.
+pub const ROCKY: i32 = -32767
+const NO_SECTION: usize = 65535
+/// How many sections the highest world has.
+const MOST_SECTIONS: usize = 256
+
+/// How many patches a side of an overview is, and how many bytes one takes before its names.
+const ACROSS: usize = 8
+const PATCH_BYTES: usize = 20736
+/// The biome of a chunk that isn't there.
+const NO_BIOME: u8 = 255
+
+// A tile's part of an overview, before it's packed.
+struct Patch {
+    tops: List<u16>
+    heights: List<i32>
+    depths: List<u8>
+    // The biome of each 4 × 4 columns, by its place in `names`, or `NO_BIOME`.
+    biomes: List<u8>
+    names: List<String>
+}
+
+fn blank() -> Patch {
+    return Patch { tops: [0; TILE * TILE], heights: [NOWHERE; TILE * TILE], depths: [0; TILE * TILE], biomes: [NO_BIOME; 256], names: [] }
+}
+
+impl Patch {
+    // As it's kept: each list in turn, then the names, all packed.
+    fn bytes(self) -> List<u8> {
+        var b: List<u8> = []
+        b.reserve(PATCH_BYTES + 256)
+        for id in self.tops { put_u16_le(mut b, id) }
+        for h in self.heights { put_u16_le(mut b, u16.wrap(h)) }
+        b.extend(self.depths)
+        b.extend(self.biomes)
+        b.push(u8.wrap(self.names.len()))
+        for n in self.names {
+            b.push(u8.wrap(n.len()))
+            b.extend(n.to_bytes())
+        }
+        return compress(b, Format.Raw, 1)
+    }
+}
+
+/// The patch of a tile from its own 16 chunks, in rows, or no bytes if none of them are there.
+pub fn patch_of(chunks: List<Shared<Chunk>>, states: States) -> List<u8> {
+    var p = blank()
+    var any = false
+    for (i, c) in chunks.enumerate() {
+        if add_chunk(mut p, c.value, states, i % 4 * 16, i / 4 * 16) { any = true }
+    }
+    return if any { p.bytes() } else { List<u8>() }
+}
+
+fn add_chunk(p: mut Patch, c: Chunk, states: States, x0: usize, z0: usize) -> bool {
+    if not c.there { return false }
+    // Without heightmaps, as the game's own upgrade leaves a chunk, each column is gone down from the top.
+    let mapped = c.surface.len > 0 and c.blocking.len > 0 and c.floor.len > 0
+    var high = 0
+    for s in c.sections { high = high.max(s.y * 16 + 16 - c.bottom) }
+    // Where each section is in the list, by how far it is above the lowest.
+    var places: [usize; MOST_SECTIONS] = [NO_SECTION; MOST_SECTIONS]
+    for (i, s) in c.sections.enumerate() {
+        let k = s.y * 16 - c.bottom
+        if k >= 0 and k / 16 < i32.wrap(MOST_SECTIONS) { places[usize.wrap(k / 16)] = i }
+    }
+    for z in 0usize..16 {
+        for x in 0usize..16 {
+            let i = z * 16 + x
+            // Snow lies on the ground without stopping anyone, and shows. Grass and flowers don't stop
+            // anyone either, and what's under them is what shows.
+            var h = if mapped { c.height(c.surface, i) } else { high }
+            var id = block_at(c, places, x, h - 1, z)
+            while not mapped and h > 1 and states.kinds[usize(id)] & AIR != 0 {
+                h -= 1
+                id = block_at(c, places, x, h - 1, z)
+            }
+            if not states.is_snow(id) {
+                let solid = if mapped { c.height(c.blocking, i) } else { 1 }
+                // What closes the way down shows itself, such as a carpet, and nothing under it does.
+                while h > solid and states.closes[usize(id)] & 3 == 0 {
+                    h -= 1
+                    id = block_at(c, places, x, h - 1, z)
+                }
+            }
+            let at = (z0 + z) * TILE + x0 + x
+            p.tops[at] = if id == UNKNOWN { 0 } else { id }
+            p.heights[at] = c.bottom + h - 1
+            // Lava can't be seen through, so how deep it is stays unsaid. Water only counts as deep as it's open.
+            if states.kinds[usize(id)] & PLAIN != 0 and states.glows[usize(id)] == 0 {
+                let floor = if mapped { c.height(c.floor, i) } else { 0 }
+                var y = h - 1
+                while y > floor and states.closes[usize(block_at(c, places, x, y - 1, z))] & 2 == 0 and states.closes[usize(block_at(c, places, x, y, z))] & 1 == 0 { y -= 1 }
+                p.depths[at] = u8.wrap((h - y).max(0).min(255))
+            }
+            if x % 4 == 2 and z % 4 == 2 {
+                let y = (h - 1).max(0)
+                var name = String("minecraft:plains")
+                let s = places[usize.wrap(y / 16)]
+                if s != NO_SECTION {
+                    if let b = c.biome(c.sections[s], x / 4, usize.wrap(y / 4 % 4), z / 4) { name = c.biome_names[usize(b)].copy() }
+                }
+                p.biomes[(z0 + z) / 4 * 16 + (x0 + x) / 4] = place_of(mut p.names, name)
+            }
+        }
+    }
+    return true
+}
+
+// The state at `h` blocks above the lowest, unpacked alone.
+fn block_at(c: Chunk, places: [usize; MOST_SECTIONS], x: usize, h: i32, z: usize) -> u16 {
+    if h < 0 or h / 16 >= i32.wrap(MOST_SECTIONS) { return 0 }
+    let i = places[usize.wrap(h / 16)]
+    if i == NO_SECTION { return 0 }
+    return c.block(c.sections[i], x, usize.wrap(h % 16), z)
+}
+
+/// How much open space there must be over a floor under a roof for it to be a room's, and not a crack's.
+const HEADROOM: usize = 10
+/// How many of the spaces over each other in a column are looked at, from the highest.
+const STOREYS: usize = 6
+/// How far apart in height two floors can be and still be the same room's.
+const STEP: i32 = 5
+const NO_ROOM: usize = 255
+
+/// The patch of a tile under a roof, once what shows in it has been found: the ground of the highest
+/// room in each column, or of the highest space there if none is a room. A column with nothing open in
+/// it is `ROCKY`, which says no more than that its chunk is there: a closed hall is the same as rock.
+pub fn patch_indoors(v: Volume, states: States) -> List<u8> {
+    var p = blank()
+    let starts = rooms(v, states)
+    for z in 0..TILE {
+        for x in 0..TILE {
+            let c = (z + MARGIN) * WIDE + x + MARGIN
+            // Rock until a floor is found. What's open can end over air that isn't, with no floor to show.
+            if v.is_there(c) { p.heights[z * TILE + x] = ROCKY }
+            var y = starts[c]
+            while y > 0 {
+                y -= 1
+                let i = y * LAYER + c
+                if v.open[i] == 0 {
+                    // The first block below something open is the ground.
+                    if (v.kinds[i] & SOLID != 0 or v.shut[i] != 0) and v.block(i) != UNKNOWN {
+                        p.tops[z * TILE + x] = v.block(i)
+                        p.heights[z * TILE + x] = v.floor + i32.wrap(y)
+                    }
+                    break
+                }
+                if v.kinds[i] & PLAIN != 0 or states.is_snow(v.block(i)) {
+                    p.tops[z * TILE + x] = v.block(i)
+                    p.heights[z * TILE + x] = v.floor + i32.wrap(y)
+                    var deep = y
+                    while deep > 0 and v.kinds[deep * LAYER + c] & PLAIN != 0 and v.open[deep * LAYER + c] != 0 { deep -= 1 }
+                    if states.glows[usize(v.block(i))] == 0 { p.depths[z * TILE + x] = u8.wrap((y - deep).min(255)) }
+                    break
+                }
+            }
+        }
+    }
+    for qz in 0usize..16 {
+        for qx in 0usize..16 {
+            let b = usize(v.shown.biomes[(qz + 4) * 24 + qx + 4])
+            let name = if b < v.shown.biome_names.len() { v.shown.biome_names[b].copy() } else { String("minecraft:plains") }
+            p.biomes[qz * 16 + qx] = place_of(mut p.names, name)
+        }
+    }
+    return p.bytes()
+}
+
+// Where to start looking down from in each column: one past the highest open layer of the space whose
+// floor is shown, or 0 if none is. That's the highest room, unless most of the ground around belongs to
+// another that this column has as well. Without that, single columns stand up like poles along the line
+// where a hall over another gets too low.
+fn rooms(v: Volume, states: States) -> List<usize> {
+    var tops: List<usize> = [0; LAYER * STOREYS]
+    var talls: List<usize> = [0; LAYER * STOREYS]
+    var many: List<usize> = [0; LAYER]
+    var picks: List<usize> = [NO_ROOM; LAYER]
+    for c in 0..LAYER {
+        // Whether the layer above was fluid or snow: what's under its surface isn't a space of its own.
+        var under = false
+        var tall: usize = 0
+        var n: usize = 0
+        var y = v.high
+        while y > 0 and n < STOREYS {
+            y -= 1
+            let i = y * LAYER + c
+            let open = v.open[i] != 0
+            // Nearly all of it is air, and which block a place has takes longer to look up.
+            if open and (v.kinds[i] & AIR != 0 or (v.kinds[i] & PLAIN == 0 and not states.is_snow(v.block(i)))) {
+                tall += 1
+                under = false
+                continue
+            }
+            if tall > 0 or (open and not under) {
+                tops[c * STOREYS + n] = y + tall + 1
+                talls[c * STOREYS + n] = tall
+                n += 1
+            }
+            under = open
+            tall = 0
+        }
+        many[c] = n
+        var best: usize = 0
+        for k in 0..n {
+            let t = talls[c * STOREYS + k]
+            if t > talls[c * STOREYS + best] { best = k }
+            if t >= HEADROOM { break }
+        }
+        if n > 0 { picks[c] = best }
+    }
+    var floors: List<i32> = [NOWHERE; LAYER]
+    for pass in 0usize..4 {
+        for c in 0..LAYER {
+            if picks[c] != NO_ROOM { floors[c] = i32.wrap(tops[c * STOREYS + picks[c]]) - i32.wrap(talls[c * STOREYS + picks[c]]) }
+        }
+        for z in 2..WIDE - 2 {
+            for x in 2..WIDE - 2 {
+                let c = z * WIDE + x
+                if picks[c] == NO_ROOM { continue }
+                let near = alike(floors, c, floors[c])
+                // Along a straight edge 14 of the 24 around are of the same room.
+                if near >= 12 { continue }
+                if pass == 3 {
+                    if near < 6 and talls[c * STOREYS + picks[c]] < HEADROOM { picks[c] = NO_ROOM }
+                    continue
+                }
+                var most = near
+                for k in 0..many[c] {
+                    let n = alike(floors, c, i32.wrap(tops[c * STOREYS + k]) - i32.wrap(talls[c * STOREYS + k]))
+                    if n > most {
+                        most = n
+                        picks[c] = k
+                    }
+                }
+            }
+        }
+    }
+    var out: List<usize> = [0; LAYER]
+    for c in 0..LAYER {
+        if picks[c] != NO_ROOM { out[c] = tops[c * STOREYS + picks[c]] }
+    }
+    return out
+}
+
+// How many of the 24 columns around one have their floor near a height.
+fn alike(floors: List<i32>, column: usize, height: i32) -> usize {
+    var n: usize = 0
+    for z in 0usize..5 {
+        let row = column + z * WIDE - 2 * WIDE - 2
+        for i in row..row + 5 {
+            if i != column and (floors[i] - height).abs() <= STEP { n += 1 }
+        }
+    }
+    return n
+}
+
+/// The overview made of a region's patches, in rows from its north-west corner, or no bytes if there
+/// are none.
+pub fn overview(patches: List<Shared<List<u8>>?>) -> List<u8> {
+    var out: List<u8> = []
+    var tops: List<u16> = [0; SIDE * SIDE]
+    var heights: List<u16> = [u16.wrap(NOWHERE); SIDE * SIDE]
+    var depths: List<u8> = [0; SIDE * SIDE]
+    var biomes: List<u8> = [0; SIDE * SIDE]
+    var flat: List<List<u8>> = []
+    // Each patch's own names, and where each is among all of them, once it's come up.
+    var names_of: List<List<String>> = []
+    var ours: List<List<u8>> = []
+    for held in patches {
+        var b: List<u8> = []
+        var own_names: List<String> = []
+        if let p = held {
+            if let ok(bytes) = decompress(p.value, Format.Raw, 1 << 20) { b = bytes }
+        }
+        if b.len() > PATCH_BYTES {
+            var at = PATCH_BYTES + 1
+            for _ in 0..b[PATCH_BYTES] {
+                let len = usize(b[at])
+                own_names.push(String.from_utf8(b[at + 1..at + 1 + len]) ?? String())
+                at += 1 + len
+            }
+        } else {
+            b.clear()
+        }
+        ours.push([NO_BIOME; own_names.len()])
+        names_of.push(own_names)
+        flat.push(b)
+    }
+    if flat.all(|b| b.is_empty()) { return out }
+    var names: List<String> = []
+    for (i, b) in flat.enumerate() {
+        if b.is_empty() { continue }
+        for z in 0..TILE {
+            let row = (i / ACROSS * TILE + z) * SIDE + i % ACROSS * TILE
+            for x in 0..TILE {
+                let from = z * TILE + x
+                tops[row + x] = u16_le(b, from * 2)
+                heights[row + x] = u16_le(b, TILE * TILE * 2 + from * 2)
+                depths[row + x] = b[TILE * TILE * 4 + from]
+            }
+        }
+    }
+    // Chunk by chunk, so the names come in the same order however the region is split up.
+    for c in 0usize..1024 {
+        let (cx, cz) = (c % 32, c / 32)
+        let i = cz / 4 * ACROSS + cx / 4
+        if flat[i].is_empty() { continue }
+        for q in 0usize..16 {
+            let (qx, qz) = (cx * 4 + q % 4, cz * 4 + q / 4)
+            let own_place = flat[i][TILE * TILE * 5 + qz % 16 * 16 + qx % 16]
+            if own_place == NO_BIOME or usize(own_place) >= ours[i].len() { continue }
+            if ours[i][usize(own_place)] == NO_BIOME { ours[i][usize(own_place)] = place_of(mut names, names_of[i][usize(own_place)]) }
+            for bz in qz * 4..qz * 4 + 4 {
+                for bx in qx * 4..qx * 4 + 4 { biomes[bz * SIDE + bx] = ours[i][usize(own_place)] }
+            }
+        }
+    }
+    out.reserve(SIDE * SIDE * 6 + 1024)
+    put_u32_le(mut out, 0x314F5553)
+    for id in tops { put_u16_le(mut out, id) }
+    for h in heights { put_u16_le(mut out, h) }
+    out.extend(depths)
+    out.extend(biomes)
+    out.push(u8.wrap(names.len()))
+    for n in names {
+        out.push(u8.wrap(n.len()))
+        out.extend(n.to_bytes())
+    }
+    return out
+}

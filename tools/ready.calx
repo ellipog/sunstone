@@ -1,0 +1,46 @@
+// Says what's in the file the server makes for browsers at its start: how long it took to make, how big
+// each part is, and what it packs to. Nothing is written down, since what's in it is the game's.
+//
+//     calx run --release tools/ready.calx -- CLIENT.jar [PACK.zip]...
+module tools.ready
+
+import std.bytes.{u32_le}
+import std.env.{args}
+import std.fs.{read_text}
+import std.time.{Instant}
+import std.zlib.{Format, compress}
+import std.zstd
+import server.assets.{gather}
+import server.jar.{Jar}
+import server.ready.{make_ready}
+
+const PARTS: [str; 23] = [
+    "facts", "flags", "word ends", "words", "blocks", "props", "values", "points", "places", "spots", "quads", "paints", "shape starts", "members", "coat starts", "coats", "looks",
+    "set starts", "choices", "sets", "tops", "colors", "biomes",
+]
+
+fn main() ! Error {
+    let a = args()
+    var zips: List<Jar> = []
+    for p in a { zips.push(try Jar.open(p)) }
+    let table = try read_text("data/blocks.json")
+    let start = unsafe { Instant.now() }
+    let got = try gather(zips, zips.len())
+    let read_at = unsafe { Instant.now() }
+    let r = try make_ready(got, table ?? String())
+    let made_at = unsafe { Instant.now() }
+    println("read in {read_at.secs_since(start) * 1000.0:.0} ms, made in {made_at.secs_since(read_at) * 1000.0:.0} ms")
+    for (i, name) in PARTS.enumerate() {
+        let at = usize(u32_le(r.tables, 8 + i * 8))
+        let len = usize(u32_le(r.tables, 12 + i * 8))
+        println("  {name:<12} {len:>8} bytes, packed {compress(r.tables[at..at + len], Format.Gzip, 9).len():>7}")
+    }
+    for (name, bytes) in [("blocks", r.tables.copy()), ("textures", r.pixels.copy()), ("moving", r.moving.copy()), ("models", r.models.copy())] {
+        let before = unsafe { Instant.now() }
+        let gz = compress(bytes, Format.Gzip, 9).len()
+        let between = unsafe { Instant.now() }
+        let zst = zstd.compress(bytes, 12).len()
+        let after = unsafe { Instant.now() }
+        println("{name}: {bytes.len()} bytes, gzip {gz} in {between.secs_since(before) * 1000.0:.0} ms, zstd {zst} in {after.secs_since(between) * 1000.0:.0} ms")
+    }
+}

@@ -1,0 +1,128 @@
+// Builds and runs every check here against a built server, and says which found something. It takes about twenty
+// minutes, most of it for the ones that time answers, which come last. Those need a quiet machine: at most two things run
+// at once here, and only one while they do.
+//
+//     calx run --release tests/hidden/all.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [BIG_WORLD ZOO.txt]
+//
+// Run it from the project's folder. WORLD is a real world to check, and BIG_WORLD the one with the platform
+// of mobs that ZOO.txt lists. Both are only read. Everything it makes goes in NEW_FOLDER, with what each
+// check said. Each check has what it's about at its top.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all, make_link, write, write_text}
+import std.process.{Command, Output, Stdio, exit, output_all}
+import std.thread
+import tiles.{ask}
+
+const PARTS: [str; 23] = ["farm", "kept", "again", "drawn", "sides", "traps", "heights", "pockets", "halls", "nether", "events", "entities", "scramble", "live", "world", "levels", "paths", "ready", "timing", "ahead", "lists", "waits", "drift"]
+// The four regions around 0, 0.
+const CORNERS: [(i32, i32); 4] = [(0, 0), (-32, -32), (0, -32), (-32, 0)]
+
+struct Tally {
+    out: String
+    found: List<String>
+    waiting: List<String>
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER PORT, and may take BIG_WORLD ZOO.txt" }
+    let server = try absolute(a[0])
+    let jar = a[1].copy()
+    let world = a[2].copy()
+    let out = try absolute(a[3])
+    let port = a[4].copy()
+    let blocks = String("data/blocks.json")
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    try make_dir_all("{out}/bin")
+    var builds: List<Command> = []
+    for p in PARTS { builds.push(Command.new("calx").args(["build", "--release", "tests/hidden/{p}.calx", "-o", "{out}/bin/{p}"])) }
+    for (i, o) in (try output_all(builds, 2)).enumerate() {
+        if not o.status.success() { fail "{PARTS[i]}.calx doesn't build:\n{String.from_utf8(o.stdout.copy()) ?? "?"}{String.from_utf8(o.stderr.copy()) ?? "?"}" }
+    }
+    var t = Tally { out: out.copy(), found: [], waiting: [] }
+    let bin = "{out}/bin"
+    try t.note("drawn", try Command.new("{bin}/drawn").args([jar.copy(), blocks.copy()]).output())
+
+    // These start servers of their own, and only one can have the port.
+    for p in ["sides", "traps", "heights", "pockets", "halls", "nether"] {
+
+        try t.note(p, try Command.new("{bin}/{p}").args([server.copy(), jar.copy(), blocks.copy(), "{out}/{p}", port.copy()]).output())
+    }
+    try t.note("events", try Command.new("{bin}/events").args([server.copy(), jar.copy(), blocks.copy(), world.copy(), "{out}/events", port.copy()]).output())
+    if a.len() > 6 {
+        try t.note("entities", try Command.new("{bin}/entities").args([server.copy(), jar.copy(), blocks.copy(), a[5].copy(), a[6].copy(), "{out}/entities", port.copy()]).output())
+        try t.note("farm", try Command.new("{bin}/farm").args([server.copy(), jar.copy(), blocks.copy(), world.copy(), a[5].copy(), "{out}/farm", port.copy()]).output())
+        try t.note("kept", try Command.new("{bin}/kept").args([server.copy(), jar.copy(), blocks.copy(), a[5].copy(), "{out}/kept", port.copy()]).output())
+        try t.note("again", try Command.new("{bin}/again").args([server.copy(), jar.copy(), blocks.copy(), a[5].copy(), "{out}/again", port.copy()]).output())
+    } else { t.waiting.push("entities, farm, kept and again, for BIG_WORLD and ZOO.txt") }
+
+    try t.note("scramble", try Command.new("{bin}/scramble").args([server.copy(), jar.copy(), blocks.copy(), world.copy(), "{out}/scramble", port.copy(), "0", "0", "32"]).output())
+    // With as few open files as macOS gives a program it starts itself.
+    try t.note("live", try Command.new("/bin/sh").args(["-c", "ulimit -n 256 && exec \"$@\"", "sh", "{bin}/live", server.copy(), jar.copy(), blocks.copy(), "{out}/live", port.copy()]).output())
+
+    // The rest share one server on the real world. Its page is a made-up one with a secret beside it.
+    try make_dir_all("{out}/web/dist/folder")
+    try write_text("{out}/web/dist/index.html", "a page")
+    try write_text("{out}/web/dist/.hidden", "a hidden file")
+    try write_text("{out}/web/dist/folder/a.txt", "a file")
+    try write_text("{out}/web/secret.txt", "SECRET-MARKER")
+    try make_link("../secret.txt", "{out}/web/dist/link.txt")
+    var child = try Command.new(server).args([world.copy(), "--jar", jar.copy(), "--port", port.copy(), "--web", "{out}/web/dist"]).stdout(Stdio.File("{out}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    let url = "http://127.0.0.1:{port}"
+    var up = false
+    for _ in 0..1500 {
+        unsafe { thread.sleep(20000000) }
+        if child.try_wait() != none { break }
+        if let ok(_) = ask("{url}/world.json") {
+            up = true
+            break
+        }
+    }
+    if not up { fail "the server didn't start; see {out}/server.log" }
+    let regions = "{world}/dimensions/minecraft/overworld/region"
+    for p in ["world", "levels"] {
+        var checks: List<Command> = []
+        for (x, z) in CORNERS { checks.push(Command.new("{bin}/{p}").args([regions.copy(), url.copy(), blocks.copy(), "{x}", "{z}", "32"])) }
+        for (i, o) in (try output_all(checks, 2)).enumerate() { try t.note("{p} {CORNERS[i].0} {CORNERS[i].1}", o) }
+    }
+    try t.note("paths", try Command.new("{bin}/paths").args([port.copy(), "SECRET-MARKER"]).output())
+    child.kill()
+    _ = child.wait()
+    try t.note("timing", try Command.new("{bin}/timing").args([server.copy(), jar.copy(), blocks.copy(), "{out}/timing", port.copy()]).output())
+    for p in ["ready", "ahead", "lists", "waits", "drift"] {
+        try t.note(p, try Command.new("{bin}/{p}").args([server.copy(), jar.copy(), blocks.copy(), world.copy(), "{out}/{p}", port.copy()]).output())
+    }
+
+    if not t.waiting.is_empty() { println("Not checked yet: {t.waiting.join("; ")}.") }
+    println("{t.found.len()} checks found something{if t.found.is_empty() { String() } else { ": {t.found.join(", ")}" }}. What each said is in {out}.")
+    if not t.found.is_empty() { exit(1) }
+}
+
+impl Tally {
+    // Keeps what a check said, and gives its last line, or all its lines that name a problem. One that ends
+    // with 2 had nothing to check, as the server doesn't have that part yet.
+    fn note(mut self, name: String, o: Output) ! Error {
+        var said = o.stdout.copy()
+        said.extend(o.stderr)
+        try write("{self.out}/{name}.txt", said)
+        let lines = (String.from_utf8(said) ?? String()).lines()
+        let last = if lines.is_empty() { String("nothing said") } else { lines[lines.len() - 1].copy() }
+        if o.status.success() {
+            println("ok    {name}: {last.trim()}")
+            return
+        }
+        if o.status.code == some(2) {
+            println("wait  {name}: {last.trim()}")
+            self.waiting.push(name.copy())
+            return
+        }
+        println("FOUND {name}: {last.trim()}")
+        self.found.push(name.copy())
+        var shown = 0
+        for l in lines {
+            if not (l.contains("FAILS") or l.contains("LEAK") or l.contains("HOLE") or l.contains("PROBLEM") or l.contains("isn't the same") or l.contains("corner shading")) { continue }
+            shown += 1
+            if shown <= 15 { println("        {l.trim()}") }
+        }
+    }
+}

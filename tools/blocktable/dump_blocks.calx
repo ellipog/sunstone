@@ -1,0 +1,192 @@
+// Writes the block table Sunstone's demo reads: each block's ID, first state, default state and
+// properties, and one byte of flags for each state. Built against Calcite's own tables.
+//
+//     calx run --release dump_blocks.calx -- OUT.json
+//
+// It imports Calcite's own modules, so it runs from a folder that also holds, or links to, the folders in
+// Calcite's src/.
+import registry.registries.{Registries, builtin_registries}
+import std.env.{args}
+import std.fs.{write_text}
+import std.json.{Json}
+import world.block_flags.{AIR, FLUID, LIGHT_EMISSION_SHIFT, SOLID_RENDER, state_flags}
+import world.collision_shapes.{BOX_FLOOR, BOX_UNIT}
+import world.outline_shapes.{exact_shapes, shape_boxes, shape_starts, state_shapes}
+import world.states.{StateCodec}
+
+// Blocks people can see through though their outline covers a side. All others that cover one close it.
+// It's matched against parts of names, and a full, opaque cube closes every side whatever it's called.
+const CLEAR: [str; 56] = [
+    "glass", "_bars", "leaves", ":ice", "frosted_ice", "brittle_ice", "slime_block", "honey_block", "grate", ":spawner",
+    "trial_spawner", "vault", "barrier", "beacon", "scaffolding", "mangrove_roots", "cobweb", "structure_void", "nether_portal",
+    "vine", "glow_lichen", "sculk_vein", "resin_clump", "hanging_moss", "ladder", "rail", "redstone_wire", "tripwire",
+    "fence", ":fire", ":soul_fire", "grass", "fern", "bush", "shrub", "kelp", "sunflower", "lilac", "peony", "pitcher_plant",
+    "flower", "petals", "lily_pad", "leaf_litter", "frogspawn", "azalea", "icicle", "dripstone", "spike",
+    "wheat", "carrots", "potatoes", "beetroots", "nether_wart", "sugar_cane", ":cactus_flower",
+]
+
+// Blocks whose outline says too much or too little about what's drawn, by how much of each side their
+// textures fill (tests/hidden/drawn.calx measures it): the sides each closes, then those it covers whole.
+fn as_drawn(name: String) -> (u32, u32)? {
+    return match name.trim_prefix("minecraft:") {
+        "bell" | "brewing_stand" | "turtle_egg" | "dragon_egg" => some((0u32, 0u32)),
+        "pale_moss_carpet" | "sculk_shrieker" => some((1u32, 1u32)),
+        "campfire" | "soul_campfire" => some((1u32, 0u32)),
+        "chorus_flower" => some((63u32, 0u32)),
+        "scaffolding" => some((2u32, 0u32)),
+        _ => none,
+    }
+}
+
+// The sides a shape closes, one bit each: down, up, north, south, west, east. A side is closed when what
+// touches it covers three quarters of it, so a chest closes what it stands on. A shape that covers as
+// much without touching either end of its axis, as a bed does, closes both. The next six bits are the
+// sides it covers whole, with nothing left to see past it.
+fn closes(boxes: List<u8>, from: usize, to: usize) -> u32 {
+    var out: u32 = 0
+    for axis in 0usize..3 {
+        let a = (axis + 1) % 3
+        let b = (axis + 2) % 3
+        var low = 0
+        var high = 0
+        var any = 0
+        for p in 0..32 {
+            for q in 0..32 {
+                var at_low = false
+                var at_high = false
+                var within = false
+                for k in from..to {
+                    let n = k * 6
+                    if p < edge(boxes, n + a) or p >= edge(boxes, n + a + 3) or q < edge(boxes, n + b) or q >= edge(boxes, n + b + 3) { continue }
+                    within = true
+                    if edge(boxes, n + axis) <= 0 { at_low = true }
+                    if edge(boxes, n + axis + 3) >= 32 { at_high = true }
+                }
+                if at_low { low += 1 }
+                if at_high { high += 1 }
+                if within { any += 1 }
+            }
+        }
+        // Down and up are y, north and south z, west and east x.
+        let first: u32 = match axis {
+            0 => 4,
+            1 => 0,
+            _ => 2,
+        }
+        if low == 1024 { out |= 64u32 << first }
+        if high == 1024 { out |= 128u32 << first }
+        if low >= 768 { out |= 1u32 << first }
+        if high >= 768 { out |= 2u32 << first }
+        if any >= 768 and low < 768 and high < 768 { out |= 3u32 << first }
+    }
+    return out
+}
+
+// A box's coordinate, in 32nds of a block from the block's own corner.
+fn edge(boxes: List<u8>, i: usize) -> i32 {
+    return (i32(boxes[i]) + BOX_FLOOR) * 32 / BOX_UNIT
+}
+
+fn text(s: String) -> Json {
+    return Json.Str(s.copy())
+}
+
+fn int(n: u32) -> Json {
+    return Json.Int(i64(n))
+}
+
+fn main() ! Error {
+    let out_path = args()[0].copy()
+    let r = Registries { synced: [], builtin: builtin_registries() }
+    let b = r.find_builtin(String("block")) ?? 0
+    let states = StateCodec.new(r.builtin[b])
+
+    var blocks: List<Json> = []
+    for i in 0..r.builtin[b].entries.len() {
+        let block = u32.wrap(i)
+        var props: List<Json> = []
+        for p in states.props(block) {
+            var values: List<Json> = []
+            for k in 0..p.count {
+                values.push(text(states.value_name(p, k)))
+            }
+            props.push(Json.Array([text(states.prop_name(p)), int(p.stride), Json.Array(values)]))
+        }
+        blocks.push(Json.Array([
+            text(r.builtin[b].entries[i].to_string()),
+            int(states.first_state(block)),
+            int(states.default_state(block)),
+            Json.Array(props),
+        ]))
+    }
+
+    // Bit 0: air. Bit 1: holds a fluid. Bit 2: a full, opaque cube. Bits 4 to 7: light it gives.
+    var flags: List<Json> = []
+    for f in state_flags() {
+        var bits: u32 = 0
+        if f & AIR != 0 { bits |= 1 }
+        if f & FLUID != 0 { bits |= 2 }
+        if f & SOLID_RENDER != 0 { bits |= 4 }
+        bits |= ((f >> LIGHT_EMISSION_SHIFT) & 15) << 4
+        flags.push(int(bits))
+    }
+
+    let shapes = state_shapes()
+    let all_flags = state_flags()
+    let starts = shape_starts()
+    let boxes = shape_boxes()
+    var known: List<u32> = []
+    for k in 1..starts.len() { known.push(closes(boxes, usize(starts[k - 1]), usize(starts[k]))) }
+    var closed: List<Json> = []
+    var covered: List<Json> = []
+    var bare = 0
+    let odd = exact_shapes()
+    var odd_names = SortedSet<String>()
+    var closers = SortedMap<String, u32>()
+    for s in 0..states.total() {
+        let name = r.builtin[b].entries[usize(states.block_of(s))].to_string()
+        var bits = known[usize(shapes[usize(s)])]
+        if CLEAR.any(|c| name.contains(c)) { bits = 0 }
+        if name == "minecraft:lava" { bits = 4095 }
+        // These have shapes the table keeps apart. What they stand on is covered.
+        if odd.contains(u32(shapes[usize(s)])) {
+            odd_names.insert(name.copy())
+            bits = 1
+        }
+        if name == "minecraft:light" { bits = 0 }
+        if all_flags[usize(s)] & SOLID_RENDER != 0 { bits = 4095 }
+        if let (shut, whole) = as_drawn(name) { bits = shut | whole << 6 }
+        // Moss that only hangs down the sides of a hole has nothing at the bottom.
+        if name == "minecraft:pale_moss_carpet" {
+            if let p = states.prop(states.block_of(s), String("bottom")) {
+                if states.value_name(p, p.get(s)) == "false" {
+                    bits = 0
+                    bare += 1
+                }
+            }
+        }
+        covered.push(int(bits >> 6))
+        bits &= 63
+        if s == states.default_state(states.block_of(s)) and bits != 0 { closers.insert(name.copy(), bits) }
+        closed.push(int(bits))
+    }
+
+    println("pale moss carpets with no bottom: {bare}")
+    println("apart: {odd_names}")
+    println("{closers.len()} blocks close a side as they usually stand")
+    for (n, bits) in closers {
+        for want in ["bell", "brewing_stand", "turtle_egg", "dragon_egg", "pale_moss_carpet", "sculk_shrieker", "soul_campfire", "chorus_flower", "scaffolding", "light_blue_wool", "light_gray_concrete", "grass_block", "dripstone_block", "tall_grass", "kelp", "rail", "campfire", "oak_trapdoor", "iron_trapdoor", "oak_slab", "oak_stairs", "oak_door", "farmland", "dirt_path", "chest", "shulker_box", "white_carpet", "red_bed", "lava", "stone", "oak_fence", "oak_fence_gate", "hopper", "cauldron", "lectern", "ladder", "snow", "cactus", "oak_wall_sign", "cake", "anvil", "composter", "tinted_glass", "cobblestone_wall"] {
+            if n == "minecraft:{want}" { println("  {want} {bits:06b}") }
+        }
+    }
+
+    var root = LinkedMap<String, Json>()
+    root.insert(String("version"), Json.Str(String("26.4.1")))
+    root.insert(String("blocks"), Json.Array(blocks))
+    root.insert(String("flags"), Json.Array(flags))
+    root.insert(String("closes"), Json.Array(closed))
+    root.insert(String("covers"), Json.Array(covered))
+    let whole = Json.Object(root)
+    try write_text(out_path, "{whole}")
+    println("{r.builtin[b].entries.len()} blocks, {state_flags().len()} states")
+}

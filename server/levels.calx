@@ -1,0 +1,568 @@
+/// Coarser tiles, for the land between the blocks near you and the overview far off. At level 1 a cell
+/// is 2 blocks wide, at level 2 it's 4, and at level 3 it's 8.
+///
+/// Each is put together from summaries of the level 0 tiles it covers and those around it. A summary is
+/// worked out from what a level 0 tile sends, and nothing else: every other place counts as solid,
+/// whether it's stone or a cave no one can see into. So a coarser tile can't tell of anything hidden.
+module server.levels
+
+import std.bytes.{i32_le, put_i32_le, put_u16_le, put_u32_le, u16_le, u32_le}
+import std.zlib.{Format, compress, decompress}
+import server.room.{filled}
+import server.states.{CLEAR, CLOSER, LEAVES, PLAIN, SIZE, SOLID, States, UNKNOWN}
+import server.tile.{MARGIN, Shown, TILE, Volume, WIDE, corners_of, place_of}
+
+/// The coarsest level.
+pub const COARSEST: usize = 3
+
+// What a cell of a summary is: open, solid with nothing of it showing, water with nothing of it
+// showing, or one with blocks that show.
+const OPEN: u8 = 0
+const BURIED: u8 = 1
+const DEEP: u8 = 2
+const SEEN: u8 = 3
+// What a cell comes to in a coarser tile, besides `OPEN`, `BURIED` and `DEEP`.
+const FILLED: u8 = 4
+const WATER: u8 = 5
+const GLASSY: u8 = 6
+
+/// How many bytes each cell with something that shows takes in a summary.
+const RECORD: usize = 10
+/// Half of a cell, as summaries say how full one is, and the most there is.
+const HALF: u8 = 127
+/// A cell with less of it leaves than this never has a tree.
+const LEAST_LEAVES: u8 = 20
+const FULL: usize = 254
+/// A coarser tile's cells, with two around it, since what a cell comes to depends on those beside it.
+const EDGE: usize = 2
+const SPAN: usize = 68
+const FLOOR: usize = 4624
+
+/// How many level 0 tiles a coarser one is put together from, with those around it: that many a side.
+pub fn parts_across(level: usize) -> usize {
+    return (1usize << level) + 2
+}
+
+// What shows in each cell of a level that has anything to show, by its number.
+struct Seen {
+    // Each cell's number, plus one, or 0.
+    at: List<u32>
+    // The cell each number is.
+    cells: List<u32>
+    // The block most of its columns have on top, found by counting it up and any other down.
+    ids: List<u16>
+    votes: List<i32>
+    // Which parts of it are covered as seen from above, from the north and from the west, a bit for each.
+    covered: List<[u64; 3]>
+    // The light at all the sides that show, summed for each of the six ways they look: from the sky, from
+    // blocks, and how many there are.
+    sums: List<[u32; 18]>
+}
+
+impl Seen {
+    fn new(cells: usize) -> Seen {
+        return Seen { at: filled(0, cells), cells: [], ids: [], votes: [], covered: [], sums: [] }
+    }
+
+    // The number of a cell, which gets one if it hasn't any.
+    fn number(mut self, cell: usize) -> usize {
+        if self.at[cell] == 0 {
+            self.cells.push(u32.wrap(cell))
+            self.ids.push(UNKNOWN)
+            self.votes.push(0)
+            self.covered.push([0; 3])
+            self.sums.push([0; 18])
+            self.at[cell] = u32.wrap(self.cells.len())
+        }
+        return usize(self.at[cell]) - 1
+    }
+
+    fn vote(mut self, cell: usize, id: u16) {
+        let r = self.number(cell)
+        if self.votes[r] == 0 {
+            self.ids[r] = id
+            self.votes[r] = 1
+        } else {
+            self.votes[r] += if self.ids[r] == id { 1 } else { -1 }
+        }
+    }
+
+    // Adds up the light and the cover of a level's cells from the one finer, whose cells are `n` a side
+    // and `size` blocks wide.
+    fn add_up(mut self, finer: Seen, n: usize, size: usize) {
+        let bits = (1u64 << u32.wrap(size)) - 1
+        for (k, held) in finer.cells.enumerate() {
+            let cell = usize(held)
+            let (x, y, z) = (cell % n, cell / (n * n), cell / n % n)
+            let r = self.number((y / 2 * (n / 2) + z / 2) * (n / 2) + x / 2)
+            for i in 0usize..18 { self.sums[r][i] += finer.sums[k][i] }
+            // Each side's rows of bits, moved to where the finer cell is in this one.
+            for (a, (row, column)) in [(z % 2, x % 2), (y % 2, x % 2), (y % 2, z % 2)].enumerate() {
+                for i in 0..size {
+                    let part = (finer.covered[k][a] >> u32.wrap(i * size)) & bits
+                    self.covered[r][a] |= part << u32.wrap((i + row * size) * size * 2 + column * size)
+                }
+            }
+        }
+    }
+}
+
+/// The summaries of a level 0 tile for levels 1 to 3, once what shows in it has been found.
+pub fn summaries(v: Volume, states: States) -> List<List<u8>> {
+    // The layer over the highest section is always air.
+    let high = v.high / 16 * 16
+    var seen: List<Seen> = []
+    for level in 1..COARSEST + 1 { seen.push(Seen.new((TILE >> level) * (TILE >> level) * (high >> level))) }
+    look_at(v, v.shown, states, high, mut seen)
+    var out: List<List<u8>> = []
+    // How many of each cell's blocks are open, and how many are water.
+    var (open, water) = count_finest(v, high)
+    for level in 1..COARSEST + 1 {
+        if level > 1 {
+            open = count_coarser(open, TILE >> level, high >> level)
+            water = count_coarser(water, TILE >> level, high >> level)
+            var coarser = seen.remove(1)
+            coarser.add_up(seen[0], TILE >> (level - 1), 1usize << (level - 1))
+            seen[0] = coarser
+        }
+        out.push(write_summary(v, level, high >> level, open, water, seen[0]))
+    }
+    return out
+}
+
+// How many of the blocks in each cell of 2 are open, and how many are water. What's shut shows, but
+// there's no room in it.
+fn count_finest(v: Volume, high: usize) -> (List<u16>, List<u16>) {
+    let n = TILE / 2
+    var open: List<u16> = filled(0, n * n * (high / 2))
+    var water: List<u16> = filled(0, n * n * (high / 2))
+    assert(v.open.len() >= high * WIDE * WIDE and v.kinds.len() == v.open.len() and v.shut.len() == v.open.len())
+    for y in 0..high {
+        for z in 0..TILE {
+            let row = (y * WIDE + z + MARGIN) * WIDE + MARGIN
+            let to = (y / 2 * n + z / 2) * n
+            unsafe {
+                let kinds = v.kinds.as_ptr().add(row)
+                let free = v.open.as_ptr().add(row)
+                let shut = v.shut.as_ptr().add(row)
+                let o = open.as_mut_ptr().add(to)
+                let w = water.as_mut_ptr().add(to)
+                for x in 0..n {
+                    let (a, b) = (x * 2, x * 2 + 1)
+                    let ka = kinds.read_at(a)
+                    let kb = kinds.read_at(b)
+                    let wa = (ka & PLAIN) / PLAIN & (free.read_at(a) | shut.read_at(a))
+                    let wb = (kb & PLAIN) / PLAIN & (free.read_at(b) | shut.read_at(b))
+                    let oa = free.read_at(a) & (if ka & (SOLID | SIZE | PLAIN) == 0 { 1u8 } else { 0u8 })
+                    let ob = free.read_at(b) & (if kb & (SOLID | SIZE | PLAIN) == 0 { 1u8 } else { 0u8 })
+                    o.write_at(x, o.read_at(x) + u16(oa + ob))
+                    w.write_at(x, w.read_at(x) + u16(wa + wb))
+                }
+            }
+        }
+    }
+    return (open, water)
+}
+
+// The counts of cells `n` a side, from those of cells half as wide.
+fn count_coarser(finer: List<u16>, n: usize, layers: usize) -> List<u16> {
+    var out: List<u16> = filled(0, n * n * layers)
+    for y in 0..layers * 2 {
+        for z in 0..n * 2 {
+            let from = (y * n * 2 + z) * n * 2
+            let to = (y / 2 * n + z / 2) * n
+            for x in 0..n { out[to + x] += finer[from + x * 2] + finer[from + x * 2 + 1] }
+        }
+    }
+    return out
+}
+
+// Gathers the light and the cover of the finest cells, and what most columns have on top in every level's.
+fn look_at(v: Volume, s: Shown, states: States, high: usize, seen: mut List<Seen>) {
+    // The highest layer each column has been counted in, plus one, for each level.
+    var counted: List<[u16; 3]> = [[0; 3]; TILE * TILE]
+    // From the top down, so that a column counts for the highest block it has in each cell.
+    var block = s.kinds.len()
+    var light = s.lights.len()
+    var y = s.rows.len()
+    while y > 0 {
+        y -= 1
+        for _ in 0..s.rows[y] {
+            block -= 1
+            let id = s.palette[usize(s.kinds[block])]
+            let mask = u32(s.masks[block])
+            let solid = states.kinds[usize(id)] & SOLID != 0
+            light -= if solid { sides_in(s.masks[block]) } else { 1 }
+            var stands = states.stands[usize(id)]
+            if y >= high or stands == UNKNOWN { continue }
+            let spot = usize(s.spots[block])
+            let x = spot % TILE
+            let z = spot / TILE
+            let r = seen[0].number((y / 2 * (TILE / 2) + z / 2) * (TILE / 2) + x / 2)
+            let (cx, cy, cz) = (x % 2, y % 2, z % 2)
+            seen[0].covered[r][0] |= 1u64 << u32.wrap(cz * 2 + cx)
+            seen[0].covered[r][1] |= 1u64 << u32.wrap(cy * 2 + cx)
+            seen[0].covered[r][2] |= 1u64 << u32.wrap(cy * 2 + cz)
+            var from = light
+            for d in 0usize..6 {
+                if (mask >> u32.wrap(d)) & 1 == 0 { continue }
+                let here = u32(s.lights[from])
+                if solid { from += 1 }
+                seen[0].sums[r][d] += here / 16
+                seen[0].sums[r][d + 6] += here % 16
+                seen[0].sums[r][d + 12] += 1
+            }
+            // A block under another of the same finest cell counts for none of them.
+            if counted[spot][0] == u16.wrap(y / 2 + 1) { continue }
+            // Snow over the edge of the next cell up still hides the ground.
+            let over = ((y + 1) * WIDE + z + MARGIN) * WIDE + x + MARGIN
+            // Under a roof the topmost layer has none over it.
+            if over < v.kinds.len() and v.kinds[over] & CLOSER != 0 and v.open[over] | v.shut[over] != 0 {
+                let id_over = v.block(over)
+                if states.is_snow(id_over) { stands = states.stands[usize(id_over)] }
+            }
+            for l in 0..COARSEST {
+                let level = u32.wrap(l + 1)
+                let layer = u16.wrap((y >> level) + 1)
+                if counted[spot][l] == layer { break }
+                counted[spot][l] = layer
+                let n = TILE >> level
+                seen[l].vote(((y >> level) * n + (z >> level)) * n + (x >> level), stands)
+            }
+        }
+    }
+}
+
+// Packs a summary: its lowest layer's height, how many layers it has, what each cell is, then more of
+// those with something that shows, and its biomes. The layers under the lowest and over the highest with
+// anything in them are left out, as they're all rock and all sky.
+fn write_summary(v: Volume, level: usize, layers: usize, open: List<u16>, water: List<u16>, seen: Seen) -> List<u8> {
+        let s_biomes = v.shown.biomes.copy()
+        let floor_cells = (TILE >> level) * (TILE >> level)
+        let volume = 1usize << (level * 3)
+        let face = 1u32 << u32.wrap(level * 2)
+        var kinds: List<u8> = []
+        kinds.reserve(open.len())
+        for c in 0..open.len() {
+            let o = usize(open[c])
+            kinds.push(if seen.at[c] != 0 { SEEN } else if o * 2 > volume { OPEN } else if usize(water[c]) * 2 >= volume - o { DEEP } else { BURIED })
+        }
+        var first: usize = 0
+        while first + 1 < layers and is_all(kinds, first * floor_cells, floor_cells, BURIED) { first += 1 }
+        var end = layers
+        while end > first + 1 and is_all(kinds, (end - 1) * floor_cells, floor_cells, OPEN) { end -= 1 }
+        var b: List<u8> = []
+        b.reserve(16 + kinds.len() + seen.cells.len() * RECORD + 256)
+        put_i32_le(mut b, v.floor + i32.wrap(first << level))
+        put_u32_le(mut b, u32.wrap(end - first))
+        b.extend(kinds[first * floor_cells..end * floor_cells])
+        for c in first * floor_cells..end * floor_cells {
+            if seen.at[c] == 0 { continue }
+            let r = usize(seen.at[c]) - 1
+            put_u16_le(mut b, seen.ids[r])
+            b.push(u8.wrap((volume - usize(open[c])) * FULL / volume))
+            var thin: u32 = 0
+            for a in 0usize..3 {
+                if bits_in(seen.covered[r][a]) * 4 >= face * 3 { thin |= 1u32 << u32.wrap(a) }
+            }
+            b.push(u8.wrap(thin))
+            // A side with nothing showing on it has the light of all the others.
+            let sums = seen.sums[r]
+            var every: [u32; 3] = [0; 3]
+            for d in 0usize..18 { every[d / 6] += sums[d] }
+            every[2] = every[2].max(1)
+            for d in 0usize..6 {
+                let (sky, glow, n) = if sums[d + 12] > 0 { (sums[d], sums[d + 6], sums[d + 12]) } else { (every[0], every[1], every[2]) }
+                b.push(u8.wrap((sky + n / 2) / n * 16 + (glow + n / 2) / n))
+            }
+        }
+        // The biome in the middle of each 4 × 4 cells.
+        var names: List<String> = []
+        let quarts = TILE >> (level + 2)
+        for qz in 0..quarts {
+            for qx in 0..quarts {
+                let size = 1usize << level
+                let i = usize(s_biomes[(4 + qz * size + size / 2) * 24 + 4 + qx * size + size / 2])
+                b.push(if i < v.shown.biome_names.len() { place_of(mut names, v.shown.biome_names[i]) } else { 0 })
+            }
+        }
+        b.push(u8.wrap(names.len()))
+        for n in names {
+            b.push(u8.wrap(n.len()))
+            b.extend(n.to_bytes())
+        }
+        return compress(b, Format.Raw, 1)
+}
+
+fn is_all(kinds: List<u8>, from: usize, n: usize, what: u8) -> bool {
+    for i in from..from + n {
+        if kinds[i] != what { return false }
+    }
+    return true
+}
+
+/// The tile of level `level` made of these summaries, `parts_across` of them a side in rows from the
+/// north-west, as the client reads it. One that isn't there is `none`, and counts as solid. There are no
+/// bytes if none of the tile itself is there.
+pub fn join(level: usize, x: i32, z: i32, parts: List<Shared<List<u8>>?>, states: States, sky: bool) -> List<u8> {
+    let across = parts_across(level)
+    let n = TILE >> level
+    let size = 1i32 << u32.wrap(level)
+    var bytes: List<List<u8>> = []
+    var low = i32.MAX
+    var top = i32.MIN
+    var inside = false
+    for (i, held) in parts.enumerate() {
+        var b: List<u8> = []
+        if let p = held {
+            if let ok(flat) = decompress(p.value, Format.Raw, 1 << 26) { b = flat }
+            let floor = i32_le(b, 0)
+            low = low.min(floor)
+            top = top.max(floor + i32.wrap(u32_le(b, 4)) * size)
+            let (px, pz) = (i % across, i / across)
+            if px > 0 and pz > 0 and px < across - 1 and pz < across - 1 { inside = true }
+        }
+        bytes.push(b)
+    }
+    if not inside { return [] }
+    // One more layer of sky, as what's in the highest depends on what's over it.
+    if sky { top += size }
+    let layers = usize.wrap((top - low) / size)
+    let cells = layers * FLOOR
+    var what: List<u8> = filled(BURIED, cells)
+    var ids: List<u16> = filled(UNKNOWN, cells)
+    var full: List<u8> = filled(0, cells)
+    var thin: List<u8> = filled(0, cells)
+    // Where each cell's light is, in which part.
+    var light_at: List<u32> = filled(0, cells)
+    var shown = Shown.new()
+    var biome_known: List<bool> = [false; 576]
+    for (i, b) in bytes.enumerate() {
+        if b.is_empty() { continue }
+        let x0 = i64.wrap(i % across * n) - i64.wrap(n) + i64.wrap(EDGE)
+        let z0 = i64.wrap(i / across * n) - i64.wrap(n) + i64.wrap(EDGE)
+        let from = usize.wrap((i32_le(b, 0) - low) / size)
+        let own_layers = usize(u32_le(b, 4))
+        var record = 8 + n * n * own_layers
+        for y in 0..layers {
+            // Over its highest layer is the sky, or the rock over a roof. Under its lowest is the ground.
+            let own_layer = y >= from and y < from + own_layers
+            if not own_layer and (y < from or not sky) { continue }
+            for cz in 0..n {
+                for cx in 0..n {
+                    let w = if own_layer { b[8 + ((y - from) * n + cz) * n + cx] } else { OPEN }
+                    let here = record
+                    if w == SEEN { record += RECORD }
+                    let (gx, gz) = (x0 + i64.wrap(cx), z0 + i64.wrap(cz))
+                    if gx < 0 or gz < 0 or gx >= i64.wrap(SPAN) or gz >= i64.wrap(SPAN) { continue }
+                    let c = (y * SPAN + usize.wrap(gz)) * SPAN + usize.wrap(gx)
+                    what[c] = w
+                    if w == SEEN {
+                        ids[c] = u16_le(b, here)
+                        full[c] = b[here + 2]
+                        thin[c] = b[here + 3]
+                        light_at[c] = u32.wrap(here + 4)
+                    }
+                }
+            }
+        }
+        record = 8 + n * n * own_layers
+        for k in 8..8 + n * n * own_layers {
+            if b[k] == SEEN { record += RECORD }
+        }
+        // Its biomes come last: a place in the names after them for each 4 × 4 cells.
+        let quarts = n / 4
+        var ours: List<u8> = []
+        var name_at = record + quarts * quarts + 1
+        for _ in 0..b[name_at - 1] {
+            let len = usize(b[name_at])
+            ours.push(place_of(mut shown.biome_names, String.from_utf8(b[name_at + 1..name_at + 1 + len]) ?? String()))
+            name_at += 1 + len
+        }
+        for qz in 0..quarts {
+            for qx in 0..quarts {
+                let (gx, gz) = (i64.wrap(i % across * quarts + qx + 4) - i64.wrap(quarts), i64.wrap(i / across * quarts + qz + 4) - i64.wrap(quarts))
+                if gx < 0 or gz < 0 or gx >= 24 or gz >= 24 { continue }
+                let g = usize.wrap(gz * 24 + gx)
+                let own_biome = usize(b[record + qz * quarts + qx])
+                shown.biomes[g] = if own_biome < ours.len() { ours[own_biome] } else { 0 }
+                biome_known[g] = true
+            }
+        }
+    }
+    spread_biomes(mut shown.biomes, mut biome_known)
+
+    var made: List<u8> = filled(OPEN, cells)
+    for c in 0..cells {
+        if what[c] != SEEN {
+            made[c] = what[c]
+            continue
+        }
+        let kind = states.kinds[usize(ids[c])]
+        if not fills(what, full, thin, c, layers) {
+            if kind & SIZE != LEAVES { continue }
+            // A tree is seldom half of a cell, so its leaves fill as many cells as they'd fill if they were
+            // pushed together, picked by where they are.
+            let gx = x * i32.wrap(TILE) + i32.wrap(c % SPAN) - i32.wrap(EDGE)
+            let gz = z * i32.wrap(TILE) + i32.wrap(c / SPAN % SPAN) - i32.wrap(EDGE)
+            if full[c] < LEAST_LEAVES or scatter(gx, low / size + i32.wrap(c / FLOOR), gz) >= full[c] { continue }
+        }
+        made[c] = if kind & PLAIN != 0 { WATER } else if kind & SIZE == CLEAR { GLASSY } else { FILLED }
+    }
+
+    let steps: [i64; 6] = [-4624, 4624, -68, 68, -1, 1]
+    var places = Map<u16, u16>()
+    shown.floor = low
+    for y in 0..layers {
+        let before = shown.kinds.len()
+        for cz in 0..TILE {
+            for cx in 0..TILE {
+                let c = (y * SPAN + cz + EDGE) * SPAN + cx + EDGE
+                let m = made[c]
+                if m < FILLED { continue }
+                var mask: u8 = 0
+                for d in 0usize..6 {
+                    if (d == 0 and y == 0) or (d == 1 and y + 1 == layers and not sky) { continue }
+                    let other = if d == 1 and y + 1 == layers { OPEN } else { made[usize.wrap(i64.wrap(c) + steps[d])] }
+                    let shows = if other == BURIED or other == FILLED {
+                        false
+                    } else if m == WATER {
+                        other == OPEN or other == GLASSY
+                    } else {
+                        m != GLASSY or other != GLASSY
+                    }
+                    if shows { mask |= u8.wrap(1u32 << u32.wrap(d)) }
+                }
+                if mask == 0 { continue }
+                let id = ids[c]
+                var place = u16.wrap(shown.palette.len())
+                if let p = places.get(id) {
+                    place = p
+                } else {
+                    places.insert(id, place)
+                    shown.palette.push(id)
+                }
+                shown.kinds.push(place)
+                shown.spots.push(u16.wrap(cz * TILE + cx))
+                shown.masks.push(mask)
+                // Which part the cell's in, for its light.
+                let part = ((cz / n) + 1) * across + cx / n + 1
+                let from = usize(light_at[c])
+                if states.kinds[usize(id)] & SOLID == 0 {
+                    shown.lights.push(mean(bytes[part], from))
+                    continue
+                }
+                for d in 0usize..6 {
+                    if u32(mask) & (1u32 << u32.wrap(d)) == 0 { continue }
+                    shown.lights.push(bytes[part][from + d])
+                    shown.corners.push(shade(made, i64.wrap(c) + steps[d], d))
+                }
+            }
+        }
+        shown.rows.push(u32.wrap(shown.kinds.len() - before))
+    }
+    // The empty layers at the top are left out, but for one.
+    while shown.rows.len() > 1 and shown.rows[shown.rows.len() - 1] == 0 { _ = shown.rows.pop() }
+    shown.high = shown.rows.len()
+    return shown.bytes()
+}
+
+// Whether a cell with something that shows counts as filled. One that's at least half full does. So
+// does one that's less full but would leave a hole: where what's behind it has nothing that shows, or
+// where it's something thin, such as a roof, with nothing on either side of it to take its place.
+fn fills(what: List<u8>, full: List<u8>, thin: List<u8>, c: usize, layers: usize) -> bool {
+    if full[c] >= HALF { return true }
+    let x = c % SPAN
+    let z = c / SPAN % SPAN
+    let y = c / FLOOR
+    if y == 0 or what[c - FLOOR] == BURIED or (y + 1 < layers and what[c + FLOOR] == BURIED) { return true }
+    if (z > 0 and what[c - SPAN] == BURIED) or (z + 1 < SPAN and what[c + SPAN] == BURIED) { return true }
+    if (x > 0 and what[c - 1] == BURIED) or (x + 1 < SPAN and what[c + 1] == BURIED) { return true }
+    if thin[c] & 1 != 0 and y + 1 < layers and stands_alone(what, full, thin, c, c - FLOOR, c + FLOOR, 1) { return true }
+    if thin[c] & 2 != 0 and z > 0 and z + 1 < SPAN and stands_alone(what, full, thin, c, c - SPAN, c + SPAN, 2) { return true }
+    return thin[c] & 4 != 0 and x > 0 and x + 1 < SPAN and stands_alone(what, full, thin, c, c - 1, c + 1, 4)
+}
+
+// A number from 0 to 253 for a place, as good as random but always the same.
+fn scatter(x: i32, y: i32, z: i32) -> u8 {
+    var h = u32.wrap(x).wrapping_mul(0x8DA6B343) ^ u32.wrap(y).wrapping_mul(0xD8163841) ^ u32.wrap(z).wrapping_mul(0xCB1AB31F)
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B3C6D)
+    h = (h ^ (h >> 12)).wrapping_mul(0x297A2D39)
+    return u8.wrap((h ^ (h >> 15)) % 254)
+}
+
+// Whether something thin has nothing filled on either side, and is the fuller part of it if it lies
+// across two cells.
+fn stands_alone(what: List<u8>, full: List<u8>, thin: List<u8>, c: usize, before: usize, after: usize, way: u8) -> bool {
+    for n in [before, after] {
+        if what[n] == DEEP or (what[n] == SEEN and full[n] >= HALF) { return false }
+    }
+    let a = if what[before] == SEEN and thin[before] & way != 0 { full[before] } else { 0 }
+    let b = if what[after] == SEEN and thin[after] & way != 0 { full[after] } else { 0 }
+    return full[c] > a and full[c] >= b
+}
+
+fn shade(made: List<u8>, n: i64, d: usize) -> u8 {
+    let (a, b) = match d / 2 {
+        0 => (1i64, 68i64),
+        1 => (1i64, 4624i64),
+        _ => (68i64, 4624i64),
+    }
+    return corners_of([
+        closed(made, n - a - b), closed(made, n - b), closed(made, n + a - b),
+        closed(made, n - a), closed(made, n + a),
+        closed(made, n - a + b), closed(made, n + b), closed(made, n + a + b),
+    ])
+}
+
+fn closed(made: List<u8>, i: i64) -> u8 {
+    if i < 0 or usize.wrap(i) >= made.len() { return 0 }
+    let m = made[usize.wrap(i)]
+    return if m == BURIED or m == FILLED { 1 } else { 0 }
+}
+
+fn mean(b: List<u8>, from: usize) -> u8 {
+    var sky: u32 = 0
+    var glow: u32 = 0
+    for d in 0usize..6 {
+        sky += u32(b[from + d]) / 16
+        glow += u32(b[from + d]) % 16
+    }
+    return u8.wrap((sky + 3) / 6 * 16 + (glow + 3) / 6)
+}
+
+// Gives the biome cells past the summaries that were read the biome of the nearest one that was.
+fn spread_biomes(biomes: mut List<u8>, known: mut List<bool>) {
+    for _ in 0usize..24 {
+        let before = known.copy()
+        if before.all(|k| k) { return }
+        for i in 0usize..576 {
+            if before[i] { continue }
+            let x = i % 24
+            let z = i / 24
+            for (there, n) in [(x > 0, i.wrapping_sub(1)), (x < 23, i + 1), (z > 0, i.wrapping_sub(24)), (z < 23, i + 24)] {
+                if there and before[n] {
+                    biomes[i] = biomes[n]
+                    known[i] = true
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn sides_in(mask: u8) -> usize {
+    var n: usize = 0
+    for d in 0u32..6 { n += usize((u32(mask) >> d) & 1) }
+    return n
+}
+
+fn bits_in(v: u64) -> u32 {
+    var n: u32 = 0
+    var left = v
+    while left != 0 {
+        left = left & (left - 1)
+        n += 1
+    }
+    return n
+}

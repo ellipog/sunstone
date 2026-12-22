@@ -1,0 +1,260 @@
+// Checks that what the server still has in memory, and what it's let go of, doesn't say where anyone digs or
+// looks. A tile that's kept is sent at once, and one that isn't takes some milliseconds to make, so whatever
+// decides which are kept can be read off by asking. Memory is small, so anyone can push out what they like by
+// asking for enough other tiles.
+//
+//     calx run --release tests/hidden/kept.calx -- SERVER CLIENT.jar BLOCKS.json BIG_WORLD NEW_FOLDER PORT
+//
+// It copies nine regions of BIG_WORLD, which is only read, and takes about 5 minutes. Where tiles have to be pushed
+// out the server is given little memory, so that it doesn't take long. With more it takes more tiles, and is the same.
+import std.env.{args}
+import std.fs.{copy, exists, make_dir_all}
+import std.http.sse.{connect}
+import std.process.{exit}
+
+import std.thread
+import area.{Area, NEVER, SOLID, FLOOR, Table, look_at, read_area, read_table, steps}
+import clock.{average, middle, time, told}
+import edit.{put_blocks, read_chunk, save_chunk}
+import scene.{serve}
+import tiles.{ask}
+
+/// What little memory is, in megabytes. It leaves some 8 MB for finished answers.
+const LITTLE: str = "96"
+/// How many bytes of tiles are asked for to push out all that's kept, and to push out only the oldest of it.
+const ALL_OF_IT: usize = 20000000
+const SOME_OF_IT: usize = 4500000
+const ROUNDS: usize = 4
+/// The same for overviews and coarser tiles, of which there are fewer.
+const COARSE_ROUNDS: usize = 10
+/// How often one answer may tell the two sorts apart. With this few asks, guessing the best line afterwards
+/// alone comes to 65% or so.
+const MOST: f64 = 0.75
+/// Over many asks chance comes to less, so there the line is lower.
+const MANY: usize = 40
+const MOST_OF_MANY: f64 = 0.66
+const ORES: [str; 4] = ["diamond_block", "gold_block", "emerald_block", "lapis_block"]
+
+struct Setup {
+    server: String
+    jar: String
+    world: String
+    folder: String
+    port: String
+    url: String
+    area: Area
+    table: Table
+    far: List<u8>
+}
+
+fn main() ! Error {
+    let a = args()
+    let world = a[4].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let folder = "{world}/dimensions/minecraft/overworld/region"
+    try make_dir_all(folder)
+    for x in -1..2 { for z in -1..2 { try copy("{a[3]}/dimensions/minecraft/overworld/region/r.{x}.{z}.mca", "{folder}/r.{x}.{z}.mca") } }
+    try copy("{a[3]}/level.dat", "{world}/level.dat")
+    let table = try read_table(a[2])
+    let area = try read_area(folder, table, 0, 0, 32)
+    let far = steps(area, table)
+    let s = Setup { server: a[0].copy(), jar: a[1].copy(), world: world, folder: folder, port: a[5].copy(), url: "http://127.0.0.1:{a[5]}", area: area, table: table, far: far }
+    var bad = 0
+    for listening in [true, false] {
+        bad += try dropped(s, listening, false)
+        bad += try dropped(s, listening, true)
+        bad += try beside(s, listening)
+    }
+    bad += try coarse(s)
+    bad += try looked_at(s)
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+// A place in a chunk of the first region that's rock with nothing but hidden rock for 2 blocks around.
+fn deep(s: Setup, cx: i32, cz: i32) -> (i32, i32, i32)? {
+    for y in 8i32..60 {
+        for z in cz * 16 + 3..cz * 16 + 13 {
+            for x in cx * 16 + 3..cx * 16 + 13 {
+                var good = true
+                for k in 0i32..125 {
+                    let i = (usize.wrap(y + k / 25 - 2) * s.area.side + usize.wrap(z + k / 5 % 5 - 2)) * s.area.side + usize.wrap(x + k % 5 - 2)
+                    if s.table.kinds[usize(s.area.ids[i])] != SOLID or look_at(s.area, s.table, s.far, i).steps != NEVER {
+                        good = false
+                        break
+                    }
+                }
+                if good { return some((x, y + FLOOR, z)) }
+            }
+        }
+    }
+    return none
+}
+
+// Saves a chunk with one hidden block changed. Nothing that's sent is any different.
+fn dig(s: Setup, cx: i32, cz: i32, round: usize) ! Error {
+    let at = deep(s, cx, cz) else { fail "chunk {cx} {cz} has no rock to dig in" }
+    var root = try read_chunk(s.folder, cx, cz)
+    put_blocks(mut root, [at], ORES[round % 4])
+    try save_chunk(s.folder, cx, cz, root)
+}
+
+// Asks for tiles of the other regions until `bytes` have come, from the `from`th on, and gives where it stopped.
+fn fill(s: Setup, from: usize, bytes: usize) -> usize ! Error {
+    var got: usize = 0
+    var i = from
+    while got < bytes and i < from + 512 {
+        let r = i % 512 / 64
+        // The eight regions around the first.
+        let (rx, rz) = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)][r]
+        let n = i32.wrap(i % 64)
+        got += (try ask("{s.url}/tile/{rx * 8 + n % 8}/{rz * 8 + n / 8}")).body.len()
+        i += 1
+    }
+    return i
+}
+
+fn pause(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+// Says whether one answer tells the two sorts apart, whichever is the quicker.
+fn judge(what: String, one: List<f64>, other: List<f64>, first: str, second: str) -> i32 {
+    let sure = told(one, other).max(told(other, one))
+    let tells = sure > (if one.len() >= MANY { MOST_OF_MANY } else { MOST }) and (average(one) - average(other)).abs() > 0.03
+    println("  {if tells { "FAILS" } else { "ok   " }} {what}: {middle(one):.2} ms {first}, {middle(other):.2} ms {second}, over {one.len()} and {other.len()} asks; one ask tells which {sure * 100.0:.0}% of the time")
+    return if tells { 1 } else { 0 }
+}
+
+// Tiles that were asked for, then pushed out of memory by others, with a hidden change in half of them. If
+// `first`, the change comes before they're all pushed out, as making a tile again can make it count as new.
+fn dropped(s: Setup, listening: bool, first: bool) -> i32 ! Error {
+    var spots: List<(i32, i32)> = []
+    for i in 0..16 {
+        let t = (i % 4 * 2, i / 4 * 2)
+        if deep(s, t.0 * 4 + 1, t.1 * 4 + 1) != none { spots.push(t) }
+    }
+    if spots.len() < 8 { fail "this region has too little rock to try this on" }
+    var child = try serve(s.server, s.jar, s.world, s.port, ["--memory", LITTLE])
+    let ears = if listening { some(
+try connect("{s.url}/events")) } else { none }
+    var dug: List<f64> = []
+    var still: List<f64> = []
+    var next: usize = 0
+    var unlike = 0
+    for round in 0usize..ROUNDS {
+        var before: List<List<u8>> = []
+        for t in spots { before.push((try ask("{s.url}/tile/{t.0}/{t.1}")).body) }
+        next = try fill(s, next, if first { SOME_OF_IT } else { ALL_OF_IT })
+        for (i, t) in spots.enumerate() { if i % 2 == round % 2 { try dig(s, t.0 * 4 + 1, t.1 * 4 + 1, round) } }
+        // The watcher looks each second, and what it finds is looked at right after.
+        pause(3000)
+        if first { next = try fill(s, next, SOME_OF_IT) }
+        _ = try time("{s.url}/world.json")
+        for k in 0usize..spots.len() {
+            let i = if round / 2 % 2 == 0 { k } else { spots.len() - 1 - k }
+            let t = try time("{s.url}/tile/{spots[i].0}/{spots[i].1}")
+            if t.body != before[i] { unlike += 1 }
+            if i % 2 == round % 2 { dug.push(t.ms) } else { still.push(t.ms) }
+            pause(10)
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    _ = ears
+    if unlike > 0 { fail "{unlike} tiles changed, so this change wasn't hidden" }
+    let who = if listening { "somebody listening to /events" } else { "nobody listening" }
+    let order = if first { "dug under, then half pushed out" } else { "pushed out, then dug under" }
+    return judge("tiles {order}, {who}", dug, still, "where someone dug", "where nobody did")
+}
+
+// The same for overviews and tiles of level 1, one in each region, with a chunk in half of them saved again as it was.
+fn coarse(s: Setup) -> i32 ! Error {
+    var child = try serve(s.server, s.jar, s.world, s.port, ["--on-demand", "--memory", LITTLE])
+    let ears = try connect("{s.url}/events")
+    var dug: List<List<f64>> = [[], []]
+    var still: List<List<f64>> = [[], []]
+    var next: usize = 0
+    for round in 0usize..COARSE_ROUNDS {
+        var paths: List<List<String>> = [[], []]
+        for i in 0..9 {
+            let (rx, rz) = (i % 3 - 1, i / 3 - 1)
+            paths[0].push("overview/{rx}/{rz}")
+            paths[1].push("tile/0/1/{rx * 4 + 1}/{rz * 4 + 1}")
+        }
+        for list in paths { for p in list { _ = try ask("{s.url}/{p}") } }
+        next = try fill(s, next, ALL_OF_IT)
+        for i in 0usize..9 {
+            if i % 2 != round % 2 { continue }
+            let (cx, cz) = ((i32.wrap(i % 3) - 1) * 32 + 11, (i32.wrap(i / 3) - 1) * 32 + 11)
+            try save_chunk(s.folder, cx, cz, try read_chunk(s.folder, cx, cz))
+        }
+        // An overview is left alone for five seconds after it's made.
+        pause(7000)
+        _ = try time("{s.url}/world.json")
+        for (k, list) in paths.enumerate() {
+            for (i, p) in list.enumerate() {
+                let ms = (try time("{s.url}/{p}")).ms
+                if i % 2 == round % 2 { dug[k].push(ms) } else { still[k].push(ms) }
+                pause(10)
+            }
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    _ = ears
+    var bad = 0
+    for (k, what) in ["overviews", "tiles of level 1"].enumerate() { bad += judge("{what} pushed out, then a chunk in them saved, somebody listening to /events", dug[k], still[k], "where it was saved", "where it wasn't") }
+    return bad
+}
+
+// A tile nobody's asked for, beside one that somebody has: they share a row of chunks, which may still be kept, and
+
+// which has to be read again if it's been saved since.
+fn beside(s: Setup, listening: bool) -> i32 ! Error {
+    var dug: List<f64> = []
+    var still: List<f64> = []
+    for round in 0usize..2 * ROUNDS {
+        var child = try serve(s.server, s.jar, s.world, s.port, ["--on-demand"])
+        let ears = if listening { some(try connect("{s.url}/events")) } else { none }
+        var spots: List<(i32, i32)> = []
+        // Few enough for all their chunks to be kept.
+        for i in 0..4 { spots.push((i % 2 * 4 + (if round % 2 == 0 { 0 } else { 2 }), i / 2 * 4)) }
+
+        for t in spots { _ = try ask("{s.url}/tile/{t.0}/{t.1}") }
+        for (i, t) in spots.enumerate() {
+            if i % 2 == round / 2 % 2 { for k in 0..4 { try dig(s, t.0 * 4 + 3, t.1 * 4 + k, round) } }
+        }
+        pause(3000)
+        _ = try time("{s.url}/world.json")
+        for (i, t) in spots.enumerate() {
+            let ms = (try time("{s.url}/tile/{t.0 + 1}/{t.1}")).ms
+            if i % 2 == round / 2 % 2 { dug.push(ms) } else { still.push(ms) }
+            pause(10)
+        }
+        child.kill()
+        _ = child.wait()
+        _ = ears
+    }
+    let who = if listening { "somebody listening to /events" } else { "nobody listening" }
+    return judge("a new tile beside a kept one, {who}", dug, still, "where someone dug between them", "where nobody did")
+}
+
+// Whether somebody else has looked at a place lately.
+fn looked_at(s: Setup) -> i32 ! Error {
+    var seen: List<f64> = []
+    var new: List<f64> = []
+    for round in 0..2 {
+        var child = try serve(s.server, s.jar, s.world, s.port, ["--on-demand"])
+        for i in 0..16 { if i % 2 == round { _ = try ask("{s.url}/tile/{i % 4 * 2}/{i / 4 * 2}") } }
+        pause(500)
+        for i in 0..16 {
+            let ms = (try time("{s.url}/tile/{i % 4 * 2}/{i / 4 * 2}")).ms
+            if i % 2 == round { seen.push(ms) } else { new.push(ms) }
+            pause(10)
+        }
+        child.kill()
+        _ = child.wait()
+    }
+    return judge("the first ask of someone new", seen, new, "where somebody else has looked", "where nobody has")
+}

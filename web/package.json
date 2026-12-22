@@ -1,0 +1,12 @@
+{
+  "name": "sunstone-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build src/main.ts src/worker.ts --outdir dist --target browser --format iife --minify --sourcemap=linked && cp index.html style.css familjen-grotesk.woff2 dist/",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,282 @@
+/// The threads that read the world and make tiles. Each is given a job at a time with what's known
+/// already, and hands back what it made and what it read, so what one has read helps them all.
+module server.work
+
+import std.memory.{trim}
+import std.net.{Waker}
+import std.panic.{isolate_owned}
+import std.thread.{Task}
+import std.time.{Instant}
+import std.zlib.{Format, compress}
+import server.chunk.{Chunk}
+import server.dimensions.{Dimension}
+import server.levels.{COARSEST, join, summaries}
+import server.mobs.{mobs_in}
+import server.overview.{overview, patch_indoors, patch_of}
+import server.states.{States}
+import server.tile.{Volume, any_inside, is_inside}
+import server.world.{Reader}
+
+/// The kind of part that's a tile's patch of an overview. The others are its summaries, by their levels.
+pub const PATCH: usize = 4
+
+/// What to make.
+pub enum Want {
+    /// A tile's bytes, and its parts.
+    Tile
+    /// A tile's parts alone, for a coarser tile or for the overview of what's under a roof.
+    Summary
+    /// A tile's patch alone, for the overview of what's under the sky.
+    Patch
+    /// The tile of this level, from the summaries in `parts`.
+    Level(usize)
+    /// A region's overview, from the patches in `parts`.
+    Overview
+    /// The mobs that stand in a tile.
+    Mobs
+}
+
+pub struct Job {
+    /// Whether a tile's patch of its overview is wanted along with it, as its chunks are at hand then.
+    pub patch: bool
+    pub id: u32
+    pub want: Want
+    pub dimension: Shared<Dimension>
+    pub x: i32
+    pub z: i32
+    /// The chunks it takes, as far as they're known already.
+    pub chunks: List<Shared<Chunk>?>
+    /// The parts it's made of. One that isn't there is `none`.
+    pub parts: List<Shared<List<u8>>?>
+    pub asked: Instant
+}
+
+pub struct Done {
+    pub id: u32
+    /// The answer packed with gzip, or nothing if there's nothing there.
+    pub body: List<u8>
+    pub raw: usize
+    /// How long each step took, as a `Server-Timing` header has it.
+    pub timing: String
+    /// How long it took to make, in nanoseconds.
+    pub took: u64
+    /// The chunks it read, with their places.
+    pub chunks: List<(i32, i32, Shared<Chunk>)>
+    /// The parts it made, each with its kind. One with nothing in it is of a tile that isn't there.
+    pub parts: List<(usize, Shared<List<u8>>)>
+    /// Whether something couldn't be read just now, so it must be made again: `late` if an older version
+    /// stands in for it, and `torn` if there's no answer.
+    pub late: bool
+    pub torn: bool
+    /// Whether a mistake in the server stopped it, so there's no answer, and trying again won't help.
+    pub failed: bool
+    pub notes: List<String>
+}
+
+pub struct Worker {
+    pub jobs: Receiver<Job>
+    pub out: Sender<Done>
+    pub waker: Waker
+    pub states: Shared<States>
+}
+
+/// How long a thread waits for work before it lets go of what it works in, in nanoseconds. That's some 10 MB for
+/// each, which the game may have a use for while nobody looks at the map.
+const IDLE: u64 = 5000000000
+
+impl Task for Worker {
+    fn run(own self) {
+        var maker = CarefulMaker.new(self.states)
+        loop {
+            var next = unsafe { self.jobs.wait_for(IDLE) }
+            if next == none {
+                maker.rest()
+                trim()
+                next = self.jobs.wait()
+            }
+            let job = next else return
+            self.out.send(maker.make(job))
+            self.waker.wake()
+        }
+    }
+}
+
+/// Makes what's asked for, and goes on if a mistake in the server stops a job halfway. What the job was
+/// working in is let go of then, as there's no telling what state it's in. It isn't freed, so each time
+/// costs some megabytes, and the desk sees to it that the same job isn't tried over and over.
+pub struct CarefulMaker {
+    states: Shared<States>
+    maker: Maker?
+}
+
+impl CarefulMaker {
+    pub fn new(states: Shared<States>) -> CarefulMaker {
+        return CarefulMaker { states: states.copy(), maker: none }
+    }
+
+    /// Lets go of what it works in, until there's more to make.
+    pub fn rest(mut self) {
+        if let m = mut self.maker { m.volume = Volume.new() }
+    }
+
+    pub fn make(mut self, job: own Job) -> Done {
+        let id = job.id
+        let what = describe(job)
+        let maker = self.maker.take() ?? Maker.new(self.states)
+        match isolate_owned((maker, job), make_one) {
+            ok((back, done)) => {
+                self.maker = some(back)
+                return done
+            },
+            err(p) => {
+                let note = "A mistake in the server stopped {what}, at {p.location}: {p.message}. It's left out until its chunks change."
+                return Done { id: id, body: [], raw: 0, timing: String(), took: 0, chunks: [], parts: [], late: false, torn: false, failed: true, notes: [note] }
+            },
+        }
+    }
+}
+
+fn make_one(given: own (Maker, Job)) -> (Maker, Done) {
+    var maker = given.0
+    let done = maker.make(given.1)
+    return (maker, done)
+}
+
+fn describe(job: Job) -> String {
+    let what = match job.want {
+        Tile => String("tile"),
+        Summary => String("the summary of tile"),
+        Patch => String("the patch of tile"),
+        Level(l) => "level {l} tile",
+        Overview => String("overview"),
+        Mobs => String("the mobs of tile"),
+    }
+    return "{what} {job.x} {job.z} in {job.dimension.value.id}"
+}
+
+// What each step took, in nanoseconds.
+struct Took {
+    read: u64
+    see: u64
+    pack: u64
+}
+
+/// Makes what's asked for, on one thread.
+pub struct Maker {
+    states: Shared<States>
+    reader: Reader
+    volume: Volume
+}
+
+impl Maker {
+    pub fn new(states: Shared<States>) -> Maker {
+        return Maker { states: states.copy(), reader: Reader.new(states), volume: Volume.new() }
+    }
+
+    pub fn make(mut self, job: Job) -> Done {
+        let start = unsafe { Instant.now() }
+        var done = Done { id: job.id, body: [], raw: 0, timing: String(), took: 0, chunks: [], parts: [], late: false, torn: false, failed: false, notes: [] }
+        var took = Took { read: 0, see: 0, pack: 0 }
+        let bytes = match job.want {
+            Tile => self.tile(job, true, mut done, mut took),
+            Summary => self.tile(job, false, mut done, mut took),
+            Patch => {
+                self.patch(job, mut done)
+                List<u8>()
+            },
+            Level(level) => join(level, job.x, job.z, job.parts, self.states.value, job.dimension.value.shape.sky),
+            Overview => overview(job.parts),
+            Mobs => self.mobs(job, mut done),
+        }
+        let made = unsafe { Instant.now() }
+        if job.want == Want.Overview or not job.parts.is_empty() { took.pack = made.nanos_since(start) }
+        done.raw = bytes.len()
+        if done.raw > 0 { done.body = compress(bytes, Format.Gzip, 1) }
+        let squeeze = unsafe { Instant.now() }.nanos_since(made)
+        done.took = unsafe { Instant.now() }.nanos_since(start)
+        done.timing = "wait;dur={ms(start.nanos_since(job.asked))}, read;dur={ms(took.read)}, see;dur={ms(took.see)}, pack;dur={ms(took.pack)}, gzip;dur={ms(squeeze)}"
+        done.notes = self.reader.take_notes()
+        return done
+    }
+
+    // Reads the chunks a job needs, and says whether any are missing for now.
+    fn read(mut self, job: Job, wanted: List<(i32, i32)>, done: mut Done) -> List<Shared<Chunk>> {
+        let got = self.reader.chunks(job.dimension.value.folder, wanted, job.chunks)
+        for i in got.read { done.chunks.push((wanted[i].0, wanted[i].1, got.chunks[i].copy())) }
+        done.late = got.late
+        done.torn = got.torn
+        return got.chunks.copy()
+    }
+
+    fn patch(mut self, job: Job, done: mut Done) {
+        let chunks = self.read(job, own_chunks(job.x, job.z), mut done)
+        if not done.torn { done.parts.push((PATCH, Shared(patch_of(chunks, self.states.value)))) }
+    }
+
+    // A tile's mobs. What's open to the sky is worked out as it is for the tile's blocks, and whether there
+    // are any mobs or not, so how long it takes says nothing.
+    fn mobs(mut self, job: Job, done: mut Done) -> List<u8> {
+        let chunks = self.read(job, chunks_of(job.x, job.z), mut done)
+        if done.torn or not any_inside(chunks) { return [] }
+        self.volume.fill(chunks, self.states.value, job.dimension.value.shape)
+        self.volume.see(self.states.value, job.dimension.value.shape)
+        let (list, is_whole) = mobs_in(self.volume, job.dimension.value.folder, job.x, job.z)
+        // Without the mobs of a chunk that's just being saved, it's good until it's asked for again.
+        if not is_whole { done.late = true }
+        return list
+    }
+
+    // Reads and works out a tile. Gives its bytes only if they're wanted.
+    fn tile(mut self, job: Job, whole: bool, done: mut Done, took: mut Took) -> List<u8> {
+        let start = unsafe { Instant.now() }
+        let chunks = self.read(job, chunks_of(job.x, job.z), mut done)
+        if done.torn { return [] }
+        let shape = job.dimension.value.shape
+        if not any_inside(chunks) {
+            for kind in 1..COARSEST + 1 { done.parts.push((kind, Shared(List<u8>()))) }
+            if not shape.sky or job.patch { done.parts.push((PATCH, Shared(List<u8>()))) }
+            took.read = unsafe { Instant.now() }.nanos_since(start)
+            return []
+        }
+        self.volume.fill(chunks, self.states.value, shape)
+        let filled = unsafe { Instant.now() }
+        self.volume.see(self.states.value, shape)
+        let seen = unsafe { Instant.now() }
+        self.volume.look(self.states.value, whole)
+        let bytes = if whole { self.volume.shown.bytes() } else { List<u8>() }
+        for (i, part) in summaries(self.volume, self.states.value).enumerate() { done.parts.push((i + 1, Shared(part.copy()))) }
+        if not shape.sky { done.parts.push((PATCH, Shared(patch_indoors(self.volume, self.states.value)))) } else if job.patch {
+            var own_ones: List<Shared<Chunk>> = []
+            for (i, c) in chunks.enumerate() {
+                if is_inside(i) { own_ones.push(c.copy()) }
+            }
+            done.parts.push((PATCH, Shared(patch_of(own_ones, self.states.value))))
+        }
+        took.read = filled.nanos_since(start)
+        took.see = seen.nanos_since(filled)
+        took.pack = unsafe { Instant.now() }.nanos_since(seen)
+        return bytes
+    }
+}
+
+fn ms(ns: u64) -> String {
+    return "{f64.nearest(ns) / 1000000.0:.2}"
+}
+
+/// A tile's own chunks, in rows from the north-west.
+pub fn own_chunks(x: i32, z: i32) -> List<(i32, i32)> {
+    var out: List<(i32, i32)> = []
+    for dz in 0..4 {
+        for dx in 0..4 { out.push((x * 4 + dx, z * 4 + dz)) }
+    }
+    return out
+}
+
+/// The chunks a tile takes: its own and those around it, in rows from the north-west.
+pub fn chunks_of(x: i32, z: i32) -> List<(i32, i32)> {
+    var out: List<(i32, i32)> = []
+    for dz in -1..5 {
+        for dx in -1..5 { out.push((x * 4 + dx, z * 4 + dz)) }
+    }
+    return out
+}

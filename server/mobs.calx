@@ -1,0 +1,1014 @@
+/// The mobs, and things such as armor stands, paintings and boats, that stand near open sky in a tile.
+///
+/// Whether one is near enough is the tile's own test: the caller fills a `Volume` and calls its `see`,
+/// as for the tile itself, and a mob is sent only if `open` has the cell it stands in. One in a cave
+/// or a closed room is left out before it's given a number, so nothing shows that it was there.
+module server.mobs
+
+import std.json.{Json, parse}
+import std.math.{atan2, cos, hypot, sin}
+import std.nbt.{Tag, parse_snbt}
+import std.nbt.region.{RegionFile}
+import std.net.{Waker}
+import std.panic.{isolate_owned}
+import std.random.{Random}
+import std.thread.{Task, sleep}
+import std.time.{Instant}
+import server.chunk.{Chunk}
+import server.states.{FLUID, SOLID, States}
+import server.tile.{LAYER, MARGIN, TILE, Volume, WIDE}
+import server.world.{Reader}
+
+/// How many times a file is read again if a running server was just writing it.
+const TRIES: usize = 3
+/// The most mobs one tile gives. A farm can hold more than anyone could see apart.
+const MOST: usize = 3000
+/// How deep mobs may ride on each other.
+const DEEPEST: usize = 8
+
+// What's never seen in the game: there to mark a place, or to be clicked.
+const UNSEEN: [str; 6] = ["minecraft:marker", "minecraft:interaction", "minecraft:area_effect_cloud", "minecraft:lightning_bolt", "minecraft:fishing_bobber", "minecraft:ominous_item_spawner"]
+
+// Those that lie flat out of water, or move another way in it.
+const SWIMMERS: [str; 14] = [
+    "minecraft:cod", "minecraft:salmon", "minecraft:tropical_fish", "minecraft:pufferfish", "minecraft:squid", "minecraft:glow_squid", "minecraft:dolphin",
+    "minecraft:axolotl", "minecraft:turtle", "minecraft:tadpole", "minecraft:frog", "minecraft:nautilus", "minecraft:zombie_nautilus", "minecraft:guardian",
+]
+
+/// The folder with a dimension's mobs, beside `regions`, the one with its region files.
+pub fn entities_beside(regions: String) -> String {
+    return "{regions.trim_suffix("region")}entities"
+}
+
+/// The JSON for a tile's mobs, from the entity files beside `regions`, the folder of the dimension's
+/// region files, and whether all of them could be read. `volume` must hold the tile, seen.
+pub fn mobs_in(volume: Volume, regions: String, tx: i32, tz: i32) -> (List<u8>, bool) {
+    let folder = entities_beside(regions)
+    var is_whole = true
+    var out: List<String> = []
+    for cz in tz * 4..tz * 4 + 4 {
+        for cx in tx * 4..tx * 4 + 4 {
+            let chunk = read_chunk(folder, cx, cz) else {
+                is_whole = false
+                continue
+            }
+            if let Compound(root) = chunk {
+                if let Tag.List(all) = root.find("Entities") {
+                    for e in all { add(volume, e, tx, tz, 0, mut out) }
+                }
+            }
+        }
+    }
+    return ("[{out.join(",")}]".to_bytes(), is_whole)
+}
+
+// A chunk's mobs, which is nothing if it has none, or `none` if it can't be read just now.
+fn read_chunk(folder: String, x: i32, z: i32) -> Tag? {
+    let file = "{folder}/r.{x >> 5}.{z >> 5}.mca"
+    for _ in 0..TRIES {
+        var region = match RegionFile.open_read(file) {
+            ok(r) => r,
+            err(_) => return some(Tag.End),
+        }
+        let there = region.has(x, z)
+        var got: Tag? = none
+        if let ok(some(root)) = region.read(x, z) { got = some(root.copy()) }
+        // Nothing closes a file that's only let go of, and each left open is one fewer for the whole server.
+        match region.close() {
+            ok => {},
+            err(_) => {},
+        }
+        if not there { return some(Tag.End) }
+        if let root = got { return some(root) }
+    }
+    return none
+}
+
+// Where a cell of the world is in the volume, if it's in it.
+fn cell(volume: Volume, tx: i32, tz: i32, x: i32, y: i32, z: i32) -> usize? {
+    let vx = i64(x) - i64(tx) * i64.wrap(TILE) + i64.wrap(MARGIN)
+    let vz = i64(z) - i64(tz) * i64.wrap(TILE) + i64.wrap(MARGIN)
+    let vy = i64(y) - i64(volume.floor)
+    if vx < 0 or vz < 0 or vy < 0 or vx >= i64.wrap(WIDE) or vz >= i64.wrap(WIDE) or vy >= i64.wrap(volume.high) { return none }
+    return some(usize.wrap(vy) * LAYER + usize.wrap(vz) * WIDE + usize.wrap(vx))
+}
+
+fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, out: mut List<String>) {
+    if out.len() >= MOST or depth > DEEPEST { return }
+    let Compound(parts) = e else { return }
+    if let Tag.List(riders) = parts.find("Passengers") {
+        for r in riders { add(volume, r, tx, tz, depth + 1, mut out) }
+    }
+    let id = text(parts, "id")
+    let at = numbers(parts, "Pos")
+    if id.is_empty() or UNSEEN.any(|u| id == u) or at.len() != 3 { return }
+    for v in at {
+        if not (v.abs() < 30000000.0) { return }
+    }
+    if is_hidden(parts) { return }
+
+    let x = i32.saturate(at[0].floor())
+    let y = i32.saturate(at[1].floor())
+    let z = i32.saturate(at[2].floor())
+    // Above the highest section there's only sky.
+    var light: u8 = 0xF0
+    var wet = false
+    if y < volume.floor + i32.wrap(volume.high) {
+        var i = cell(volume, tx, tz, x, y, z) else { return }
+        // On soul sand or mud its feet are a little inside the block, and the rest of it stands above.
+        if volume.kinds[i] & SOLID != 0 and at[1] - at[1].floor() >= 0.8 { i += LAYER }
+        if i >= volume.open.len() or volume.open[i] == 0 { return }
+        light = volume.light_at(i)
+        wet = volume.kinds[i] & FLUID != 0
+        // The game takes the light at its eyes.
+        if i + LAYER < volume.open.len() and volume.open[i + LAYER] != 0 {
+            let above = volume.light_at(i + LAYER)
+            light = (light / 16).max(above / 16) * 16 + (light & 15).max(above & 15)
+        }
+    }
+
+    let turns = numbers(parts, "Rotation")
+    let turn = if turns.len() == 2 { turns[0] } else { 0.0 }
+    let tilt = if turns.len() == 2 { turns[1] } else { 0.0 }
+    var look: List<String> = []
+    looks(id, parts, mut look)
+    if wet and SWIMMERS.any(|s| id == s) { look.push("\"wet\":true") }
+    if depth > 0 { look.push("\"rides\":true") }
+    var name = String()
+    if flag(parts, "CustomNameVisible") {
+        if let n = parts.find("CustomName") {
+            let said = plain(n, 0)
+            if not said.is_empty() { name = ",\"name\":{Json.Str(said)}" }
+        }
+    }
+    let what = if look.is_empty() { String() } else { ",\"look\":\{{look.join(",")}\}" }
+    out.push("\{\"id\":{out.len() + 1},\"type\":{Json.Str(id)},\"at\":[{round(at[0])},{round(at[1])},{round(at[2])}],\"turn\":{round(turn)},\"head\":{round(turn)},\"tilt\":{round(tilt)},\"baby\":{is_young(parts)}{scale_of(parts)},\"light\":{light}{name}{what}\}")
+}
+
+// How big it is next to others of its kind, if it isn't as big: its `scale` attribute, put together as
+// the game does.
+fn scale_of(parts: LinkedMap<String, Tag>) -> String {
+    let Tag.List(all) = parts.find("attributes") else { return String() }
+    for a in all {
+        let name = (a.get("id") ?? Tag.End).as_str() ?? String()
+        if name.trim_prefix("minecraft:").trim_prefix("generic.") != "scale" { continue }
+        var sum = (a.get("base") ?? Tag.End).as_float() ?? 1.0
+        var more = 1.0
+        var times = 1.0
+        if let Tag.List(changes) = a.get("modifiers") ?? Tag.End {
+            for c in changes {
+                let by = (c.get("amount") ?? Tag.End).as_float() ?? 0.0
+                match (c.get("operation") ?? Tag.End).as_str() ?? String() {
+                    "add_value" => { sum += by },
+                    "add_multiplied_base" => { more += by },
+                    "add_multiplied_total" => { times *= 1.0 + by },
+                    _ => {},
+                }
+            }
+        }
+        let scale = round((sum * more * times).max(0.0625).min(16.0))
+        return if scale == "1" or scale == "0" { String() } else { ",\"scale\":{scale}" }
+    }
+    return String()
+}
+
+// Three decimals are finer than a pixel, and say no more than that.
+fn round(v: f64) -> String {
+    if not (v.abs() < 1000000000.0) { return String("0") }
+    let n = i64.round(v * 1000.0)
+    if n % 1000 == 0 { return "{n / 1000}" }
+    var s = "{(n % 1000).abs() + 1000}"
+    s = s[1..]
+    while s.ends_with("0") { s.truncate(s.len() - 1) }
+    return "{if n < 0 { "-" } else { "" }}{(n / 1000).abs()}.{s}"
+}
+
+fn text(parts: LinkedMap<String, Tag>, key: str) -> String {
+    if let Tag.String(s) = parts.find(key) { return s.copy() }
+    return String()
+}
+
+fn number(parts: LinkedMap<String, Tag>, key: str, fallback: i64) -> i64 {
+    if let t = parts.find(key) { return t.as_int() ?? fallback }
+    return fallback
+}
+
+fn find_copy(parts: LinkedMap<String, Tag>, key: str) -> Tag {
+    if let t = parts.find(key) { return t.copy() }
+    return Tag.End
+}
+
+fn flag(parts: LinkedMap<String, Tag>, key: str) -> bool {
+    return number(parts, key, 0) != 0
+}
+
+fn numbers(parts: LinkedMap<String, Tag>, key: str) -> List<f64> {
+    var out: List<f64> = []
+    if let Tag.List(all) = parts.find(key) {
+        for t in all { out.push(t.as_float() ?? 0.0) }
+    }
+    return out
+}
+
+fn quoted(s: String) -> String {
+    return "{Json.Str(s.copy())}"
+}
+
+fn is_young(parts: LinkedMap<String, Tag>) -> bool {
+    return number(parts, "Age", 0) < 0 or flag(parts, "IsBaby")
+}
+
+// Whether nothing of it is seen in the game: it's under an invisibility potion, or it's an armor stand
+// that's only there to hold a place.
+fn is_hidden(parts: LinkedMap<String, Tag>) -> bool {
+    for key in ["active_effects", "ActiveEffects"] {
+        if let Tag.List(effects) = parts.find(key) {
+            for e in effects {
+                let id = e.get("id") ?? e.get("Id") ?? Tag.End
+                if id.as_str() == some(String("minecraft:invisibility")) or id.as_int() == some(14) { return true }
+            }
+        }
+    }
+    if flag(parts, "Invisible") and text(parts, "id") == "minecraft:armor_stand" {
+        let named = flag(parts, "CustomNameVisible") and parts.contains("CustomName")
+        return not named and worn(parts).is_empty()
+    }
+    return false
+}
+
+// The text of a text component, without its colours. Older worlds keep one as JSON.
+fn plain(t: Tag, depth: usize) -> String {
+    if depth > 12 { return String() }
+    return match t {
+        String(s) => {
+            if depth == 0 and (s.starts_with("\{") or s.starts_with("[") or s.starts_with("\"")) {
+                if let ok(j) = parse(s) { return plain_json(j, 0) }
+            }
+            s.copy()
+        },
+        List(all) => all.map(|e| plain(e, depth + 1)).join(""),
+        Compound(parts) => {
+            var out = text(parts, "text")
+            if out.is_empty() { out = text(parts, "fallback") }
+            if out.is_empty() { out = text(parts, "translate") }
+            if let Tag.List(more) = parts.find("extra") {
+                for e in more { out.push_str(plain(e, depth + 1)) }
+            }
+            out
+        },
+        _ => String(),
+    }
+}
+
+fn plain_json(j: Json, depth: usize) -> String {
+    if depth > 12 { return String() }
+    if let s = j.as_str() { return s }
+    if let Json.Array(all) = j { return all.map(|e| plain_json(e, depth + 1)).join("") }
+    var out = (j.get("text") ?? j.get("translate") ?? Json.Null).as_str() ?? String()
+    if let Json.Array(more) = j.get("extra") ?? Json.Null {
+        for e in more { out.push_str(plain_json(e, depth + 1)) }
+    }
+    return out
+}
+
+// What it wears and holds, each by its place, as the newest worlds keep it or older ones do.
+fn worn(parts: LinkedMap<String, Tag>) -> List<(String, Tag)> {
+    var out: List<(String, Tag)> = []
+    if let Tag.Compound(all) = parts.find("equipment") {
+        for (place, i) in all {
+            if i.get("id") != none { out.push((place.copy(), i.copy())) }
+        }
+    }
+    for (key, places) in [("ArmorItems", ["feet", "legs", "chest", "head"]), ("HandItems", ["mainhand", "offhand", "", ""])] {
+        if let Tag.List(all) = parts.find(key) {
+            for i in 0..all.len().min(4) {
+                if all[i].get("id") != none and not places[i].is_empty() { out.push((String(places[i]), all[i].copy())) }
+            }
+        }
+    }
+    for (key, place) in [("SaddleItem", "saddle"), ("body_armor_item", "body"), ("ArmorItem", "body"), ("DecorItem", "body")] {
+        if let i = parts.find(key) {
+            if i.get("id") != none { out.push((String(place), i.copy())) }
+        }
+    }
+    if flag(parts, "Saddle") { out.push((String("saddle"), saddle())) }
+    return out
+}
+
+fn saddle() -> Tag {
+    var t = Tag.Compound(LinkedMap())
+    _ = t.insert("id", Tag.String("minecraft:saddle"))
+    return t
+}
+
+// An item, by what changes how it's drawn: its kind, its dye, its trim, a banner's patterns, another
+// model, and what packs tell items apart by.
+fn item(t: Tag) -> String {
+    let id = (t.get("id") ?? Tag.End).as_str() ?? String("minecraft:air")
+    let has = t.get("components") ?? t.get("tag") ?? Tag.End
+    var out = "\{\"id\":{quoted(id)}"
+    let dye = has.get("minecraft:dyed_color") ?? Tag.End
+    if let c = dye.as_int() ?? (dye.get("rgb") ?? Tag.End).as_int() ?? ((has.get("display") ?? Tag.End).get("color") ?? Tag.End).as_int() { out.push_str(",\"dye\":{c & 0xFFFFFF}") }
+    if let trim = has.get("minecraft:trim") ?? has.get("Trim") {
+        if let m = (trim.get("material") ?? Tag.End).as_str() {
+            if let p = (trim.get("pattern") ?? Tag.End).as_str() { out.push_str(",\"trim\":[{quoted(m)},{quoted(p)}]") }
+        }
+    }
+    if let m = (has.get("minecraft:item_model") ?? Tag.End).as_str() { out.push_str(",\"model\":{quoted(m)}") }
+    if let Compound(charge) = has.get("minecraft:charged_projectiles") ?? Tag.End {
+        if not charge.is_empty() { out.push_str(",\"charged\":true") }
+    }
+    if let Tag.List(charges) = has.get("minecraft:charged_projectiles") ?? Tag.End {
+        if not charges.is_empty() { out.push_str(",\"charged\":true") }
+    }
+    if let Tag.List(layers) = has.get("minecraft:banner_patterns") ?? Tag.End {
+        var drawn: List<String> = []
+        // The game draws no more than 16.
+        for l in layers[..layers.len().min(16)] {
+            let pattern = l.get("pattern") ?? Tag.End
+            if let p = pattern.as_str() ?? (pattern.get("asset_id") ?? Tag.End).as_str() { drawn.push("[{quoted(p)},{quoted((l.get("color") ?? Tag.End).as_str() ?? String("white"))}]") }
+        }
+        if not drawn.is_empty() { out.push_str(",\"patterns\":[{drawn.join(",")}]") }
+    }
+    if let c = (has.get("minecraft:base_color") ?? Tag.End).as_str() { out.push_str(",\"base\":{quoted(c)}") }
+    if let a = ((has.get("minecraft:equippable") ?? Tag.End).get("asset_id") ?? Tag.End).as_str() { out.push_str(",\"asset\":{quoted(a)}") }
+    if let data = has.get("minecraft:custom_model_data") ?? has.get("CustomModelData") { out.push_str(",\"custom\":\{{custom(data)}\}") }
+    return "{out}\}"
+}
+
+// The numbers, words and colours a pack's items are told apart by. It was only one number once.
+fn custom(data: Tag) -> String {
+    if let n = data.as_int() { return "\"floats\":[{n}]" }
+    var out: List<String> = []
+    for key in ["floats", "flags", "strings", "colors"] {
+        let List(all) = data.get(key) ?? Tag.End else { continue }
+        let said = all[..all.len().min(32)].map(|v| match key {
+            "floats" => exact(v),
+            "flags" => "{v.as_int() != some(0)}",
+            "strings" => quoted(v.as_str() ?? String()),
+            _ => "{v.as_int() ?? 0xFFFFFF}",
+        })
+        out.push("\"{key}\":[{said.join(",")}]")
+    }
+    return out.join(",")
+}
+
+// Adds what changes how a mob is drawn, and nothing else about it.
+fn looks(id: String, parts: LinkedMap<String, Tag>, out: mut List<String>) {
+    let kind = id.trim_prefix("minecraft:")
+    let gear = worn(parts)
+    if not gear.is_empty() and kind != "item_frame" {
+        out.push("\"wears\":\{{gear.map(|g| "{quoted(g.0)}:{item(g.1)}").join(",")}\}")
+    }
+    for (key, name) in [("variant", "variant"), ("Type", "variant"), ("type", "variant"), ("weather_state", "variant"), ("color", "colour")] {
+        if let Tag.String(v) = parts.find(key) { out.push("\"{name}\":{quoted(v)}") }
+    }
+    for (key, name) in [
+        ("Color", "colour"), ("Variant", "variant"), ("RabbitType", "variant"), ("Size", "size"), ("size", "size"), ("PuffState", "size"), ("AttachFace", "face"), ("Peek", "peek"),
+        ("facing", "face"), ("Facing", "face"), ("ItemRotation", "spin"),
+    ] {
+        if let v = find_copy(parts, key).as_int() { out.push("\"{name}\":{v}") }
+    }
+    for (key, name) in [
+        ("Sheared", "shorn"), ("sheared", "shorn"), ("ChestedHorse", "chest"), ("Sitting", "sits"), ("Sleeping", "sleeps"), ("Crouching", "crouches"), ("HasNectar", "nectar"),
+        ("HasStung", "stung"), ("powered", "charged"), ("ShowArms", "arms"), ("Small", "small"), ("NoBasePlate", "bare"), ("Invisible", "invisible"), ("has_egg", "egg"),
+        ("inGround", "stuck"), ("ShowBottom", "bottom"),
+    ] {
+        if flag(parts, key) { out.push("\"{name}\":true") }
+    }
+    let tame = parts.contains("Owner") or parts.contains("OwnerUUID")
+    match kind {
+        "wolf" | "cat" => {
+            if tame { out.push("\"tame\":true,\"collar\":{number(parts, "CollarColor", 14)}") }
+        },
+        "villager" | "zombie_villager" => {
+            let data = find_copy(parts, "VillagerData")
+            for key in ["type", "profession"] {
+                if let v = (data.get(key) ?? Tag.End).as_str() { out.push("\"{key}\":{quoted(v)}") }
+            }
+            out.push("\"level\":{(data.get("level") ?? Tag.End).as_int() ?? 1}")
+        },
+        "panda" => {
+            // A brown or a weak one shows it only if both its genes say so.
+            let main = text(parts, "MainGene")
+            let shy = main == "brown" or main == "weak"
+            out.push("\"variant\":{quoted(if shy and text(parts, "HiddenGene") != main { String("normal") } else { main })}")
+        },
+        "snow_golem" => {
+            if number(parts, "Pumpkin", 1) == 0 { out.push("\"bare\":true") }
+        },
+        "goat" => {
+            if number(parts, "HasLeftHorn", 1) == 0 { out.push("\"left_horn\":false") }
+            if number(parts, "HasRightHorn", 1) == 0 { out.push("\"right_horn\":false") }
+        },
+        "armadillo" => {
+            if text(parts, "state") == "scared" { out.push("\"curled\":true") }
+        },
+        "camel" | "camel_husk" => {
+            // Below 0 it's sitting, since the tick that says.
+            if number(parts, "LastPoseTick", 0) < 0 { out.push("\"sits\":true") }
+        },
+        "bat" => {
+            if number(parts, "BatFlags", 0) & 1 != 0 { out.push("\"rests\":true") }
+        },
+        "enderman" => {
+            if let b = parts.find("carriedBlockState") { out.push("\"block\":{block(b)}") }
+        },
+        "armor_stand" => {
+            if let Tag.Compound(pose) = parts.find("Pose") {
+                for (limb, turns) in pose {
+                    if let Tag.List(t) = turns { out.push("{quoted("pose_{limb}")}:[{t.map(|v| round(v.as_float() ?? 0.0)).join(",")}]") }
+                }
+            }
+        },
+        "mannequin" => {
+            let pose = text(parts, "pose")
+            if not pose.is_empty() { out.push("\"pose\":{quoted(pose)}") }
+            if text(parts, "main_hand") == "left" { out.push("\"left_handed\":true") }
+            out.push("\"skin\":{quoted(skin_of(parts))}")
+        },
+        "item" => {
+            if let i = parts.find("Item") { out.push("\"item\":{item(i)},\"count\":{(i.get("count") ?? i.get("Count") ?? Tag.End).as_int() ?? 1}") }
+        },
+        "item_frame" | "glow_item_frame" => {
+            if let i = parts.find("Item") { out.push("\"item\":{item(i)}") }
+        },
+        "snowball" | "egg" | "ender_pearl" | "eye_of_ender" | "experience_bottle" | "splash_potion" | "lingering_potion" | "fireball" | "small_fireball" => {
+            if let i = parts.find("Item") { out.push("\"item\":{item(i)}") }
+        },
+        "falling_block" => {
+            if let b = parts.find("BlockState") { out.push("\"block\":{block(b)}") }
+        },
+        "tnt" => {
+            if let b = parts.find("block_state") { out.push("\"block\":{block(b)}") }
+        },
+        "block_display" | "item_display" | "text_display" => display(kind, parts, mut out),
+        _ => {},
+    }
+    if kind.ends_with("minecart") {
+        if let b = parts.find("DisplayState") { out.push("\"block\":{block(b)},\"lift\":{number(parts, "DisplayOffset", 6)}") }
+    }
+    if find_copy(parts, "LeftHanded").as_int() == some(1) { out.push("\"left_handed\":true") }
+}
+
+// One of the skins in the jar. A player's own is on Mojang's servers, and nothing's loaded from there,
+// so one with a profile gets the skin the game gives a player whose own can't be had.
+fn skin_of(parts: LinkedMap<String, Tag>) -> String {
+    let profile = find_copy(parts, "profile")
+    let wide = (profile.get("model") ?? Tag.End).as_str() != some(String("slim"))
+    if let t = (profile.get("texture") ?? Tag.End).as_str() { return "{if wide { "wide" } else { "slim" }}/{if t.contains(":") { t } else { "minecraft:{t}" }}" }
+    var hash: i32 = 0
+    if let Tag.IntArray(id) = profile.get("id") ?? find_copy(parts, "UUID") {
+        for v in id { hash = hash ^ v }
+    }
+    let names = ["alex", "ari", "efe", "kai", "makena", "noor", "steve", "sunny", "zuri"]
+    return "{if wide { "wide" } else { "slim" }}/{names[usize.wrap(hash.floor_mod(9))]}"
+}
+
+// A block state as `name` or `name[key=value,...]`.
+fn block(t: Tag) -> String {
+    if let s = t.as_str() { return quoted(s) }
+    let name = (t.get("id") ?? t.get("Name") ?? Tag.End).as_str() ?? String("minecraft:air")
+    var props: List<String> = []
+    if let Compound(given) = t.get("properties") ?? t.get("Properties") ?? Tag.End {
+        for (k, v) in given { props.push("{k}={v.as_str() ?? String()}") }
+    }
+    return quoted(if props.is_empty() { name } else { "{name}[{props.join(",")}]" })
+}
+
+fn display(kind: String, parts: LinkedMap<String, Tag>, out: mut List<String>) {
+    // Its place, turn and size, as a matrix or as the parts it's made of.
+    match find_copy(parts, "transformation") {
+        List(m) => out.push("\"matrix\":[{m.map(|v| exact(v)).join(",")}]"),
+        Compound(t) => {
+            for (key, name) in [("translation", "move"), ("left_rotation", "left"), ("scale", "scale"), ("right_rotation", "right")] {
+                match find_copy(t, key) {
+                    List(v) => out.push("\"{name}\":[{v.map(|n| exact(n)).join(",")}]"),
+                    // A turn may be given as an angle about an axis.
+                    Compound(turn) => out.push("\"{name}\":[{about(turn)}]"),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let faces = text(parts, "billboard")
+    if not faces.is_empty() and faces != "fixed" { out.push("\"faces\":{quoted(faces)}") }
+    if let Tag.Compound(b) = parts.find("brightness") { out.push("\"bright\":{number(b, "sky", 0) * 16 + number(b, "block", 0)}") }
+    match kind {
+        "block_display" => {
+            if let b = parts.find("block_state") { out.push("\"block\":{block(b)}") }
+        },
+        "item_display" => {
+            if let i = parts.find("item") { out.push("\"item\":{item(i)}") }
+            let how = text(parts, "item_display")
+            if not how.is_empty() { out.push("\"how\":{quoted(how)}") }
+        },
+        _ => {
+            if let t = parts.find("text") { out.push("\"text\":{runs(t)}") }
+            out.push("\"width\":{number(parts, "line_width", 200)},\"back\":{if flag(parts, "default_background") { 1073741824i64 } else { number(parts, "background", 1073741824) }},\"solid\":{number(parts, "text_opacity", -1) & 255}")
+            if flag(parts, "shadow") { out.push("\"shadow\":true") }
+            if flag(parts, "see_through") { out.push("\"through\":true") }
+            let side = text(parts, "alignment")
+            if not side.is_empty() and side != "center" { out.push("\"align\":{quoted(side)}") }
+        },
+    }
+}
+
+fn exact(t: Tag) -> String {
+    let v = t.as_float() ?? 0.0
+    return if v.abs() < 1000000.0 { "{f32.nearest(v)}" } else { String("0") }
+}
+
+// A quaternion from an angle in radians and the axis it's about.
+fn about(turn: LinkedMap<String, Tag>) -> String {
+    let half = (find_copy(turn, "angle").as_float() ?? 0.0) / 2.0
+    var axis: List<f64> = []
+    if let List(a) = find_copy(turn, "axis") {
+        for v in a { axis.push(v.as_float() ?? 0.0) }
+    }
+    if axis.len() != 3 { return String("0,0,0,1") }
+    let s = sin(half)
+    return "{f32.nearest(axis[0] * s)},{f32.nearest(axis[1] * s)},{f32.nearest(axis[2] * s)},{f32.nearest(cos(half))}"
+}
+
+// A text display's text, as runs of one colour each: `[["text", "gold", bold]]`.
+fn runs(t: Tag) -> String {
+    var out: List<String> = []
+    var source = t.copy()
+    if let s = t.as_str() {
+        // Worlds from before 1.21.5 keep a component as JSON in a string, which SNBT reads too.
+        if s.starts_with("\{") or s.starts_with("[") or s.starts_with("\"") {
+            if let ok(inner) = parse_snbt(s) { source = inner }
+        }
+    }
+    run(source, String(), false, 0, mut out)
+    return "[{out.join(",")}]"
+}
+
+fn run(t: Tag, colour: String, bold: bool, depth: usize, out: mut List<String>) {
+    if depth > 12 or out.len() > 200 { return }
+    match t {
+        String(s) => out.push("[{quoted(s)},{quoted(colour)},{bold}]"),
+        List(all) => {
+            for e in all { run(e, colour, bold, depth + 1, mut out) }
+        },
+        Compound(parts) => {
+            var mine = text(parts, "color")
+            if mine.is_empty() { mine = colour.copy() }
+            let heavy = if parts.contains("bold") { flag(parts, "bold") } else { bold }
+            var words = text(parts, "text")
+            if words.is_empty() { words = text(parts, "fallback") }
+            if words.is_empty() { words = text(parts, "translate") }
+            if not words.is_empty() { out.push("[{quoted(words)},{quoted(mine)},{heavy}]") }
+            if let Tag.List(more) = parts.find("extra") {
+                for e in more { run(e, mine, heavy, depth + 1, mut out) }
+            }
+        },
+        _ => {},
+    }
+}
+
+// Made-up players, for a world on disk that has none.
+
+/// How fast a player walks, in blocks for each twentieth of a second, and how the game makes one jump
+/// and fall.
+const PACE: f64 = 0.2158
+const JUMP: f64 = 0.42
+const FALL: f64 = 0.08
+const DRAG: f64 = 0.98
+/// The highest step taken without a jump, the highest a jump reaches, and the furthest anyone walks down.
+const STEP: f64 = 0.6
+const LEAP: f64 = 1.05
+const DROP: f64 = 3.0
+/// Half of how wide a player is.
+const HALF: f64 = 0.3
+/// Where nobody can stand.
+const NOWHERE: f64 = -100000.0
+/// How far from where they start they wander, and how many places a way is looked for through.
+const ROAM: i32 = 44
+const MOST_PLACES: usize = 2500
+/// How many ticks go by between one telling of where they are and the next.
+const TELL: u64 = 4
+const TICK: u64 = 50000000
+
+const SKINS: [str; 9] = ["steve", "alex", "zuri", "makena", "noor", "efe", "kai", "sunny", "ari"]
+
+/// Moves made-up players about on their own thread, and sends what `/events` tells of them.
+pub struct Pretenders {
+    pub count: usize
+    /// The dimension's place in the list, and its region files.
+    pub dimension: usize
+    pub folder: String
+    /// Where they start from.
+    pub middle: (i64, i64)
+    pub states: Shared<States>
+    pub out: Sender<String>
+    pub waker: Waker
+}
+
+impl Task for Pretenders {
+    fn run(own self) {
+        match isolate_owned(self, walk_about) {
+            ok => {},
+            err(p) => eprintln("A mistake in the server stopped the made-up players, at {p.location}: {p.message}."),
+        }
+    }
+}
+
+fn walk_about(p: own Pretenders) {
+    var crowd = Crowd.new(p.states, p.folder, p.middle, p.count, Random.system())
+    var out = p.out
+    // Every tick has its own time, so that one that's late on a busy machine doesn't put off the rest
+    // and slow everyone down.
+    var start = unsafe { Instant.now() }
+    var ticks: u64 = 0
+    loop {
+        crowd.tick()
+        ticks += 1
+        if ticks % TELL == 0 {
+            out.send(crowd.told(p.dimension))
+            p.waker.wake()
+        }
+        let gone = unsafe { Instant.now() }.nanos_since(start)
+        if gone < ticks * TICK { unsafe { sleep(ticks * TICK - gone) } } else if gone > ticks * TICK + 20 * TICK {
+            // Too far behind to catch up, as after the machine has slept.
+            start = unsafe { Instant.now() }
+            ticks = 0
+        }
+    }
+}
+
+struct Walker {
+    id: usize
+    x: f64
+    y: f64
+    z: f64
+    up: f64
+    on_ground: bool
+    turn: f64
+    head: f64
+    tilt: f64
+    // Where the head is going, and for how many ticks more it stays with that.
+    look: (f64, f64)
+    look_for: i64
+    // How many ticks it goes on standing about.
+    rest: i64
+    // The places to walk to, the next one last.
+    way: List<(i32, i32)>
+    // How many ticks it's been since it last got nearer.
+    stuck: i64
+    skin: String
+}
+
+/// What was seen of the walkers, for tools/mobs/walkers.calx.
+struct Seen {
+    ticks: usize
+    walked: List<f64>
+    halted: usize
+    inside: usize
+    wet: usize
+    floating: usize
+    jumps: usize
+    last: List<(f64, f64)>
+}
+
+/// Everyone who's made up, and the ground they walk on.
+pub struct Crowd {
+    seen: Seen
+    reader: Reader
+    folder: String
+    chunks: Map<(i32, i32), Shared<Chunk>>
+    // How high each state that isn't a whole block is.
+    tops: Map<u16, f64>
+    heights: Map<(i32, i32), f64>
+    all: List<Walker>
+    middle: (i32, i32)
+    random: Random
+}
+
+impl Crowd {
+    pub fn new(states: Shared<States>, folder: String, middle: (i64, i64), count: usize, random: own Random) -> Crowd {
+        var c = Crowd {
+            seen: Seen { ticks: 0, walked: [0.0; count], halted: 0, inside: 0, wet: 0, floating: 0, jumps: 0, last: [(0.0, 0.0); count] },
+            reader: Reader.new(states), folder: folder.copy(), chunks: Map(), tops: tops(states.value), heights: Map(), all: [],
+            middle: (i32.wrap(middle.0), i32.wrap(middle.1)), random: random,
+        }
+        // The nearest place to the middle where one can stand is where they'd all come from, so nobody
+        // starts on a roof or an island with no way to the others.
+        let (mx, mz) = c.middle
+        let gate = c.nearest(mx, mz)
+        for i in 0..count {
+            var at = gate
+            for _ in 0..30 {
+                let place = c.dry_place(gate)
+                if not c.find_way(gate, place).is_empty() {
+                    at = place
+                    break
+                }
+            }
+            let (x, z) = at
+            let y = c.ground(x, z)
+            let turn = c.random.uniform(0.0, 360.0)
+            let rest = c.random.range(0, 60)
+            c.all.push(Walker {
+                id: i + 1, x: f64(x) + 0.5, y: y, z: f64(z) + 0.5, up: 0.0, on_ground: true, turn: turn, head: turn, tilt: 0.0, look: (0.0, 0.0), look_for: 0,
+                rest: rest, way: [], stuck: 0, skin: "{if i % 2 == 0 { "wide" } else { "slim" }}/{SKINS[i % 9]}",
+            })
+        }
+        return c
+    }
+
+    fn nearest(mut self, x: i32, z: i32) -> (i32, i32) {
+        for r in 0..100 {
+            for i in -r..r + 1 {
+                for (dx, dz) in [(i, -r), (i, r), (-r, i), (r, i)] {
+                    if self.ground(x + dx, z + dz) != NOWHERE { return (x + dx, z + dz) }
+                }
+            }
+        }
+        return (x, z)
+    }
+
+    // Somewhere to stand within reach of a place, or the place itself if there's nothing near.
+    fn dry_place(mut self, near: (i32, i32)) -> (i32, i32) {
+        for i in 0..200 {
+            let far = i64((ROAM / 2 + i).min(ROAM * 3))
+            let x = near.0 + i32.wrap(self.random.range(-far, far))
+            let z = near.1 + i32.wrap(self.random.range(-far, far))
+            if self.ground(x, z) != NOWHERE { return (x, z) }
+        }
+        return near
+    }
+
+    /// How high the ground is in a column, or `NOWHERE` if it's water, lava or not there. What's under
+    /// leaves counts, as one can walk there.
+    fn ground(mut self, x: i32, z: i32) -> f64 {
+        if let h = self.heights.get((x, z)) { return h }
+        let at = (x >> 4, z >> 4)
+        if not self.chunks.contains(at) {
+            // A whole tile at once, since the next step is likely to need the chunk beside.
+            var wanted: List<(i32, i32)> = []
+            var held: List<Shared<Chunk>?> = []
+            for dz in 0..4 {
+                for dx in 0..4 {
+                    wanted.push(((at.0 >> 2) * 4 + dx, (at.1 >> 2) * 4 + dz))
+                    held.push(none)
+                }
+            }
+            let got = self.reader.chunks(self.folder, wanted, held)
+            for (i, w) in wanted.enumerate() { self.chunks.insert(w, got.chunks[i].copy()) }
+        }
+        var h = NOWHERE
+        if let c = self.chunks.find(at) { h = height_in(c.value, self.tops, usize.wrap(x & 15), usize.wrap(z & 15)) }
+        self.heights.insert((x, z), h)
+        return h
+    }
+
+    // The highest ground under someone at a place, or `NOWHERE` if part of them would be over water.
+    fn under(mut self, x: f64, z: f64) -> f64 {
+        var most = NOWHERE
+        for (dx, dz) in [(-HALF, -HALF), (HALF, -HALF), (-HALF, HALF), (HALF, HALF)] {
+            let h = self.ground(i32.saturate((x + dx).floor()), i32.saturate((z + dz).floor()))
+            if h == NOWHERE { return NOWHERE }
+            most = most.max(h)
+        }
+        return most
+    }
+
+    /// A twentieth of a second.
+    pub fn tick(mut self) {
+        for i in 0..self.all.len() {
+            var w = self.all[i].copy()
+            self.walk(mut w)
+            self.look_about(mut w, i)
+            self.all[i] = w
+        }
+    }
+
+    fn walk(mut self, w: mut Walker) {
+        if w.rest > 0 {
+            w.rest -= 1
+        } else if w.way.is_empty() {
+            let home = self.middle
+            let goal = self.dry_place(home)
+            w.way = self.find_way((i32.saturate(w.x.floor()), i32.saturate(w.z.floor())), goal)
+            w.stuck = 0
+            if w.way.is_empty() { w.rest = self.random.range(20, 60) }
+        } else {
+            // Straight to the furthest place on the way that can be walked to without turning.
+            var to = w.way.len() - 1
+            for k in 1usize..7 {
+                if k >= w.way.len() { break }
+                if not self.is_clear(w, w.way[w.way.len() - 1 - k]) { break }
+                to = w.way.len() - 1 - k
+            }
+            w.way.truncate(to + 1)
+            let (tx, tz) = (f64(w.way[to].0) + 0.5, f64(w.way[to].1) + 0.5)
+            let far = hypot(tx - w.x, tz - w.z)
+            if far < 0.35 {
+                _ = w.way.pop()
+                w.stuck = 0
+                if w.way.is_empty() and self.random.chance(0.75) { w.rest = self.random.range(30, 240) }
+            } else {
+                let want = atan2(-(tx - w.x), tz - w.z) * 57.29577951308232
+                let off = short_turn(w.turn, want)
+                w.turn += off.max(-14.0).min(14.0)
+                // Nobody walks sideways: a sharp turn is taken almost on the spot.
+                let pace = PACE * if off.abs() > 60.0 { 0.25 } else { 1.0 }
+                let heading = w.turn * 0.017453292519943295
+                let (nx, nz) = (w.x - sin(heading) * pace.min(far), w.z + cos(heading) * pace.min(far))
+                let ahead = self.under(nx, nz)
+                let rise = ahead - w.y
+                w.stuck += 1
+                if ahead != NOWHERE and rise > STEP and rise <= LEAP + 0.2 and w.on_ground {
+                    w.up = JUMP
+                    w.on_ground = false
+                } else {
+                    // Along a wall that's in the way, if not through it.
+                    for (px, pz) in [(nx, nz), (nx, w.z), (w.x, nz)] {
+                        let there = self.under(px, pz)
+                        if there == NOWHERE or there - w.y > if w.on_ground { STEP } else { 0.05 } { continue }
+                        w.x = px
+                        w.z = pz
+                        if there > w.y and w.on_ground { w.y = there }
+                        break
+                    }
+                }
+                if w.stuck > 200 { w.way.clear() }
+            }
+        }
+        // Down again, or on the ground.
+        let floor = self.under(w.x, w.z)
+        if not w.on_ground or floor < w.y - 0.001 {
+            // Moved first and pulled down after, as the game does, or a jump wouldn't clear a block.
+            w.y += w.up
+            w.up = (w.up - FALL) * DRAG
+            w.on_ground = false
+        }
+        if floor != NOWHERE and w.y <= floor and w.up <= 0.0 {
+            w.y = floor
+            w.up = 0.0
+            w.on_ground = true
+        }
+    }
+
+    // Heads go where people look: ahead while they walk, with a glance to the side, and round about, or at
+    // each other, while they stand.
+    fn look_about(mut self, w: mut Walker, me: usize) {
+        w.look_for -= 1
+        if w.look_for <= 0 {
+            w.look_for = self.random.range(15, 70)
+            let walks = not w.way.is_empty() and w.rest == 0
+            w.look = if walks { (self.random.normal(0.0, 14.0), self.random.normal(6.0, 7.0)) } else { (self.random.normal(0.0, 38.0), self.random.normal(4.0, 12.0)) }
+            if not walks {
+                for (i, o) in self.all.enumerate() {
+                    if i == me or hypot(o.x - w.x, o.z - w.z) > 7.0 { continue }
+                    let to = atan2(-(o.x - w.x), o.z - w.z) * 57.29577951308232
+                    w.look = (short_turn(w.turn, to), atan2(w.y - o.y, hypot(o.x - w.x, o.z - w.z)) * 57.29577951308232)
+                    break
+                }
+            }
+        }
+        let want = w.turn + w.look.0
+        w.head += short_turn(w.head, want) * 0.28
+        w.tilt += (w.look.1.max(-60.0).min(60.0) - w.tilt) * 0.2
+        // The body follows a head that's turned too far, as the game's does.
+        let off = short_turn(w.turn, w.head)
+        if off.abs() > 50.0 { w.turn += off - if off > 0.0 { 50.0 } else { -50.0 } }
+    }
+
+    // Whether someone can walk straight to the middle of a place, without a jump.
+    fn is_clear(mut self, w: Walker, to: (i32, i32)) -> bool {
+        let (dx, dz) = (f64(to.0) + 0.5 - w.x, f64(to.1) + 0.5 - w.z)
+        let steps = i32.saturate(hypot(dx, dz) * 3.0) + 1
+        var y = w.y
+        for i in 1..steps + 1 {
+            let h = self.under(w.x + dx * f64(i) / f64(steps), w.z + dz * f64(i) / f64(steps))
+            if h == NOWHERE or (h - y).abs() > STEP { return false }
+            y = h
+        }
+        return true
+    }
+
+    // The shortest way from one place to another over the ground, its end first, or nothing if there's
+    // none near enough. It goes round water and what's too high, and only jumps where it must.
+    fn find_way(mut self, from: (i32, i32), to: (i32, i32)) -> List<(i32, i32)> {
+        // How far along each place is, which it was reached from, and what's to be looked at next.
+        var best = Map<(i32, i32), i32>()
+        var came = Map<(i32, i32), (i32, i32)>()
+        var next = PriorityQueue<(i32, i32, i32)>()
+        best.insert(from, 0)
+        next.push((left(from, to), from.0, from.1))
+        var looked: usize = 0
+        while let (_, x, z) = next.pop() {
+            if (x, z) == to {
+                var way: List<(i32, i32)> = [to]
+                while let p = came.get(way[way.len() - 1]) {
+                    if p == from { break }
+                    way.push(p)
+                }
+                return way
+            }
+            looked += 1
+            if looked > MOST_PLACES { break }
+            let here = self.ground(x, z)
+            let so_far = best.get((x, z)) ?? 0
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let h = self.ground(x + dx, z + dz)
+                if h == NOWHERE or h - here > LEAP or here - h > DROP { continue }
+                // Not across a corner that's in the way.
+                if dx != 0 and dz != 0 {
+                    let (a, b) = (self.ground(x + dx, z), self.ground(x, z + dz))
+                    if a == NOWHERE or b == NOWHERE or (a - here).abs() > STEP or (b - here).abs() > STEP or (h - here).abs() > STEP { continue }
+                }
+                let cost = so_far + if dx != 0 and dz != 0 { 14 } else { 10 } + if (h - here).abs() > STEP { 12 } else { 0 }
+                let at = (x + dx, z + dz)
+                if let known = best.get(at) {
+                    if known <= cost { continue }
+                }
+                best.insert(at, cost)
+                came.insert(at, (x, z))
+                next.push((cost + left(at, to), at.0, at.1))
+            }
+        }
+        return []
+    }
+
+    /// Looks whether everyone is where they could be, after a tick.
+    pub fn check(mut self) {
+        self.seen.ticks += 1
+        for i in 0..self.all.len() {
+            let w = self.all[i].copy()
+            let floor = self.under(w.x, w.z)
+            if floor == NOWHERE { self.seen.wet += 1 } else if w.y < floor - 0.01 { self.seen.inside += 1 } else if w.on_ground and w.y > floor + 0.01 { self.seen.floating += 1 }
+            if w.up > 0.3 { self.seen.jumps += 1 }
+            let moved = hypot(w.x - self.seen.last[i].0, w.z - self.seen.last[i].1)
+            if self.seen.ticks > 1 {
+                self.seen.walked[i] += moved
+                if w.rest == 0 and not w.way.is_empty() and moved < 0.01 { self.seen.halted += 1 }
+            }
+            self.seen.last[i] = (w.x, w.z)
+        }
+    }
+
+    pub fn report(self) -> String {
+        let s = self.seen.copy()
+        return "{self.all.len()} walked {s.walked.map(|w| "{w:.0}").join(" ")} blocks in {s.ticks / 20} seconds.\nOf {s.ticks * self.all.len()} looks: {s.halted} halted on the way, {s.jumps} jumping, {s.inside} inside the ground, {s.wet} over water, {s.floating} standing on air."
+    }
+
+    /// What `/events` sends as `players`.
+    pub fn told(self, dimension: usize) -> String {
+        let each = self.all.map(|w| "\{\"id\":{w.id},\"name\":\"Pretend {w.id}\",\"dimension\":{dimension},\"at\":[{round(w.x)},{round(w.y)},{round(w.z)}],\"turn\":{round(short_turn(0.0, w.turn))},\"head\":{round(short_turn(0.0, w.head))},\"tilt\":{round(w.tilt)},\"skin\":\"{w.skin}\",\"pose\":\"standing\"\}")
+        return "[{each.join(",")}]"
+    }
+}
+
+// The least it can cost to get from one place to another.
+fn left(from: (i32, i32), to: (i32, i32)) -> i32 {
+    let (x, z) = ((from.0 - to.0).abs(), (from.1 - to.1).abs())
+    return x.max(z) * 10 + x.min(z) * 4
+}
+
+// Degrees from one way to another, the short way round.
+fn short_turn(from: f64, to: f64) -> f64 {
+    let off = (to - from) % 360.0
+    return if off > 180.0 { off - 360.0 } else if off < -180.0 { off + 360.0 } else { off }
+}
+
+fn height_in(c: Chunk, low: Map<u16, f64>, x: usize, z: usize) -> f64 {
+    if not c.there or c.no_leaves.len == 0 or c.floor.len == 0 { return NOWHERE }
+    let h = c.height(c.no_leaves, z * 16 + x)
+    // The first of these maps counts water, and the other doesn't. Under leaves the other is higher.
+    if h == 0 or c.height(c.floor, z * 16 + x) < h { return NOWHERE }
+    let y = c.bottom + h - 1
+    for s in c.sections {
+        if s.y != y >> 4 { continue }
+        let id = c.block(s, x, usize.wrap(y & 15), z)
+        if let top = low.get(id) { return f64(y) + top }
+    }
+    return f64(y) + 1.0
+}
+
+
+// How high the blocks are that one walks on lower than a whole block's top.
+fn tops(states: States) -> Map<u16, f64> {
+    var out = Map<u16, f64>()
+    for (name, b) in states.by_name {
+        let all = match name {
+            "minecraft:dirt_path" | "minecraft:farmland" => 0.9375,
+            "minecraft:soul_sand" | "minecraft:mud" => 0.875,
+            _ => 0.0,
+        }
+        for s in 0..b.count {
+            var top = all
+            for p in b.properties {
+                let value = p.values[usize(s / p.stride) % p.values.len()].copy()
+                if name.ends_with("_slab") and p.name == "type" and value == "bottom" { top = 0.5 }
+                if name == "minecraft:snow" and p.name == "layers" { top = (f64(i32.parse(value) ?? 1) - 1.0) / 8.0 }
+            }
+            if top > 0.0 { out.insert(u16.wrap(b.first + s), top) }
+        }
+    }
+    return out
+}

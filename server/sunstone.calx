@@ -1,0 +1,997 @@
+/// Sunstone's demo server: a live 3D map of a Minecraft world in the browser, read straight from
+/// its region files. It writes nothing to the world, and nothing to disk.
+///
+/// This is the part that speaks HTTP. What's made, by whom and when is up to `desk`.
+module server.sunstone
+
+import std.bytes.{put_u32_le, put_u64_le}
+import std.cli.{cli}
+import std.fs.{is_dir, is_file, read_text, real_path, separator}
+import std.http.server.{BodyStream, Request, Response, Server, from_dir}
+import std.io.{flush}
+import std.json.{Json, parse}
+import std.memory.{trim}
+import std.nbt.{NbtFile, Tag}
+import std.panic.{Panic, isolate}
+import std.path
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
+import std.zlib.{Format, compress}
+import server.assets.{gather}
+import server.desk.{AHEAD_SPAWN, Changes, Desk, MEMORY, MOBS, Reply, network_of, to_keep}
+import server.dimensions.{Dimension, find_dimensions, open_packs, regions_in}
+import server.front.{Front}
+import server.jar.{Jar}
+import server.levels.{COARSEST}
+import server.ready.{make_ready}
+import server.mobs.{Pretenders}
+import server.shapes.{Outfits, Tailor}
+import server.states.{load_states}
+import server.store.{mark_of}
+import server.watch.{News, Watcher, finished_regions}
+import server.work.{Done, Job, Worker}
+import server.world.{OLD, has_old}
+
+/// How many tiles and overviews one client may wait for at once, and all of them together.
+const EACH_WAITS: usize = 64
+const ALL_WAIT: usize = 4096
+/// How many streams of events one client may have open, and all of them together.
+const EACH_LISTENS: usize = 16
+const ALL_LISTEN: usize = 1000
+/// How many events are kept, for a client that lost its connection for a moment.
+const KEPT_EVENTS: usize = 256
+/// For how many seconds after the last listener left changes are still looked into, as it may be back.
+const BACK_SOON: f64 = 60.0
+/// How many tiles one request may list, how many of them are made at once, and how many such requests one
+/// client and all of them together may have open.
+const LISTED: usize = 1024
+const AT_ONCE: usize = 16
+const EACH_LISTS: usize = 4
+const ALL_LISTS: usize = 500
+/// After how many seconds without reading anything a client that asked for a list is let go.
+const STUCK: f64 = 60.0
+/// The beat that a list of mobs goes out on when it's made for the first time, in nanoseconds. What's hidden is
+/// read along with the rest, and without this a slow answer would tell of a farm in someone's cellar.
+const BEAT: u64 = 50000000
+/// How often something is sent on a quiet stream, in seconds, so that nothing in between closes it.
+const QUIET: f64 = 20.0
+/// How much a client is sent before the connection it came by is closed, in bytes. Someone may ask for a lot
+/// on one connection and never read it, and all of it would wait here. A browser just opens another.
+const A_CONNECTION: usize = 4194304
+/// How many clients that's counted for. Past that it's counted anew.
+const COUNTED: usize = 10000
+/// How often memory that's no longer used is given back while there's work, in seconds.
+const TRIM_EVERY: f64 = 0.2
+/// How long the mobs' looks may take before the far view is made all the same, in seconds.
+const DRESSED_BY: f64 = 20.0
+/// The furthest a tile can be from the middle of a world, in tiles.
+const FURTHEST: i64 = 468750
+
+/// A 3D map of a Minecraft world in the browser, read straight from its files.
+@cli(name: "sunstone")
+struct Args {
+    /// The world's folder, the one with level.dat in it.
+    @positional
+    world: String
+    /// Minecraft's client jar, which the textures and models come from.
+    jar: String
+    /// A resource pack or a mod's jar whose look goes over the game's. May be given again.
+    pack: List<String>
+    /// The port to serve the map on, on this machine only.
+    port: u16 = 8123
+    /// How many threads read the world.
+    threads: usize = 4
+    /// About how much memory to use, in megabytes, not counting the 30 to 50 it needs for itself. What the threads
+    /// work in comes out of this, some 16 for each, and what's left keeps what's been read and made. 192 unless it's
+    /// given.
+    memory: usize?
+    /// Tell clients apart by the last address in X-Forwarded-For, which a proxy in front of the map adds.
+    /// Without a proxy, anyone could write their own there.
+    behind_proxy: bool
+    /// Show the Nether, and any other dimension with a roof. None of them has an open sky, so no rule can
+    /// tell a hall someone built from a cavern: closed halls may show.
+    show_nether: bool
+    /// Say with each tile how long it took to make. That says a little of how much is stored in it, so it's
+    /// for the person running the map, not for one that others can reach.
+    timings: bool
+    /// Make nothing before someone asks for it. Otherwise the far view around the spawn, and around where
+    /// people look, is made ahead when there's nothing else to do, by one thread at a time.
+    on_demand: bool
+    /// Make up this many players who walk about near the spawn, since a world on disk has none.
+    pretend: usize = 0
+    /// Print how much is kept in memory every ten seconds.
+    report: bool
+    /// The folder with blocks.json, `data` unless it's given.
+    data: String?
+    /// The folder with the built web page, `web/dist` unless it's given.
+    web: String?
+}
+
+// Something that's the same for everyone and seldom changes.
+struct Fixed {
+    kind: str
+    body: List<u8>
+    tag: String
+}
+
+// Who waits for something that's being made: a request of its own, or a list that it's part of.
+enum Waiting {
+    Alone(Request, String)
+    /// One that's answered on the beat, and when it was asked for. The beat is counted from when it was begun: were it
+    /// from when it was asked for, someone could have it wait in line until just before one.
+    OnBeat(Request, String, Instant)
+    Listed(u64, usize)
+}
+
+// An answer that's ready and waits for the beat, `after` nanoseconds from when it was asked for.
+struct Held {
+    res: Response
+    req: Request
+    client: String
+    asked: Instant
+    after: u64
+}
+
+// A tile or an overview in a list, and the tag of the version the client has.
+struct Item {
+    d: i64
+    level: i64
+    x: i64
+    z: i64
+    tag: String
+}
+
+// How far a list has come: its next tile, how many there are, and how many are being made.
+struct Peek {
+    stream: BodyStream
+    client: String
+    next: usize
+    count: usize
+    making: usize
+    item: Item
+    moved_at: Instant
+}
+
+// A list of tiles that's being answered.
+struct Batch {
+    stream: BodyStream
+    client: String
+    items: List<Item>
+    // The next to ask for, and those that are being made: whom the desk answers, and which it is.
+    next: usize
+    out: List<(u32, usize)>
+    moved_at: Instant
+}
+
+struct Listener {
+    stream: BodyStream
+    client: String
+}
+
+struct Site {
+    server: Server
+    desk: Desk
+    web: String
+    name: String
+    spawn: (i64, i64, i64)
+    about: Fixed
+    front: Front
+    // What mobs are drawn with, empty until it's ready.
+    behind_proxy: bool
+    timings: bool
+    pretends: bool
+    // Where the page's folder really is, with every link followed.
+    web_at: String
+    waiting: Map<u32, Waiting>
+    held: List<Held>
+    batches: Map<u64, Batch>
+    batch_count: u64
+    // How many answers each client waits for, and how much each has been sent since a connection was closed.
+    waits: Map<String, usize>
+    sent: Map<String, usize>
+    next_id: u32
+    listeners: List<Listener>
+    // The last events, by their numbers, and what tells this run's from another's.
+    events: Deque<(u64, String)>
+    event_count: u64
+    run: String
+    heard_at: Instant
+    left_at: Instant
+}
+
+fn main() ! Error {
+    let args = Args.parse()
+    let data = args.data.copy() ?? String("data")
+    if not is_dir(args.world) { fail "there's no folder at {args.world}" }
+    if not is_file(args.jar) { fail "there's no file at {args.jar}. The map takes its textures from Minecraft's client jar, so give the path of one with --jar" }
+    let blocks = path.join(data, "blocks.json")
+    let states = Shared(try load_states(blocks))
+    var jars: List<String> = [args.jar.copy()]
+    jars.extend(args.pack)
+    let table = (try read_text(blocks)) ?? String()
+    var dimensions: List<Shared<Dimension>> = []
+    let front = {
+        // The jar is only held for as long as it takes to start.
+        let packs = try open_packs(jars, args.world)
+        for d in find_dimensions(args.world, packs) { dimensions.push(Shared(d.copy())) }
+        try make_front(packs.zips, jars.len(), table)
+    }
+    // Making those took many times what they are, and the mobs' looks come next.
+    trim()
+    if dimensions.is_empty() { fail "{args.world} has no region files, so it isn't a world's folder" }
+    if args.show_nether {
+        for d in dimensions {
+            if not d.value.shape.sky { println("The {d.value.name} is shown. It has no open sky, so a closed hall there may show too.") }
+        }
+    } else {
+        dimensions.retain(|d| d.value.shape.sky)
+    }
+    // A dimension with nothing finished in it isn't told of until it has.
+    var finished: List<List<(i32, i32)>> = []
+    for d in dimensions { finished.push(finished_regions(d.value.folder)) }
+    var is_old = false
+    var last = dimensions.len()
+    while last > 0 {
+        last -= 1
+        if finished[last].is_empty() {
+            for at in regions_in(dimensions[last].value.folder) {
+                is_old = is_old or has_old(dimensions[last].value.folder, at.0, at.1)
+                if is_old { break }
+            }
+            _ = dimensions.remove(last)
+            _ = finished.remove(last)
+        }
+    }
+    if is_old { println(OLD) } else if dimensions.is_empty() { println("There's nothing in this world to show yet. Each part of it comes once the game has made it.") }
+
+    var server = match Server.listen(args.port) {
+        ok(s) => s,
+        err(e) => fail "the map can't be served on port {args.port}: {e}. If something else is using it, give another with --port",
+    }
+    server.log = false
+    // Only a list of tiles has a body, and that's a short one.
+    server.max_body = 65536
+    let jobs = Receiver<Job>()
+    var to_readers = jobs.sender()
+    var results = Receiver<Done>()
+    var news = Receiver<News>()
+    let threads = args.threads.max(1).min(64)
+    for _ in 0..threads {
+        _ = unsafe { Thread.spawn(Worker { jobs: jobs.share(), out: results.sender(), waker: try server.waker(), states: states.copy() }) }
+    }
+    let sweeps = Receiver<bool>()
+    var to_sweeper = sweeps.sender()
+    _ = unsafe { Thread.spawn(Sweeper { asked: sweeps }) }
+    var outfits = Receiver<Outfits>()
+    _ = unsafe { Thread.spawn(Tailor { jars: jars.copy(), out: outfits.sender(), waker: try server.waker() }) }
+    _ = unsafe { Thread.spawn(Watcher { world: args.world.copy(), jars: jars, roofed: args.show_nether, dimensions: dimensions.copy(), finished: finished.copy(), out: news.sender(), waker: try server.waker() }) }
+
+    let (name, known_spawn) = describe(args.world)
+    // Without a word of where the spawn is, the map starts at the land nearest to the middle.
+    let spawn = known_spawn ?? nearest_land(dimensions, finished)
+    var players = Receiver<String>()
+    let pretends = args.pretend > 0 and not dimensions.is_empty()
+    if pretends {
+        let d = dimensions.position(|d| d.value.id == "minecraft:overworld") ?? 0
+        _ = unsafe {
+            Thread.spawn(Pretenders {
+                count: args.pretend.min(200), dimension: d, folder: dimensions[d].value.folder.copy(), middle: (spawn.0, spawn.2), states: states.copy(), out: players.sender(), waker: try server.waker(),
+            })
+        }
+    }
+    let now = unsafe { Instant.now() }
+    let web = args.web.copy() ?? String("web/dist")
+    let web_at = match real_path(web) {
+        ok(at) => at,
+        err(_) => web.copy(),
+    }
+    var site = Site {
+        server: server, desk: Desk.new(dimensions, finished, to_keep(args.memory ?? MEMORY, threads) << 20), web: web, name: name, spawn: spawn,
+        about: fixed("application/json", []), front: front,
+        behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: [], batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, listeners: [], events: Deque(), event_count: 0,
+        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now,
+    }
+    site.retell()
+    println("Sunstone: {site.server.url()}  ({args.world})")
+    if not is_file(path.join(site.web, "index.html")) { println("There's no page in {site.web}, so visitors see nothing yet. Build it with `bun run build` in web/, or give its folder with --web.") }
+    // In a file these would wait until there's a good deal more to write.
+    flush()
+
+    var said = Set<String>()
+    var ticked = now
+    var reported = now
+    var trimmed = now
+    var worked = true
+    var is_dressed = false
+    loop {
+        // One more than there are threads, so that none waits for its next.
+        while site.desk.busy() <= threads {
+            let job = site.desk.next() else break
+            to_readers.send(job)
+        }
+        let patience = site.patience()
+        match site.server.next_event(patience) {
+            some(Request(req)) => site.take(req),
+            some(Gone(s)) => site.leave(s),
+            _ => {},
+        }
+        while let d = results.next() {
+            worked = true
+            let took = d.took
+            for (asker, reply) in site.desk.done(d) { site.reply(asker, reply, took) }
+        }
+        if not site.held.is_empty() { site.let_go() }
+        while let o = outfits.next() {
+            site.front.dress(o.shapes, o.skins)
+            is_dressed = true
+            // Making them took far more than they are.
+            worked = true
+            site.retell()
+        }
+        while let p = players.next() { site.send("event: players\ndata: {p}\n\n") }
+        while let n = news.next() {
+            site.desk.hear(n)
+        }
+        site.feed()
+        if site.desk.has_news {
+            site.desk.has_news = false
+            site.retell()
+        }
+        let at = unsafe { Instant.now() }
+        if at.secs_since(ticked) >= 0.25 {
+            ticked = at
+            site.desk.tick()
+            site.tell(at)
+        }
+        // Each of the two takes a lot of room, so the far view waits until the mobs' looks are made, or can't be.
+        if not args.on_demand and not site.desk.makes_ahead and (is_dressed or at.secs_since(now) > DRESSED_BY) {
+            site.desk.makes_ahead = true
+            for d in 0..site.desk.dimensions() {
+                // Eight blocks to one in the Nether, and nobody's anywhere yet in the others.
+                let share = if site.desk.dimension(d).value.shape.sky { 9u32 } else { 12 }
+                site.desk.plan_ahead(d, i32.wrap(spawn.0) >> share, i32.wrap(spawn.2) >> share, AHEAD_SPAWN)
+            }
+        }
+        for note in site.desk.notes {
+            if said.len() < 1000 and not said.contains(note) {
+                said.insert(note.copy())
+                eprintln(note)
+            }
+        }
+        site.desk.notes.clear()
+        // What's been let go of is given back to the system, as a small server has other uses for it.
+        if worked and at.secs_since(trimmed) >= TRIM_EVERY {
+            trimmed = at
+            worked = false
+            to_sweeper.send(true)
+        }
+        if args.report and at.secs_since(reported) >= 10.0 {
+            reported = at
+            let (chunks, parts, answers) = site.desk.weights()
+            eprintln("kept: {chunks >> 10} KB of chunks, {parts >> 10} KB of parts, {answers >> 10} KB of answers")
+        }
+    }
+}
+
+// Gives memory that's no longer used back to the system. It takes some milliseconds and comes after work, so on
+// the thread that answers it would hold up whoever asks next, and tell them that there had been some.
+struct Sweeper {
+    asked: Receiver<bool>
+}
+
+impl Task for Sweeper {
+    fn run(own self) {
+        while let _ = self.asked.wait() { trim() }
+    }
+}
+
+// What blocks are drawn with, from the first `count` archives. A pack that can't be used leaves the game's own
+// looks, as a map that starts is better than one that doesn't.
+fn make_front(zips: List<Jar>, count: usize, table: String) -> Front ! Error {
+    var n = count
+    loop {
+        let (front, why) = match isolate(|| front_or_why(zips, n, table)) {
+            ok(r) => r,
+            err(p) => (none, "{p.message}, at {p.location}"),
+        }
+        if let f = front { return f }
+        if n == 1 { fail "the jar's textures couldn't be made ready: {why}" }
+        eprintln("The packs' looks can't be used, so the map has the game's own: {why}")
+        n = 1
+    }
+}
+
+fn front_or_why(zips: List<Jar>, count: usize, table: String) -> (Front?, String) {
+    let all = match gather(zips, count) {
+        ok(g) => g,
+        err(e) => return (none, "{e}"),
+    }
+    return match make_ready(all, table) {
+        ok(r) => (some(Front.new(r)), String()),
+        err(e) => (none, "{e}"),
+    }
+}
+
+impl Site {
+    // Answers a request now, or takes it down for later.
+    fn take(mut self, req: own Request) {
+        if req.path == "/tiles" {
+            self.take_list(req)
+            return
+        }
+        if req.method != "GET" and req.method != "HEAD" {
+            self.server.respond(req, Response.error(405).with_header(String("Allow"), String("GET, HEAD")))
+            return
+        }
+        let client = self.client_safely(req)
+        let parts = req.path.split("/")
+        if req.path == "/world.json" {
+            let res = answer_fixed(req, self.about)
+            self.give(req, client, res)
+        } else if let res = self.front.find(req) {
+            self.give(req, client, res)
+        } else if req.path == "/events" {
+            self.listen(req, client)
+        } else if parts.len() > 1 and (parts[1] == "tile" or parts[1] == "overview" or parts[1] == "entities") {
+            self.make(req, client, parts)
+        } else {
+            self.front.look(self.web)
+            let (res, packed_now) = match isolate(|| self.page(req)) {
+                ok(r) => r,
+                err(p) => (mistake(p, req), none),
+            }
+            if let one = packed_now { self.front.keep(one) }
+            self.give(req, client, res)
+        }
+    }
+
+    // /tile/X/Z, /tile/D/X/Z or /tile/D/L/X/Z, or the first two for an overview.
+    fn make(mut self, req: own Request, client: String, parts: List<String>) {
+        let overview = parts[1] == "overview"
+        let mobs = parts[1] == "entities"
+        let most: usize = if overview or mobs { 5 } else { 6 }
+        if parts.len() < 4 or parts.len() > most {
+            self.server.respond(req, Response.error(404))
+            return
+        }
+        var numbers: List<i64> = []
+        for p in parts[2..] {
+            if let n = i64.parse(p) { numbers.push(n) }
+        }
+        if numbers.len() != parts.len() - 2 {
+            self.server.respond(req, Response.error(400, "A tile is named by whole numbers."))
+            return
+        }
+        let z = numbers.pop() ?? 0
+        let x = numbers.pop() ?? 0
+        let level = if numbers.len() == 2 { numbers.pop() ?? 0 } else { 0 }
+        // Without a number, it's the Overworld.
+        let d = numbers.pop() ?? self.overworld()
+        if parts.len() == 4 and d < 0 {
+            self.server.respond(req, nothing())
+            return
+        }
+        if d < 0 or d >= i64.wrap(self.desk.dimensions()) or level < 0 or level > i64.wrap(COARSEST) {
+            self.server.respond(req, Response.error(404))
+            return
+        }
+        if x < -FURTHEST or x > FURTHEST or z < -FURTHEST or z > FURTHEST {
+            self.server.respond(req, nothing())
+            return
+        }
+        let waits = self.waits.get(client) ?? 0
+        if waits >= EACH_WAITS {
+            self.server.respond(req, Response.error(429, "That's too much at once.").with_header(String("Retry-After"), String("1")))
+            return
+        }
+        if self.waiting.len() >= ALL_WAIT {
+            self.server.respond(req, busy())
+            return
+        }
+        let id = self.next_id
+        self.next_id = self.next_id.wrapping_add(1)
+        if let reply = self.desk.ask(usize.wrap(d), if mobs { usize.wrap(MOBS) } else { usize.wrap(level) }, overview, i32.wrap(x), i32.wrap(z), id, client) {
+            let res = answer_safely(req, reply, self.timings)
+            self.give(req, client, res)
+            return
+        }
+        self.waits.insert(client.copy(), waits + 1)
+        self.waiting.insert(id, if mobs { Waiting.OnBeat(req, client.copy(), unsafe { Instant.now() }) } else { Waiting.Alone(req, client.copy()) })
+    }
+
+    // The Overworld's number, or -1 if there isn't one.
+    fn overworld(self) -> i64 {
+        for d in 0..self.desk.dimensions() {
+            if self.desk.dimension(d).value.id == "minecraft:overworld" { return i64.wrap(d) }
+        }
+        return -1
+    }
+
+    // Sends an answer with a body, and closes the connection after it if the client has had a lot by now.
+    fn give(mut self, req: Request, client: String, res: own Response) {
+        let sum = (self.sent.get(client) ?? 0) + res.body.len()
+        if self.sent.len() >= COUNTED { self.sent.clear() }
+        if sum < A_CONNECTION {
+            self.sent.insert(client.copy(), sum)
+            self.server.respond(req, res)
+            return
+        }
+        _ = self.sent.remove(client)
+        self.server.respond(req, res.with_header(String("Connection"), String("close")))
+    }
+
+    fn reply(mut self, asker: u32, reply: Reply, took: u64) {
+        let w = self.waiting.remove(asker) else { return }
+        match w {
+            Alone(req, client) => {
+                self.waits_less(client)
+                let res = answer_safely(req, reply, self.timings)
+                self.give(req, client, res)
+            },
+            OnBeat(req, client, asked) => {
+                let gone = unsafe { Instant.now() }.nanos_since(asked)
+                let res = answer_safely(req, reply, self.timings)
+                self.held.push(Held { res: res, req: req, client: client.copy(), asked: asked, after: gone.max(took) - took + (took / BEAT + 1) * BEAT })
+            },
+            Listed(number, i) => {
+                var client = String()
+                if let b = self.batches.find(number) { client = b.client.copy() } else { return }
+                self.waits_less(client)
+                if let mine = mut self.batches.find(number) { mine.out.retain(|o| o.0 != asker) }
+                self.send_item(number, i, reply)
+            },
+        }
+    }
+
+    // How many milliseconds to wait for a request before looking at the rest.
+    fn patience(self) -> i64 {
+        var most: i64 = if self.listeners.is_empty() { 1000 } else { 250 }
+        let now = unsafe { Instant.now() }
+        for h in self.held {
+            let gone = now.nanos_since(h.asked)
+            most = most.min(if gone >= h.after { 0 } else { i64.wrap((h.after - gone) / 1000000) + 1 })
+        }
+        return most
+    }
+
+    // Sends the answers whose beat has come.
+    fn let_go(mut self) {
+        let now = unsafe { Instant.now() }
+        var i: usize = 0
+        while i < self.held.len() {
+            if now.nanos_since(self.held[i].asked) < self.held[i].after {
+                i += 1
+                continue
+            }
+            let h = self.held.remove(i)
+            self.waits_less(h.client)
+            self.give(h.req, h.client, h.res)
+        }
+    }
+
+    fn waits_less(mut self, client: String) {
+        let left = (self.waits.get(client) ?? 1) - 1
+        if left == 0 { _ = self.waits.remove(client) } else { self.waits.insert(client.copy(), left) }
+    }
+
+    // Lists of tiles. docs/tiles.md says how they're asked for and answered.
+
+    fn take_list(mut self, req: own Request) {
+        if req.method != "POST" {
+            self.server.respond(req, Response.error(405).with_header(String("Allow"), String("POST")))
+            return
+        }
+        let client = self.client_safely(req)
+        let items = match isolate(|| list_or_why(req.text() ?? String())) {
+            ok((all, why)) => {
+                if not why.is_empty() {
+                    self.server.respond(req, Response.error(400, why))
+                    return
+                }
+                all
+            },
+            err(p) => {
+                self.server.respond(req, mistake(p, req))
+                return
+            },
+        }
+        var open: usize = 0
+        for (_, b) in self.batches {
+            if b.client == client { open += 1 }
+        }
+        if open >= EACH_LISTS or self.batches.len() >= ALL_LISTS {
+            self.server.respond(req, Response.error(429, "That's too much at once.").with_header(String("Retry-After"), String("1")))
+            return
+        }
+        let res = Response.new(200, String("application/octet-stream"), []).with_header(String("Cache-Control"), String("no-store")).with_header(String("X-Accel-Buffering"), String("no")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+        let stream = self.server.respond_stream(req, res)
+        if not self.server.body_open(stream) { return }
+        self.batch_count += 1
+        self.batches.insert(self.batch_count, Batch { stream: stream, client: client, items: items, next: 0, out: [], moved_at: unsafe { Instant.now() } })
+    }
+
+    // How far a list has come.
+    fn peek(self, number: u64) -> Peek? {
+        let b = self.batches.find(number) else { return none }
+        let item = if b.next < b.items.len() { b.items[b.next].copy() } else { Item { d: 0, level: 0, x: 0, z: 0, tag: String() } }
+        return some(Peek { stream: b.stream, client: b.client.copy(), next: b.next, count: b.items.len(), making: b.out.len(), item: item, moved_at: b.moved_at })
+    }
+
+    // Goes on with every list, as far as its client reads and its limit allows.
+    fn feed(mut self) {
+        var all: List<u64> = []
+        for (number, _) in self.batches { all.push(number) }
+        // The oldest first.
+        all.sort()
+        for number in all { self.feed_one(number) }
+    }
+
+    fn feed_one(mut self, number: u64) {
+        loop {
+            let p = self.peek(number) else return
+            let (stream, next, count, making) = (p.stream, p.next, p.count, p.making)
+            if next == count and making == 0 {
+                self.server.end_body(stream)
+                _ = self.batches.remove(number)
+                return
+            }
+            let now = unsafe { Instant.now() }
+            if not self.server.can_write(stream) {
+                if now.secs_since(p.moved_at) > STUCK { self.drop_batch(number) }
+                return
+            }
+            let (client, item) = (p.client.copy(), p.item.copy())
+            if let mine = mut self.batches.find(number) { mine.moved_at = now }
+            let waits = self.waits.get(client) ?? 0
+            if next == count or making >= AT_ONCE or waits >= EACH_WAITS or self.waiting.len() >= ALL_WAIT { return }
+            if let mine = mut self.batches.find(number) { mine.next += 1 }
+            if item.d < 0 or item.d >= i64.wrap(self.desk.dimensions()) or item.level < 0 or item.level > i64.wrap(COARSEST) + 1 {
+                self.send_record(number, next, 404, 0, [])
+                continue
+            }
+            if item.x.abs() > FURTHEST or item.z.abs() > FURTHEST {
+                self.send_record(number, next, 204, 0, [])
+                continue
+            }
+            let id = self.next_id
+            self.next_id = self.next_id.wrapping_add(1)
+            let (level, overview) = kind_of(item)
+            if let reply = self.desk.ask(usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), id, client, true) {
+                self.send_item(number, next, reply)
+                continue
+            }
+            self.waits.insert(client, waits + 1)
+            self.waiting.insert(id, Waiting.Listed(number, next))
+            if let mine = mut self.batches.find(number) { mine.out.push((id, next)) }
+        }
+    }
+
+    fn send_item(mut self, number: u64, i: usize, reply: Reply) {
+        let a = match reply {
+            Ready(a) => a.copy(),
+            Kept(a) => a.copy(),
+            Later => {
+                self.send_record(number, i, 503, 0, [])
+                return
+            },
+            Failed => {
+                self.send_record(number, i, 500, 0, [])
+                return
+            },
+        }
+        var same = false
+        if let b = self.batches.find(number) { same = b.items[i].tag == "{a.value.mark}" } else { return }
+        if a.value.body.is_empty() {
+            self.send_record(number, i, 204, 0, [])
+        } else if same {
+            self.send_record(number, i, 304, a.value.mark, [])
+        } else {
+            self.send_record(number, i, 200, a.value.mark, a.value.body)
+        }
+    }
+
+    // One tile's part of the answer: which it is in the list, what became of it, how many bytes follow, its
+    // tag, and those bytes.
+    fn send_record(mut self, number: u64, i: usize, status: u32, tag: u64, body: List<u8>) {
+        let p = self.peek(number) else return
+        var out: List<u8> = []
+        out.reserve(20 + body.len())
+        put_u32_le(mut out, u32.wrap(i))
+        put_u32_le(mut out, status)
+        put_u32_le(mut out, u32.wrap(body.len()))
+        put_u64_le(mut out, tag)
+        out.extend(body)
+        _ = self.server.write_body(p.stream, out)
+    }
+
+    // Stops a list whose client has gone, and what was being made for nobody else.
+    fn drop_batch(mut self, number: u64) {
+        let b = self.batches.remove(number) else { return }
+        self.server.end_body(b.stream)
+        for (asker, i) in b.out {
+            _ = self.waiting.remove(asker)
+            self.waits_less(b.client)
+            let item = b.items[i].copy()
+            let (level, overview) = kind_of(item)
+            self.desk.forget(usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), asker)
+        }
+    }
+
+    // A file of the page. Folders aren't listed, and nothing hidden is given.
+    fn page(self, req: Request) -> (Response, (u64, List<u8>)?) {
+        let parts = req.path.split("/")
+        for (i, p) in parts.enumerate() {
+            if p.starts_with(".") or (p.is_empty() and i > 0 and req.path != "/") { return (Response.error(404), none) }
+        }
+        // A link may not lead out of the folder.
+        if let ok(at) = real_path("{self.web}{req.path}") {
+            if at != self.web_at and not at.starts_with("{self.web_at}{separator()}") { return (Response.error(404), none) }
+        } else {
+            return (Response.error(404), none)
+        }
+        let res = from_dir(self.web, req)
+        if res.status != 200 or res.body.is_empty() { return (res, none) }
+        return self.front.page(req, res)
+    }
+
+    // What handles a visitor's own words is kept apart, so that a mistake there costs one answer and not the
+    // server. What changes the server's state can't be: it might be left half changed.
+    fn client_safely(self, req: Request) -> String {
+        return match isolate(|| self.client_of(req)) {
+            ok(c) => c,
+            err(_) => String("someone"),
+        }
+    }
+
+    fn client_of(self, req: Request) -> String {
+        if self.behind_proxy {
+            if let list = req.header("X-Forwarded-For") {
+                let all = list.split(",")
+                let last = all[all.len() - 1].trim()
+                if not last.is_empty() and last.len() < 64 { return network_of(last) }
+            }
+        }
+        // A name for whoever has none, since the desk keeps an empty one for itself.
+        return if req.client.is_empty() { String("local") } else { req.client.copy() }
+    }
+
+    // Writes world.json again, when there's a new region or dimension.
+    fn retell(mut self) {
+        var all: List<String> = []
+        var overworld = String()
+        for d in 0..self.desk.dimensions() {
+            let about = self.desk.dimension(d)
+            let regions = self.desk.regions(d).map(|r| "[{r.0},{r.1}]").join(",")
+            if about.value.id == "minecraft:overworld" { overworld = regions.copy() }
+            all.push("\{\"id\":{quoted(about.value.id)},\"name\":{quoted(about.value.name)},\"sky\":{about.value.shape.sky},\"regions\":[{regions}]\}")
+        }
+        let text = "\{\"name\":{quoted(self.name)},\"spawn\":[{self.spawn.0},{self.spawn.1},{self.spawn.2}],\"regions\":[{overworld}],{if self.pretends { "\"pretend\":true," } else { "" }}\"dimensions\":[{all.join(",")}],\"assets\":{self.front.addresses()}\}"
+        self.about = fixed("application/json", compress(text.to_bytes(), Format.Gzip, 6))
+    }
+
+    // Events.
+
+    fn listen(mut self, req: own Request, client: String) {
+        if self.listeners.count(|l| l.client == client) >= EACH_LISTENS or self.listeners.len() >= ALL_LISTEN {
+            self.server.respond(req, Response.error(429, "There are too many streams open.").with_header(String("Retry-After"), String("30")))
+            return
+        }
+        let res = Response.new(200, String("text/event-stream"), []).with_header(String("Cache-Control"), String("no-cache")).with_header(String("X-Accel-Buffering"), String("no"))
+        let stream = self.server.respond_stream(req, res)
+        if not self.server.body_open(stream) { return }
+        // A comment, so that the answer's head goes out at once.
+        var missed = String(":\n\n")
+        if let last = req.header("Last-Event-ID") {
+            if let (run, n) = last.split_once("-") {
+                let seen = u64.parse(n) ?? u64.MAX
+                for (k, text) in self.events {
+                    if run == self.run and k > seen { missed.push_str(text) }
+                }
+            }
+        }
+        _ = self.server.write_body(stream, missed.to_bytes())
+        self.listeners.push(Listener { stream: stream, client: client.copy() })
+        if not self.desk.listening { self.desk.listen() }
+    }
+
+    fn leave(mut self, s: BodyStream) {
+        var gone: u64? = none
+        for (number, b) in self.batches {
+            if b.stream == s { gone = some(number) }
+        }
+        if let number = gone {
+            self.drop_batch(number)
+            return
+        }
+        self.listeners.retain(|l| l.stream != s)
+        self.left_at = unsafe { Instant.now() }
+    }
+
+    // Sends what's changed, or a sign of life.
+    fn tell(mut self, now: Instant) {
+        if self.listeners.is_empty() and self.desk.listening and now.secs_since(self.left_at) > BACK_SOON { self.desk.listening = false }
+        var text = String()
+        if let c = self.desk.changes() {
+            self.event_count += 1
+            text = "id: {self.run}-{self.event_count}\nevent: tiles\ndata: {event_text(c)}\n\n"
+            self.events.push_last((self.event_count, text.copy()))
+            if self.events.len() > KEPT_EVENTS { _ = self.events.pop_first() }
+        } else if now.secs_since(self.heard_at) > QUIET {
+            text = ":\n\n"
+        }
+        if text.is_empty() { return }
+        self.heard_at = now
+        self.send(text)
+    }
+
+    // Sends an event to everyone who listens.
+    fn send(mut self, text: String) {
+        let bytes = text.to_bytes()
+        var gone: List<BodyStream> = []
+        for l in self.listeners {
+            // One that's stopped reading is let go, as what it hasn't read would pile up here.
+            if not self.server.can_write(l.stream) or not self.server.write_body(l.stream, bytes) { gone.push(l.stream) }
+        }
+        for s in gone {
+            self.server.end_body(s)
+            self.leave(s)
+        }
+    }
+}
+
+// A list's 4 stands for an overview.
+fn kind_of(item: Item) -> (usize, bool) {
+    return if item.level > i64.wrap(COARSEST) { (0, true) } else { (usize.wrap(item.level), false) }
+}
+
+// The tiles a request lists, or why it doesn't.
+fn list_or_why(text: String) -> (List<Item>, String) {
+    return match read_list(text) {
+        ok(all) => (all, String()),
+        err(why) => ([], why),
+    }
+}
+
+// The tiles in the body of a request: `[[dimension, level, x, z], ...]`, each with a tag after them if the
+// client has a version of it.
+fn read_list(text: String) -> List<Item> ! String {
+    let all = match parse(text) {
+        ok(Json.Array(all)) => all,
+        _ => fail "The body must be a list of tiles, as [[dimension, level, x, z], ...].",
+    }
+    if all.is_empty() or all.len() > LISTED { fail "A list has 1 to {LISTED} tiles." }
+    var out: List<Item> = []
+    out.reserve(all.len())
+    for one in all {
+        var numbers: [i64; 4] = [0; 4]
+        for i in 0usize..4 {
+            let n = (one.at(i) ?? Json.Null).as_i64() else { fail "Each tile is four whole numbers: dimension, level, x and z." }
+            numbers[i] = n
+        }
+        out.push(Item { d: numbers[0], level: numbers[1], x: numbers[2], z: numbers[3], tag: (one.at(4) ?? Json.Null).as_str() ?? String() })
+    }
+    return out
+}
+
+fn event_text(c: Changes) -> String {
+    let tiles = c.tiles.map(|t| "[{t.0},{t.1}]").join(",")
+    let regions = c.regions.map(|r| "[{r.0},{r.1}]").join(",")
+    return "\{\"dimension\":{c.dimension},\"tiles\":[{tiles}],\"regions\":[{regions}]\}"
+}
+
+fn fixed(kind: str, body: own List<u8>) -> Fixed {
+    let tag = tag_of(mark_of(body))
+    return Fixed { kind: kind, body: body, tag: tag }
+}
+
+fn answer_fixed(req: Request, f: Fixed) -> Response {
+    if has_tag(req, f.tag) { return unchanged(f.tag) }
+    return packed(f.kind, f.body.copy(), f.tag)
+}
+
+fn tag_of(mark: u64) -> String {
+    return "\"{mark}\""
+}
+
+// Whether the client says it has the version with this tag.
+fn has_tag(req: Request, tag: String) -> bool {
+    let list = req.header("If-None-Match") else { return false }
+    for t in list.split(",") {
+        let given = t.trim()
+        if given == tag or given == "W/{tag}" or given == "*" { return true }
+    }
+    return false
+}
+
+// Every answer may be kept, and asked about before it's used again.
+fn unchanged(tag: String) -> Response {
+    return Response { status: 304, headers: [], body: [] }.with_header(String("ETag"), tag.copy()).with_header(String("Cache-Control"), String("no-cache"))
+}
+
+fn packed(kind: str, body: own List<u8>, tag: String) -> Response {
+    return Response.new(200, String(kind), body).with_header(String("Content-Encoding"), String("gzip")).with_header(String("ETag"), tag.copy()).with_header(String("Cache-Control"), String("no-cache")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+}
+
+// There's nothing there. It's 204, so the page can tell empty from broken.
+fn nothing() -> Response {
+    return Response.new(204, String("application/octet-stream"), []).with_header(String("Cache-Control"), String("no-cache"))
+}
+
+fn busy() -> Response {
+    return Response.error(503, "The world is being saved. Ask again in a moment.").with_header(String("Retry-After"), String("1"))
+}
+
+// Something in the server went wrong with this request. What, is for the log alone.
+fn mistake(p: Panic, req: Request) -> Response {
+    let what = if req.path.len() <= 80 { quoted(req.path) } else { String("a long path") }
+    eprintln("A mistake in the server stopped an answer to {what}, at {p.location}: {p.message}.")
+    return failed()
+}
+
+fn failed() -> Response {
+    return Response.error(500, "The map can't show this. The server's log says why.")
+}
+
+fn answer_safely(req: Request, reply: Reply, timings: bool) -> Response {
+    return match isolate(|| answer(req, reply, timings)) {
+        ok(r) => r,
+        err(p) => mistake(p, req),
+    }
+}
+
+// A tile or an overview, with what it took in headers if that's wanted.
+fn answer(req: Request, reply: Reply, timings: bool) -> Response {
+    let (a, kept) = match reply {
+        Ready(a) => (a.copy(), false),
+        Kept(a) => (a.copy(), true),
+        Later => return busy(),
+        Failed => return failed(),
+    }
+    if a.value.body.is_empty() { return nothing() }
+    let tag = tag_of(a.value.mark)
+    if has_tag(req, tag) { return unchanged(tag) }
+    let res = packed("application/octet-stream", a.value.body.copy(), tag)
+    if not timings { return res }
+    let timing = if kept { String("kept;dur=0.00") } else { a.value.timing.copy() }
+    return res.with_header(String("Server-Timing"), timing).with_header(String("X-Raw-Bytes"), "{a.value.raw}")
+}
+
+// The middle of the region nearest to 0, 0 with something to show, in the first dimension.
+fn nearest_land(dimensions: List<Shared<Dimension>>, finished: List<List<(i32, i32)>>) -> (i64, i64, i64) {
+    let d = dimensions.position(|d| d.value.id == "minecraft:overworld") ?? 0
+    if d >= finished.len() { return (0, 80, 0) }
+    var best = (0i64, 80i64, 0i64)
+    var least = i64.MAX
+    for (rx, rz) in finished[d] {
+        let (x, z) = (i64(rx) * 512 + 256, i64(rz) * 512 + 256)
+        if x * x + z * z >= least { continue }
+        least = x * x + z * z
+        best = (x, 80, z)
+    }
+    return best
+}
+
+// The world's name and its spawn, from level.dat, if that says.
+fn describe(world: String) -> (String, (i64, i64, i64)?) {
+    var name = path.file_name(world) ?? String("world")
+    var spawn: (i64, i64, i64)? = none
+    let level = path.join(world, "level.dat")
+    match NbtFile.open(level) {
+        ok(f) => {
+            let data = f.root.get("Data") ?? Tag.End
+            if let n = (data.get("LevelName") ?? Tag.End).as_str() { name = n }
+            if let Tag.IntArray(pos) = (data.get("spawn") ?? Tag.End).get("pos") ?? Tag.End {
+                if pos.len() == 3 { spawn = some((i64(pos[0]), i64(pos[1]), i64(pos[2]))) }
+            }
+            if let x = (data.get("SpawnX") ?? Tag.End).as_int() {
+                spawn = some((x, (data.get("SpawnY") ?? Tag.End).as_int() ?? 80, (data.get("SpawnZ") ?? Tag.End).as_int() ?? 0))
+            }
+        },
+        err(e) => eprintln("{level}: {e}"),
+    }
+    return (name, spawn)
+}
+
+fn quoted(s: String) -> String {
+    return "{Json.Str(s.copy())}"
+}

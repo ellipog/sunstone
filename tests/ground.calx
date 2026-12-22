@@ -1,0 +1,318 @@
+/// Small worlds for the tests: flat ground with a few blocks put in it, as chunks and as region files.
+module tests.ground
+
+import std.bytes.{u16_le, u32_le}
+import std.fs.{make_dir_all, temp_dir}
+import std.nbt.{Tag, encode_named}
+import std.nbt.region.{RegionFile}
+import std.random.{Random}
+import std.time.{Instant}
+import server.chunk.{Chunk, Memo, read_chunk}
+import server.dimensions.{Dimension}
+import server.levels.{join, parts_across, summaries}
+import server.states.{SOLID, States, load_states}
+import server.tile.{CHUNKS, Shape, Volume}
+import server.work.{Done, Job, Maker, Want, chunks_of}
+
+/// The height of the ground: grass, with stone under it.
+pub const GROUND: i32 = 63
+pub const SKY: Shape = Shape { sky: true, low: 0, roof: 0 }
+
+pub fn table() -> States {
+    return load_states("data/blocks.json")!
+}
+
+/// Flat ground, but for what's been put in it. A place that hasn't been given anything is grass, stone or air.
+pub struct Ground {
+    blocks: Map<(i32, i32, i32), String>
+    /// The light every place says it has from blocks.
+    pub glow: i8
+    pub heightmaps: bool
+    /// The biome below y 48. Above it's plains.
+    pub deep_biome: String
+}
+
+impl Ground {
+    pub fn new() -> Ground {
+        return Ground { blocks: Map(), glow: 0, heightmaps: true, deep_biome: "minecraft:plains" }
+    }
+
+    /// Puts a block somewhere: a name, or a name and its properties, as in `oak_slab type=top`.
+    pub fn put(mut self, x: i32, y: i32, z: i32, block: String) {
+        self.blocks.insert((x, y, z), block.copy())
+    }
+
+    pub fn fill(mut self, x: (i32, i32), y: (i32, i32), z: (i32, i32), block: String) {
+        for by in y.0..=y.1 {
+            for bz in z.0..=z.1 {
+                for bx in x.0..=x.1 { self.put(bx, by, bz, block) }
+            }
+        }
+    }
+
+    fn at(self, x: i32, y: i32, z: i32) -> String {
+        if let b = self.blocks.find((x, y, z)) { return b.copy() }
+        return if y > GROUND { "air" } else if y == GROUND { "grass_block" } else { "stone" }
+    }
+
+    /// The chunk at `cx`, `cz` as this version saves it, or with the names of 1.18 to 1.21.
+    pub fn chunk(self, cx: i32, cz: i32, old_names: bool = false) -> Tag {
+        var sections: List<Tag> = []
+        var tops: List<i64> = [0; 256]
+        var motion_tops: List<i64> = [0; 256]
+        var solid_tops: List<i64> = [0; 256]
+        for sy in 0..8 {
+            var names: List<String> = []
+            var indexes: List<u64> = []
+            for i in 0..4096 {
+                let y = sy * 16 + i / 256
+                let name = self.at(cx * 16 + i % 16, y, cz * 16 + i / 16 % 16)
+                if name != "air" { tops[usize.wrap(i % 256)] = i64(y + 1) }
+                // The game leaves out what doesn't stop anyone, such as a carpet.
+                let stops = name != "air" and not name.contains("carpet") and not name.contains("ladder")
+                if stops { motion_tops[usize.wrap(i % 256)] = i64(y + 1) }
+                if stops and name != "water" { solid_tops[usize.wrap(i % 256)] = i64(y + 1) }
+                if let k = names.position(|n| n == name) {
+                    indexes.push(u64(k))
+                } else {
+                    indexes.push(u64(names.len()))
+                    names.push(name)
+                }
+            }
+            var states = compound()
+            _ = states.insert("palette", Tag.List(names.map(|n| entry(n, old_names))))
+            if names.len() > 1 { _ = states.insert("data", Tag.LongArray(pack(indexes, bits_of(names.len(), 4)))) }
+            var biomes = compound()
+            _ = biomes.insert("palette", Tag.List([Tag.String(if sy < 3 { self.deep_biome.copy() } else { String("minecraft:plains") })]))
+            var s = compound()
+            _ = s.insert("Y", Tag.Byte(i8.wrap(sy)))
+            _ = s.insert("block_states", states)
+            _ = s.insert("biomes", biomes)
+            if self.glow != 0 { _ = s.insert("BlockLight", Tag.ByteArray([self.glow * 16 + self.glow; 2048])) }
+            sections.push(s)
+        }
+        var root = compound()
+        _ = root.insert("DataVersion", Tag.Int(if old_names { 2860 } else { 5141 }))
+        _ = root.insert("xPos", Tag.Int(cx))
+        _ = root.insert("yPos", Tag.Int(0))
+        _ = root.insert("zPos", Tag.Int(cz))
+        _ = root.insert(if old_names { "Status" } else { "status" }, Tag.String("minecraft:full"))
+        _ = root.insert("sections", Tag.List(sections))
+        if self.heightmaps {
+            var maps = compound()
+            for (name, map) in [("WORLD_SURFACE", tops.copy()), ("MOTION_BLOCKING", motion_tops)] { _ = maps.insert(String(name), Tag.LongArray(pack(map.map(|t| u64.wrap(t)), 9))) }
+            for name in ["OCEAN_FLOOR", "MOTION_BLOCKING_NO_LEAVES"] { _ = maps.insert(String(name), Tag.LongArray(pack(solid_tops.map(|t| u64.wrap(t)), 9))) }
+            _ = root.insert("Heightmaps", maps)
+        }
+        return root
+    }
+
+    /// The 36 chunks a tile takes, all but those named in `gone`.
+    pub fn chunks(self, states: States, tx: i32, tz: i32, gone: List<(i32, i32)> = []) -> List<Shared<Chunk>> {
+        var memo = Memo.new()
+        var out: List<Shared<Chunk>> = []
+        for at in chunks_of(tx, tz) {
+            if gone.contains(at) {
+                out.push(Shared(Chunk.nothing()))
+                continue
+            }
+            out.push(Shared(read(self.chunk(at.0, at.1), states, mut memo, at.0, at.1)))
+        }
+        return out
+    }
+
+    /// A tile worked out from start to end.
+    pub fn volume(self, states: States, tx: i32 = 0, tz: i32 = 0, gone: List<(i32, i32)> = [], shape: Shape = SKY) -> Volume {
+        var v = Volume.new()
+        v.fill(self.chunks(states, tx, tz, gone), states, shape)
+        v.see(states, shape)
+        v.look(states)
+        return v
+    }
+
+    /// Writes the chunks from -1 to 4 both ways as a world's region files, and gives the world's folder.
+    pub fn world(self) -> String {
+        let world = temp_dir()!
+        let folder = "{world}/region"
+        make_dir_all(folder)!
+        for (rx, rz) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+            var r = RegionFile.open("{folder}/r.{rx}.{rz}.mca")!
+            for cz in -1..5 {
+                for cx in -1..5 {
+                    if cx >> 5 == rx and cz >> 5 == rz { r.write(cx, cz, self.chunk(cx, cz))! }
+                }
+            }
+            r.close()!
+        }
+        return world
+    }
+}
+
+pub fn compound() -> Tag {
+    return Tag.Compound(LinkedMap())
+}
+
+/// A palette entry.
+pub fn entry(block: String, old_names: bool = false) -> Tag {
+    let (name, rest) = block.split_once(" ") ?? (block.copy(), String())
+    let full = if name.contains(":") { name.copy() } else { "minecraft:{name}" }
+    if rest.is_empty() and not old_names { return Tag.String(full) }
+    var held = compound()
+    for p in rest.split(",") {
+        if let (k, v) = p.split_once("=") { _ = held.insert(k, Tag.String(v)) }
+    }
+    var out = compound()
+    _ = out.insert(if old_names { "Name" } else { "id" }, Tag.String(full))
+    if not rest.is_empty() { _ = out.insert(if old_names { "Properties" } else { "properties" }, held) }
+    return out
+}
+
+pub fn bits_of(n: usize, least: u32) -> u32 {
+    var bits = least
+    while (1usize << bits) < n { bits += 1 }
+    return bits
+}
+
+/// Numbers of `bits` bits in longs, with none across two.
+pub fn pack(values: List<u64>, bits: u32) -> List<i64> {
+    let each = 64 / usize(bits)
+    var out: List<i64> = [0; (values.len() + each - 1) / each]
+    for (i, v) in values.enumerate() { out[i / each] = out[i / each] | i64.wrap(v << (u32.wrap(i % each) * bits)) }
+    return out
+}
+
+pub fn read(root: Tag, states: States, memo: mut Memo, x: i32, z: i32) -> Chunk {
+    var bytes: List<u8> = []
+    encode_named(String(), root, mut bytes)
+    return match read_chunk(bytes, states, mut memo, x, z) {
+        ok(c) => c,
+        err(Broken(why)) => panic("the chunk is broken: {why}"),
+        err(Other) => panic("it's another chunk"),
+    }
+}
+
+/// What a tile or a coarser one sends: each block's place, name, sides that show and lights.
+pub struct Sent {
+    pub blocks: Map<(i32, i32, i32), (String, u8, List<u8>)>
+    pub floor: i32
+}
+
+impl Sent {
+    pub fn has(self, name: str) -> bool {
+        for (_, b) in self.blocks {
+            if b.0 == name { return true }
+        }
+        return false
+    }
+
+    /// The name of the block at a place, or nothing.
+    pub fn at(self, x: i32, y: i32, z: i32) -> String {
+        return if let b = self.blocks.find((x, y, z)) { b.0.copy() } else { String() }
+    }
+
+    pub fn sides(self, x: i32, y: i32, z: i32) -> u8 {
+        return if let b = self.blocks.find((x, y, z)) { b.1 } else { 0 }
+    }
+
+    /// The brightest light from blocks on any side of anything sent.
+    pub fn brightest(self) -> u8 {
+        var most: u8 = 0
+        for (_, b) in self.blocks {
+            for l in b.2 { most = most.max(l & 15) }
+        }
+        return most
+    }
+}
+
+/// Reads a tile's bytes as the page does, and checks that they end where they should. A coarser tile's
+/// places are in blocks.
+pub fn sent(b: List<u8>, states: States, size: i32 = 1) -> Sent {
+    assert(u32_le(b, 0) == 0x314E5553)
+    let floor = i32.wrap(u32_le(b, 4))
+    let high = usize(u32_le(b, 8))
+    let n = usize(u32_le(b, 12))
+    let palette = 28 + high * 4
+    let kinds = palette + usize(u32_le(b, 24)) * 2
+    let spots = kinds + n * 2
+    let masks = spots + n * 2
+    var light = masks + n
+    let biomes = light + usize(u32_le(b, 20)) + usize(u32_le(b, 16))
+    var end = biomes + 577
+    for _ in 0..b[biomes + 576] { end += 1 + usize(b[end]) }
+    assert(end == b.len(), "the tile is {b.len()} bytes, and what's in it {end}")
+    var out = Sent { blocks: Map(), floor: floor }
+    var k: usize = 0
+    for y in 0..high {
+        for _ in 0..u32_le(b, 28 + y * 4) {
+            let id = usize(u16_le(b, palette + usize(u16_le(b, kinds + k * 2)) * 2))
+            let spot = i32(u16_le(b, spots + k * 2))
+            var lights: List<u8> = []
+            if states.kinds[id] & SOLID != 0 {
+                for d in 0u32..6 {
+                    if (u32(b[masks + k]) >> d) & 1 == 0 { continue }
+                    lights.push(b[light])
+                    light += 1
+                }
+            } else {
+                lights.push(b[light])
+                light += 1
+            }
+            out.blocks.insert((spot % 64 * size, floor + i32.wrap(y) * size, spot / 64 * size), (name_in(states, u32.wrap(id)), b[masks + k], lights))
+            k += 1
+        }
+    }
+    assert(k == n)
+    return out
+}
+
+fn name_in(states: States, id: u32) -> String {
+    for (name, b) in states.by_name {
+        if id >= b.first and id < b.first + b.count { return name[10..].copy() }
+    }
+    return String("unknown")
+}
+
+/// A job for the tile at 0, 0 of a world in the older layout, or for its summaries.
+pub fn job(world: String, want: own Want) -> Job {
+    var held: List<Shared<Chunk>?> = []
+    for _ in 0..CHUNKS { held.push(none) }
+    let d = Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY }
+    return Job { patch: false, id: 0, want: want, dimension: Shared(d), x: 0, z: 0, chunks: held, parts: [], asked: unsafe { Instant.now() } }
+}
+
+/// The level `level` tile at 0, 0, of ground that goes on the same all around.
+pub fn coarse(v: Volume, states: States, level: usize, each: List<List<u8>>) -> Sent {
+    _ = v.high
+    var parts: List<Shared<List<u8>>?> = []
+    for _ in 0..parts_across(level) * parts_across(level) { parts.push(some(Shared(each[level - 1].copy()))) }
+    return sent(join(level, 0, 0, parts, states, true), states, 1i32 << u32.wrap(level))
+}
+
+/// What a maker makes of a job, unpacked.
+pub fn made(maker: mut Maker, j: Job) -> Done {
+    return maker.make(j)
+}
+
+/// Reads a chunk with a few bytes changed or its end cut off, at random, and draws whatever comes back.
+pub fn spoil(seed: u64, times: usize) {
+    let states = table()
+    var bytes: List<u8> = []
+    encode_named(String(), Ground.new().chunk(0, 0), mut bytes)
+    var random = Random.new(seed)
+    var memo = Memo.new()
+    for _ in 0..times {
+        var b = bytes.copy()
+        for _ in 0..random.range(1, 6) { b[random.index(b.len())] = u8.wrap(random.next_u32()) }
+        if random.coin() { b.truncate(random.index(b.len())) }
+        // Whatever comes back must be safe to draw.
+        if let ok(c) = read_chunk(b, states, mut memo, 0, 0) {
+            var g = Ground.new().chunks(states, 0, 0)
+            g[7] = Shared(c)
+            var v = Volume.new()
+            v.fill(g, states, SKY)
+            v.see(states, SKY)
+            v.look(states)
+            _ = summaries(v, states)
+        }
+    }
+}

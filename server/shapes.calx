@@ -1,0 +1,2792 @@
+/// The shapes of the game's models. They aren't data: static methods in the client jar build them.
+/// This reads those classes and runs just those methods, with a small interpreter for Java's
+/// bytecode. What the game's own classes call outside themselves, a few of Java's collections and
+/// some matrices, is written here. Anything else outside is a blank that answers with blanks.
+module server.shapes
+
+import std.bytes.{put_u32_le, u16_be, u32_be}
+import std.image.png.{decode}
+import std.json.{Json, parse}
+import std.math.{acos, asin, atan, atan2, cos, pow, sin, tan}
+import std.net.{Waker}
+import std.panic.{isolate}
+import std.thread.{Task}
+import std.zlib.{Format, compress}
+import server.assets.{note}
+import server.jar.{Jar}
+
+/// A value as Java's stack holds it. A number in a box is the number itself.
+pub enum Value {
+    Null
+    Int(i32)
+    Long(i64)
+    Float(f32)
+    Double(f64)
+    Ref(u32)
+}
+
+enum Const {
+    Nothing
+    Int(i32)
+    Long(i64)
+    Float(f32)
+    Double(f64)
+    Name(u32)
+    Class(u32)
+    Text(u32)
+    Member { owner: u32, name: u32, desc: u32 }
+    Handle { kind: u8, at: usize }
+    Dynamic { boot: usize, name: u32, desc: u32 }
+}
+
+/// What's behind a reference.
+pub enum Body {
+    /// Made by `new`, and not yet given what it holds.
+    New(u32)
+    Fields { class: usize, values: List<Value> }
+    Text(String)
+    Ints(List<i32>)
+    Floats(List<f32>)
+    Refs(List<Value>)
+    /// A list, a set, a stream or an optional.
+    Many { items: List<Value>, set: bool }
+    Pairs(List<(Value, Value)>)
+    Walk { items: List<Value>, at: usize }
+    Pair(Value, Value)
+    Lambda { kind: u8, owner: u32, name: u32, desc: u32, held: List<Value> }
+    Class(u32)
+    /// Something from outside, known by its name and what it was made with.
+    Blank { name: String, args: List<Value> }
+    /// A stack of matrices, column by column.
+    Stack(List<[f32; 16]>)
+}
+
+struct Method {
+    class: usize
+    name: u32
+    fixed: bool
+    code: List<u8>
+    locals: usize
+}
+
+struct Class {
+    name: u32
+    parent: u32
+    interfaces: List<u32>
+    pool: List<Const>
+    boots: List<(usize, List<usize>)>
+    /// The fields an object of this class has, its parents' first.
+    slots: List<(u32, Value)>
+    ready: bool
+    record: bool
+    face: bool
+}
+
+// The letters a descriptor writes types with.
+const OBJECT: u8 = 76
+const ARRAY: u8 = 91
+const LONG: u8 = 74
+const FLOAT: u8 = 70
+const DOUBLE: u8 = 68
+const NOTHING: u8 = 86
+
+const UNIT: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+const MOST_STEPS: u64 = 60000000
+
+// Classes of the game's own that stand for the rest of it, and are only named.
+const BLANKS: [str; 22] = [
+    "net/minecraft/core/registries/", "net/minecraft/world/entity/EntityType", "net/minecraft/world/level/block/Blocks",
+    "net/minecraft/world/level/block/Block", "net/minecraft/world/item/Items", "net/minecraft/world/item/ItemStack",
+    "net/minecraft/world/item/equipment/", "net/minecraft/client/Minecraft", "net/minecraft/client/renderer/rendertype/",
+    "net/minecraft/client/resources/", "net/minecraft/client/gui/", "net/minecraft/network/", "net/minecraft/server/",
+    "net/minecraft/util/Util", "net/minecraft/client/renderer/item/", "net/minecraft/client/renderer/block/",
+    "net/minecraft/client/renderer/texture/", "net/minecraft/client/renderer/special/", "net/minecraft/client/renderer/MapRenderer",
+    "net/minecraft/client/renderer/PlayerSkinRenderCache", "net/minecraft/client/player/", "net/minecraft/core/Registry",
+]
+
+/// Runs the game's static methods, and reads what they make.
+pub struct Java {
+    zip: Jar
+    names: List<String>
+    ids: Map<String, u32>
+    classes: List<Class>
+    by_name: Map<u32, usize?>
+    methods: List<Method>
+    by_key: Map<(usize, u32, u32), usize>
+    found: Map<(usize, u32, u32), usize?>
+    slots: Map<(usize, u32), usize?>
+    statics: Map<(usize, u32), Value>
+    blanks: Map<(u32, u32), Value>
+    texts: Map<u32, Value>
+    kinds: Map<u32, (usize, u8)>
+    pub heap: List<Body>
+    pub steps: u64
+    /// Whether to say which classes' own starts couldn't be run. What they'd have set is blank then, which
+    /// matters only if a model needs it.
+    pub says: bool
+    /// What was submitted to be drawn, each a blank with what it was given.
+    pub drawn: List<Value>
+    roots: usize
+    // Which of `bakes` each model part is in, and each one's layer and parts, a parent before its own.
+    baked: Map<u32, usize>
+    bakes: List<(String, List<Value>)>
+    init: u32
+    clinit: u32
+    enum_name: u32
+    enum_place: u32
+}
+
+fn as_int(v: Value) -> i32 {
+    return match v {
+        Int(i) => i,
+        Long(i) => i32.wrap(i),
+        Float(f) => i32.saturate(f),
+        Double(f) => i32.saturate(f),
+        _ => 0,
+    }
+}
+
+fn as_long(v: Value) -> i64 {
+    return match v {
+        Int(i) => i64(i),
+        Long(i) => i,
+        Float(f) => i64.saturate(f),
+        Double(f) => i64.saturate(f),
+        _ => 0,
+    }
+}
+
+/// A number, whatever kind it is, or 0.
+pub fn as_float(v: Value) -> f32 {
+    return match v {
+        Int(i) => f32.nearest(i),
+        Long(i) => f32.nearest(i),
+        Float(f) => f,
+        Double(f) => f32.nearest(f),
+        _ => 0.0f32,
+    }
+}
+
+fn as_double(v: Value) -> f64 {
+    return match v {
+        Int(i) => f64(i),
+        Long(i) => f64.nearest(i),
+        Float(f) => f64(f),
+        Double(f) => f,
+        _ => 0.0,
+    }
+}
+
+fn yes(b: bool) -> Value {
+    return Value.Int(if b { 1 } else { 0 })
+}
+
+fn is_wide(v: Value) -> bool {
+    return match v {
+        Long(_) | Double(_) => true,
+        _ => false,
+    }
+}
+
+// What a field or an array's element of a type starts as.
+fn blank_of(kind: u8) -> Value {
+    return match kind {
+        OBJECT | ARRAY => Value.Null,
+        LONG => Value.Long(0),
+        FLOAT => Value.Float(0.0f32),
+        DOUBLE => Value.Double(0.0),
+        _ => Value.Int(0),
+    }
+}
+
+impl Java {
+    /// Ready to run the classes in a client jar, given as its bytes.
+    pub fn new(jar: String) -> Java ! Error {
+        var j = Java {
+            zip: try Jar.open(jar), names: [], ids: Map(), classes: [], by_name: Map(), methods: [], by_key: Map(), found: Map(),
+            slots: Map(), statics: Map(), blanks: Map(), texts: Map(), kinds: Map(), heap: [], steps: 0, says: false, drawn: [],
+            roots: 0, baked: Map(), bakes: [], init: 0, clinit: 0, enum_name: 0, enum_place: 0,
+        }
+        _ = j.sym("")
+        j.init = j.sym("<init>")
+        j.clinit = j.sym("<clinit>")
+        j.enum_name = j.sym("name")
+        j.enum_place = j.sym("ordinal")
+        return j
+    }
+
+    fn sym(mut self, s: String) -> u32 {
+        if let i = self.ids.get(s) { return i }
+        let i = u32.wrap(self.names.len())
+        self.names.push(s.copy())
+        self.ids.insert(s.copy(), i)
+        return i
+    }
+
+    /// Puts something new on the heap.
+    pub fn make(mut self, b: own Body) -> Value {
+        self.heap.push(b)
+        return Value.Ref(u32.wrap(self.heap.len() - 1))
+    }
+
+    pub fn text(mut self, s: own String) -> Value {
+        return self.make(Body.Text(s))
+    }
+
+    /// Something from outside, by its name alone.
+    pub fn named(mut self, name: String) -> Value {
+        return self.blank(name.copy(), [])
+    }
+
+    pub fn blank_args(self, v: Value) -> List<Value> {
+        let Ref(r) = v else { return [] }
+        if let Blank { args, .. } = self.heap[usize(r)] { return args.copy() }
+        return []
+    }
+
+    /// The layer a model's root was made from, and all the parts of it.
+    pub fn layer_of(self, root: Value) -> (String, List<Value>) {
+        let Ref(r) = root else { return (String(), []) }
+        if let i = self.baked.get(r) { return self.bakes[i].copy() }
+        return (String(), [])
+    }
+
+    /// Where a field is among an object's.
+    pub fn place(mut self, v: Value, name: String) -> usize? {
+        let Ref(r) = v else { return none }
+        let id = self.sym(name)
+        var class: usize = 0
+        if let Fields { class: c, .. } = self.heap[usize(r)] { class = c } else { return none }
+        if let ok(at) = self.slot(class, id) { return at }
+        return none
+    }
+
+    /// Every constant of the enum a value is one of, or none if it isn't one.
+    pub fn enum_of(mut self, v: Value) -> List<Value> {
+        let Ref(r) = v else { return [] }
+        var class: usize = 0
+        if let Fields { class: c, .. } = self.heap[usize(r)] { class = c } else { return [] }
+        // One with a body of its own is of a class under the enum's.
+        if self.names[usize(self.classes[class].parent)] != "java/lang/Enum" {
+            let up = self.classes[class].parent
+            if let ok(some(p)) = self.load(up) { class = p }
+        }
+        let name = self.classes[class].name
+        let k = self.make(Body.Class(name))
+        if let ok(all) = self.constants(k) { return all }
+        return []
+    }
+
+    // A model part and those in it.
+    fn gather(mut self, part: Value, out: mut List<Value>) {
+        out.push(part)
+        let children = self.field(part, "children")
+        for c in self.items(children) { self.gather(c, mut out) }
+    }
+
+    // A value as text of its own.
+    fn words_of(mut self, v: Value) -> Value {
+        let words = self.as_text(v)
+        return self.text(words)
+    }
+
+    fn class_of(mut self, v: Value) -> Value {
+        let name = self.class_name(v)
+        let s = self.sym(name)
+        return self.make(Body.Class(s))
+    }
+
+    fn many(mut self, items: own List<Value>) -> Value {
+        return self.make(Body.Many { items: items, set: false })
+    }
+
+    fn blank(mut self, name: own String, args: own List<Value>) -> Value {
+        return self.make(Body.Blank { name: name, args: args })
+    }
+
+    // Reading classes.
+
+    // The class of a name, or `none` for one that's outside.
+    fn load(mut self, name: u32) -> usize? ! String {
+        if let c = self.by_name.get(name) { return c }
+        let path = self.names[usize(name)].copy()
+        var outside = not path.starts_with("net/minecraft/")
+        for b in BLANKS {
+            if path.starts_with(b) and (b.ends_with("/") or path.len() == b.len() or path.byte_at(b.len()) == 115 or path.byte_at(b.len()) == 36) { outside = true }
+        }
+        if outside {
+            self.by_name.insert(name, none)
+            return none
+        }
+        let at = self.zip.find("{path}.class") else {
+            self.by_name.insert(name, none)
+            return none
+        }
+        let bytes = try self.zip.read(at)
+        let c = try self.read_class(bytes)
+        self.by_name.insert(name, some(c))
+        return some(c)
+    }
+
+    fn read_class(mut self, b: List<u8>) -> usize ! String {
+        let count = usize(u16_be(b, 8))
+        // Each entry's tag and the numbers after it, then what they come to.
+        var raw: List<(u8, usize, usize)> = [(0u8, 0usize, 0usize); count]
+        var pool: List<Const> = [Const.Nothing; count]
+        var texts: List<u32> = [0u32; count]
+        var at: usize = 10
+        var i: usize = 1
+        while i < count {
+            let tag = b[at]
+            at += 1
+            match tag {
+                1 => {
+                    let n = usize(u16_be(b, at))
+                    texts[i] = self.sym(String.from_utf8(b[at + 2..at + 2 + n]) ?? String("?"))
+                    pool[i] = Const.Name(texts[i])
+                    at += 2 + n
+                },
+                3 => {
+                    pool[i] = Const.Int(i32.wrap(u32_be(b, at)))
+                    at += 4
+                },
+                4 => {
+                    pool[i] = Const.Float(f32.from_bits(u32_be(b, at)))
+                    at += 4
+                },
+                5 | 6 => {
+                    let bits = (u64(u32_be(b, at)) << 32) | u64(u32_be(b, at + 4))
+                    pool[i] = if tag == 5 { Const.Long(i64.wrap(bits)) } else { Const.Double(f64.from_bits(bits)) }
+                    at += 8
+                    i += 1
+                },
+                7 | 8 | 16 | 19 | 20 => {
+                    raw[i] = (tag, usize(u16_be(b, at)), 0)
+                    at += 2
+                },
+                15 => {
+                    raw[i] = (tag, usize(b[at]), usize(u16_be(b, at + 1)))
+                    at += 3
+                },
+                9 | 10 | 11 | 12 | 17 | 18 => {
+                    raw[i] = (tag, usize(u16_be(b, at)), usize(u16_be(b, at + 2)))
+                    at += 4
+                },
+                _ => fail "a class has an entry of kind {tag}",
+            }
+            i += 1
+        }
+        for k in 1..count {
+            let (tag, x, y) = raw[k]
+            match tag {
+                7 => pool[k] = Const.Class(texts[x]),
+                8 | 16 => pool[k] = Const.Text(texts[x]),
+                15 => pool[k] = Const.Handle { kind: u8.wrap(x), at: y },
+                9 | 10 | 11 => {
+                    let pair = raw[y]
+                    pool[k] = Const.Member { owner: texts[raw[x].1], name: texts[pair.1], desc: texts[pair.2] }
+                },
+                17 | 18 => {
+                    let pair = raw[y]
+                    pool[k] = Const.Dynamic { boot: x, name: texts[pair.1], desc: texts[pair.2] }
+                },
+                _ => {},
+            }
+        }
+        let face = u32(u16_be(b, at)) & 512 != 0
+        let name = texts[raw[usize(u16_be(b, at + 2))].1]
+        let up = usize(u16_be(b, at + 4))
+        let parent = if up == 0 { 0u32 } else { texts[raw[up].1] }
+        let faces = usize(u16_be(b, at + 6))
+        at += 8
+        var interfaces: List<u32> = []
+        for _ in 0..faces {
+            interfaces.push(texts[raw[usize(u16_be(b, at))].1])
+            at += 2
+        }
+
+        // The parent's fields come first, so a field has one place in every class under it.
+        var slots: List<(u32, Value)> = []
+        var record = false
+        if parent != 0 {
+            if let p = try self.load(parent) {
+                slots = self.classes[p].slots.copy()
+                record = self.classes[p].record
+            } else {
+                let above = self.names[usize(parent)].copy()
+                if above == "java/lang/Enum" { slots = [(self.enum_name, Value.Null), (self.enum_place, Value.Int(0))] }
+                record = above == "java/lang/Record"
+            }
+        }
+        let me = self.classes.len()
+        let fields = usize(u16_be(b, at))
+        at += 2
+        for _ in 0..fields {
+            let fixed = u32(u16_be(b, at)) & 8 != 0
+            let field = texts[usize(u16_be(b, at + 2))]
+            let kind = self.names[usize(texts[usize(u16_be(b, at + 4))])].byte_at(0)
+            var start = blank_of(kind)
+            let extras = usize(u16_be(b, at + 6))
+            at += 8
+            for _ in 0..extras {
+                let what = texts[usize(u16_be(b, at))]
+                if self.names[usize(what)] == "ConstantValue" {
+                    start = match pool[usize(u16_be(b, at + 6))] {
+                        Int(v) => Value.Int(v),
+                        Long(v) => Value.Long(v),
+                        Float(v) => Value.Float(v),
+                        Double(v) => Value.Double(v),
+                        Text(s) => self.literal(s),
+                        _ => start,
+                    }
+                }
+                at += 6 + usize(u32_be(b, at + 2))
+            }
+            if fixed {
+                self.statics.insert((me, field), start)
+            } else {
+                self.slots.insert((me, field), some(slots.len()))
+                slots.push((field, start))
+            }
+        }
+        let methods = usize(u16_be(b, at))
+        at += 2
+        for _ in 0..methods {
+            let fixed = u32(u16_be(b, at)) & 8 != 0
+            let called = texts[usize(u16_be(b, at + 2))]
+            let desc = texts[usize(u16_be(b, at + 4))]
+            let extras = usize(u16_be(b, at + 6))
+            at += 8
+            for _ in 0..extras {
+                let what = texts[usize(u16_be(b, at))]
+                let size = usize(u32_be(b, at + 2))
+                if self.names[usize(what)] == "Code" {
+                    let locals = usize(u16_be(b, at + 8))
+                    let length = usize(u32_be(b, at + 10))
+                    self.by_key.insert((me, called, desc), self.methods.len())
+                    self.methods.push(Method { class: me, name: called, fixed: fixed, code: b[at + 14..at + 14 + length], locals: locals })
+                }
+                at += 6 + size
+            }
+        }
+        var boots: List<(usize, List<usize>)> = []
+        let extras = usize(u16_be(b, at))
+        at += 2
+        for _ in 0..extras {
+            let what = texts[usize(u16_be(b, at))]
+            if self.names[usize(what)] == "BootstrapMethods" {
+                var p = at + 8
+                for _ in 0..usize(u16_be(b, at + 6)) {
+                    var given: List<usize> = []
+                    let n = usize(u16_be(b, p + 2))
+                    for g in 0..n { given.push(usize(u16_be(b, p + 4 + g * 2))) }
+                    boots.push((usize(u16_be(b, p)), given))
+                    p += 4 + n * 2
+                }
+            }
+            at += 6 + usize(u32_be(b, at + 2))
+        }
+        self.classes.push(Class { name: name, parent: parent, interfaces: interfaces, pool: pool, boots: boots, slots: slots, ready: false, record: record, face: face })
+        return me
+    }
+
+    // Runs a class's own start, once. One that can't be run leaves its fields as they are, and
+    // those that are missing are blanks.
+    fn start(mut self, c: usize) {
+        if self.classes[c].ready { return }
+        self.classes[c].ready = true
+        let parent = self.classes[c].parent
+        if let ok(some(p)) = self.load(parent) { self.start(p) }
+        let plain = self.sym("()V")
+        if let m = self.by_key.get((c, self.clinit, plain)) {
+            if let err(why) = self.run(m, []) {
+                if self.says and self.steps < MOST_STEPS { eprintln("{self.names[usize(self.classes[c].name)]} didn't start: {why}") }
+            }
+        }
+    }
+
+    // The method of a class, its parents or its interfaces.
+    fn seek(mut self, c: usize, name: u32, desc: u32) -> usize? ! String {
+        if let known = self.found.get((c, name, desc)) { return known }
+        var at: usize? = some(c)
+        while let k = at {
+            if let m = self.by_key.get((k, name, desc)) {
+                self.found.insert((c, name, desc), some(m))
+                return some(m)
+            }
+            let up = self.classes[k].parent
+            at = try self.load(up)
+        }
+        at = some(c)
+        while let k = at {
+            for f in self.classes[k].interfaces.copy() {
+                if let i = try self.load(f) {
+                    if let m = try self.seek(i, name, desc) {
+                        self.found.insert((c, name, desc), some(m))
+                        return some(m)
+                    }
+                }
+            }
+            let up = self.classes[k].parent
+            at = try self.load(up)
+        }
+        self.found.insert((c, name, desc), none)
+        return none
+    }
+
+    // Where a field is in the objects of a class.
+    fn slot(mut self, c: usize, name: u32) -> usize? ! String {
+        if let known = self.slots.get((c, name)) { return known }
+        var place: usize? = none
+        let parent = self.classes[c].parent
+        if let up = try self.load(parent) { place = try self.slot(up, name) }
+        if place == none and (name == self.enum_name or name == self.enum_place) { place = some(if name == self.enum_name { 0usize } else { 1usize }) }
+        self.slots.insert((c, name), place)
+        return place
+    }
+
+    fn literal(mut self, s: u32) -> Value {
+        if let v = self.texts.get(s) { return v }
+        let words = self.names[usize(s)].copy()
+        let v = self.text(words)
+        self.texts.insert(s, v)
+        return v
+    }
+
+    // How many values a method takes, and what it gives back.
+    fn takes(mut self, desc: u32) -> (usize, u8) {
+        if let k = self.kinds.get(desc) { return k }
+        let d = self.names[usize(desc)].to_bytes()
+        var n: usize = 0
+        var i: usize = 1
+        while d[i] != 41 {
+            while d[i] == ARRAY { i += 1 }
+            if d[i] == OBJECT {
+                while d[i] != 59 { i += 1 }
+            }
+            i += 1
+            n += 1
+        }
+        let k = (n, d[i + 1])
+        self.kinds.insert(desc, k)
+        return k
+    }
+
+    /// Builds every model layer, as its name and what defines it.
+    pub fn layers(mut self) -> List<(String, Value)> ! String {
+        let all = try self.call_static("net/minecraft/client/model/geom/LayerDefinitions", "createRoots", "()Ljava/util/Map;", [])
+        if let Ref(r) = all { self.roots = usize(r) }
+        var out: List<(String, Value)> = []
+        for (k, v) in self.pairs(all) { out.push((self.layer_name(k), v)) }
+        return out
+    }
+
+    /// `minecraft:cow#main`, for where a layer is.
+    pub fn layer_name(mut self, v: Value) -> String {
+        let model = self.field(v, "model")
+        let layer = self.field(v, "layer")
+        return "{self.as_text(model)}#{self.as_text(layer)}"
+    }
+
+    // Reading what was made.
+
+    /// The field `name` of an object, or null.
+    pub fn field(mut self, v: Value, name: String) -> Value {
+        let Ref(r) = v else { return Value.Null }
+        let id = self.sym(name)
+        var class: usize = 0
+        if let Fields { class: c, .. } = self.heap[usize(r)] { class = c } else { return Value.Null }
+        if let ok(some(at)) = self.slot(class, id) {
+            if let Fields { values, .. } = self.heap[usize(r)] { return values[at] }
+        }
+        return Value.Null
+    }
+
+    /// Gives the field `name` of an object a value. Says whether it has one.
+    pub fn set_field(mut self, v: Value, name: String, to: Value) -> bool {
+        let Ref(r) = v else { return false }
+        let id = self.sym(name)
+        var class: usize = 0
+        if let Fields { class: c, .. } = self.heap[usize(r)] { class = c } else { return false }
+        if let ok(some(at)) = self.slot(class, id) {
+            if let Fields { values, .. } = mut self.heap[usize(r)] { values[at] = to }
+            return true
+        }
+        return false
+    }
+
+    /// A static field, with its class started first.
+    pub fn fixed(mut self, class: String, name: String) -> Value ! String {
+        let c = self.sym(class)
+        let n = self.sym(name)
+        let kind = self.sym("L")
+        return try self.get_static(c, n, kind)
+    }
+
+    /// The name of an object's class, without its package, or what a blank is called.
+    pub fn class_name(self, v: Value) -> String {
+        let Ref(r) = v else { return String() }
+        return match self.heap[usize(r)] {
+            Fields { class: c, .. } => {
+                let full = self.names[usize(self.classes[c].name)].copy()
+                full[(full.find_last("/") ?? 0) + 1..]
+            },
+            Blank { name, .. } => name.copy(),
+            _ => String(),
+        }
+    }
+
+    pub fn as_text(self, v: Value) -> String {
+        let Ref(r) = v else {
+            return match v {
+                Int(i) => "{i}",
+                Long(i) => "{i}",
+                Float(f) => "{f}",
+                Double(f) => "{f}",
+                _ => String("null"),
+            }
+        }
+        return match self.heap[usize(r)] {
+            Text(s) => s.copy(),
+            Blank { name, .. } => name.copy(),
+            Fields { class: c, values } => {
+                // An identifier, or a constant of an enum.
+                let class = self.names[usize(self.classes[c].name)].copy()
+                if class == "net/minecraft/resources/Identifier" {
+                    "{self.as_text(values[0])}:{self.as_text(values[1])}"
+                } else if self.classes[c].slots.len() >= 2 and self.classes[c].slots[0].0 == self.enum_name and self.classes[c].slots[1].0 == self.enum_place {
+                    self.as_text(values[0])
+                } else {
+                    "{class}@{r}"
+                }
+            },
+            _ => "@{r}",
+        }
+    }
+
+    /// What's in a list, a set, an array, or a map's values.
+    pub fn items(self, v: Value) -> List<Value> {
+        let Ref(r) = v else { return [] }
+        return match self.heap[usize(r)] {
+            Many { items, .. } => items.copy(),
+            Refs(items) => items.copy(),
+            Pairs(ps) => ps.map(|p| p.1),
+            Ints(xs) => xs.map(|x| Value.Int(x)),
+            _ => [],
+        }
+    }
+
+    pub fn pairs(self, v: Value) -> List<(Value, Value)> {
+        let Ref(r) = v else { return [] }
+        if let Pairs(ps) = self.heap[usize(r)] { return ps.copy() }
+        return []
+    }
+
+    pub fn floats(self, v: Value) -> List<f32> {
+        let Ref(r) = v else { return [] }
+        if let Floats(fs) = self.heap[usize(r)] { return fs.copy() }
+        return []
+    }
+
+    // Whether two values are equal as Java's `equals` says.
+    fn same(self, a: Value, b: Value) -> bool {
+        if a == b { return true }
+        let Ref(x) = a else { return false }
+        let Ref(y) = b else { return false }
+        if let Text(s) = self.heap[usize(x)] {
+            if let Text(t) = self.heap[usize(y)] { return s == t }
+            return false
+        }
+        if let Fields { class: c, values: vs } = self.heap[usize(x)] {
+            if let Fields { class: d, values: ws } = self.heap[usize(y)] {
+                if c != d or not (self.classes[c].record or self.names[usize(self.classes[c].name)] == "net/minecraft/resources/Identifier") { return false }
+                for i in 0..vs.len() {
+                    if not self.same(vs[i], ws[i]) { return false }
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    fn place_of(self, ps: List<(Value, Value)>, key: Value) -> usize? {
+        for (i, p) in ps.enumerate() {
+            if self.same(p.0, key) { return some(i) }
+        }
+        return none
+    }
+
+    // Calling.
+
+    /// Calls a static method of a class by its name and descriptor.
+    pub fn call_static(mut self, class: String, name: String, desc: String, args: List<Value>) -> Value ! String {
+        let c = self.sym(class)
+        let n = self.sym(name)
+        let d = self.sym(desc)
+        return try self.invoke(184, c, n, d, args)
+    }
+
+    /// Calls a method of an object, the first of `args`.
+    pub fn call_on(mut self, name: String, desc: String, args: List<Value>) -> Value ! String {
+        let n = self.sym(name)
+        let d = self.sym(desc)
+        return try self.invoke(182, 0, n, d, args)
+    }
+
+    /// A new object of a class, with its constructor run.
+    pub fn build(mut self, class: String, desc: String, args: List<Value>) -> Value ! String {
+        let c = self.sym(class)
+        let d = self.sym(desc)
+        let v = try self.allocate(c)
+        var all: List<Value> = [v]
+        all.extend(args)
+        let init = self.init
+        _ = try self.invoke(183, c, init, d, all)
+        return v
+    }
+
+    fn allocate(mut self, class: u32) -> Value ! String {
+        if let c = try self.load(class) {
+            self.start(c)
+            let values = self.classes[c].slots.map(|s| s.1)
+            return self.make(Body.Fields { class: c, values: values })
+        }
+        return self.make(Body.New(class))
+    }
+
+    fn invoke(mut self, op: u8, owner: u32, name: u32, desc: u32, args: List<Value>) -> Value ! String {
+        if op == 184 {
+            if let v = try self.shortcut(owner, name, args) { return v }
+            if let c = try self.load(owner) {
+                self.start(c)
+                if let m = try self.seek(c, name, desc) { return try self.run(m, args) }
+                fail "{self.names[usize(owner)]} has no {self.names[usize(name)]}"
+            }
+            return try self.outside(owner, name, desc, args)
+        }
+        if op == 183 {
+            if let c = try self.load(owner) {
+                if let m = try self.seek(c, name, desc) { return try self.run(m, args) }
+            }
+            if name == self.init {
+                try self.set_up(owner, args)
+                return Value.Null
+            }
+            return try self.on(name, desc, args)
+        }
+        if args[0] == Value.Null { fail "{self.names[usize(name)]} is called on null" }
+        var class: usize? = none
+        var is_lambda = false
+        if let Ref(r) = args[0] {
+            match self.heap[usize(r)] {
+                Fields { class: c, .. } => class = some(c),
+                Lambda { .. } | Blank { .. } => is_lambda = true,
+                _ => {},
+            }
+        }
+        if let c = class {
+            if let m = try self.seek(c, name, desc) { return try self.run(m, args) }
+        }
+        if is_lambda and owner != 0 {
+            // A method an interface has of its own, on something that has only the one it needs.
+            if let i = try self.load(owner) {
+                if self.classes[i].face {
+                    if let m = try self.seek(i, name, desc) { return try self.run(m, args) }
+                }
+            }
+        }
+        return try self.on(name, desc, args)
+    }
+
+    /// Calls a value that stands for a function.
+    pub fn call(mut self, f: Value, args: List<Value>) -> Value ! String {
+        let Ref(r) = f else { fail "null is called" }
+        var held: List<Value> = []
+        var kind: u8 = 0
+        var target = (0u32, 0u32, 0u32)
+        var blank: String? = none
+        match self.heap[usize(r)] {
+            Lambda { kind: k, owner, name, desc, held: h } => {
+                held = h.copy()
+                kind = k
+                target = (owner, name, desc)
+            },
+            Blank { name, .. } => {
+                if name == "identity" { return args[0] }
+                blank = some("{name}()")
+            },
+            _ => {},
+        }
+        if let name = blank.take() { return self.blank(name, args.copy()) }
+        if kind == 0 {
+            // One of the game's own objects, whose one method has as many arguments.
+            for name in ["apply", "accept", "test", "get", "create", "applyAsInt", "bake"] {
+                let given = args.len()
+                let desc = if given == 1 { "(Ljava/lang/Object;)Ljava/lang/Object;" } else { "()Ljava/lang/Object;" }
+                var class: usize = 0
+                if let Fields { class: c, .. } = self.heap[usize(r)] { class = c }
+                let n = self.sym(name)
+                let d = self.sym(desc)
+                if let m = try self.seek(class, n, d) {
+                    var with_self: List<Value> = [f]
+                    with_self.extend(args)
+                    return try self.run(m, with_self)
+                }
+            }
+            fail "{self.as_text(f)} isn't a function"
+        }
+        held.extend(args)
+        if kind == 8 {
+            let made = try self.allocate(target.0)
+            var all: List<Value> = [made]
+            all.extend(held)
+            _ = try self.invoke(183, target.0, target.1, target.2, all)
+            return made
+        }
+        return try self.invoke(if kind == 6 { 184u8 } else if kind == 7 { 183u8 } else { 182u8 }, target.0, target.1, target.2, held)
+    }
+
+    fn get_static(mut self, owner: u32, name: u32, desc: u32) -> Value ! String {
+        var at = try self.load(owner)
+        while let c = at {
+            self.start(c)
+            if let v = self.statics.get((c, name)) { return v }
+            for f in self.classes[c].interfaces.copy() {
+                if let i = try self.load(f) {
+                    self.start(i)
+                    if let v = self.statics.get((i, name)) { return v }
+                }
+            }
+            let up = self.classes[c].parent
+            at = try self.load(up)
+        }
+        if let v = self.blanks.get((owner, name)) { return v }
+        let class = self.names[usize(owner)].copy()
+        let field = self.names[usize(name)].copy()
+        let kind = self.names[usize(desc)].byte_at(0)
+        var v = blank_of(kind)
+        if kind == OBJECT or kind == ARRAY {
+            v = match field {
+                "TRUE" => Value.Int(1),
+                "FALSE" => Value.Int(0),
+                _ => self.blank("{class[(class.find_last("/") ?? 0) + 1..]}.{field}", []),
+            }
+        }
+        self.blanks.insert((owner, name), v)
+        return v
+    }
+
+    // The interpreter.
+
+    fn wide_at(self, m: usize, at: usize) -> usize {
+        return usize(u16_be(self.methods[m].code, at))
+    }
+
+    fn leap(self, m: usize, from: usize) -> usize {
+        return usize.wrap(i64.wrap(from) + i64(i16.wrap(u16_be(self.methods[m].code, from + 1))))
+    }
+
+    fn far(self, m: usize, at: usize) -> i32 {
+        return i32.wrap(u32_be(self.methods[m].code, at))
+    }
+
+    fn run(mut self, m: usize, args: List<Value>) -> Value ! String {
+        let class = self.methods[m].class
+        var locals: List<Value> = [Value.Null; self.methods[m].locals + 2]
+        var place: usize = 0
+        for a in args {
+            locals[place] = a
+            place += if is_wide(a) { 2 } else { 1 }
+        }
+        var stack: List<Value> = []
+        var pc: usize = 0
+        loop {
+            self.steps += 1
+            if self.steps > MOST_STEPS { fail "it takes too many steps" }
+            let start = pc
+            let op = self.methods[m].code[pc]
+            pc += 1
+            match op {
+                0 => {},
+                1 => stack.push(Value.Null),
+                2..=8 => stack.push(Value.Int(i32(op) - 3)),
+                9 | 10 => stack.push(Value.Long(i64(op) - 9)),
+                11..=13 => stack.push(Value.Float(f32(op) - 11.0f32)),
+                14 | 15 => stack.push(Value.Double(f64(op) - 14.0)),
+                16 => {
+                    stack.push(Value.Int(i32(i8.wrap(self.methods[m].code[pc]))))
+                    pc += 1
+                },
+                17 => {
+                    stack.push(Value.Int(i32(i16.wrap(u16_be(self.methods[m].code, pc)))))
+                    pc += 2
+                },
+                18..=20 => {
+                    let k = if op == 18 { usize(self.methods[m].code[pc]) } else { self.wide_at(m, pc) }
+                    pc += if op == 18 { 1 } else { 2 }
+                    let v = match self.classes[class].pool[k] {
+                        Int(v) => Value.Int(v),
+                        Long(v) => Value.Long(v),
+                        Float(v) => Value.Float(v),
+                        Double(v) => Value.Double(v),
+                        Text(s) => self.literal(s),
+                        Class(s) => self.make(Body.Class(s)),
+                        _ => fail "a constant of another kind",
+                    }
+                    stack.push(v)
+                },
+                21..=25 => {
+                    stack.push(locals[usize(self.methods[m].code[pc])])
+                    pc += 1
+                },
+                26..=45 => stack.push(locals[(usize(op) - 26) % 4]),
+                46..=53 => {
+                    let i = usize.wrap(as_int(stack.pop() ?? Value.Null))
+                    let from = stack.pop() ?? Value.Null
+                    let Ref(r) = from else { fail "an array is null" }
+                    let v = match self.heap[usize(r)] {
+                        Refs(xs) => if i < xs.len() { xs[i] } else { fail "past an array's end" },
+                        Ints(xs) => if i < xs.len() { Value.Int(xs[i]) } else { fail "past an array's end" },
+                        Floats(xs) => if i < xs.len() { Value.Float(xs[i]) } else { fail "past an array's end" },
+                        _ => fail "this isn't an array",
+                    }
+                    stack.push(v)
+                },
+                54..=58 => {
+                    locals[usize(self.methods[m].code[pc])] = stack.pop() ?? Value.Null
+                    pc += 1
+                },
+                59..=78 => locals[(usize(op) - 59) % 4] = stack.pop() ?? Value.Null,
+                79..=86 => {
+                    let v = stack.pop() ?? Value.Null
+                    let i = usize.wrap(as_int(stack.pop() ?? Value.Null))
+                    let to = stack.pop() ?? Value.Null
+                    let Ref(r) = to else { fail "an array is null" }
+                    match mut self.heap[usize(r)] {
+                        Refs(xs) => xs[i] = v,
+                        Ints(xs) => xs[i] = as_int(v),
+                        Floats(xs) => xs[i] = as_float(v),
+                        _ => {},
+                    }
+                },
+                87 => _ = stack.pop(),
+                88 => {
+                    let v = stack.pop() ?? Value.Null
+                    if not is_wide(v) { _ = stack.pop() }
+                },
+                89 => stack.push(stack[stack.len() - 1]),
+                90 => {
+                    let a = stack.pop() ?? Value.Null
+                    stack.insert(stack.len() - 1, a)
+                    stack.push(a)
+                },
+                91 => {
+                    let a = stack.pop() ?? Value.Null
+                    let down: usize = if is_wide(stack[stack.len() - 1]) { 1 } else { 2 }
+                    stack.insert(stack.len() - down, a)
+                    stack.push(a)
+                },
+                92 => {
+                    let a = stack[stack.len() - 1]
+                    if not is_wide(a) { stack.push(stack[stack.len() - 2]) }
+                    stack.push(a)
+                },
+                93 | 94 => {
+                    let a = stack.pop() ?? Value.Null
+                    var taken: List<Value> = [a]
+                    if not is_wide(a) { taken.insert(0, stack.pop() ?? Value.Null) }
+                    let down: usize = if op == 93 or is_wide(stack[stack.len() - 1]) { 1 } else { 2 }
+                    let to = stack.len() - down
+                    for (i, t) in taken.enumerate() { stack.insert(to + i, t) }
+                    stack.extend(taken)
+                },
+                95 => stack.swap(stack.len() - 1, stack.len() - 2),
+                96..=115 | 120..=131 => {
+                    let b = stack.pop() ?? Value.Null
+                    let a = stack.pop() ?? Value.Null
+                    stack.push(try reckon(op, a, b))
+                },
+                116..=119 => {
+                    let v = match stack.pop() ?? Value.Null {
+                        Int(i) => Value.Int(-i),
+                        Long(i) => Value.Long(-i),
+                        Float(f) => Value.Float(-f),
+                        Double(f) => Value.Double(-f),
+                        _ => fail "this isn't a number",
+                    }
+                    stack.push(v)
+                },
+                132 => {
+                    let i = usize(self.methods[m].code[pc])
+                    locals[i] = Value.Int(as_int(locals[i]) + i32(i8.wrap(self.methods[m].code[pc + 1])))
+                    pc += 2
+                },
+                133..=147 => {
+                    let v = stack.pop() ?? Value.Null
+                    stack.push(match op {
+                        133 | 140 | 143 => Value.Long(as_long(v)),
+                        134 | 137 | 144 => Value.Float(as_float(v)),
+                        135 | 138 | 141 => Value.Double(as_double(v)),
+                        145 => Value.Int(i32(i8.wrap(as_int(v)))),
+                        146 => Value.Int(i32(u16.wrap(as_int(v)))),
+                        147 => Value.Int(i32(i16.wrap(as_int(v)))),
+                        _ => Value.Int(as_int(v)),
+                    })
+                },
+                148 => {
+                    let b = as_long(stack.pop() ?? Value.Null)
+                    let a = as_long(stack.pop() ?? Value.Null)
+                    stack.push(Value.Int(if a < b { -1 } else if a > b { 1 } else { 0 }))
+                },
+                149..=152 => {
+                    let b = as_double(stack.pop() ?? Value.Null)
+                    let a = as_double(stack.pop() ?? Value.Null)
+                    stack.push(Value.Int(if a < b { -1 } else if a > b { 1 } else if a == b { 0 } else if op % 2 == 1 { -1 } else { 1 }))
+                },
+                153..=158 => {
+                    let a = as_int(stack.pop() ?? Value.Null)
+                    pc = if holds(op - 153, a, 0) { self.leap(m, start) } else { pc + 2 }
+                },
+                159..=164 => {
+                    let b = as_int(stack.pop() ?? Value.Null)
+                    let a = as_int(stack.pop() ?? Value.Null)
+                    pc = if holds(op - 159, a, b) { self.leap(m, start) } else { pc + 2 }
+                },
+                165 | 166 => {
+                    let b = stack.pop() ?? Value.Null
+                    let a = stack.pop() ?? Value.Null
+                    pc = if (a == b) == (op == 165) { self.leap(m, start) } else { pc + 2 }
+                },
+                167 => pc = self.leap(m, start),
+                170 => {
+                    let i = as_int(stack.pop() ?? Value.Null)
+                    let at = (start + 4) / 4 * 4
+                    let low = self.far(m, at + 4)
+                    let to = if i < low or i > self.far(m, at + 8) { self.far(m, at) } else { self.far(m, at + 12 + usize.wrap(i - low) * 4) }
+                    pc = usize.wrap(i64.wrap(start) + i64(to))
+                },
+                171 => {
+                    let i = as_int(stack.pop() ?? Value.Null)
+                    let at = (start + 4) / 4 * 4
+                    var to = self.far(m, at)
+                    for k in 0..usize.wrap(self.far(m, at + 4)) {
+                        if self.far(m, at + 8 + k * 8) == i { to = self.far(m, at + 12 + k * 8) }
+                    }
+                    pc = usize.wrap(i64.wrap(start) + i64(to))
+                },
+                172..=176 => return stack.pop() ?? Value.Null,
+                177 => return Value.Null,
+                178 => {
+                    let Member { owner, name, desc } = self.classes[class].pool[self.wide_at(m, pc)] else { fail "a field without a name" }
+                    pc += 2
+                    stack.push(try self.get_static(owner, name, desc))
+                },
+                179 => {
+                    let Member { owner, name, .. } = self.classes[class].pool[self.wide_at(m, pc)] else { fail "a field without a name" }
+                    pc += 2
+                    let v = stack.pop() ?? Value.Null
+                    if let c = try self.load(owner) { self.statics.insert((c, name), v) }
+                },
+                180 => {
+                    let Member { owner, name, desc } = self.classes[class].pool[self.wide_at(m, pc)] else { fail "a field without a name" }
+                    pc += 2
+                    stack.push(try self.read_field(stack.pop() ?? Value.Null, owner, name, desc))
+                },
+                181 => {
+                    let Member { owner, name, .. } = self.classes[class].pool[self.wide_at(m, pc)] else { fail "a field without a name" }
+                    pc += 2
+                    let v = stack.pop() ?? Value.Null
+                    let to = stack.pop() ?? Value.Null
+                    try self.write_field(to, owner, name, v)
+                },
+                182..=185 => {
+                    let Member { owner, name, desc } = self.classes[class].pool[self.wide_at(m, pc)] else { fail "a method without a name" }
+                    pc += if op == 185 { 4 } else { 2 }
+                    let (takes, gives) = self.takes(desc)
+                    let from = stack.len() - takes - if op == 184 { 0usize } else { 1usize }
+                    let given = stack[from..]
+                    stack.truncate(from)
+                    let v = try self.invoke(op, owner, name, desc, given)
+                    if gives != NOTHING { stack.push(v) }
+                },
+                186 => {
+                    let k = self.wide_at(m, pc)
+                    pc += 4
+                    let Dynamic { boot, name, desc } = self.classes[class].pool[k] else { fail "a dynamic call without a name" }
+                    let (takes, _) = self.takes(desc)
+                    let from = stack.len() - takes
+                    let given = stack[from..]
+                    stack.truncate(from)
+                    stack.push(try self.dynamic(class, boot, name, given))
+                },
+                187 => {
+                    let Class(s) = self.classes[class].pool[self.wide_at(m, pc)] else { fail "a class without a name" }
+                    pc += 2
+                    stack.push(try self.allocate(s))
+                },
+                188 => {
+                    let kind = self.methods[m].code[pc]
+                    pc += 1
+                    let n = usize.wrap(as_int(stack.pop() ?? Value.Null))
+                    stack.push(self.make(match kind {
+                        6 => Body.Floats([0.0f32; n]),
+                        7 => Body.Refs([Value.Double(0.0); n]),
+                        11 => Body.Refs([Value.Long(0); n]),
+                        _ => Body.Ints([0; n]),
+                    }))
+                },
+                189 => {
+                    pc += 2
+                    let n = usize.wrap(as_int(stack.pop() ?? Value.Null))
+                    stack.push(self.make(Body.Refs([Value.Null; n])))
+                },
+                190 => {
+                    let Ref(r) = stack.pop() ?? Value.Null else { fail "an array is null" }
+                    let n = match self.heap[usize(r)] {
+                        Refs(xs) => xs.len(),
+                        Ints(xs) => xs.len(),
+                        Floats(xs) => xs.len(),
+                        _ => 0usize,
+                    }
+                    stack.push(Value.Int(i32.wrap(n)))
+                },
+                191 => {
+                    let v = stack.pop() ?? Value.Null
+                    fail "it throws {self.class_name(v)} in {self.names[usize(self.methods[m].name)]}"
+                },
+                192 => pc += 2,
+                193 => {
+                    let Class(s) = self.classes[class].pool[self.wide_at(m, pc)] else { fail "a class without a name" }
+                    pc += 2
+                    let v = stack.pop() ?? Value.Null
+                    stack.push(yes(try self.is_a(v, s)))
+                },
+                194 | 195 => _ = stack.pop(),
+                196 => {
+                    let inner = self.methods[m].code[pc]
+                    let i = self.wide_at(m, pc + 1)
+                    pc += 3
+                    if inner == 132 {
+                        locals[i] = Value.Int(as_int(locals[i]) + i32(i16.wrap(u16_be(self.methods[m].code, pc))))
+                        pc += 2
+                    } else if inner <= 25 {
+                        stack.push(locals[i])
+                    } else {
+                        locals[i] = stack.pop() ?? Value.Null
+                    }
+                },
+                198 | 199 => {
+                    let v = stack.pop() ?? Value.Null
+                    pc = if (v == Value.Null) == (op == 198) { self.leap(m, start) } else { pc + 2 }
+                },
+                _ => fail "the step {op} isn't known",
+            }
+        }
+    }
+
+    fn read_field(mut self, from: Value, owner: u32, name: u32, desc: u32) -> Value ! String {
+        let Ref(r) = from else { fail "{self.names[usize(name)]} is read from null" }
+        var class: usize? = none
+        match self.heap[usize(r)] {
+            Fields { class: c, .. } => class = some(c),
+            Floats(fs) => {
+                let i: usize = match self.names[usize(name)] {
+                    "x" => 0,
+                    "y" => 1,
+                    "z" => 2,
+                    _ => 3,
+                }
+                if i < fs.len() { return Value.Float(fs[i]) }
+            },
+            _ => {},
+        }
+        if let c = class {
+            // The class that's named says which, where a class has a field its parent has too.
+            let start = (try self.load(owner)) ?? c
+            if let at = try self.slot(start, name) {
+                if let Fields { values, .. } = self.heap[usize(r)] { return values[at] }
+            }
+        }
+        let kind = self.names[usize(desc)].byte_at(0)
+        if kind == OBJECT {
+            let called = "{self.class_name(from)}.{self.names[usize(name)]}"
+            return self.blank(called, [])
+        }
+        return blank_of(kind)
+    }
+
+    fn write_field(mut self, to: Value, owner: u32, name: u32, v: Value) ! String {
+        let Ref(r) = to else { fail "{self.names[usize(name)]} is written to null" }
+        if let Floats(fs) = mut self.heap[usize(r)] {
+            let i: usize = match self.names[usize(name)] {
+                "x" => 0,
+                "y" => 1,
+                "z" => 2,
+                _ => 3,
+            }
+            fs[i] = as_float(v)
+            return
+        }
+        let c = (try self.load(owner)) else { return }
+        if let at = try self.slot(c, name) {
+            if let Fields { values, .. } = mut self.heap[usize(r)] { values[at] = v }
+        }
+    }
+
+    fn is_a(mut self, v: Value, class: u32) -> bool ! String {
+        let Ref(r) = v else { return v != Value.Null }
+        var at: usize? = none
+        match self.heap[usize(r)] {
+            Fields { class: c, .. } => at = some(c),
+            Text(_) => return self.names[usize(class)] == "java/lang/String",
+            _ => return false,
+        }
+        while let c = at {
+            if self.classes[c].name == class { return true }
+            for f in self.classes[c].interfaces.copy() {
+                if try self.has_face(f, class) { return true }
+            }
+            let up = self.classes[c].parent
+            at = try self.load(up)
+        }
+        return false
+    }
+
+    fn has_face(mut self, face: u32, class: u32) -> bool ! String {
+        if face == class { return true }
+        if let i = try self.load(face) {
+            for f in self.classes[i].interfaces.copy() {
+                if try self.has_face(f, class) { return true }
+            }
+        }
+        return false
+    }
+
+    // A call the compiler left for the running program to link: a lambda, text put together, a
+    // record's own methods, or a switch over types.
+    fn dynamic(mut self, class: usize, boot: usize, name: u32, args: List<Value>) -> Value ! String {
+        let (handle, given) = self.classes[class].boots[boot].copy()
+        let Handle { at, .. } = self.classes[class].pool[handle] else { fail "a dynamic call of another kind" }
+        let Member { owner, .. } = self.classes[class].pool[at] else { fail "a dynamic call of another kind" }
+        match self.names[usize(owner)].copy() {
+            "java/lang/invoke/LambdaMetafactory" => {
+                let Handle { kind, at: to } = self.classes[class].pool[given[1]] else { fail "a lambda without a method" }
+                let Member { owner: o, name: n, desc: d } = self.classes[class].pool[to] else { fail "a lambda without a method" }
+                return self.make(Body.Lambda { kind: kind, owner: o, name: n, desc: d, held: args.copy() })
+            },
+            "java/lang/invoke/StringConcatFactory" => {
+                let Text(s) = self.classes[class].pool[given[0]] else { fail "text without a recipe" }
+                var out: List<u8> = []
+                var next: usize = 0
+                for b in self.names[usize(s)].to_bytes() {
+                    if b == 1 {
+                        out.extend(self.as_text(args[next]).to_bytes())
+                        next += 1
+                    } else {
+                        out.push(b)
+                    }
+                }
+                return self.text(String.from_utf8(out) ?? String())
+            },
+            "java/lang/runtime/ObjectMethods" => {
+                return match self.names[usize(name)].copy() {
+                    "equals" => yes(self.same(args[0], args[1])),
+                    "hashCode" => Value.Int(0),
+                    _ => self.words_of(args[0]),
+                }
+            },
+            "java/lang/runtime/SwitchBootstraps" => {
+                if args[0] == Value.Null { return Value.Int(-1) }
+                for i in usize.wrap(as_int(args[1]))..given.len() {
+                    let fits = match self.classes[class].pool[given[i]] {
+                        Class(s) => try self.is_a(args[0], s),
+                        Text(s) => self.as_text(args[0]) == self.names[usize(s)],
+                        Int(n) => args[0] == Value.Int(n),
+                        _ => false,
+                    }
+                    if fits { return Value.Int(i32.wrap(i)) }
+                }
+                return Value.Int(i32.wrap(given.len()))
+            },
+            other => return self.blank(other, args.copy()),
+        }
+    }
+
+    // What's outside the game's own classes.
+
+    // A few of the game's own that are quicker, or only possible, here.
+    fn shortcut(mut self, owner: u32, name: u32, args: List<Value>) -> Value? ! String {
+        let class = self.names[usize(owner)].copy()
+        if class == "net/minecraft/util/Mth" {
+            match self.names[usize(name)].copy() {
+                "sin" => return some(Value.Float(f32.nearest(sin(as_double(args[0]))))),
+                "cos" => return some(Value.Float(f32.nearest(cos(as_double(args[0]))))),
+                "sqrt" => return some(Value.Float(as_float(args[0]).sqrt())),
+                _ => {},
+            }
+        }
+        if class == "net/minecraft/util/Util" {
+            match self.names[usize(name)].copy() {
+                "make" => {
+                    if args.len() == 1 { return some(try self.call(args[0], [])) }
+                    _ = try self.call(args[1], [args[0]])
+                    return some(args[0])
+                },
+                "makeEnumMap" => {
+                    var ps: List<(Value, Value)> = []
+                    for k in try self.constants(args[0]) { ps.push((k, try self.call(args[1], [k]))) }
+                    return some(self.make(Body.Pairs(ps)))
+                },
+                "memoize" => return some(args[0]),
+                _ => {},
+            }
+        }
+        return none
+    }
+
+    // Every constant of an enum, given its class.
+    fn constants(mut self, class: Value) -> List<Value> ! String {
+        let Ref(r) = class else { return [] }
+        var s: u32 = 0
+        if let Class(c) = self.heap[usize(r)] { s = c }
+        let path = self.names[usize(s)].copy()
+        let c = (try self.load(s)) else { return [] }
+        self.start(c)
+        let n = self.sym("values")
+        let d = self.sym("()[L{path};")
+        let v = try self.invoke(184, s, n, d, [])
+        return self.items(v)
+    }
+
+    // Runs the constructor of something from outside.
+    fn set_up(mut self, owner: u32, args: List<Value>) ! String {
+        let Ref(r) = args[0] else { return }
+        let class = self.names[usize(owner)].copy()
+        if class == "java/lang/Enum" {
+            _ = self.set_field(args[0], "name", args[1])
+            _ = self.set_field(args[0], "ordinal", args[2])
+            return
+        }
+        if let New(_) = self.heap[usize(r)] {} else { return }
+        let end = class[(class.find_last("/") ?? 0) + 1..]
+        let body = match end {
+            "ArrayList" | "LinkedList" | "ArrayDeque" => Body.Many { items: if args.len() > 1 { self.items(args[1]) } else { [] }, set: false },
+            "HashSet" | "LinkedHashSet" => Body.Many { items: if args.len() > 1 { self.items(args[1]) } else { [] }, set: true },
+            "HashMap" | "LinkedHashMap" | "EnumMap" | "Object2ObjectOpenHashMap" | "Int2ObjectOpenHashMap" | "IdentityHashMap" => Body.Pairs(if args.len() > 1 { self.pairs(args[1]) } else { [] }),
+            "PoseStack" => Body.Stack([UNIT]),
+            "Vector3f" | "Vector4f" => {
+                var fs: List<f32> = []
+                for a in args[1..] {
+                    if let Ref(_) = a { fs.extend(self.floats(a)) } else { fs.push(as_float(a)) }
+                }
+                let n: usize = if end == "Vector3f" { 3 } else { 4 }
+                while fs.len() < n { fs.push(0.0f32) }
+                Body.Floats(fs)
+            },
+            "Quaternionf" => {
+                var fs: List<f32> = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                if args.len() == 2 { fs = self.floats(args[1]) }
+                if args.len() == 5 { fs = args[1..].map(|a| as_float(a)) }
+                Body.Floats(fs)
+            },
+            "Matrix4f" => Body.Floats(if args.len() == 2 { self.floats(args[1]) } else { list_of(UNIT) }),
+            _ => Body.Blank { name: end, args: args[1..] },
+        }
+        self.heap[usize(r)] = body
+    }
+
+    fn outside(mut self, owner: u32, name: u32, desc: u32, args: List<Value>) -> Value ! String {
+        let class = self.names[usize(owner)].copy()
+        let end = class[(class.find_last("/") ?? 0) + 1..]
+        let called = self.names[usize(name)].copy()
+        match end {
+            "Math" | "StrictMath" => {
+                if let v = maths(called, args) { return v }
+                fail "Math.{called} isn't known"
+            },
+            "Integer" | "Float" | "Double" | "Boolean" | "Long" | "Byte" | "Short" | "Character" => {
+                return match called {
+                    "intBitsToFloat" => Value.Float(f32.from_bits(u32.wrap(as_int(args[0])))),
+                    "floatToIntBits" | "floatToRawIntBits" => Value.Int(i32.wrap(as_float(args[0]).to_bits())),
+                    "toString" | "toHexString" => self.words_of(args[0]),
+                    "compare" => Value.Int(if as_double(args[0]) < as_double(args[1]) { -1 } else if as_double(args[0]) > as_double(args[1]) { 1 } else { 0 }),
+                    "max" | "min" => maths(called, args) ?? Value.Int(0),
+                    _ => args[0],
+                }
+            },
+            "String" => {
+                if called == "valueOf" { return self.words_of(args[0]) }
+            },
+            "Objects" => {
+                match called {
+                    "requireNonNull" => return args[0],
+                    "requireNonNullElse" => return if args[0] == Value.Null { args[1] } else { args[0] },
+                    "equals" => return yes(self.same(args[0], args[1])),
+                    _ => return Value.Int(0),
+                }
+            },
+            "List" | "Set" | "ImmutableList" | "ImmutableSet" | "Lists" | "Sets" | "Collections" | "Stream" | "EnumSet" | "Optional" | "Arrays" => {
+                if end == "Arrays" and called == "setAll" {
+                    let n = self.items(args[0]).len()
+                    let Ref(r) = args[0] else { fail "an array is null" }
+                    var count = n
+                    if let Floats(fs) = self.heap[usize(r)] { count = fs.len() }
+                    for i in 0..count {
+                        let v = try self.call(args[1], [Value.Int(i32.wrap(i))])
+                        match mut self.heap[usize(r)] {
+                            Refs(xs) => xs[i] = v,
+                            Ints(xs) => xs[i] = as_int(v),
+                            Floats(xs) => xs[i] = as_float(v),
+                            _ => {},
+                        }
+                    }
+                    return Value.Null
+                }
+                if end == "Arrays" and called == "fill" {
+                    let Ref(r) = args[0] else { fail "an array is null" }
+                    match mut self.heap[usize(r)] {
+                        Refs(xs) => {
+                            for x in mut xs { x = args[args.len() - 1] }
+                        },
+                        Ints(xs) => {
+                            for x in mut xs { x = as_int(args[args.len() - 1]) }
+                        },
+                        Floats(xs) => {
+                            for x in mut xs { x = as_float(args[args.len() - 1]) }
+                        },
+                        _ => {},
+                    }
+                    return Value.Null
+                }
+                if called == "allOf" {
+                    let all = try self.constants(args[0])
+                    return self.make(Body.Many { items: all, set: true })
+                }
+                if called == "noneOf" { return self.make(Body.Many { items: [], set: true }) }
+                if end == "Optional" { return self.many(if args.is_empty() or args[0] == Value.Null { [] } else { [args[0]] }) }
+                var items: List<Value> = args.copy()
+                let first = self.names[usize(desc)].copy()
+                if args.len() == 1 and (called != "of" or first.starts_with("([")) and called != "singletonList" and called != "singleton" { items = self.items(args[0]) }
+                return self.make(Body.Many { items: items, set: end == "Set" or end == "ImmutableSet" or end == "Sets" or end == "EnumSet" })
+            },
+            "Map" | "ImmutableMap" | "Maps" => {
+                if called == "entry" { return self.make(Body.Pair(args[0], args[1])) }
+                var ps: List<(Value, Value)> = []
+                if called == "copyOf" { ps = self.pairs(args[0]) }
+                if called == "of" {
+                    for i in 0..args.len() / 2 { ps.push((args[i * 2], args[i * 2 + 1])) }
+                }
+                if called == "ofEntries" {
+                    for e in self.items(args[0]) {
+                        if let Ref(r) = e {
+                            if let Pair(k, v) = self.heap[usize(r)] { ps.push((k, v)) }
+                        }
+                    }
+                }
+                return self.make(Body.Pairs(ps))
+            },
+            "Function" | "UnaryOperator" => return self.blank(String("identity"), []),
+            "Registry" => {
+                if called == "register" {
+                    let v = self.blank(String("register"), args.copy())
+                    self.drawn.push(v)
+                }
+            },
+            "Enum" => {
+                for c in try self.constants(args[0]) {
+                    if self.same(self.field(c, "name"), args[1]) { return c }
+                }
+                fail "an enum has no {self.as_text(args[1])}"
+            },
+            _ => {},
+        }
+        return self.answer("{end}.{called}", desc, args)
+    }
+
+    // What a blank answers: a blank for an object, and 0 for a number.
+    fn answer(mut self, name: own String, desc: u32, args: List<Value>) -> Value {
+        let (_, gives) = self.takes(desc)
+        if gives == OBJECT or gives == ARRAY { return self.blank(name, args.copy()) }
+        return blank_of(gives)
+    }
+
+    // Calls a method on something from outside, or one that every object has.
+    fn on(mut self, name: u32, desc: u32, args: List<Value>) -> Value ! String {
+        let called = self.names[usize(name)].copy()
+        let me = args[0]
+        let Ref(ref) = me else {
+            // A number in a box.
+            return match called {
+                "floatValue" => Value.Float(as_float(me)),
+                "doubleValue" => Value.Double(as_double(me)),
+                "longValue" => Value.Long(as_long(me)),
+                "intValue" => Value.Int(as_int(me)),
+                "equals" => yes(me == args[1]),
+                "hashCode" => Value.Int(as_int(me)),
+                "toString" => self.words_of(me),
+                _ => me,
+            }
+        }
+        let r = usize(ref)
+        match called {
+            "equals" => return yes(self.same(me, args[1])),
+            "hashCode" => return Value.Int(i32.wrap(ref)),
+            "toString" => return self.words_of(me),
+            "getClass" => return self.class_of(me),
+            _ => {},
+        }
+        var kind: u8 = 0
+        match self.heap[r] {
+            Fields { .. } => kind = 1,
+            Text(_) => kind = 2,
+            Many { .. } => kind = 3,
+            Pairs(_) => kind = 4,
+            Walk { .. } => kind = 5,
+            Pair(_, _) => kind = 6,
+            Lambda { .. } => kind = 7,
+            Floats(_) => kind = 8,
+            Stack(_) => kind = 9,
+            Refs(_) | Ints(_) => kind = 10,
+            _ => {},
+        }
+        match kind {
+            1 => {
+                return match called {
+                    "name" => self.field(me, "name"),
+                    "ordinal" => self.field(me, "ordinal"),
+                    "compareTo" => Value.Int(as_int(self.field(me, "ordinal")) - as_int(self.field(args[1], "ordinal"))),
+                    "getDeclaringClass" => self.class_of(me),
+                    _ => {
+                        let whole = "{self.class_name(me)}.{called}"
+                        self.answer(whole, desc, args)
+                    },
+                }
+            },
+            2 => {
+                let s = self.as_text(me)
+                return match called {
+                    "length" => Value.Int(i32.wrap(s.utf16_len())),
+                    "isEmpty" => yes(s.is_empty()),
+                    "startsWith" => yes(s.starts_with(self.as_text(args[1]))),
+                    "endsWith" => yes(s.ends_with(self.as_text(args[1]))),
+                    "contains" => yes(s.contains(self.as_text(args[1]))),
+                    "concat" => {
+                        let both = "{s}{self.as_text(args[1])}"
+                        self.text(both)
+                    },
+                    "toLowerCase" => self.text(s.to_lower_root()),
+                    "charAt" => Value.Int(i32(s.byte_at(usize.wrap(as_int(args[1]))))),
+                    _ => self.answer("text.{called}", desc, args),
+                }
+            },
+            3 => return try self.on_many(r, called, desc, args),
+            4 => return try self.on_pairs(r, called, desc, args),
+            5 => {
+                if let Walk { items, at } = mut self.heap[r] {
+                    if called == "hasNext" { return yes(at < items.len()) }
+                    if called == "next" and at < items.len() {
+                        at += 1
+                        return items[at - 1]
+                    }
+                }
+                fail "an iterator has no {called}"
+            },
+            6 => {
+                if let Pair(k, v) = self.heap[r] { return if called == "getKey" { k } else { v } }
+            },
+            7 => return try self.call(me, args[1..]),
+            8 => return self.on_floats(r, called, desc, args),
+            9 => return self.on_stack(r, called, desc, args),
+            10 => {
+                if called == "clone" {
+                    let twin = self.heap[r].copy()
+                    return self.make(twin)
+                }
+            },
+            _ => {},
+        }
+        // A blank. Those that are drawn to keep what they were given.
+        let mine = self.class_name(me)
+        if mine == "collector" {
+            if called == "order" { return me }
+            var all = args[1..]
+            // The matrix as it is now, since the stack goes on changing.
+            for a in mut all {
+                var now: List<f32> = []
+                if let Ref(s) = a {
+                    if let Stack(ms) = self.heap[usize(s)] { now = list_of(ms[ms.len() - 1]) }
+                }
+                if not now.is_empty() { a = self.make(Body.Floats(now)) }
+            }
+            self.drawn.push(self.blank(called, all))
+            return Value.Null
+        }
+        if mine == "models" and called == "bakeLayer" {
+            // The set of models, which keeps what layer each came from.
+            var i: usize? = none
+            if let Pairs(ps) = self.heap[self.roots] { i = self.place_of(ps, args[1]) }
+            let k = i else { fail "there's no layer {self.layer_name(args[1])}" }
+            var layer = Value.Null
+            if let Pairs(ps) = self.heap[self.roots] { layer = ps[k].1 }
+            let baked = try self.call_on("bakeRoot", "()Lnet/minecraft/client/model/geom/ModelPart;", [layer])
+            let of = self.layer_name(args[1])
+            var parts: List<Value> = []
+            self.gather(baked, mut parts)
+            for p in parts {
+                if let Ref(b) = p { self.baked.insert(b, self.bakes.len()) }
+            }
+            self.bakes.push((of, parts))
+            return baked
+        }
+        if called == "isEmpty" or called == "compareAndSet" { return Value.Int(1) }
+        if mine.starts_with("Axis.") and (called == "rotationDegrees" or called == "rotation") {
+            let turn = as_float(args[1]) * if called == "rotation" { 1.0f32 } else { 0.017453292f32 }
+            return self.make(Body.Floats(list4(about(mine, turn))))
+        }
+        return self.answer("{mine}.{called}", desc, args)
+    }
+
+    fn on_many(mut self, r: usize, called: String, desc: u32, args: List<Value>) -> Value ! String {
+        let me = args[0]
+        let items = self.items(me)
+        match called {
+            "size" | "count" => return Value.Int(i32.wrap(items.len())),
+            "isEmpty" => return yes(items.is_empty()),
+            "isPresent" => return yes(not items.is_empty()),
+            "contains" => return yes(items.any(|x| self.same(x, args[1]))),
+            "get" | "orElseThrow" | "getFirst" | "findFirst" => {
+                let i = if called == "get" and args.len() == 2 { usize.wrap(as_int(args[1])) } else { 0usize }
+                if called == "findFirst" { return self.many(items[..1usize.min(items.len())]) }
+                if i >= items.len() { fail "past a list's end" }
+                return items[i]
+            },
+            "getLast" => return items[items.len() - 1],
+            "orElse" => return if items.is_empty() { args[1] } else { items[0] },
+            "orElseGet" => return if items.is_empty() { try self.call(args[1], []) } else { items[0] },
+            "iterator" => return self.make(Body.Walk { items: items, at: 0 }),
+            "stream" | "toList" | "build" | "sorted" | "reversed" | "distinct" => {
+                var out = items
+                if called == "reversed" { out.reverse() }
+                return self.many(out)
+            },
+            "toArray" => return self.make(Body.Refs(items)),
+            "map" | "mapToObj" | "flatMap" => {
+                var out: List<Value> = []
+                for x in items {
+                    let v = try self.call(args[1], [x])
+                    if called == "flatMap" { out.extend(self.items(v)) } else { out.push(v) }
+                }
+                return self.many(out)
+            },
+            "filter" => {
+                var out: List<Value> = []
+                for x in items {
+                    if as_int(try self.call(args[1], [x])) != 0 { out.push(x) }
+                }
+                return self.many(out)
+            },
+            "anyMatch" | "allMatch" | "noneMatch" => {
+                var hits: usize = 0
+                for x in items { hits += if as_int(try self.call(args[1], [x])) != 0 { 1usize } else { 0usize } }
+                return yes(if called == "anyMatch" { hits > 0 } else if called == "allMatch" { hits == items.len() } else { hits == 0 })
+            },
+            "forEach" | "ifPresent" => {
+                for x in items { _ = try self.call(args[1], [x]) }
+                return Value.Null
+            },
+            "collect" => {
+                let how = self.class_name(args[1])
+                if how != "Collectors.toMap" { return self.many(items) }
+                var with: List<Value> = []
+                if let Ref(c) = args[1] {
+                    if let Blank { args: given, .. } = self.heap[usize(c)] { with = given.copy() }
+                }
+                var ps: List<(Value, Value)> = []
+                for x in items { ps.push((try self.call(with[0], [x]), try self.call(with[1], [x]))) }
+                return self.make(Body.Pairs(ps))
+            },
+            "add" | "addAll" | "set" | "remove" | "clear" | "addFirst" | "addLast" => {
+                var out = items
+                var done = Value.Int(1)
+                var is_set = false
+                if let Many { set, .. } = self.heap[r] { is_set = set }
+                match called {
+                    "clear" => out.clear(),
+                    "set" => {
+                        let i = usize.wrap(as_int(args[1]))
+                        done = out[i]
+                        out[i] = args[2]
+                    },
+                    "addAll" => {
+                        for x in self.items(args[1]) { out.push(x) }
+                    },
+                    "remove" => {
+                        if let i = out.position(|x| self.same(x, args[1])) { _ = out.remove(i) } else { done = Value.Int(0) }
+                    },
+                    "addFirst" => out.insert(0, args[1]),
+                    _ => {
+                        if is_set and out.any(|x| self.same(x, args[1])) {
+                            done = Value.Int(0)
+                        } else if args.len() == 3 {
+                            out.insert(usize.wrap(as_int(args[1])), args[2])
+                        } else {
+                            out.push(args[1])
+                        }
+                    },
+                }
+                if let Many { items: old, .. } = mut self.heap[r] { old = out }
+                let (_, gives) = self.takes(desc)
+                return if gives == OBJECT and called == "add" { me } else { done }
+            },
+            _ => return self.answer("list.{called}", desc, args),
+        }
+    }
+
+    fn on_pairs(mut self, r: usize, called: String, desc: u32, args: List<Value>) -> Value ! String {
+        match called {
+            "put" | "computeIfAbsent" | "putIfAbsent" => {
+                // A builder's pairs are never looked at until it's built, and the biggest has hundreds.
+                let (_, gives) = self.takes(desc)
+                let builder = self.names[usize(desc)].ends_with("Builder;")
+                var before = Value.Null
+                var at: usize? = none
+                if not builder {
+                    if let Pairs(ps) = self.heap[r] { at = self.place_of(ps, args[1]) }
+                }
+                if let i = at {
+                    if let Pairs(ps) = mut self.heap[r] {
+                        before = ps[i].1
+                        if called == "put" { ps[i].1 = args[2] }
+                    }
+                    return before
+                }
+                if called == "computeIfAbsent" { before = try self.call(args[2], [args[1]]) }
+                if let Pairs(ps) = mut self.heap[r] { ps.push((args[1], if called == "computeIfAbsent" { before } else { args[2] })) }
+                return if builder and gives == OBJECT { args[0] } else { before }
+            },
+            "putAll" => {
+                for (k, v) in self.pairs(args[1]) {
+                    let at = self.place_of(self.pairs(args[0]), k)
+                    if let Pairs(old) = mut self.heap[r] {
+                        if let i = at { old[i].1 = v } else { old.push((k, v)) }
+                    }
+                }
+                return args[0]
+            },
+            _ => {},
+        }
+        let ps = self.pairs(args[0])
+        match called {
+            "get" | "getOrDefault" => {
+                if let i = self.place_of(ps, args[1]) { return ps[i].1 }
+                return if called == "get" { Value.Null } else { args[2] }
+            },
+            "containsKey" => return yes(self.place_of(ps, args[1]) != none),
+            "size" => return Value.Int(i32.wrap(ps.len())),
+            "isEmpty" => return yes(ps.is_empty()),
+            "build" | "buildOrThrow" | "buildKeepingLast" => return self.make(Body.Pairs(ps)),
+            "keySet" => return self.make(Body.Many { items: ps.map(|p| p.0), set: true }),
+            "values" => return self.many(ps.map(|p| p.1)),
+            "entrySet" => {
+                var out: List<Value> = []
+                for (k, v) in ps { out.push(self.make(Body.Pair(k, v))) }
+                return self.many(out)
+            },
+            "forEach" => {
+                for (k, v) in ps { _ = try self.call(args[1], [k, v]) }
+                return Value.Null
+            },
+            _ => return self.answer("map.{called}", desc, args),
+        }
+    }
+
+    // A vector, a quaternion or a matrix.
+    fn on_floats(mut self, r: usize, called: String, desc: u32, args: List<Value>) -> Value {
+        let me = args[0]
+        var fs = self.floats(me)
+        let numbers = args[1..].map(|a| as_float(a))
+        if fs.len() == 16 {
+            var m = matrix_of(fs)
+            match called {
+                "translate" | "translation" => {
+                    if called == "translation" { m = UNIT }
+                    let by = if numbers.len() == 3 { numbers } else { self.floats(args[1]) }
+                    m = moved(m, by[0], by[1], by[2])
+                },
+                "scale" | "scaling" => {
+                    if called == "scaling" { m = UNIT }
+                    let by = if numbers.len() == 3 { numbers } else if args[1] == Value.Float(numbers[0]) { [numbers[0], numbers[0], numbers[0]] } else { self.floats(args[1]) }
+                    m = scaled(m, by[0], by[1], by[2])
+                },
+                "rotate" => m = times(m, turned(quat_of(self.floats(args[1])))),
+                "mul" => m = times(m, matrix_of(self.floats(args[1]))),
+                _ => return self.answer("matrix.{called}", desc, args),
+            }
+            self.heap[r] = Body.Floats(list_of(m))
+            return me
+        }
+        if fs.len() == 4 {
+            var q = quat_of(fs)
+            q = match called {
+                "rotationZYX" => join(join(about("Z", numbers[0]), about("Y", numbers[1])), about("X", numbers[2])),
+                "rotationXYZ" => join(join(about("X", numbers[0]), about("Y", numbers[1])), about("Z", numbers[2])),
+                "rotationYXZ" => join(join(about("Y", numbers[0]), about("X", numbers[1])), about("Z", numbers[2])),
+                "rotationX" => about("X", numbers[0]),
+                "rotationY" => about("Y", numbers[0]),
+                "rotationZ" => about("Z", numbers[0]),
+                "rotateX" => join(q, about("X", numbers[0])),
+                "rotateY" => join(q, about("Y", numbers[0])),
+                "rotateZ" => join(q, about("Z", numbers[0])),
+                "mul" => join(q, quat_of(self.floats(args[1]))),
+                "setAngleAxis" | "rotationAxis" => {
+                    let by = if numbers.len() == 4 { numbers[1..] } else { self.floats(args[2]) }
+                    let half = f64(numbers[0]) / 2.0
+                    let s = f32.nearest(sin(half))
+                    [by[0] * s, by[1] * s, by[2] * s, f32.nearest(cos(half))]
+                },
+                _ => return self.answer("quaternion.{called}", desc, args),
+            }
+            self.heap[r] = Body.Floats(list4(q))
+            return me
+        }
+        match called {
+            "x" => return Value.Float(fs[0]),
+            "y" => return Value.Float(fs[1]),
+            "z" => return Value.Float(fs[2]),
+            "set" | "add" | "mul" | "sub" | "lerp" => {
+                let first = self.floats(args[1])
+                let by = if numbers.len() >= 3 { numbers.copy() } else if first.is_empty() { [numbers[0], numbers[0], numbers[0]] } else { first }
+                var out = args[0]
+                for i in 0usize..3 {
+                    fs[i] = match called {
+                        "set" => by[i],
+                        "add" => fs[i] + by[i],
+                        "sub" => fs[i] - by[i],
+                        "mul" => fs[i] * by[i],
+                        _ => fs[i] + (by[i] - fs[i]) * numbers[1],
+                    }
+                }
+                // The last argument is where the result goes, if there's one.
+                if args.len() > 2 {
+                    if let Ref(_) = args[args.len() - 1] { out = args[args.len() - 1] }
+                }
+                if let Ref(o) = out { self.heap[usize(o)] = Body.Floats(fs) }
+                return out
+            },
+            "normalize" => {
+                let n = (fs[0] * fs[0] + fs[1] * fs[1] + fs[2] * fs[2]).sqrt()
+                self.heap[r] = Body.Floats(fs.map(|f| f / n))
+                return me
+            },
+            _ => return self.answer("vector.{called}", desc, args),
+        }
+    }
+
+    fn on_stack(mut self, r: usize, called: String, desc: u32, args: List<Value>) -> Value {
+        var top = UNIT
+        if let Stack(ms) = self.heap[r] { top = ms[ms.len() - 1] }
+        let numbers = args[1..].map(|a| as_float(a))
+        match called {
+            "pushPose" => {
+                if let Stack(ms) = mut self.heap[r] { ms.push(top) }
+                return Value.Null
+            },
+            "popPose" => {
+                if let Stack(ms) = mut self.heap[r] {
+                    if ms.len() > 1 { _ = ms.pop() }
+                }
+                return Value.Null
+            },
+            "last" => return args[0],
+            "pose" => return self.make(Body.Floats(list_of(top))),
+            "translate" => {
+                if numbers.len() == 3 { top = moved(top, numbers[0], numbers[1], numbers[2]) }
+            },
+            "scale" => {
+                if numbers.len() == 3 { top = scaled(top, numbers[0], numbers[1], numbers[2]) }
+            },
+            "rotate" | "mulPose" => {
+                let by = self.floats(args[1])
+                if by.len() == 4 { top = times(top, turned(quat_of(by))) }
+                if by.len() == 16 { top = times(top, matrix_of(by)) }
+            },
+            "rotateDegrees" => top = times(top, turned(about(self.class_name(args[1]), numbers[1] * 0.017453292f32))),
+            "rotateAround" => {
+                let by = self.floats(args[1])
+                if by.len() == 4 and numbers.len() == 4 {
+                    top = moved(top, numbers[1], numbers[2], numbers[3])
+                    top = times(top, turned(quat_of(by)))
+                    top = moved(top, -numbers[1], -numbers[2], -numbers[3])
+                }
+            },
+            _ => return self.answer("stack.{called}", desc, args),
+        }
+        if let Stack(ms) = mut self.heap[r] {
+            let last = ms.len() - 1
+            ms[last] = top
+        }
+        return Value.Null
+    }
+}
+
+fn holds(how: u8, a: i32, b: i32) -> bool {
+    return match how {
+        0 => a == b,
+        1 => a != b,
+        2 => a < b,
+        3 => a >= b,
+        4 => a > b,
+        _ => a <= b,
+    }
+}
+
+// Sums, and what's done bit by bit, whose steps go int, long, float, double.
+fn reckon(op: u8, a: Value, b: Value) -> Value ! String {
+    if op >= 120 {
+        let n = as_int(b)
+        return match op {
+            120 => Value.Int(as_int(a) << n),
+            121 => Value.Long(as_long(a) << n),
+            122 => Value.Int(as_int(a) >> n),
+            123 => Value.Long(as_long(a) >> n),
+            124 => Value.Int(as_int(a) >>> n),
+            125 => Value.Long(as_long(a) >>> n),
+            126 => Value.Int(as_int(a) & n),
+            127 => Value.Long(as_long(a) & as_long(b)),
+            128 => Value.Int(as_int(a) | n),
+            129 => Value.Long(as_long(a) | as_long(b)),
+            130 => Value.Int(as_int(a) ^ n),
+            _ => Value.Long(as_long(a) ^ as_long(b)),
+        }
+    }
+    let what = (op - 96) / 4
+    return match (op - 96) % 4 {
+        0 => {
+            let x = as_int(a)
+            let y = as_int(b)
+            if what >= 3 and y == 0 { fail "a division by zero" }
+            Value.Int(match what {
+                0 => x + y,
+                1 => x - y,
+                2 => x * y,
+                3 => x / y,
+                _ => x % y,
+            })
+        },
+        1 => {
+            let x = as_long(a)
+            let y = as_long(b)
+            if what >= 3 and y == 0 { fail "a division by zero" }
+            Value.Long(match what {
+                0 => x + y,
+                1 => x - y,
+                2 => x * y,
+                3 => x / y,
+                _ => x % y,
+            })
+        },
+        2 => {
+            let x = as_float(a)
+            let y = as_float(b)
+            Value.Float(match what {
+                0 => x + y,
+                1 => x - y,
+                2 => x * y,
+                3 => x / y,
+                _ => x % y,
+            })
+        },
+        _ => {
+            let x = as_double(a)
+            let y = as_double(b)
+            Value.Double(match what {
+                0 => x + y,
+                1 => x - y,
+                2 => x * y,
+                3 => x / y,
+                _ => x % y,
+            })
+        },
+    }
+}
+
+// `min`, `max`, `abs` and the like give the kind they're given.
+fn like(a: Value, v: f64, long: bool) -> Value {
+    return match a {
+        Int(_) => Value.Int(i32.saturate(v)),
+        Long(_) => if long { Value.Long(i64.saturate(v)) } else { Value.Int(i32.saturate(v)) },
+        Float(_) => Value.Float(f32.nearest(v)),
+        _ => Value.Double(v),
+    }
+}
+
+fn maths(name: String, args: List<Value>) -> Value? {
+    let a = args[0]
+    let x = as_double(a)
+    let y = if args.len() > 1 { as_double(args[1]) } else { 0.0 }
+    let long_too = args.len() == 1
+    return match name {
+        "sin" => some(Value.Double(sin(x))),
+        "cos" => some(Value.Double(cos(x))),
+        "tan" => some(Value.Double(tan(x))),
+        "asin" => some(Value.Double(asin(x))),
+        "acos" => some(Value.Double(acos(x))),
+        "atan" => some(Value.Double(atan(x))),
+        "atan2" => some(Value.Double(atan2(x, y))),
+        "sqrt" => some(Value.Double(x.sqrt())),
+        "pow" => some(Value.Double(pow(x, y))),
+        "floor" => some(Value.Double(x.floor())),
+        "ceil" => some(Value.Double(x.ceil())),
+        "toRadians" => some(Value.Double(x * 0.017453292519943295)),
+        "round" => some(like(a, (x + 0.5).floor(), long_too)),
+        "abs" => some(like(a, x.abs(), long_too)),
+        "min" => some(like(a, x.min(y), long_too)),
+        "max" => some(like(a, x.max(y), long_too)),
+        "signum" => some(like(a, if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }, long_too)),
+        "clamp" => some(like(a, x.max(y).min(as_double(args[2])), long_too)),
+        "floorMod" => some(Value.Int(as_int(a).floor_mod(as_int(args[1])))),
+        "floorDiv" => some(Value.Int(as_int(a).floor_div(as_int(args[1])))),
+        _ => none,
+    }
+}
+
+// Matrices, column by column, and quaternions as x, y, z, w.
+
+fn list_of(m: [f32; 16]) -> List<f32> {
+    var out: List<f32> = []
+    for f in m { out.push(f) }
+    return out
+}
+
+fn list4(q: [f32; 4]) -> List<f32> {
+    return [q[0], q[1], q[2], q[3]]
+}
+
+fn matrix_of(fs: List<f32>) -> [f32; 16] {
+    var m = UNIT
+    for i in 0..fs.len().min(16) { m[i] = fs[i] }
+    return m
+}
+
+fn quat_of(fs: List<f32>) -> [f32; 4] {
+    return if fs.len() == 4 { [fs[0], fs[1], fs[2], fs[3]] } else { [0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+fn times(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    var out = UNIT
+    for c in 0usize..4 {
+        for r in 0usize..4 {
+            out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3]
+        }
+    }
+    return out
+}
+
+fn moved(m: [f32; 16], x: f32, y: f32, z: f32) -> [f32; 16] {
+    var by = UNIT
+    by[12] = x
+    by[13] = y
+    by[14] = z
+    return times(m, by)
+}
+
+fn scaled(m: [f32; 16], x: f32, y: f32, z: f32) -> [f32; 16] {
+    var by = UNIT
+    by[0] = x
+    by[5] = y
+    by[10] = z
+    return times(m, by)
+}
+
+fn turned(q: [f32; 4]) -> [f32; 16] {
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3])
+    var m = UNIT
+    m[0] = 1.0f32 - 2.0f32 * (y * y + z * z)
+    m[1] = 2.0f32 * (x * y + z * w)
+    m[2] = 2.0f32 * (x * z - y * w)
+    m[4] = 2.0f32 * (x * y - z * w)
+    m[5] = 1.0f32 - 2.0f32 * (x * x + z * z)
+    m[6] = 2.0f32 * (y * z + x * w)
+    m[8] = 2.0f32 * (x * z + y * w)
+    m[9] = 2.0f32 * (y * z - x * w)
+    m[10] = 1.0f32 - 2.0f32 * (x * x + y * y)
+    return m
+}
+
+// A turn about an axis, whose name ends as `X`, `YP` or `ZN`.
+fn about(axis: String, turn: f32) -> [f32; 4] {
+    let half = f64(if axis.ends_with("N") { -turn } else { turn }) / 2.0
+    let s = f32.nearest(sin(half))
+    let w = f32.nearest(cos(half))
+    let end = axis[(axis.find_last(".") ?? 0)..]
+    if end.contains("X") { return [s, 0.0f32, 0.0f32, w] }
+    if end.contains("Y") { return [0.0f32, s, 0.0f32, w] }
+    return [0.0f32, 0.0f32, s, w]
+}
+
+fn join(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    return [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+// What the page is given.
+
+/// What mobs are drawn with, packed with gzip: `/assets/shapes.json` and `/assets/mobs.bin`.
+pub struct Outfits {
+    pub shapes: List<u8>
+    pub skins: List<u8>
+}
+
+/// Gets what mobs are drawn with ready beside everything else, since it takes a second or two.
+pub struct Tailor {
+    /// The game's jar, then the packs over it.
+    pub jars: List<String>
+    pub out: Sender<Outfits>
+    pub waker: Waker
+}
+
+impl Task for Tailor {
+    fn run(own self) {
+        match isolate(|| outfits_or_why(self.jars)) {
+            ok((some(o), _)) => self.out.send(o),
+            ok((none, why)) => eprintln("mobs can't be drawn: {why}"),
+            err(p) => eprintln("mobs can't be drawn, as a mistake in the server stopped it at {p.location}: {p.message}"),
+        }
+        self.waker.wake()
+    }
+}
+
+fn outfits_or_why(jars: List<String>) -> (Outfits?, String) {
+    return match outfits(jars) {
+        ok(o) => (some(o), String()),
+        err(e) => (none, "{e}"),
+    }
+}
+
+fn outfits(jars: List<String>) -> Outfits ! Error {
+    let pictures = compress(try skins(jars), Format.Gzip, 6)
+    let models = try shapes(jars[0])
+    return Outfits { shapes: compress(models.to_bytes(), Format.Gzip, 6), skins: pictures }
+}
+
+const CONTEXT: str = "net/minecraft/client/renderer/entity/EntityRendererProvider$Context"
+const CONTEXT_TAKES: str = "(Lnet/minecraft/client/renderer/entity/EntityRenderDispatcher;Lnet/minecraft/client/renderer/block/BlockModelResolver;Lnet/minecraft/client/renderer/item/ItemModelResolver;Lnet/minecraft/client/renderer/MapRenderer;Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/client/model/geom/EntityModelSet;Lnet/minecraft/client/resources/model/EquipmentAssetManager;Lnet/minecraft/client/resources/model/sprite/AtlasManager;Lnet/minecraft/client/gui/Font;Lnet/minecraft/client/renderer/PlayerSkinRenderCache;Lnet/minecraft/client/resources/palette/PalettedTextureManager;)V"
+const SUBMIT_TAKES: str = "(Lnet/minecraft/client/renderer/entity/state/EntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V"
+
+// What a model part can be moved by, in the order they're sent: its place, turn and size, and whether
+// it's hidden.
+const CHANNELS: [str; 9] = ["x", "y", "z", "xRot", "yRot", "zRot", "xScale", "yScale", "zScale"]
+const EACH: usize = 10
+
+// How the idle and walking loops are sampled: how many steps each has, how far a step goes, and how
+// many past the end are blended into the start, so a loop whose parts don't come round together has no jump.
+const IDLE: usize = 40
+const IDLE_STEP: f32 = 2.0
+const WALK: usize = 20
+const WALK_STEP: f32 = 0.94314
+const BLEND: usize = 5
+
+// The other ways a mob can stand, each with the fields of its state that say so.
+const STANCES: [(str, str); 17] = [
+    ("crossed", "armPose=CROSSED"),
+    ("sit", "isSitting=1 sitAmount=1 sitPoseAnimationState=-2000"),
+    ("crouch", "isCrouching=1 crouchAmount=3"),
+    ("ride", "isPassenger=1 isRiding=1"),
+    ("swim", "swimAmount=1 isVisuallySwimming=1 isSwimming=1"),
+    ("glide", "isFallFlying=1 speedValue=1"),
+    ("sleep", "isSleeping=1"),
+    ("rest", "isResting=1 restAnimationState=-20"),
+    ("angry", "isAggressive=1 isAngry=1 isCreepy=1"),
+    ("hold", "rightArmPose=ITEM isHoldingItem=1"),
+    ("bow", "rightArmPose=BOW_AND_ARROW isHoldingBow=1 isAggressive=1"),
+    ("crossbow", "rightArmPose=CROSSBOW_HOLD armPose=CROSSBOW_HOLD"),
+    ("attack", "armPose=ATTACKING isAggressive=1"),
+    ("fly", "pose=FLYING flapAngle=0.6 flap=1 flapSpeed=1"),
+    ("wet", "isInWater=1"),
+    ("chest", "hasChest=1"),
+    ("curl", "isHidingInShell=1"),
+]
+
+
+/// The JSON of `/assets/shapes.json`: every model layer the game has, and for each mob what it draws
+/// standing still, its models and how they move. web/src/mobs/shapes.ts has the same as types.
+///
+/// - `layers`: by a name such as `minecraft:cow#main`, the `size` of its texture in pixels and its
+///   `parts`, each after the one it's `in`, with `at`, `turn` in radians and `scale`, and `boxes`: from
+///   x, y, z, across x, y, z, texture u, v, grown by x, y, z, whether it's mirrored, and a bit for each side
+///   that's there, down, up, north, south, west and east. Two more are there if its texture is stretched.
+///   There are 16 to a block, and y goes down, as in the game's models.
+/// - `mobs`: by a mob's type, what it `draws`, and what a `baby` draws if that's something else: a layer,
+///   a texture, how it's drawn, and its `place` as a matrix, if it's not as most are. `models` has each
+///   layer it may be drawn with, and which of the `poses` that moves by.
+/// - `poses`: how a model's parts stand, as a part, one of 10 channels and what's added to it, in threes:
+///   place, turn and scale by x, y and z, and whether it's hidden. `stand` is there for all. `idle` and
+///   `walk` are loops, each a list of a part, a channel and its values. `yaw` and `pitch` are what the
+///   head's turn does. The others, such as `sit`, are ways of standing instead of `stand`.
+pub fn shapes(jar: String, says: bool = false) -> String ! Error {
+    var j = try Java.new(jar)
+    j.says = says
+    let layers = try j.layers()
+    var out = String("\{\"layers\":\{")
+    for (i, l) in layers.enumerate() {
+        if i > 0 { out.push(',') }
+        out.push_str("\"{l.0}\":")
+        write_layer(mut j, l.1, mut out)
+    }
+    out.push_str("\},\"mobs\":\{")
+    var poses: List<String> = []
+    var known = Map<String, usize>()
+    match renderers(mut j) {
+        ok(all) => {
+            var first = true
+            for (name, renderer) in all {
+                var text = String()
+                match write_mob(mut j, name, renderer, mut poses, mut known, mut text) {
+                    ok => {
+                        if not first { out.push(',') }
+                        first = false
+                        out.push_str("\"{name}\":{text}")
+                    },
+                    err(e) => eprintln("{name} can't be drawn: {e}"),
+                }
+            }
+        },
+        err(e) => eprintln("no mob's renderer can be read: {e}"),
+    }
+    out.push_str("\},\"poses\":[{poses.join(",")}]\}")
+    return out
+}
+
+// A number with up to four decimals.
+fn short(f: f32) -> String {
+    let n = i64.round(f64(f) * 10000.0)
+    if n % 10000 == 0 { return "{n / 10000}" }
+    var s = "{(n % 10000).abs() + 10000}"
+    s = s[1..]
+    while s.ends_with("0") { s.truncate(s.len() - 1) }
+    return "{if n < 0 { "-" } else { "" }}{(n / 10000).abs()}.{s}"
+}
+
+fn write_layer(j: mut Java, layer: Value, out: mut String) {
+    let material = j.field(layer, "material")
+    let mesh = j.field(layer, "mesh")
+    let wide = as_int(j.field(material, "xTexSize"))
+    let high = as_int(j.field(material, "yTexSize"))
+    out.push_str("\{\"size\":[{wide},{high}],\"parts\":[")
+    let root = j.field(mesh, "root")
+    var next = 0
+    write_part(mut j, root, "root", -1, mut next, mut out)
+    out.push_str("]\}")
+}
+
+// Three of an object's numbers.
+fn three(j: mut Java, v: Value, names: [str; 3]) -> [f32; 3] {
+    return [as_float(j.field(v, names[0])), as_float(j.field(v, names[1])), as_float(j.field(v, names[2]))]
+}
+
+fn write_three(v: [f32; 3]) -> String {
+    return "{short(v[0])},{short(v[1])},{short(v[2])}"
+}
+
+fn write_part(j: mut Java, part: Value, name: String, parent: i32, next: mut i32, out: mut String) {
+    let me = next
+    next += 1
+    if me > 0 { out.push(',') }
+    let pose = j.field(part, "partPose")
+    let turn = three(mut j, pose, ["xRot", "yRot", "zRot"])
+    let size = three(mut j, pose, ["xScale", "yScale", "zScale"])
+    out.push_str("\{\"name\":\"{name}\",\"in\":{parent},\"at\":[{write_three(three(mut j, pose, ["x", "y", "z"]))}]")
+    if turn != [0.0f32, 0.0f32, 0.0f32] { out.push_str(",\"turn\":[{write_three(turn)}]") }
+    if size != [1.0f32, 1.0f32, 1.0f32] { out.push_str(",\"scale\":[{write_three(size)}]") }
+    let cubes = j.field(part, "cubes")
+    var first = true
+    for c in j.items(cubes) {
+        out.push_str(if first { ",\"boxes\":[" } else { "," })
+        first = false
+        let from = j.floats(j.field(c, "origin"))
+        let across = j.floats(j.field(c, "dimensions"))
+        let grown = j.field(c, "grow")
+        let grow = three(mut j, grown, ["growX", "growY", "growZ"])
+        let uv = j.field(c, "texCoord")
+        let scale = j.field(c, "texScale")
+        let sides = j.field(c, "visibleFaces")
+        var faces = 0
+        for s in j.items(sides) { faces |= 1 << as_int(j.field(s, "ordinal")) }
+        let mirror = as_int(j.field(c, "mirror"))
+        out.push_str("[{write_three([from[0], from[1], from[2]])},{write_three([across[0], across[1], across[2]])},{short(as_float(j.field(uv, "u")))},{short(as_float(j.field(uv, "v")))},{write_three(grow)},{mirror},{faces}")
+        let su = as_float(j.field(scale, "u"))
+        let sv = as_float(j.field(scale, "v"))
+        if su != 1.0f32 or sv != 1.0f32 { out.push_str(",{short(su)},{short(sv)}") }
+        out.push(']')
+    }
+    if not first { out.push(']') }
+    out.push('}')
+    let children = j.field(part, "children")
+    for (k, v) in j.pairs(children) {
+        let called = j.as_text(k)
+        write_part(mut j, v, called, me, mut next, mut out)
+    }
+}
+
+// Every mob's renderer, made as the game makes them at its start.
+fn renderers(j: mut Java) -> List<(String, Value)> ! String {
+    let registry = j.named("registry")
+    _ = try j.call_static("net/minecraft/client/renderer/entity/EntityRenderers", "bootstrap", "(Lnet/minecraft/core/WritableRegistry;)V", [registry])
+    let known = j.drawn.copy()
+    j.drawn.clear()
+    var outside: List<Value> = []
+    for n in ["dispatcher", "blocks", "items", "maps", "resources", "models", "equipment", "atlases", "font", "skins", "palettes"] { outside.push(j.named(n)) }
+    let context = try j.build(CONTEXT, CONTEXT_TAKES, outside)
+    var out: List<(String, Value)> = []
+    for k in known {
+        // Registry.register(registry, registry.getKey(EntityTypes.COW), CowRenderer::new)
+        let given = j.blank_args(k)
+        let of = j.blank_args(given[1])
+        let name = "minecraft:{j.as_text(of[1]).trim_prefix("EntityTypes.").to_lower_root()}"
+        match j.call(given[2], [context]) {
+            ok(renderer) => out.push((name, renderer)),
+            err(e) => eprintln("{name} has no renderer: {e}"),
+        }
+    }
+    let avatars = try j.call_static("net/minecraft/client/renderer/entity/EntityRenderers", "createAvatarRenderers", "(Lnet/minecraft/client/renderer/entity/EntityRendererProvider$Context;)Ljava/util/Map;", [context])
+    for (k, v) in j.pairs(avatars) { out.push(("minecraft:player/{j.as_text(k).to_lower_root()}", v)) }
+    j.drawn.clear()
+    return out
+}
+
+// The models a renderer has, itself and in the layers it draws over them.
+fn models_in(j: mut Java, v: Value, depth: usize, seen: mut Set<u32>, out: mut List<Value>) {
+    let Ref(r) = v else { return }
+    if depth == 0 or seen.contains(r) { return }
+    seen.insert(r)
+    var inner: List<Value> = []
+    match j.heap[usize(r)] {
+        Fields { class: c, values } => {
+            let name = j.names[usize(j.classes[c].name)].copy()
+            if not name.starts_with("net/minecraft/client/model/") and not name.starts_with("net/minecraft/client/renderer/entity/") { return }
+            inner = values.copy()
+        },
+        Many { .. } | Pairs(_) | Refs(_) => inner = j.items(v),
+        _ => return,
+    }
+    if not j.layer_of(j.field(v, "root")).0.is_empty() {
+        out.push(v)
+        return
+    }
+    for i in inner { models_in(mut j, i, depth - 1, mut seen, mut out) }
+}
+
+// Gives a state's fields the values in `words`, such as `isSitting=1 armPose=ATTACKING`. Says whether
+// it has any of them. An animation is started at the tick given.
+fn set_state(j: mut Java, state: Value, words: String) -> bool {
+    var any = false
+    for w in words.split(" ") {
+        let (name, to) = w.split_once("=") ?? (String(), String())
+        let now = j.field(state, name)
+        let number = f64.parse(to)
+        match now {
+            Null => continue,
+            Ref(_) => {
+                let class = j.class_name(now)
+                if class == "AnimationState" {
+                    if let n = number {
+                        if let ok(_) = j.call_on("start", "(I)V", [now, Value.Int(i32.saturate(n))]) { any = true }
+                    }
+                    continue
+                }
+                if number != none { continue }
+                // Another constant of the same enum.
+                let kind = j.enum_of(now)
+                for c in kind {
+                    let called = j.field(c, "name")
+                    if j.as_text(called) == to { any = j.set_field(state, name, c) or any }
+                }
+            },
+            _ => {
+                let n = number ?? 0.0
+                let v = match now {
+                    Int(_) => Value.Int(i32.saturate(n)),
+                    Long(_) => Value.Long(i64.saturate(n)),
+                    Float(_) => Value.Float(f32.nearest(n)),
+                    _ => Value.Double(n),
+                }
+                any = j.set_field(state, name, v) or any
+            },
+        }
+    }
+    return any
+}
+
+// A mob's state as it stands on the ground, doing nothing.
+fn new_state(j: mut Java, renderer: Value, young: bool) -> Value ! String {
+    let state = try j.call_on("createRenderState", "()Lnet/minecraft/client/renderer/entity/state/EntityRenderState;", [renderer])
+    _ = set_state(mut j, state, "flyAnimationState=0 idle=0 idleOnGroundAnimationState=0 onGroundFactor=1 isOnGround=1 isOnLand=1 pose=STANDING")
+    if young { _ = set_state(mut j, state, "isBaby=1 isSmall=1") }
+    let history = j.field(state, "flightHistory")
+    if history != Value.Null {
+        for _ in 0..64 { _ = try j.call_on("record", "(DF)V", [history, Value.Double(0.0), Value.Float(0.0f32)]) }
+    }
+    return state
+}
+
+fn write_mob(j: mut Java, name: String, renderer: Value, poses: mut List<String>, known: mut Map<String, usize>, out: mut String) ! String {
+    out.push_str("\{\"draws\":[")
+    let grown = try draws(mut j, renderer, false)
+    let young = try draws(mut j, renderer, true)
+    out.push_str(grown)
+    out.push(']')
+    if young != grown { out.push_str(",\"baby\":[{young}]") }
+    out.push_str(",\"models\":\{")
+    var models: List<Value> = []
+    var seen = Set<u32>()
+    models_in(mut j, renderer, 7, mut seen, mut models)
+    var told = Set<String>()
+    for m in models {
+        let (layer, parts) = j.layer_of(j.field(m, "root"))
+        if told.contains(layer) { continue }
+        let key = "{layer} {j.class_name(m)}"
+        if not known.contains(key) {
+            match write_poses(mut j, renderer, m, layer, parts) {
+                ok(text) => {
+                    let at = poses.position(|p| p == text) ?? poses.len()
+                    if at == poses.len() { poses.push(text) }
+                    known.insert(key.copy(), at)
+                },
+                err(e) => {
+                    eprintln("{name}: {key} doesn't move: {e}")
+                    continue
+                },
+            }
+        }
+        if not told.is_empty() { out.push(',') }
+        out.push_str("\"{layer}\":{known.get(key) ?? 0}")
+        told.insert(layer)
+    }
+    out.push_str("\}\}")
+}
+
+// What a renderer draws of a mob standing still: each model's layer, its texture, how it's drawn, and
+// where it's put, if that isn't as most are.
+fn draws(j: mut Java, renderer: Value, young: bool) -> String ! String {
+    let state = try new_state(mut j, renderer, young)
+    j.drawn.clear()
+    let stack = try j.build("com/mojang/blaze3d/vertex/PoseStack", "()V", [])
+    let collector = j.named("collector")
+    let camera = j.named("camera")
+    let submitted: List<Value> = [renderer, state, stack, collector, camera]
+    match j.call_on("submit", SUBMIT_TAKES, submitted) {
+        ok(_) => {},
+        err(_) => {},
+    }
+    var out: List<String> = []
+    for d in j.drawn.copy() {
+        var layer = String()
+        var how = String()
+        var texture = String()
+        var place: List<f32> = []
+        for g in j.blank_args(d) {
+            let what = j.class_name(g)
+            if what.starts_with("RenderTypes.") {
+                how = what.trim_prefix("RenderTypes.").copy()
+                for t in j.blank_args(g) {
+                    if j.class_name(t) == "Identifier" { texture = j.as_text(t).replace(":textures/", ":").replace(".png", "") }
+                }
+            } else if j.floats(g).len() == 16 {
+                place = j.floats(g)
+            } else if layer.is_empty() {
+                layer = j.layer_of(j.field(g, "root")).0
+            }
+        }
+        if layer.is_empty() { continue }
+        var text = "\{\"layer\":\"{layer}\",\"texture\":\"{texture}\",\"how\":\"{how}\""
+        let usual: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.501, 0.0, 1.0]
+        var odd = false
+        for i in 0..place.len() {
+            if (place[i] - usual[i]).abs() > 0.002f32 { odd = true }
+        }
+        if odd { text.push_str(",\"place\":[{place.map(|f| short(f)).join(",")}]") }
+        out.push("{text}\}")
+    }
+    j.drawn.clear()
+    return out.join(",")
+}
+
+// Where every part of a model is, against where it starts: `EACH` numbers for each.
+fn read_parts(j: Java, parts: List<Value>, slots: List<usize>, starts: List<f32>) -> List<f32> {
+    var out: List<f32> = []
+    out.reserve(parts.len() * EACH)
+    for p in parts {
+        let Ref(r) = p else { continue }
+        if let Fields { values, .. } = j.heap[usize(r)] {
+            for i in 0usize..9 { out.push(as_float(values[slots[i]])) }
+            out.push(if as_int(values[slots[9]]) == 0 or as_int(values[slots[10]]) != 0 { 1.0f32 } else { 0.0f32 })
+        }
+    }
+    for i in 0..starts.len() { out[i] = out[i] - starts[i] }
+    return out
+}
+
+fn write_poses(j: mut Java, renderer: Value, model: Value, layer: String, parts: List<Value>) -> String ! String {
+    let young = layer.contains("baby") or layer.contains("small#")
+    let state = try new_state(mut j, renderer, young)
+    var slots: List<usize> = []
+    for c in ["x", "y", "z", "xRot", "yRot", "zRot", "xScale", "yScale", "zScale", "visible", "skipDraw"] { slots.push(j.place(parts[0], c) ?? 0) }
+    // What the parts start as, from the pose each goes back to before it's moved.
+    var starts: List<f32> = []
+    for p in parts {
+        let pose = j.field(p, "initialPose")
+        for c in CHANNELS { starts.push(as_float(j.field(pose, c))) }
+        starts.push(0.0f32)
+    }
+    let is_dragon = layer.contains("ender_dragon")
+    let base = try sample(mut j, model, state, parts, slots, starts)
+    var out = "\{\"stand\":{write_moved(base, [])}"
+
+    // Which way the head goes, for each degree it's turned and tilted by.
+    for (key, field) in [("yaw", "yRot"), ("pitch", "xRot")] {
+        if not set_state(mut j, state, "{field}=20") { continue }
+        let turned_by = try sample(mut j, model, state, parts, slots, starts)
+        _ = set_state(mut j, state, "{field}=0")
+        let each = less(turned_by, base).map(|f| f / 20.0f32 * 57.29578f32)
+        let text = write_moved(each, [])
+        if text != "[]" { out.push_str(",\"{key}\":{text}") }
+    }
+
+    for (key, count, step) in [("idle", IDLE, IDLE_STEP), ("walk", WALK, WALK_STEP)] {
+        var frames: List<List<f32>> = []
+        if key == "walk" and not set_state(mut j, state, "walkAnimationSpeed=1") { continue }
+        for i in 0..count + BLEND {
+            let t = f32.nearest(i) * step
+            if key == "idle" {
+                _ = set_state(mut j, state, "ageInTicks={t} flapTime={if is_dragon { t / 40.0f32 } else { t }} tailAnimation={t * 0.1f32} tentacleAngle={0.3f32 + 0.3f32 * f32.nearest(sin(f64(t) * 0.1))} squish=0")
+            } else {
+                _ = set_state(mut j, state, "walkAnimationPos={t}")
+            }
+            frames.push(less(try sample(mut j, model, state, parts, slots, starts), base))
+        }
+        _ = set_state(mut j, state, "ageInTicks=0 walkAnimationPos=0 walkAnimationSpeed=0")
+        // The steps past the end run into the first, so the loop comes round without a jump.
+        for i in 0..BLEND {
+            let share = f32.nearest(i) / f32.nearest(BLEND)
+            for k in 0..frames[i].len() { frames[i][k] = frames[count + i][k] * (1.0f32 - share) + frames[i][k] * share }
+        }
+        frames.truncate(count)
+        let text = write_loop(frames)
+        if text != "[]" { out.push_str(",\"{key}\":{text}") }
+    }
+
+    for (key, words) in STANCES {
+        let other = try new_state(mut j, renderer, young)
+        if not set_state(mut j, other, words) { continue }
+        _ = set_state(mut j, other, "ageInTicks=0")
+        let text = write_moved(try sample(mut j, model, other, parts, slots, starts), base)
+        if text != "[]" { out.push_str(",\"{key}\":{text}") }
+    }
+    return "{out}\}"
+}
+
+fn less(a: List<f32>, b: List<f32>) -> List<f32> {
+    var out = a.copy()
+    for i in 0..b.len() { out[i] -= b[i] }
+    return out
+}
+
+fn sample(j: mut Java, model: Value, state: Value, parts: List<Value>, slots: List<usize>, starts: List<f32>) -> List<f32> ! String {
+    _ = try j.call_on("setupAnim", "(Ljava/lang/Object;)V", [model, state])
+    return read_parts(j, parts, slots, starts)
+}
+
+// The numbers that aren't as they were, as part, channel and value in turn. `than` is what they're
+// compared with: nothing's sent if they're all the same as that.
+fn write_moved(now: List<f32>, than: List<f32>) -> String {
+    var out: List<String> = []
+    var same = not than.is_empty()
+    for i in 0..now.len() {
+        if same and (now[i] - than[i]).abs() > 0.0005f32 { same = false }
+        if now[i].abs() > 0.0005f32 { out.push("{i / EACH},{i % EACH},{short(now[i])}") }
+    }
+    return if same { String("[]") } else { "[{out.join(",")}]" }
+}
+
+// A loop's steps, for each number that changes in it: `[part, channel, values...]`.
+fn write_loop(frames: List<List<f32>>) -> String {
+    var out: List<String> = []
+    for k in 0..frames[0].len() {
+        if not frames.any(|f| f[k].abs() > 0.002f32) { continue }
+        out.push("[{k / EACH},{k % EACH},{frames.map(|f| short3(f[k])).join(",")}]")
+    }
+    return "[{out.join(",")}]"
+}
+
+fn short3(f: f32) -> String {
+    return short(f32.nearest(i64.round(f64(f) * 1000.0)) / 1000.0f32)
+}
+
+/// What `/assets/mobs.bin` holds, laid out as `/assets/look.bin` is: the textures of mobs, items,
+/// paintings and the game's letters, with the items' models and the kinds of cow, wolf and so on that
+/// are data. The last archive with a file wins, as the game's top resource pack does.
+pub fn skins(jars: List<String>) -> List<u8> ! Error {
+    var zips: List<Jar> = []
+    for path in jars { zips.push(try Jar.open(path).context("reading {path}")) }
+    // Each file by its ID, in every archive that has it, the topmost last.
+    var textures = LinkedMap<String, List<(usize, usize)>>()
+    var notes = LinkedMap<String, List<(usize, usize)>>()
+    var items = LinkedMap<String, List<(usize, usize)>>()
+    var models = LinkedMap<String, List<(usize, usize)>>()
+    var kinds = LinkedMap<String, List<(usize, usize)>>()
+    var blocks = LinkedMap<String, List<(usize, usize)>>()
+    for (z, zip) in zips.enumerate() {
+        for i in 0..zip.len() {
+            let name = zip.name(i)
+            let bits = name.split("/")
+            if bits.len() < 4 { continue }
+            let space = bits[1].copy()
+            let rest = bits[2..].join("/")
+            // A pack keeps its items' textures in any folder it likes, so what's left out is what's for something else.
+            let is_block = rest.starts_with("textures/block/")
+            let is_image = is_block or (bits[2] == "textures" and not OTHERS.any(|o| bits[3] == o)) or rest == "textures/font/ascii.png" or rest == "textures/map/map_background.png"
+            if bits[0] == "assets" and is_image {
+                if let id = cut(rest, "textures/", ".png") {
+                    if is_block { note(mut blocks, "{space}:{id}", (z, i)) } else { note(mut textures, "{space}:{id}", (z, i)) }
+                }
+                if let id = cut(rest, "textures/", ".png.mcmeta") { note(mut notes, "{space}:{id}", (z, i)) }
+            }
+            if bits[0] == "assets" {
+                if let id = cut(rest, "items/", ".json") { note(mut items, "{space}:{id}", (z, i)) }
+                if let id = cut(rest, "equipment/", ".json") { note(mut kinds, "equipment/{space}:{id}", (z, i)) }
+                if not rest.starts_with("models/block/") {
+                    if let id = cut(rest, "models/", ".json") { note(mut models, "{space}:{id}", (z, i)) }
+                }
+            }
+            if bits[0] == "data" and (bits[2].ends_with("_variant") or bits[2] == "trim_material") and name.ends_with(".json") {
+                note(mut kinds, "{bits[2]}/{space}:{bits[3..].join("/").trim_suffix(".json")}", (z, i))
+            }
+        }
+    }
+    // An item such as a torch is cut from a block's texture.
+    for (_, places) in models {
+        for at in places {
+            let text = match zips[at.0].read(at.1) {
+                ok(bytes) => String.from_utf8(bytes) ?? String(),
+                err(_) => continue,
+            }
+            for id in cut_from_blocks(text) {
+                if let b = blocks.find(id) { textures.insert(id.copy(), b.copy()) }
+            }
+        }
+    }
+    var json = String("\{\"items\":")
+    put_files(mut json, zips, items)
+    json.push_str(",\"itemModels\":")
+    put_files(mut json, zips, models)
+    json.push_str(",\"kinds\":")
+    put_files(mut json, zips, kinds)
+    json.push('}')
+    var out: List<u8> = []
+    put_part(mut out, json.to_bytes())
+    put_u32_le(mut out, u32.wrap(textures.len()))
+    for (id, places) in textures {
+        put_part(mut out, id.to_bytes())
+        let (png, from) = picture_in(zips, places)
+        // How it moves is said by the topmost archive that says so. A picture from further down only goes by what
+        // was there before the archives over it.
+        var moves: List<u8> = []
+        if let all = notes.find(id) {
+            for k in 0..all.len() {
+                let at = all[all.len() - 1 - k]
+                if from < places[places.len() - 1].0 and at.0 > from { continue }
+                if let text = object_in(zips, at) {
+                    moves = text.to_bytes()
+                    break
+                }
+            }
+        }
+        put_part(mut out, moves)
+        put_part(mut out, png)
+    }
+    return out
+}
+
+// Folders of textures that no mob, item or painting is drawn with.
+const OTHERS: [str; 12] = ["block", "colormap", "effect", "environment", "font", "gui", "map", "misc", "mob_effect", "palettes", "particle", "trims"]
+
+// The blocks' textures that a flat item's model names.
+fn cut_from_blocks(model: String) -> List<String> {
+    var out: List<String> = []
+    if not model.contains("\"layer0\"") or not model.contains("block/") { return out }
+    let ok(json) = parse(model) else { return out }
+    if let Json.Object(all) = json.get("textures") ?? Json.Null {
+        for (_, v) in all {
+            let id = (v.get("sprite") ?? v.copy()).as_str() else { continue }
+            let full = if id.contains(":") { id } else { "minecraft:{id}" }
+            if full.contains(":block/") { out.push(full) }
+        }
+    }
+    return out
+}
+
+fn cut(s: String, start: str, end: str) -> String? {
+    if not s.starts_with(start) or not s.ends_with(end) { return none }
+    return some(s[start.len()..s.len() - end.len()])
+}
+
+fn put_part(out: mut List<u8>, bytes: List<u8>) {
+    put_u32_le(mut out, u32.wrap(bytes.len()))
+    out.extend(bytes)
+}
+
+// Each file's text by its ID, from the topmost archive where it can be used.
+fn put_files(json: mut String, zips: List<Jar>, files: LinkedMap<String, List<(usize, usize)>>) {
+    json.push('\{')
+    var first = true
+    for (id, places) in files {
+        for k in 0..places.len() {
+            let body = object_in(zips, places[places.len() - 1 - k]) else { continue }
+            json.push_str("{if first { "" } else { "," }}\"{id}\":{body}")
+            first = false
+            break
+        }
+    }
+    json.push('}')
+}
+
+// The text of a file with a JSON object in it, or nothing if it can't be read or holds anything else.
+fn object_in(zips: List<Jar>, at: (usize, usize)) -> String? {
+    let text = match zips[at.0].read(at.1) {
+        ok(bytes) => String.from_utf8(bytes) ?? String(),
+        err(e) => {
+            eprintln("{zips[at.0].name(at.1)} can't be read: {e}")
+            return none
+        },
+    }
+    if let ok(Json.Object(_)) = parse(text) { return some(text) }
+    eprintln("{zips[at.0].name(at.1)} can't be used: it has no JSON object in it")
+    return none
+}
+
+// A picture from the topmost archive where it can be read, and which archive that is. What only one of them has is
+// left as it is, since there's nothing to fall back on.
+fn picture_in(zips: List<Jar>, places: List<(usize, usize)>) -> (List<u8>, usize) {
+    for k in 0..places.len() {
+        let at = places[places.len() - 1 - k]
+        match zips[at.0].read(at.1) {
+            ok(png) => {
+                if places.len() == 1 or is_picture(png) { return (png, at.0) }
+                eprintln("{zips[at.0].name(at.1)} isn't a picture that can be read")
+            },
+            err(e) => eprintln("{zips[at.0].name(at.1)} can't be read: {e}"),
+        }
+    }
+    return ([], places[0].0)
+}
+
+fn is_picture(png: List<u8>) -> bool {
+    return match decode(png) {
+        ok(p) => p.width > 0 and p.height > 0,
+        err(_) => false,
+    }
+}

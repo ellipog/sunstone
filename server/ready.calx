@@ -1,0 +1,437 @@
+/// Everything the map draws blocks and land with, worked out once at the start and packed so that a
+/// page only hands it on: textures to the graphics card, and tables that are read where they lie. The
+/// jar and the packs decide what's in it, so its address changes with them and a browser can keep it.
+///
+/// web/src/ready.ts reads what this writes.
+module server.ready
+
+import std.bytes.{put_f32_le, put_u16_le, put_u32_le, set_u32_le}
+import std.json.{Json, parse}
+import server.assets.{Gathered}
+import server.bake.{Baker}
+import server.figures.{State}
+import server.paint.{Paints, paint}
+
+/// The files, not packed yet.
+pub struct Ready {
+    /// The tables, which are all it takes to draw land.
+    pub tables: List<u8>
+    /// The textures, which blocks are drawn with.
+    pub pixels: List<u8>
+    /// The frames of the textures that move, which can come once the map is up.
+    pub moving: List<u8>
+    /// The models and layers as text, for what's drawn from other models than a block's.
+    pub models: List<u8>
+}
+
+const MARK: u32 = 0x314E5553
+
+/// Which of a biome's colours a top is tinted with, or none. The last is water that's open to the sky.
+const GRASS: u32 = 1
+const FOLIAGE: u32 = 2
+const DRY: u32 = 3
+const WATER: u32 = 4
+const OPEN_WATER: u32 = 5
+
+struct Rgb {
+    r: f64
+    g: f64
+    b: f64
+}
+
+const WHITE: Rgb = Rgb { r: 255.0, g: 255.0, b: 255.0 }
+
+fn rgb(n: u32) -> Rgb {
+    return Rgb { r: f64(n >> 16 & 255), g: f64(n >> 8 & 255), b: f64(n & 255) }
+}
+
+// The parts of a file, each found by its number at the start.
+struct Parts {
+    all: List<List<u8>>
+}
+
+impl Parts {
+    fn whole(self) -> List<u8> {
+        var out: List<u8> = []
+        put_u32_le(mut out, MARK)
+        put_u32_le(mut out, u32.wrap(self.all.len()))
+        for _ in self.all {
+            put_u32_le(mut out, 0)
+            put_u32_le(mut out, 0)
+        }
+        for (i, p) in self.all.enumerate() {
+            while out.len() % 4 != 0 { out.push(0) }
+            let start = u32.wrap(out.len())
+            set_u32_le(mut out, 8 + i * 8, start)
+            set_u32_le(mut out, 12 + i * 8, u32.wrap(p.len()))
+            out.extend(p)
+        }
+        return out
+    }
+}
+
+fn numbers(all: List<u32>) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(all.len() * 4)
+    for n in all { put_u32_le(mut out, n) }
+    return out
+}
+
+fn shorts(all: List<u32>) -> List<u8> {
+    var out: List<u8> = []
+    out.reserve(all.len() * 2)
+    for n in all { put_u16_le(mut out, u16.wrap(n)) }
+    return out
+}
+
+// Each number as how far it is from the one before it, since most of these go up a little at a time and
+// that packs far smaller. The page adds them up again where they lie.
+fn steps(all: List<u32>, wide: bool) -> List<u8> {
+    var out: List<u32> = []
+    out.reserve(all.len())
+    var last: u32 = 0
+    for n in all {
+        out.push(n.wrapping_sub(last))
+        last = n
+    }
+    return if wide { numbers(out) } else { shorts(out) }
+}
+
+// Lists one after another, and where each starts, with the end of the last.
+fn runs(all: List<List<u32>>) -> (List<u32>, List<u32>) {
+    var starts: List<u32> = [0]
+    var flat: List<u32> = []
+    for one in all {
+        flat.extend(one)
+        starts.push(u32.wrap(flat.len()))
+    }
+    return (starts, flat)
+}
+
+// Texts that are each kept once, by number.
+struct Words {
+    ids: Map<String, u32>
+    ends: List<u32>
+    text: String
+}
+
+impl Words {
+    fn add(mut self, s: String) -> u32 {
+        if let had = self.ids.get(s) { return had }
+        let id = u32.wrap(self.ids.len())
+        self.ids.insert(s.copy(), id)
+        self.text.push_str(s)
+        self.ends.push(u32.wrap(self.text.len()))
+        return id
+    }
+}
+
+fn whole_number(v: own Json?) -> u32 {
+    return u32.wrap((v ?? Json.Null).as_i64() ?? 0)
+}
+
+/// Works it all out from what the jar and the packs have, and `table`, the text of data/blocks.json.
+pub fn make_ready(g: own Gathered, table: String) -> Ready ! Error {
+    let root = try parse(table)
+    let paints = paint(g.textures)
+    var written: List<String> = []
+    for (id, body) in g.models { written.push("\"{id}\":{body}") }
+    let models = "\{\"models\":\{{written.join(",")}\},\"names\":{Json.Array(paints.names.map(|n| Json.Str(n.copy())))},\"kinds\":{paints.layers.kinds}\}"
+
+    var words = Words { ids: Map(), ends: [0], text: String() }
+    _ = words.add(String())
+    var baker = Baker.new(g.states, g.models, paints.layers.copy())
+    var flags: List<u8> = []
+    if let Json.Array(all) = root.get("flags") ?? Json.Null {
+        for f in all { flags.push(u8.wrap(f.as_i64() ?? 0)) }
+    }
+    var blocks: List<u32> = []
+    var props: List<u32> = []
+    var values: List<u32> = []
+    var known_props = Map<String, (u32, u32)>()
+    var sets: List<u32> = [0; flags.len()]
+    var tops: List<u32> = [0; flags.len()]
+    var top_ids = Map<(u32, u32, u32, u32), u32>()
+    var top_list: List<[f32; 4]> = []
+    if let Json.Array(all) = root.get("blocks") ?? Json.Null {
+        for b in all {
+            let name = (b.at(0) ?? Json.Null).as_str() ?? String()
+            let first = whole_number(b.at(1))
+            var states: List<State> = [State { name: name.copy(), props: [] }]
+            let own_props = b.at(3) ?? Json.Null
+            if let Json.Array(list) = own_props {
+                // A value changes each time its property's stride has gone by.
+                var count: usize = 1
+                for p in list {
+                    if let Json.Array(vs) = p.at(2) ?? Json.Null { count *= vs.len().max(1) }
+                }
+                states = []
+                for i in 0..count {
+                    var next = State { name: name.copy(), props: [] }
+                    for p in list {
+                        let Json.Array(vs) = p.at(2) ?? Json.Null else { continue }
+                        if vs.is_empty() { continue }
+                        let k = i / usize(whole_number(p.at(1)).max(1)) % vs.len()
+                        next.props.push(((p.at(0) ?? Json.Null).as_str() ?? String(), vs[k].as_str() ?? String()))
+                    }
+                    states.push(next)
+                }
+                let same = "{own_props}"
+                if known_props.get(same) == none {
+                    let start = u32.wrap(props.len() / 4)
+                    for p in list {
+                        props.push(words.add((p.at(0) ?? Json.Null).as_str() ?? String()))
+                        props.push(whole_number(p.at(1)))
+                        props.push(u32.wrap(values.len()))
+                        if let Json.Array(vs) = p.at(2) ?? Json.Null {
+                            for v in vs { values.push(words.add(v.as_str() ?? String())) }
+                            props.push(u32.wrap(vs.len()))
+                        } else { props.push(0) }
+                    }
+                    known_props.insert(same, (start, u32.wrap(list.len())))
+                }
+            }
+            let (start, count) = known_props.get("{own_props}") ?? (0u32, 0u32)
+            for n in [first, whole_number(b.at(2)), words.add(name), start, count] { blocks.push(n) }
+            let baked = baker.bake(states)
+            for (i, set) in baked.enumerate() {
+                let id = usize(first) + i
+                if id >= sets.len() { fail "{name} has states past the last one" }
+                sets[id] = set
+                let t = top_of(states[i], baker, set, paints)
+                let key = (t[0].to_bits(), t[1].to_bits(), t[2].to_bits(), t[3].to_bits())
+                let n = top_ids.get(key) ?? u32.wrap(top_list.len())
+                if n == u32.wrap(top_list.len()) {
+                    top_list.push(t)
+                    top_ids.insert(key, n)
+                }
+                tops[id] = n
+            }
+        }
+    }
+    for (texture, model) in baker.missing {
+        // A model whose texture is a name of its parent's is only ever a parent itself.
+        if not texture.starts_with("#") and texture.contains(":") { eprintln("{model} wants {texture}, which isn't there") }
+    }
+
+    var biomes: List<u32> = []
+    add_biome(mut biomes, 0, Json.Null, paints)
+    for (id, body) in g.biomes {
+        if let ok(b) = parse(body) { add_biome(mut biomes, words.add(id), b, paints) }
+    }
+
+    var fluids: List<u32> = []
+    for name in ["water_still", "water_flow#0,0,16", "water_flow#8,8,16", "water_flow#4,4,24", "lava_still", "lava_flow#0,0,16", "lava_flow#8,8,16", "lava_flow#4,4,24", "water_overlay"] {
+        fluids.push(u32.wrap(paints.layers.find("block/{name}")))
+    }
+    // Where the running texture isn't there, the still one does for it.
+    for i in [1usize, 2, 3] { if fluids[i] == u32.MAX { fluids[i] = fluids[0] } }
+    for i in [5usize, 6, 7] { if fluids[i] == u32.MAX { fluids[i] = fluids[4] } }
+
+    let (shape_starts, members) = runs(baker.shapes)
+    let (coat_starts, coats) = runs(baker.coats)
+    let (set_starts, choices) = runs(baker.sets)
+    // One part of each after another, since those are more alike than the parts of one are.
+    var looks = baker.looks.map(|l| l.shape)
+    looks.extend(baker.looks.map(|l| l.coat))
+    // A number takes two bytes where all of them fit in that.
+    let wide = [baker.quads.len(), baker.shapes.len(), baker.coats.len(), baker.paints.len(), baker.looks.len(), baker.sets.len(), top_list.len(), words.ends.len(), baker.places.len() * 4, baker.spots.len()].any(|n| n > 65535)
+    var facts: List<u32> = [if wide { 1 } else { 0 }]
+    facts.extend(fluids)
+    // The points quads' corners are at, and which four each place has.
+    var point_ids = Map<(u32, u32, u32), u32>()
+    var points: List<u8> = []
+    var corners: List<List<u32>> = [[], [], [], []]
+    for p in baker.places {
+        for i in 0usize..4 {
+            let key = (p[i * 3].to_bits(), p[i * 3 + 1].to_bits(), p[i * 3 + 2].to_bits())
+            let id = point_ids.get(key) ?? u32.wrap(point_ids.len())
+            if id == u32.wrap(point_ids.len()) {
+                point_ids.insert(key, id)
+                for k in 0usize..3 { put_f32_le(mut points, p[i * 3 + k]) }
+            }
+            corners[i].push(id)
+        }
+    }
+    var places: List<u32> = []
+    for c in corners { places.extend(c) }
+    var spots: List<u8> = []
+    for s in baker.spots {
+        for v in s { put_f32_le(mut spots, v) }
+    }
+    var quads: List<u32> = []
+    quads.extend(baker.quads.map(|q| q.place))
+    quads.extend(baker.quads.map(|q| q.spot))
+    quads.extend(baker.quads.map(|q| q.bits & 65535))
+    quads.extend(baker.quads.map(|q| q.bits >> 16))
+    var layers_and_colors: List<u32> = []
+    for (layer, color) in baker.paints {
+        layers_and_colors.push(layer)
+        layers_and_colors.push(color)
+    }
+    var colors: List<u8> = []
+    for t in top_list {
+        for v in t { put_f32_le(mut colors, v) }
+    }
+    let tables = Parts { all: [
+        numbers(facts), flags, steps(words.ends, true), words.text.to_bytes(), numbers(blocks), numbers(props), steps(values, wide), points, steps(places, wide), spots, steps(quads, wide),
+        numbers(layers_and_colors), steps(shape_starts, true), steps(members, wide), steps(coat_starts, true), steps(coats, wide), steps(looks, wide), steps(set_starts, true), steps(choices, wide),
+        steps(sets, wide), steps(tops, wide), colors, numbers(biomes),
+    ] }
+    var levels: u32 = 1
+    while paints.size >> levels > 0 { levels += 1 }
+    let pixels = Parts { all: [numbers([u32.wrap(paints.size), u32.wrap(paints.shrunk.len()), levels]), by_size(paints.shrunk, paints.size)] }
+    return Ready { tables: tables.whole(), pixels: pixels.whole(), moving: moving_file(paints), models: models.to_bytes() }
+}
+
+// Every layer's largest size, then every layer's next, as the graphics card takes them.
+fn by_size(all: List<List<u8>>, size: usize) -> List<u8> {
+    var out: List<u8> = []
+    var at: usize = 0
+    var s = size
+    while s > 0 {
+        let each = s * s * 4
+        for one in all { out.extend(one[at..at + each]) }
+        at += each
+        s /= 2
+    }
+    return out
+}
+
+fn moving_file(p: Paints) -> List<u8> {
+    var about: List<u32> = [u32.wrap(p.size)]
+    var pixels: List<u8> = []
+    for m in p.moving {
+        for n in [m.layer, m.every, m.order.len(), m.frames.len()] { about.push(u32.wrap(n)) }
+        for k in m.order { about.push(u32.wrap(k)) }
+        for f in m.frames { pixels.extend(f) }
+    }
+    return Parts { all: [numbers(about), pixels] }.whole()
+}
+
+// The land from far off.
+
+// The colour a state has from above, its upward faces' textures on average, and how high its top is.
+// The last number is that height, plus two for each step of the tint's own number.
+fn top_of(state: State, b: Baker, set: u32, paints: Paints) -> [f32; 4] {
+    var faces: List<u32> = []
+    let look = b.looks[usize(b.sets[usize(set)][0])]
+    let shape = b.shapes[usize(look.shape)].copy()
+    let coat = b.coats[usize(look.coat)].copy()
+    for id in shape {
+        if b.quads[usize(id)].bits >> 16 & 7 == 1 { faces.push(id) }
+    }
+    let has_faces = not faces.is_empty()
+    let used = if has_faces { faces } else { shape.copy() }
+    var color = Rgb { r: 128.0, g: 128.0, b: 128.0 }
+    var tinted = false
+    var high = 1.0
+    let is_water = state.name == "minecraft:water"
+    if is_water {
+        let layer = paints.layers.find("block/water_still")
+        color = if layer < 0 { Rgb { r: 178.0, g: 178.0, b: 178.0 } } else { Rgb { r: paints.average(layer, 0), g: paints.average(layer, 1), b: paints.average(layer, 2) } }
+        high = 8.0 / 9.0
+    } else if state.name == "minecraft:lava" {
+        color = Rgb { r: 212.0, g: 90.0, b: 18.0 }
+        high = 8.0 / 9.0
+    } else if not used.is_empty() {
+        color = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+        var most = 0.0
+        for id in used {
+            let q = b.quads[usize(id)]
+            let (own_layer, tinting) = b.paints[usize(coat[usize(q.bits & 65535)])]
+            let layer = i32.wrap(own_layer)
+            // Holes in leaves show the dark under them.
+            let solid = 0.55 + paints.average(layer, 3) / 255.0 * 0.45
+            color.r += paints.average(layer, 0) * solid
+            color.g += paints.average(layer, 1) * solid
+            color.b += paints.average(layer, 2) * solid
+            if i32.wrap(tinting >> 24) - 2 >= 0 { tinted = true }
+            let at = b.places[usize(q.place)]
+            for i in 0usize..4 { most = most.max(f64(at[i * 3 + 1])) }
+        }
+        let n = f64.nearest(u64(used.len()))
+        color = Rgb { r: color.r / n, g: color.g / n, b: color.b / n }
+        if has_faces { high = most.max(0.0625).min(1.0) }
+    }
+    var kind = if is_water { OPEN_WATER } else { 0 }
+    var tint = WHITE
+    if tinted {
+        let (named, fixed) = tint_of(state)
+        kind = named
+        tint = fixed
+    }
+    return [f32.nearest(color.r * tint.r / 255.0), f32.nearest(color.g * tint.g / 255.0), f32.nearest(color.b * tint.b / 255.0), f32.nearest(high + f64(kind) * 2.0)]
+}
+
+const GRASSY: [str; 10] = ["grass_block", "short_grass", "tall_grass", "fern", "large_fern", "potted_fern", "sugar_cane", "bush", "pink_petals", "wildflowers"]
+const LEAFY: [str; 6] = ["oak_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves", "mangrove_leaves", "vine"]
+
+// Which of a biome's colours a block's tinted faces take, or a colour of its own. web/src/tint.ts has
+// the same for the blocks themselves.
+fn tint_of(state: State) -> (u32, Rgb) {
+    let name = if let (_, rest) = state.name.split_once(":") { rest } else { state.name.copy() }
+    for n in GRASSY { if name == n { return (GRASS, WHITE) } }
+    for n in LEAFY { if name == n { return (FOLIAGE, WHITE) } }
+    if name == "leaf_litter" { return (DRY, WHITE) }
+    if name == "water" or name == "bubble_column" or name == "water_cauldron" { return (WATER, WHITE) }
+    if name == "birch_leaves" { return (0, rgb(0x80A755)) }
+    if name == "spruce_leaves" { return (0, rgb(0x619961)) }
+    if name == "lily_pad" { return (0, rgb(0x208030)) }
+    if name == "redstone_wire" {
+        let f = number_of(state, "power") / 15.0
+        let to_byte = |v: f64| (v * 255.0 + 0.5).floor()
+        return (0, Rgb { r: to_byte(f * 0.6 + (if f > 0.0 { 0.4 } else { 0.3 })), g: to_byte((f * f * 0.7 - 0.5).max(0.0)), b: to_byte((f * f * 0.6 - 0.7).max(0.0)) })
+    }
+    if name == "attached_melon_stem" or name == "attached_pumpkin_stem" { return (0, rgb(0xE0C71C)) }
+    if name == "melon_stem" or name == "pumpkin_stem" {
+        let age = number_of(state, "age")
+        return (0, Rgb { r: age * 32.0, g: 255.0 - age * 8.0, b: age * 4.0 })
+    }
+    return (0, WHITE)
+}
+
+fn number_of(state: State, key: str) -> f64 {
+    return f64.parse(state.get(key) ?? String("0")) ?? 0.0
+}
+
+// Biomes.
+
+fn color_in(effects: Json, key: str) -> u32? {
+    let c = effects.get(key) else { return none }
+    if let n = c.as_i64() { return some(u32.wrap(n) & 0xFFFFFF) }
+    let text = c.as_str() ?? String()
+    if not text.starts_with("#") { return none }
+    var n: u32 = 0
+    for i in 1..text.len() {
+        let d = text.byte_at(i)
+        let v: u8 = if d >= 48 and d <= 57 { d - 48 } else if d >= 97 and d <= 102 { d - 87 } else if d >= 65 and d <= 70 { d - 55 } else { return none }
+        n = n * 16 + u32(v)
+    }
+    return some(n & 0xFFFFFF)
+}
+
+// The colour a map has for a temperature and a downfall.
+fn mapped(map: List<u8>, temperature: f64, downfall: f64) -> u32 {
+    let t = temperature.max(0.0).min(1.0)
+    let d = downfall.max(0.0).min(1.0) * t
+    let i = usize.wrap(i64.saturate(((1.0 - d) * 255.0).floor()) * 256 + i64.saturate(((1.0 - t) * 255.0).floor())) * 4
+    return u32(map[i]) << 16 | u32(map[i + 1]) << 8 | u32(map[i + 2])
+}
+
+// A biome's name, then its grass, foliage, dry foliage and water as 0xRRGGBB. The highest byte of the
+// last says whether its grass is a swamp's, which changes from place to place.
+fn add_biome(out: mut List<u32>, name: u32, b: Json, p: Paints) {
+    let t = (b.get("temperature") ?? Json.Null).as_f64() ?? 0.8
+    let d = (b.get("downfall") ?? Json.Null).as_f64() ?? 0.4
+    let e = b.get("effects") ?? Json.Null
+    var grass = color_in(e, "grass_color") ?? mapped(p.grass, t, d)
+    let modifier = (e.get("grass_color_modifier") ?? Json.Null).as_str() ?? String()
+    if modifier == "dark_forest" { grass = (((grass >> 16 & 254) + 0x28) >> 1) << 16 | (((grass >> 8 & 254) + 0x34) >> 1) << 8 | ((grass & 254) + 0x0A) >> 1 }
+    if modifier == "swamp" { grass = 0x6A7039 }
+    out.push(name)
+    out.push(grass)
+    out.push(color_in(e, "foliage_color") ?? mapped(p.foliage, t, d))
+    out.push(color_in(e, "dry_foliage_color") ?? mapped(p.dry, t, d))
+    out.push((color_in(e, "water_color") ?? 0x3F76E4) | (if modifier == "swamp" { 1u32 << 24 } else { 0 }))
+}

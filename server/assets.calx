@@ -1,0 +1,172 @@
+/// The game's own look, from its client jar and any resource packs over it: block states, models,
+/// textures and biome colours, for server/ready.calx to work from. Every namespace is taken, so a mod's
+/// jar given as a pack brings its blocks' looks with it.
+module server.assets
+
+import std.json.{Json, parse}
+import server.jar.{Jar}
+
+/// The folders in `textures/entity` with what blocks are drawn from: chests, banners and such, then the
+/// mobs whose heads are blocks. Older versions have beds and signs here too, and a few files by themselves.
+const BLOCK_ENTITIES: [str; 19] = [
+    "banner", "beacon", "bed", "bell", "chest", "conduit", "copper_golem", "decorated_pot", "enchantment", "end_portal", "shulker", "signs", "skulls",
+    "creeper", "enderdragon", "piglin", "player", "skeleton", "zombie",
+]
+
+/// What the jar and the packs have for blocks. A texture is `namespace:block/...`,
+/// `namespace:colormap/...` or `namespace:entity/...`.
+pub struct Gathered {
+    /// Each file's JSON as text, with nothing in it that needn't be.
+    pub states: LinkedMap<String, String>
+    pub models: LinkedMap<String, String>
+    pub biomes: LinkedMap<String, String>
+    pub textures: List<Texture>
+}
+
+pub struct Texture {
+    pub name: String
+    /// The file in each archive that has it, the topmost first, since that one may not be a picture that
+    /// can be read.
+    pub takes: List<Take>
+}
+
+pub struct Take {
+    pub file: String
+    pub png: List<u8>
+    /// What its `.mcmeta` says, or `Null`.
+    pub meta: Json
+}
+
+/// Reads it from the first `count` archives.
+pub fn gather(zips: List<Jar>, count: usize) -> Gathered ! Error {
+    // The last archive with a file wins, as the game's top resource pack does. Where the others have it is
+    // kept as well, for when that one can't be used.
+    var states = LinkedMap<String, List<(usize, usize)>>()
+    var models = LinkedMap<String, List<(usize, usize)>>()
+    var textures = LinkedMap<String, List<(usize, usize)>>()
+    var animations = LinkedMap<String, List<(usize, usize)>>()
+    var biomes = LinkedMap<String, List<(usize, usize)>>()
+    for (z, zip) in zips.enumerate() {
+        // The ones after these are the world's own datapacks.
+        if z == count { break }
+        for i in 0..zip.len() {
+            let name = zip.name(i)
+            if let id = id_in(name, "assets/", "/blockstates/", ".json") { note(mut states, id, (z, i)) }
+            if let id = id_in(name, "assets/", "/models/block/", ".json") { note(mut models, id.replace(":", ":block/"), (z, i)) }
+            if let id = id_in(name, "data/", "/worldgen/biome/", ".json") { note(mut biomes, id, (z, i)) }
+            for (folder, kind) in [("/textures/block/", "block"), ("/textures/colormap/", "colormap"), ("/textures/entity/", "entity")] {
+                if let id = id_in(name, "assets/", folder, ".png") {
+                    if kind != "entity" or is_block_entity(id) { note(mut textures, id.replace(":", ":{kind}/"), (z, i)) }
+                }
+                if let id = id_in(name, "assets/", folder, ".png.mcmeta") { note(mut animations, id.replace(":", ":{kind}/"), (z, i)) }
+            }
+        }
+    }
+    if states.is_empty() or textures.is_empty() { fail "there are no block textures in the jar, so it isn't Minecraft's client jar" }
+
+    var out = Gathered { states: read_all(zips, states, true), models: read_all(zips, models, false), biomes: read_all(zips, biomes, false), textures: [] }
+    for (id, places) in textures {
+        var takes: List<Take> = []
+        for k in 0..places.len() {
+            let (z, i) = places[places.len() - 1 - k]
+            // How it moves is said by the topmost archive that says so. One further down only goes by what
+            // was there before the archives over it.
+            var meta = Json.Null
+            if let notes = animations.find(id) {
+                for n in 0..notes.len() {
+                    let at = notes[notes.len() - 1 - n]
+                    if k > 0 and at.0 > z { continue }
+                    if let some_json = object_in(zips, at) {
+                        meta = some_json
+                        break
+                    }
+                }
+            }
+            takes.push(Take { file: zips[z].name(i), png: read_or_nothing(zips, (z, i)), meta: meta })
+        }
+        out.textures.push(Texture { name: id.copy(), takes: takes })
+    }
+    return out
+}
+
+/// Takes down one more archive that has a file.
+pub fn note(files: mut LinkedMap<String, List<(usize, usize)>>, id: String, at: (usize, usize)) {
+    if let had = mut files.find(id) {
+        had.push(at)
+        return
+    }
+    files.insert(id.copy(), [at])
+}
+
+// The JSON object in a file, or nothing if it holds anything else.
+fn object_in(zips: List<Jar>, at: (usize, usize)) -> Json? {
+    let why = match parse(String.from_utf8(read_or_nothing(zips, at)) ?? String()) {
+        ok(v) => {
+            if let Json.Object(_) = v { return some(v) }
+            String("it has no object in it")
+        },
+        err(e) => "{e}",
+    }
+    eprintln("{zips[at.0].name(at.1)} can't be used: {why}")
+    return none
+}
+
+// Whether a texture in `textures/entity`, by its ID, is one a block is drawn from.
+fn is_block_entity(id: String) -> bool {
+    let (_, file) = id.split_once(":") ?? (String(), String())
+    let (folder, rest) = file.split_once("/") ?? (String(), file.copy())
+    // Older versions keep a few right there, such as the end portal's. The rest there are a mob or two.
+    if folder.is_empty() { return true }
+    // The dragon's own death is no head's.
+    if rest == "dragon_exploding" { return false }
+    for f in BLOCK_ENTITIES {
+        if folder == f { return true }
+    }
+    return false
+}
+
+// A file's bytes, or none for one that's broken in its archive.
+fn read_or_nothing(zips: List<Jar>, at: (usize, usize)) -> List<u8> {
+    return match zips[at.0].read(at.1) {
+        ok(bytes) => bytes,
+        err(e) => {
+            eprintln("{zips[at.0].name(at.1)} can't be read: {e}")
+            List<u8>()
+        },
+    }
+}
+
+// The JSON of each file, by ID, from the topmost archive where it can be used. A block's states need to
+// have variants or parts.
+fn read_all(zips: List<Jar>, files: LinkedMap<String, List<(usize, usize)>>, states: bool) -> LinkedMap<String, String> {
+    var out = LinkedMap<String, String>()
+    for (id, places) in files {
+        for k in 0..places.len() {
+            let at = places[places.len() - 1 - k]
+            let v = object_in(zips, at) else { continue }
+            if states and v.get("variants") == none and v.get("multipart") == none {
+                eprintln("{zips[at.0].name(at.1)} can't be used: it has no variants and no parts")
+                continue
+            }
+            out.insert(id.copy(), "{v}")
+            break
+        }
+    }
+    return out
+}
+
+// `namespace:path` for a file in a folder of any namespace, or `none` for another file, or for one with
+// a name the game wouldn't take.
+fn id_in(name: String, root: str, folder: str, end: str) -> String? {
+    if not name.starts_with(root) or not name.ends_with(end) { return none }
+    let at = name.find(folder) else { return none }
+    if at < root.len() or at + folder.len() + end.len() > name.len() { return none }
+    let space = name[root.len()..at]
+    if space.contains("/") { return none }
+    for i in root.len()..name.len() {
+        let c = name.byte_at(i)
+        let fine = (c >= 97 and c <= 122) or (c >= 45 and c <= 57) or c == 95
+        if not fine { return none }
+    }
+    return some("{space}:{name[at + folder.len()..name.len() - end.len()]}")
+}

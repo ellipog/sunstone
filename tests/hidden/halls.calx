@@ -1,0 +1,211 @@
+// Checks closed halls of many shapes under a roof, with `--show-nether`: as long as nowhere in one is there a
+// clear space of 9 × 9 and 12 high, it has to give the same bytes as solid rock, in tiles, coarser tiles and
+// overviews. Each shape is tried alone in the rock and close to a cavern everybody sees: behind one block of
+// rock, over it, under it, and touching it edge to edge.
+//
+//     calx run --release tests/hidden/halls.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT
+//
+// A hall with such a space in it shows, which is known. Those are tried too, and only noted.
+import std.env.{args}
+import std.fs.{exists}
+import std.process.{exit}
+import area.{read_table}
+import scene.{Scene, flat, serve, write_scenes}
+import tiles.{ask, read_overview, unpack}
+
+const SHAPES: [str; 16] = [
+    "a tunnel of 1 × 2", "a room of 3 × 3 × 3", "a room of 6 × 6 × 5", "a hall 8 wide, 24 long and 30 high", "a hall of 24 × 24 and 11 high", "a tower of 8 × 8 and 60 high",
+    "two wings of 8 that cross", "a hall of 24 × 24 × 20 with pillars every 8", "a hall of 24 × 24 × 22 with a net of chains at half its height", "a ball 11 across", "a stair down through the rock", "a hall 9 × 9 × 12 with one torch in the middle",
+    "a hall of 20 × 20 and 11 high over another", "a hall of 9 × 9 × 12", "a hall of 24 × 24 × 20", "a ball 21 across",
+]
+/// The first shape that has a clear space big enough to show.
+const ROOMY: usize = 13
+const PLACES: [str; 5] = ["alone in the rock", "behind one block of rock from a cavern", "over a cavern", "under a cavern", "edge to edge with a cavern"]
+
+// Carves shape `n` with its lowest corner at x, y, z, no more than 24 wide each way.
+fn carve(s: mut Scene, n: usize, x: i32, y: i32, z: i32, has_floor: bool) {
+    match n {
+        0 => { s.fill(x, x, y, y + 1, z, z + 23, "air") }
+        1 => { s.fill(x, x + 2, y, y + 2, z, z + 2, "air") }
+        2 => { s.fill(x, x + 5, y, y + 4, z, z + 5, "air") }
+        3 => { s.fill(x, x + 7, y, y + 29, z, z + 23, "air") }
+        4 => { s.fill(x, x + 23, y, y + 10, z, z + 23, "air") }
+        5 => { s.fill(x, x + 7, y, y + 59, z, z + 7, "air") }
+        6 => {
+            s.fill(x, x + 23, y, y + 19, z + 8, z + 15, "air")
+            s.fill(x + 8, x + 15, y, y + 19, z, z + 23, "air")
+            // Where they cross it's still no more than 8 wide one way, but for the corners cut off here.
+        }
+        7 => {
+            s.fill(x, x + 23, y, y + 19, z, z + 23, "air")
+            for i in 0..9 { s.fill(x + 4 + i % 3 * 8, x + 4 + i % 3 * 8, y, y + 19, z + 4 + i / 3 * 8, z + 4 + i / 3 * 8, "nether_bricks") }
+        }
+        8 => {
+            s.fill(x, x + 23, y, y + 21, z, z + 23, "air")
+            for i in 0..9 { s.put(x + 4 + i % 3 * 8, y + 11, z + 4 + i / 3 * 8, "iron_chain axis=y") }
+        }
+        9 => { ball(mut s, x + 5, y + 5, z + 5, 5) }
+        10 => { for i in 0..24 { s.fill(x + i, x + i, y + i, y + i + 3, z, z + 2, "air") } }
+        11 => {
+            s.fill(x, x + 8, y, y + 11, z, z + 8, "air")
+            s.put(x + 4, y + 5, z + 4, "torch")
+        }
+        12 => {
+            s.fill(x, x + 19, y, y + 10, z, z + 19, "air")
+            s.fill(x, x + 19, y + 12, y + 22, z, z + 19, "air")
+        }
+        13 => { s.fill(x, x + 8, y, y + 11, z, z + 8, "air") }
+        14 => { s.fill(x, x + 23, y, y + 19, z, z + 23, "air") }
+        _ => { ball(mut s, x + 10, y + 10, z + 10, 10) }
+    }
+    // Something to find on its floor, where the shape has one.
+    if n != 9 and n != 15 and n != 10 and has_floor { s.put(x, y - 1, z, "diamond_block") }
+}
+
+fn ball(s: mut Scene, x: i32, y: i32, z: i32, r: i32) {
+    for i in -r..r + 1 { for j in -r..r + 1 { for k in -r..r + 1 { if i * i + j * j + k * k <= r * r { s.put(x + i, y + j, z + k, "air") } } } }
+}
+
+// How big a shape is each way.
+fn size(n: usize) -> (i32, i32, i32) {
+    return match n {
+        0 => (1, 2, 24),
+        1 => (3, 3, 3),
+        2 => (6, 5, 6),
+        3 => (8, 30, 24),
+        4 => (24, 11, 24),
+        5 => (8, 60, 8),
+        6 => (24, 20, 24),
+        7 => (24, 20, 24),
+        8 => (24, 22, 24),
+        9 => (11, 11, 11),
+        10 => (24, 27, 3),
+        11 | 13 => (9, 12, 9),
+        12 => (20, 23, 20),
+        14 => (24, 20, 24),
+        _ => (21, 21, 21),
+    }
+}
+
+// A tile's worth of Nether, in one of a scene's four: a cavern of 16 × 16 × 16 and a hall by it.
+fn dig(s: mut Scene, on: bool, shape: usize, place: usize, x0: i32, z0: i32) {
+    let (w, h, l) = size(shape)
+    // The cavern, and where the hall's lowest corner goes.
+    let (cx, cy, cz) = match place {
+        2 => (x0 + 20, 10, z0 + 20),
+        3 => (x0 + 20, 85, z0 + 20),
+        _ => (x0 + 42, 40, z0 + 42),
+    }
+    s.fill(cx, cx + 15, cy, cy + 15, cz, cz + 15, "air")
+    let (x, y, z) = match place {
+        0 => (x0 + 6, 45, z0 + 6),
+        1 => (cx - 1 - w, 42, cz),
+        2 => (cx, cy + 17, cz),
+        3 => (cx, cy - 1 - h, cz),
+        // One edge of the hall and one of the cavern are the same line.
+        _ => (cx - w, 42, cz - l),
+    }
+    // Over a cavern, a hall's floor is the cavern's ceiling, which rightly shows.
+    if on { carve(mut s, shape, x, y, z, place != 2) }
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let folder = a[3].copy()
+    if exists(folder) { fail "{folder} is there already; name a new folder, as this never overwrites one" }
+    // Four tries to a scene of 2 × 2 tiles. Shapes that show are kept far from those that mustn't.
+    var tries: List<(usize, usize, i32, i32)> = []
+    var k: usize = 0
+    for (first, last, down) in [(0usize, ROOMY, 0i32), (ROOMY, SHAPES.len(), 24)] {
+        k = (k + 3) / 4 * 4
+        var n: usize = 0
+        for shape in first..last {
+            for place in 0usize..PLACES.len() {
+                tries.push((shape, place, i32.wrap(n % 16), i32.wrap(n / 16) + down))
+                n += 1
+            }
+        }
+    }
+    for on in [false, true] {
+        var tiles = Map<(i32, i32), List<(usize, usize, i32, i32)>>()
+        for t in tries {
+            let at = (t.2 >> 1, t.3 >> 1)
+            if not tiles.contains(at) { tiles.insert(at, []) }
+            tiles[at].push(t)
+        }
+        var scenes: List<Scene> = []
+        let to = "{folder}/{if on { "on" } else { "off" }}/dimensions/minecraft/the_nether/region"
+        for (at, list) in tiles {
+            var s = flat("nether", at.0 * 2, at.1 * 2)
+            s.fill(0, 127, -64, 319, 0, 127, "air")
+            s.fill(0, 127, 0, 127, 0, 127, "netherrack")
+            s.fill(0, 127, 0, 0, 0, 127, "bedrock")
+            s.fill(0, 127, 127, 127, 0, 127, "bedrock")
+            for t in list { dig(mut s, on, t.0, t.1, (t.2 & 1) * 64, (t.3 & 1) * 64) }
+            scenes.push(s)
+            if scenes.len() == 8 {
+                try write_scenes(scenes, to, table)
+                scenes.clear()
+            }
+        }
+        try write_scenes(scenes, to, table)
+    }
+    var got: List<Map<String, List<u8>>> = []
+    for w in ["off", "on"] {
+        var child = try serve(a[0], a[1], "{folder}/{w}", a[4], ["--show-nether"])
+        var all = Map<String, List<u8>>()
+        for t in tries {
+            for path in ["tile/0/{t.2}/{t.3}", "tile/0/1/{t.2 >> 1}/{t.3 >> 1}", "tile/0/2/{t.2 >> 2}/{t.3 >> 2}", "tile/0/3/{t.2 >> 3}/{t.3 >> 3}", "overview/0/{t.2 >> 3}/{t.3 >> 3}"] {
+                if all.contains(path) { continue }
+                let res = try ask("http://127.0.0.1:{a[4]}/{path}")
+                if res.status != 200 and res.status != 204 { fail "/{path} gave {res.status}" }
+                all.insert(path.copy(), if res.status == 200 { try unpack(res.body) } else { [] })
+            }
+        }
+        child.kill()
+        _ = child.wait()
+        got.push(all)
+    }
+    var bad = 0
+    var fine = 0
+    var rocky = 0
+    for t in tries {
+        var said: List<String> = []
+        let own_tile = "tile/0/{t.2}/{t.3}"
+        if got[1][own_tile] != got[0][own_tile] { said.push("its tile isn't the same") }
+        let view = "overview/0/{t.2 >> 3}/{t.3 >> 3}"
+        let p = try read_overview(got[1][view])
+        let q = try read_overview(got[0][view])
+        var columns = 0
+        for z in 0i32..64 {
+            for x in 0i32..64 {
+                let i = usize.wrap(((t.3 & 7) * 64 + z) * 512 + (t.2 & 7) * 64 + x)
+                if p.tops[i] != q.tops[i] or p.heights[i] != q.heights[i] or p.depths[i] != q.depths[i] or p.biomes[i] != q.biomes[i] { columns += 1 }
+                if p.heights[i] == -32767 { rocky += 1 }
+            }
+        }
+        if columns > 0 { said.push("{columns} columns of the overview aren't") }
+        if said.is_empty() {
+            fine += 1
+            continue
+        }
+        let known = t.0 >= ROOMY
+        if not known { bad += 1 }
+        println("  {if known { "known" } else { "FAILS" }} {SHAPES[t.0]}, {PLACES[t.1]}: {said.join(", and ")}")
+    }
+    var coarse = 0
+    for (path, bytes) in got[1] {
+        let z = i32.parse(path.split("/")[path.split("/").len() - 1]) ?? 0
+        let parts = path.split("/")
+        // Those further down hold the ones that show.
+        if parts[0] == "tile" and parts.len() == 5 and z << u32.wrap(i32.parse(parts[2]) ?? 0) < 16 and bytes != got[0][path] {
+            coarse += 1
+            println("  FAILS /{path} isn't the same")
+        }
+    }
+    bad += coarse
+    println("  {fine} of {tries.len()} halls give the same as rock, and {rocky} columns were said to be rock through and through")
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}

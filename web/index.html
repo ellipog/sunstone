@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#c3dbe8">
+<title>Sunstone</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M11 2h10l9 9v10l-9 9H11l-9-9V11z' fill='%23e9f1f3' stroke='%2317384a' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M10 10h12v12H10z' fill='%23f2b134'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+</head>
+<!-- The words are in src/ui/words.ts. Only the first line is here, so it shows before any script runs. -->
+<body class="loading">
+<canvas id="map" tabindex="0" role="application" data-name="map"></canvas>
+<svg id="mark" aria-hidden="true"><path id="mark-line"/></svg>
+
+<div id="where">
+  <header id="place" class="slab" role="group" data-name="place.group">
+    <h1 id="world"></h1>
+    <p id="biome"></p>
+    <p id="pretend" data-say="place.pretend" hidden></p>
+    <div id="dimensions" class="choice" role="radiogroup" data-name="place.dimension" hidden></div>
+    <form id="goto" autocomplete="off">
+      <input id="at" type="text" autocapitalize="off" spellcheck="false" enterkeyhint="go" maxlength="120" data-name="place.at" data-title="place.atHint" aria-describedby="at-wrong">
+      <button id="spawn" type="button" data-say="place.spawn" data-title="place.spawnHint"></button>
+      <button id="go-now" type="submit" class="strong" data-say="place.go" hidden></button>
+    </form>
+    <p id="at-wrong" role="alert" hidden></p>
+  </header>
+  <p id="notice" class="slab" role="status" hidden></p>
+</div>
+
+<div id="pick" class="slab" role="group" data-name="card.group" hidden>
+  <strong id="pick-name"></strong>
+  <button id="pick-close" type="button" class="close" data-name="card.close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
+  <span id="pick-at"></span>
+  <span id="pick-biome"></span>
+  <button id="pick-copy" type="button" data-say="card.copy"></button>
+</div>
+
+<div id="controls">
+  <aside id="hint" class="slab" data-name="hint.group" hidden>
+    <ul>
+      <li id="hint-move">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <g class="mouse"><path class="fill" d="M12 3v7H6V9a6 6 0 0 1 6-6z"/><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 3v7M6 10h12"/></g>
+          <g class="touch"><circle class="fill" cx="12" cy="12" r="3.5"/><path d="M12 2.5v4M12 17.500v4M2.500 12h4M17.500 12h4"/></g>
+          <path class="tick" d="M5 13l5 5L20 7"/>
+        </svg>
+        <span><b></b> <small hidden></small></span>
+      </li>
+      <li id="hint-turn">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <g class="mouse"><path class="fill" d="M12 3v7h6V9a6 6 0 0 0-6-6z"/><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 3v7M6 10h12"/></g>
+          <g class="touch"><circle class="fill" cx="5" cy="15" r="3"/><circle class="fill" cx="19" cy="9" r="3"/><path d="M6 8a8 8 0 0 1 8-4M18 16a8 8 0 0 1-8 4"/></g>
+          <path class="tick" d="M5 13l5 5L20 7"/>
+        </svg>
+        <span><b></b> <small hidden></small></span>
+      </li>
+      <li id="hint-zoom">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <g class="mouse"><rect x="6" y="3" width="12" height="18" rx="6"/><rect class="fill" x="10.500" y="6" width="3" height="6" rx="1.500"/></g>
+          <g class="touch"><circle class="fill" cx="8.500" cy="15.500" r="3"/><circle class="fill" cx="15.500" cy="8.500" r="3"/><path d="M4 20l-1.500 1.500M20 4l1.500-1.500"/></g>
+          <path class="tick" d="M5 13l5 5L20 7"/>
+        </svg>
+        <span><b></b> <small hidden></small></span>
+      </li>
+    </ul>
+    <button id="hint-close" type="button" class="close" data-name="hint.close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
+  </aside>
+
+  <section id="more" class="slab" data-name="view.more" hidden>
+    <div id="quality" class="row" role="radiogroup" aria-labelledby="quality-name">
+      <span id="quality-name" data-say="view.quality"></span>
+      <div class="choice">
+        <label><input type="radio" name="quality" value="low"><span data-say="view.low"></span></label>
+        <label><input type="radio" name="quality" value="medium"><span data-say="view.medium"></span></label>
+        <label><input type="radio" name="quality" value="high"><span data-say="view.high"></span></label>
+      </div>
+    </div>
+    <div class="row">
+      <label for="reach" data-say="view.distance"></label>
+      <input id="reach" type="range" min="2" max="24" step="0.5">
+      <output id="reach-blocks" for="reach"></output>
+    </div>
+    <label class="row"><span data-say="view.shadows"></span><input id="shadows" type="checkbox"></label>
+    <div class="row links">
+      <button id="full" type="button" data-say="view.full"></button>
+      <button id="how" type="button" data-say="view.how"></button>
+    </div>
+    <details id="speed">
+      <summary data-say="speed.title"></summary>
+      <dl>
+        <div><dt data-say="speed.ready"></dt><dd id="s-ready"></dd></div>
+        <div><dt data-say="speed.server"></dt><dd id="s-server"></dd></div>
+        <div><dt data-say="speed.mesh"></dt><dd id="s-mesh"></dd></div>
+        <div><dt data-say="speed.sent"></dt><dd id="s-sent"></dd></div>
+        <div><dt data-say="speed.faces"></dt><dd id="s-faces"></dd></div>
+        <div><dt data-say="speed.frames"></dt><dd id="s-frames"></dd></div>
+      </dl>
+    </details>
+  </section>
+
+  <div id="buttons" class="slab" role="group" data-name="view.group">
+    <button id="closer" type="button" data-name="view.closer" data-title="view.closer"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M2 8h12"/></svg></button>
+    <button id="further" type="button" data-name="view.further" data-title="view.further"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12"/></svg></button>
+    <button id="above" type="button"><span data-say="view.above"></span><span data-say="view.side"></span></button>
+    <button id="show-more" type="button" aria-expanded="false" aria-controls="more" data-say="view.more"></button>
+  </div>
+</div>
+
+<div id="dial" role="group" data-name="stone.group">
+  <svg viewBox="-78 -78 156 190" aria-hidden="true">
+    <g id="facets"><path d="M-32-78H32L78-32V66L32 112H-32L-78 66V-32z"/></g>
+    <path id="face" d="M-29-71H29L71-29V63L29 105H-29L-71 63V-29z"/>
+    <g id="hours"></g>
+    <g id="compass">
+      <g id="needle">
+        <path class="north" d="M0-34V0H-8.500z"/><path class="north-lit" d="M0-34V0H8.500z"/>
+        <path class="south" d="M0 34V0H-8.500z"/><path class="south-lit" d="M0 34V0H8.500z"/>
+      </g>
+      <g id="n"><text y="5" data-say="stone.n"></text></g>
+    </g>
+    <g id="light">
+      <path id="earlier" class="way" d="M-3.500-4.500L1.500 0L-3.500 4.500"/>
+      <path id="later" class="way" d="M-3.500-4.500L1.500 0L-3.500 4.500"/>
+      <g id="sun"><rect x="-11.500" y="-11.500" width="23" height="23"/></g>
+    </g>
+  </svg>
+  <div id="time" role="slider" tabindex="0" data-name="stone.time" data-title="stone.timeHint" aria-valuemin="0" aria-valuemax="24"></div>
+  <button id="north" type="button" data-name="stone.north" data-title="stone.northHint"></button>
+  <span id="clock" aria-hidden="true"></span>
+</div>
+
+<div id="status" role="status">Reading the world</div>
+<button id="again" type="button" class="strong" data-say="failed.again" hidden></button>
+<p id="said" class="unseen" aria-live="polite"></p>
+<script src="/main.js" defer></script>
+</body>
+</html>

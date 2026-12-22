@@ -1,0 +1,89 @@
+// Asks whether how long a tile takes gives away what's in it. Builds pieces of land that look the same: some
+// with nothing under them, some with a sealed room of 60 chests of stacks, and some with a sealed room of 60
+// chests full of packed shulker boxes. Each is asked for once, as the first answer is the one that has to be
+// worked out, and then again.
+//
+//     calx run --release tests/hidden/timing.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER PORT
+//
+// An answer that says itself how long it took fails, unless the server was started with `--timings`. That the
+// first answer takes longer over a big store is known, and only noted: it's hard to get rid of, and once a
+// tile is kept nobody else can measure it. What a save does to a tile that's kept is for ahead.calx to say.
+import std.env.{args}
+import std.fs.{exists}
+import std.process.{exit}
+import std.time.{Instant}
+import area.{read_table}
+import scene.{Scene, flat, serve, write_world}
+import tiles.{ask, unpack}
+
+const EACH: usize = 8
+const KINDS: [str; 3] = ["nothing", "60 chests of stacks", "60 chests of full shulker boxes"]
+
+fn storage(kind: usize, n: usize) -> Scene {
+    // Apart from each other, so that all have the same nothing around them.
+    var s = flat(KINDS[kind], 2 + i32.wrap(n) * 4, 2 + i32.wrap(kind) * 4)
+    if kind == 0 { return s }
+    s.fill(16, 31, 20, 24, 16, 31, "air")
+    for i in 0..60 { s.put(16 + i % 16, 20, 16 + i / 16, "chest") }
+    s.chests_in = 9
+    s.chests = 60
+    s.packed = kind == 2
+    return s
+}
+
+fn middle(list: List<f64>) -> f64 {
+    var sorted = list.copy()
+    sorted.sort_by(|a, b| a.total_cmp(b))
+    return sorted[sorted.len() / 2]
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[2])
+    let world = a[3].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    var scenes: List<Scene> = []
+    for kind in 0usize..3 { for n in 0usize..EACH { scenes.push(storage(kind, n)) } }
+    try write_world(scenes, world, table)
+    var bad = 0
+    for timings in [false, true] {
+        let options: List<String> = if timings { ["--timings"] } else { [] }
+        var child = try serve(a[0], a[1], world, a[4], options)
+        var first: List<List<f64>> = [[], [], []]
+        var later: List<List<f64>> = [[], [], []]
+        var one: List<u8> = []
+        var headers = 0
+        var unlike = 0
+        for round in 0..2 {
+            for n in 0usize..EACH {
+                for kind in 0usize..3 {
+                    let start = unsafe { Instant.now() }
+                    let res = try ask("http://127.0.0.1:{a[4]}/tile/{2 + n * 4}/{2 + kind * 4}")
+                    let took = unsafe { Instant.now() }.secs_since(start) * 1000.0
+                    if round == 0 { first[kind].push(took) } else { later[kind].push(took) }
+                    if res.header("server-timing") != none { headers += 1 }
+                    let raw = try unpack(res.body)
+                    if one.is_empty() { one = raw } else if one != raw { unlike += 1 }
+                }
+            }
+        }
+        child.kill()
+        _ = child.wait()
+        println("{if timings { "with" } else { "without" }} --timings: {headers} of {EACH * 6} answers say how long they took")
+        if (headers > 0) != timings {
+            println("  FAILS {if timings { "all of them should" } else { "none should" }}")
+            bad += 1
+        }
+        if unlike > 0 {
+            println("  FAILS {unlike} of the tiles aren't the same as the first, and they look the same")
+            bad += 1
+        }
+        if timings { continue }
+        for kind in 0usize..3 { println("  {KINDS[kind]:<34} the first answer {middle(first[kind]):>7.2} ms, later ones {middle(later[kind]):>6.2} ms") }
+        let line = (middle(first[0]) + middle(first[2])) / 2.0
+        let right = first[0].count(|t| t < line) + first[2].count(|t| t >= line)
+        println("  known: one first answer tells an empty place from the big store {f64.nearest(right) / f64.nearest(EACH * 2) * 100.0:.0}% of the time, where half is no better than guessing")
+    }
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}

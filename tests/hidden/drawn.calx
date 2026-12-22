@@ -1,0 +1,571 @@
+// Checks data/blocks.json against how the client's jar draws each block: which are full, opaque cubes, and
+// which sides are closed. Each state's models are laid out 16 × 16 pixels a side, with their turns and their
+// textures' see-through pixels, and seen along each axis.
+//
+//     calx run --release tests/hidden/drawn.calx -- CLIENT.jar BLOCKS.json
+//
+// A side counts as covered when what's drawn against it, or in the middle for both, covers three quarters
+// of it, as the table's own rule has it.
+//
+// - A side the table closes that's drawn with more gaps than that leaves holes in the map.
+// - A side it leaves open that's drawn covered lets the map see in.
+import std.env.{args}
+import std.fs.{read}
+import std.image.{Image}
+import std.json.{Json, parse}
+import std.math.{cos, sin}
+import std.process.{exit}
+import std.zip.{Zip}
+import area.{Block, SOLID, read_table}
+
+/// How many of a side's 256 pixels make it covered.
+const ENOUGH: usize = 192
+const SIDES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+/// Which axis each side lies across, x 0, y 1 and z 2, and whether it's the far end of it.
+const AXES: [usize; 6] = [1, 1, 2, 2, 0, 0]
+/// What the contract says closes nothing, however much of it is drawn.
+const SEE_THROUGH: [str; 5] = ["glass", "leaves", "bars", "ice", "water"]
+
+/// Covered and rightly left open. The first six only hold on to a solid block, so there's nothing to look into
+/// behind them. Flames, roots, cages, tendrils and chains have gaps people see through from close by, and
+/// azaleas stand on earth. A dragon egg falls unless something's under it, and a shrieker is half as high at
+/// its edges, so people look over them.
+const FINE_OPEN: [str; 20] = [
+    "sculk_vein", "spore_blossom", "icicle", "_coral_fan", "vault", "trial_spawner",
+    "fire", "soul_fire", "mangrove_roots", "beacon", "sculk_sensor", "calibrated_sculk_sensor", "_wall_hanging_sign", "lectern", "stonecutter", "big_dripleaf",
+    "azalea", "flowering_azalea", "dragon_egg", "sculk_shrieker",
+]
+/// What people shut or lay over a way in. These have to cover whole each side they close, whatever holes their
+/// textures have. A carpet only lies on what's under it.
+const LIDS: [str; 6] = ["_trapdoor", "_door", "_carpet", "_slab", "lava", "shulker_box"]
+/// Drawn with gaps and rightly closed: a shut door hides what's behind it, though this one has windows.
+const FINE_CLOSED: [str; 1] = ["acacia_door"]
+
+struct Texture {
+    side: i32
+    solid: List<bool>
+}
+
+struct Jar {
+    zip: Zip
+    models: Map<String, Json>
+    textures: Map<String, Texture>
+}
+
+// What a state's models cover of each side: how many pixels stop a look from either way, and from both.
+struct Cover {
+    /// By side, with what touches it.
+    either: List<bool>
+    both: List<bool>
+    /// By axis, with what lies anywhere across it.
+    through: List<bool>
+    through_both: List<bool>
+    /// Whether there was anything to draw.
+    any: bool
+}
+
+// An element's own turn about a place, by an angle that needn't be a quarter.
+struct Slant {
+    angle: f64
+    axis: usize
+    about: [f64; 3]
+}
+
+impl Slant {
+    fn lean(self, p: [f64; 3]) -> [f64; 3] {
+        let r = self.angle * 3.141592653589793 / 180.0
+        let a = (self.axis + 1) % 3
+        let b = (self.axis + 2) % 3
+        var out = p
+        let (pa, pb) = (p[a] - self.about[a], p[b] - self.about[b])
+        out[a] = self.about[a] + pa * cos(r) - pb * sin(r)
+        out[b] = self.about[b] + pa * sin(r) + pb * cos(r)
+        return out
+    }
+}
+
+fn slant_of(r: Json) -> Slant {
+    let axes = ["x", "y", "z"]
+    let named = (r.get("axis") ?? Json.Null).as_str() ?? String()
+    var s = Slant { angle: (r.get("angle") ?? Json.Null).as_f64() ?? 0.0, axis: 0, about: triple(r.get("origin") ?? Json.Null) }
+    for i in 0usize..3 {
+        if named == axes[i] { s.axis = i }
+        // Newer models may give an angle for each axis. None of the game's give more than one.
+        let own_angle = (r.get(axes[i]) ?? Json.Null).as_f64() ?? 0.0
+        if own_angle != 0.0 {
+            s.angle = own_angle
+            s.axis = i
+        }
+    }
+    return s
+}
+
+// A point of a face, by how far across its first and second axis it is.
+fn on_face(f: usize, from: [f64; 3], to: [f64; 3], s: f64, r: f64) -> [f64; 3] {
+    var out = if f % 2 == 0 { from } else { to }
+    let (a, b) = match AXES[f] {
+        0 => (1usize, 2usize),
+        1 => (0usize, 2usize),
+        _ => (0usize, 1usize),
+    }
+    out[a] = from[a] + (to[a] - from[a]) * s
+    out[b] = from[b] + (to[b] - from[b]) * r
+    return out
+}
+
+fn no_cover() -> Cover {
+    return Cover { either: [false; 1536], both: [false; 1536], through: [false; 768], through_both: [false; 768], any: false }
+}
+
+fn plain(name: String) -> String {
+    return name.trim_prefix("minecraft:")
+}
+
+impl Jar {
+    fn json(self, path: String) -> Json {
+        let ok(bytes) = self.zip.read_named(path) else { return Json.Null }
+        let ok(j) = parse(String.from_utf8(bytes) ?? String()) else { return Json.Null }
+        return j
+    }
+
+    fn model(mut self, name: String) -> Json {
+        if let m = self.models.find(name) { return m.copy() }
+        let j = self.json("assets/minecraft/models/{plain(name)}.json")
+        self.models.insert(name.copy(), j.copy())
+        return j
+    }
+
+    fn load(mut self, name: String) {
+        if self.textures.contains(name) { return }
+        var t = Texture { side: 1, solid: [false] }
+        if let ok(bytes) = self.zip.read_named("assets/minecraft/textures/{plain(name)}.png") {
+            if let ok(im) = Image.decode(bytes) {
+                // An animated texture has its frames one under another, and the first will do.
+                let side = i32.wrap(im.width())
+                t = Texture { side: side, solid: [] }
+                for y in 0..side {
+                    for x in 0..side { t.solid.push(y < i32.wrap(im.height()) and im.get(usize.wrap(x), usize.wrap(y)).a == 255) }
+                }
+            }
+        }
+        self.textures.insert(name.copy(), t)
+    }
+
+    // Adds what one model covers, turned by `x`, `y` and `z` degrees.
+    fn draw(mut self, start: String, x: i32, y: i32, z: i32, c: mut Cover) {
+        var names = Map<String, String>()
+        var elements = Json.Null
+        var name = start.copy()
+        for _ in 0..24 {
+            let m = self.model(name)
+            if m.is_null() { break }
+            if let Json.Object(held) = m.get("textures") ?? Json.Null {
+                for (k, v) in held {
+                    if names.contains(k) { continue }
+                    names.insert(k.copy(), v.as_str() ?? (v.get("sprite") ?? Json.Null).as_str() ?? String())
+                }
+            }
+            if elements.is_null() { elements = m.get("elements") ?? Json.Null }
+            let parent = (m.get("parent") ?? Json.Null).as_str() else { break }
+            name = parent
+        }
+        let Json.Array(list) = elements else { return }
+        for e in list {
+            c.any = true
+            let from = triple(e.get("from") ?? Json.Null)
+            let to = triple(e.get("to") ?? Json.Null)
+            let slant = slant_of(e.get("rotation") ?? Json.Null)
+            // For each axis, the pixels each of its two faces stops.
+            var stops: List<bool> = [false; 1536]
+            for f in 0usize..6 {
+                let face = (e.get("faces") ?? Json.Null).get(SIDES[f]) else { continue }
+                var texture = (face.get("texture") ?? Json.Null).as_str() ?? String()
+                for _ in 0..12 {
+                    if not texture.starts_with("#") { break }
+                    let key = texture.trim_prefix("#")
+                    let next = if let t = names.find(key) { t.copy() } else { String() }
+                    texture = next
+                }
+                self.load(texture)
+                let t = self.textures.find(texture) else { continue }
+                if slant.angle != 0.0 {
+                    // Laid out by where each of 48 × 48 points of it ends up, and seen along all three axes.
+                    for k in 0usize..2304 {
+                        let at = on_face(f, from, to, (f64.nearest(k % 48) + 0.5) / 48.0, (f64.nearest(k / 48) + 0.5) / 48.0)
+                        if not hits(face, f, from, to, at, t) { continue }
+                        let q = turn(slant.lean(at), x, y, z)
+                        for axis in 0usize..3 {
+                            let (u, v) = match axis {
+                                0 => (q[1], q[2]),
+                                1 => (q[0], q[2]),
+                                _ => (q[0], q[1]),
+                            }
+                            if u < 0.0 or v < 0.0 or u >= 16.0 or v >= 16.0 { continue }
+                            let p = axis * 256 + usize.wrap(i64.saturate(v)) * 16 + usize.wrap(i64.saturate(u))
+                            c.through[p] = true
+                            c.through_both[p] = true
+                        }
+                    }
+                    continue
+                }
+                let side = turn_side(f, x, y, z)
+                for p in 0usize..256 {
+                    let at = back(point(side, p), x, y, z)
+                    if hits(face, f, from, to, at, t) { stops[side * 256 + p] = true }
+                }
+            }
+            if slant.angle != 0.0 { continue }
+            let (low, high) = turn_box(from, to, x, y, z)
+            for axis in 0usize..3 {
+                let near = [4usize, 0, 2][axis]
+                let touches_low = low[axis] <= 0.01
+                let touches_high = high[axis] >= 15.99
+                for p in 0usize..256 {
+                    let one = stops[near * 256 + p] or stops[(near + 1) * 256 + p]
+                    let two = stops[near * 256 + p] and stops[(near + 1) * 256 + p]
+                    if one { c.through[axis * 256 + p] = true }
+                    if two { c.through_both[axis * 256 + p] = true }
+                    if touches_low {
+                        if one { c.either[near * 256 + p] = true }
+                        if two { c.both[near * 256 + p] = true }
+                    }
+                    if touches_high {
+                        if one { c.either[(near + 1) * 256 + p] = true }
+                        if two { c.both[(near + 1) * 256 + p] = true }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn triple(j: Json) -> [f64; 3] {
+    var out: [f64; 3] = [0.0; 3]
+    for i in 0usize..3 { out[i] = (j.at(i) ?? Json.Null).as_f64() ?? 0.0 }
+    return out
+}
+
+// The middle of pixel `p` of a side, on the block's middle plane, as only the other two axes matter.
+fn point(side: usize, p: usize) -> [f64; 3] {
+    let a = f64.nearest(p % 16) + 0.5
+    let b = f64.nearest(p / 16) + 0.5
+    return match AXES[side] {
+        0 => [8.0, a, b],
+        1 => [a, 8.0, b],
+        _ => [a, b, 8.0],
+    }
+}
+
+// The game turns a model by x and then by y, each the other way round from the usual.
+fn turn(p: [f64; 3], x: i32, y: i32, z: i32) -> [f64; 3] {
+    var (a, b, c) = (p[0] - 8.0, p[1] - 8.0, p[2] - 8.0)
+    for _ in 0..x / 90 {
+        let old = b
+        b = c
+        c = -old
+    }
+    for _ in 0..y / 90 {
+        let old = a
+        a = -c
+        c = old
+    }
+    for _ in 0..z / 90 {
+        let old = a
+        a = b
+        b = -old
+    }
+    return [a + 8.0, b + 8.0, c + 8.0]
+}
+
+// Where a turned point was before.
+fn back(p: [f64; 3], x: i32, y: i32, z: i32) -> [f64; 3] {
+    var (a, b, c) = (p[0] - 8.0, p[1] - 8.0, p[2] - 8.0)
+    for _ in 0..z / 90 {
+        let old = a
+        a = -b
+        b = old
+    }
+    for _ in 0..y / 90 {
+        let old = a
+        a = c
+        c = -old
+    }
+    for _ in 0..x / 90 {
+        let old = b
+        b = -c
+        c = old
+    }
+    return [a + 8.0, b + 8.0, c + 8.0]
+}
+
+fn turn_side(f: usize, x: i32, y: i32, z: i32) -> usize {
+    let ways: [[f64; 3]; 6] = [[8.0, 0.0, 8.0], [8.0, 16.0, 8.0], [8.0, 8.0, 0.0], [8.0, 8.0, 16.0], [0.0, 8.0, 8.0], [16.0, 8.0, 8.0]]
+    let to = turn(ways[f], x, y, z)
+    for i in 0usize..6 { if ways[i] == to { return i } }
+    return f
+}
+
+fn turn_box(from: [f64; 3], to: [f64; 3], x: i32, y: i32, z: i32) -> ([f64; 3], [f64; 3]) {
+    let p = turn(from, x, y, z)
+    let q = turn(to, x, y, z)
+    var low = p
+    var high = q
+    for i in 0usize..3 {
+        low[i] = p[i].min(q[i])
+        high[i] = p[i].max(q[i])
+    }
+    return (low, high)
+}
+
+// Whether a face of an element, before it's turned, has a solid pixel at a place on its two axes.
+fn hits(face: Json, f: usize, from: [f64; 3], to: [f64; 3], at: [f64; 3], t: Texture) -> bool {
+    let (x, y, z) = (at[0], at[1], at[2])
+    for i in 0usize..3 { if i != AXES[f] and (at[i] < from[i] or at[i] > to[i]) { return false } }
+    // How far across the face and down it the place is, from 0 to 1, and its texture's corners if it says none.
+    let share = |v: f64, lo: f64, hi: f64| if hi - lo < 0.001 { 0.5 } else { (v - lo) / (hi - lo) }
+    let (u, v, usual) = match f {
+        0 => (share(x, from[0], to[0]), 1.0 - share(z, from[2], to[2]), [from[0], 16.0 - to[2], to[0], 16.0 - from[2]]),
+        1 => (share(x, from[0], to[0]), share(z, from[2], to[2]), [from[0], from[2], to[0], to[2]]),
+        2 => (1.0 - share(x, from[0], to[0]), 1.0 - share(y, from[1], to[1]), [16.0 - to[0], 16.0 - to[1], 16.0 - from[0], 16.0 - from[1]]),
+        3 => (share(x, from[0], to[0]), 1.0 - share(y, from[1], to[1]), [from[0], 16.0 - to[1], to[0], 16.0 - from[1]]),
+        4 => (share(z, from[2], to[2]), 1.0 - share(y, from[1], to[1]), [from[2], 16.0 - to[1], to[2], 16.0 - from[1]]),
+        _ => (1.0 - share(z, from[2], to[2]), 1.0 - share(y, from[1], to[1]), [16.0 - to[2], 16.0 - to[1], 16.0 - from[2], 16.0 - from[1]]),
+    }
+    var corners: [f64; 4] = usual
+    if let uv = face.get("uv") { for i in 0usize..4 { corners[i] = (uv.at(i) ?? Json.Null).as_f64() ?? 0.0 } }
+    var (s, r) = (u, v)
+    for _ in 0i64..((face.get("rotation") ?? Json.Null).as_i64() ?? 0) / 90 {
+        let old = s
+        s = r
+        r = 1.0 - old
+    }
+    let side = f64(t.side)
+    let px = i32.saturate((corners[0] + (corners[2] - corners[0]) * s) / 16.0 * side).max(0).min(t.side - 1)
+    let py = i32.saturate((corners[1] + (corners[3] - corners[1]) * r) / 16.0 * side).max(0).min(t.side - 1)
+    return t.solid[usize.wrap(py * t.side + px)]
+}
+
+// The value each property has in state `s` of a block.
+fn values(b: Block, s: u32) -> Map<String, String> {
+    var out = Map<String, String>()
+    for p in b.props { out.insert(p.name.copy(), p.values[usize((s - b.first) / p.stride) % p.values.len()].copy()) }
+    return out
+}
+
+fn matches(key: String, held: Map<String, String>) -> bool {
+    if key.is_empty() or key == "normal" { return true }
+    for pair in key.split(",") {
+        let (k, v) = pair.split_once("=") ?? (pair.copy(), String())
+        if let have = held.find(k) { if have != v { return false } }
+    }
+    return true
+}
+
+fn holds(when: Json, held: Map<String, String>) -> bool {
+    if let Json.Array(list) = when.get("OR") ?? Json.Null { return list.any(|w| holds(w, held)) }
+    if let Json.Array(list) = when.get("AND") ?? Json.Null { return list.all(|w| holds(w, held)) }
+    let Json.Object(pairs) = when else { return true }
+    for (k, v) in pairs {
+        let wanted = v.as_str() ?? "{v}"
+        let have = if let h = held.find(k) { h.copy() } else { String() }
+        if not wanted.split("|").any(|w| w == have) { return false }
+    }
+    return true
+}
+
+// Each look a state can have, one of which the game picks by its place: the models drawn together for it,
+// as their names and turns.
+fn looks(file: Json, held: Map<String, String>) -> List<String> {
+    var out: List<String> = []
+    if let Json.Object(variants) = file.get("variants") ?? Json.Null {
+        for (key, v) in variants {
+            if not matches(key, held) { continue }
+            if let Json.Array(list) = v { for one in list { out.push(said(one)) } } else { out.push(said(v)) }
+            break
+        }
+        return out
+    }
+    if let Json.Array(parts) = file.get("multipart") ?? Json.Null {
+        var all: List<String> = []
+        for p in parts {
+            if let w = p.get("when") { if not holds(w, held) { continue } }
+            let apply = p.get("apply") ?? Json.Null
+            all.push(if let Json.Array(list) = apply { said(list[0]) } else { said(apply) })
+        }
+        out.push(all.join(";"))
+    }
+    return out
+}
+
+fn said(one: Json) -> String {
+    var words: List<String> = [(one.get("model") ?? Json.Null).as_str() ?? String()]
+    for k in ["x", "y", "z"] { words.push("{(one.get(k) ?? Json.Null).as_i64() ?? 0}") }
+    return words.join(" ")
+}
+
+// Whether a block is in a list of names, where one that starts with `_` is the end of several.
+fn is_one<const N: usize>(name: String, all: [str; N]) -> bool {
+    return all.any(|w| name == w or (w.starts_with("_") and name.ends_with(w)) or (w == "shulker_box" and name.ends_with("_shulker_box")))
+}
+
+fn number(list: List<bool>, from: usize) -> usize {
+    var n: usize = 0
+    for i in from..from + 256 { if list[i] { n += 1 } }
+    return n
+}
+
+fn sides_in(bits: u32) -> String {
+    var out: List<String> = []
+    for d in 0usize..6 { if (bits >> u32.wrap(d)) & 1 == 1 { out.push(String(SIDES[d])) } }
+    return if out.is_empty() { String("nothing") } else if out.len() == 6 { String("every side") } else { out.join(" ") }
+}
+
+/// What's true of a block: which sides, in how many states, and how much of them is drawn.
+struct Find {
+    sides: u32
+    states: i32
+    least: usize
+    most: usize
+}
+
+fn note(m: mut SortedMap<String, Find>, name: String, sides: u32, drawn: usize) {
+    let f = m.remove(name) ?? Find { sides: 0, states: 0, least: 256, most: 0 }
+    m.insert(name.copy(), Find { sides: f.sides | sides, states: f.states + 1, least: f.least.min(drawn), most: f.most.max(drawn) })
+}
+
+fn main() ! Error {
+    let a = args()
+    let table = try read_table(a[1])
+    var jar = Jar { zip: try Zip.open(try read(a[0])), models: Map(), textures: Map() }
+    var names: List<String> = []
+    for (name, _) in table.blocks { names.push(name.copy()) }
+    names.sort()
+    var known = Map<String, Cover>()
+    // Each finding, with how many states it's true of.
+    var gaps = SortedMap<String, Find>()
+    var open = SortedMap<String, Find>()
+    var judged = SortedMap<String, Find>()
+    var loose = SortedMap<String, Find>()
+    var lids = SortedMap<String, Find>()
+    var lines = SortedMap<String, Find>()
+    var extra = SortedMap<String, Find>()
+    var rings = SortedMap<String, Find>()
+    var cubes = SortedMap<String, Find>()
+    var thin = SortedMap<String, Find>()
+    var by_code = SortedMap<String, Find>()
+    var checked = 0
+    for name in names {
+        let b = table.blocks[name].copy()
+        let file = jar.json("assets/minecraft/blockstates/{plain(name)}.json")
+        var states: u32 = 1
+        for p in b.props { states *= u32.wrap(p.values.len()) }
+        for s in b.first..b.first + states {
+            checked += 1
+            let closed = u32(table.closes[usize(s)])
+            let solid = table.kinds[usize(s)] == SOLID
+            // What every look it can have covers: a gap in one is a gap.
+            var either: [usize; 6] = [256; 6]
+            var both: [usize; 6] = [256; 6]
+            var through: [usize; 3] = [256; 3]
+            var through_both: [usize; 3] = [256; 3]
+            var any = false
+            for look in looks(file, values(b, s)) {
+                if not known.contains(look) {
+                    var c = no_cover()
+                    for part in look.split(";") {
+                        let words = part.split(" ")
+                        if words.len() == 4 { jar.draw(words[0], i32.parse(words[1]) ?? 0, i32.parse(words[2]) ?? 0, i32.parse(words[3]) ?? 0, mut c) }
+                    }
+                    known.insert(look.copy(), c)
+                }
+                let c = known.find(look) else { continue }
+                any = any or c.any
+                for d in 0usize..6 {
+                    either[d] = either[d].min(number(c.either, d * 256))
+                    both[d] = both[d].min(number(c.both, d * 256))
+                }
+                for x in 0usize..3 {
+                    through[x] = through[x].min(number(c.through, x * 256))
+                    through_both[x] = through_both[x].min(number(c.through_both, x * 256))
+                }
+            }
+            let short = plain(name)
+            let whole = u32(table.covers[usize(s)])
+            if whole & ~closed & 63 != 0 { note(mut loose, short, whole & ~closed & 63, 0) }
+            // A strip past one of these would show whether the ground under a lid is hollow.
+            let lid = is_one(short, LIDS)
+            let bare_lid = if short.ends_with("_carpet") { closed & ~whole & 1 } else { closed & ~whole & 63 }
+            if lid and bare_lid != 0 { note(mut lids, short, bare_lid, 0) }
+            if not any {
+                if closed != 0 { note(mut by_code, short, closed, 0) }
+                continue
+            }
+            var gapped: u32 = 0
+            var worst: usize = 256
+            var ringed: u32 = 0
+            var ring: usize = 256
+            var bare: u32 = 0
+            var cover: usize = 0
+            for d in 0usize..6 {
+                let bit = 1u32 << u32.wrap(d)
+                let mate = d ^ 1
+                // What lies in the middle, against neither end, covers both.
+                let middle = either[d] < ENOUGH and either[mate] < ENOUGH
+                let drawn = if middle { through[AXES[d]] } else { either[d] }
+                if closed & bit != 0 and table.has_covers and not solid {
+                    if whole & bit != 0 and drawn < 256 and not lid { note(mut lines, short, bit, drawn) }
+                    if whole & bit == 0 and drawn == 256 { note(mut extra, short, bit, drawn) }
+                }
+                if closed & bit != 0 {
+                    if drawn < ENOUGH {
+                        gapped |= bit
+                        worst = worst.min(drawn)
+                    } else if drawn < 256 {
+                        ringed |= bit
+                        ring = ring.min(drawn)
+                    }
+                } else {
+                    let sure = if both[d] < ENOUGH and both[mate] < ENOUGH { through_both[AXES[d]] } else { both[d] }
+                    if sure >= ENOUGH {
+                        bare |= bit
+                        cover = cover.max(sure)
+                    }
+                }
+            }
+            if gapped != 0 { if is_one(short, FINE_CLOSED) { note(mut judged, short, gapped, worst) } else { note(mut gaps, short, gapped, worst) } }
+            if ringed != 0 and not solid { note(mut rings, short, ringed, ring) }
+            // A moss carpet with neither a bottom nor sides isn't one the game leaves in a world.
+            let never = short == "pale_moss_carpet" and values(b, s)["bottom"] == "false"
+            if bare != 0 and not SEE_THROUGH.any(|w| short.contains(w)) { if never or is_one(short, FINE_OPEN) { note(mut judged, short, bare, cover) } else { note(mut open, short, bare, cover) } }
+            var full = true
+            for d in 0usize..6 { if either[d] < 256 { full = false } }
+            if full and closed != 63 { note(mut cubes, short, closed, 256) }
+            if solid and closed != 63 { note(mut thin, short, closed, 256) }
+        }
+    }
+    println("{checked} states of {names.len()} blocks")
+    report("closed, but drawn with gaps, which leaves holes in the map", gaps)
+    report("covered, but not closed, which lets the map see in", open)
+    report("drawn as a full, opaque cube, but doesn't close every side", cubes)
+    report("called a full, opaque cube, but doesn't close every side", thin)
+    report("not as they're drawn, but judged to be fine", judged)
+    report("closed by a shape that isn't quite as wide as the block, so there's a gap round it", rings)
+    report("drawn by the game's code, so there's no model to judge them by", by_code)
+    if table.has_covers {
+        report("covers a side it doesn't close, so what's behind it can be reached and isn't shown", loose)
+        report("a lid or a shut door that leaves a strip, which shows whether there's a hollow right behind it", lids)
+        report("said to cover a side whole, but drawn with a gap, which leaves a black line", lines)
+        report("drawn whole, but not said to cover, which shows one block more than there's a need to", extra)
+    } else { println("blocks.json has no `covers` yet, so that isn't checked") }
+    let bad = gaps.len() + open.len() + cubes.len() + thin.len() + loose.len() + lids.len() + lines.len()
+    println("{bad} blocks to look at")
+    if bad > 0 { exit(1) }
+}
+
+fn report(what: str, m: SortedMap<String, Find>) {
+    println("{what} ({m.len()}):")
+    for (k, f) in m {
+        let drawn = if f.most == 0 { String() } else if f.least == f.most { ", {f.most * 100 / 256}% drawn" } else { ", {f.least * 100 / 256}% to {f.most * 100 / 256}% drawn" }
+        println("    {k}: {sides_in(f.sides)}{drawn}, {f.states} states")
+    }
+}

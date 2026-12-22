@@ -1,0 +1,524 @@
+// Small pieces of world built by hand: 8 × 8 chunks of flat grass with something hidden in them, lit as
+// the game would light them, and written as region files in the game's format and in older ones.
+import std.fs.{make_dir_all}
+import std.nbt.{NbtFile, Tag, parse_snbt}
+import std.nbt.region.{RegionFile}
+import std.pool.{set_workers}
+import std.process.{Child, Command, Stdio}
+import std.thread
+import tiles.{ask}
+import area.{Table, AIR, SOLID, FLOOR, HIGH, UNKNOWN, beside}
+
+pub const SIDE: usize = 128
+
+/// How a chunk is written.
+pub enum How {
+    Whole
+    Missing
+    /// Not finished: it has blocks, but the game hasn't made all of it.
+    Status(String)
+    /// 1.18's names: Status, Name and Properties.
+    Names118
+    /// 1.16's: everything in Level, and sections with Palette and BlockStates.
+    Level116
+    /// 1.12's: numbers for blocks.
+    Level112
+    /// Whole, but with no light in it.
+    Dark
+    /// Whole, but with no heightmaps, as the game's own world upgrade leaves a chunk.
+    NoMaps
+    /// Whole, but its heightmaps aren't true, in the way this number says. See `lie`.
+    Lies(usize)
+    /// Whole, but its sections below y 48 are left out.
+    NoDeep
+    /// Whole, but its sections below y 48 have block indexes past the end of their palettes.
+    BadIndex
+    /// The same for its section from y 48 to 63.
+    BadTop
+}
+
+pub struct Scene {
+    pub name: String
+    /// The first of its 2 × 2 tiles.
+    pub tx: i32
+    pub tz: i32
+    pub ids: List<u16>
+    pub kinds: List<String>
+    pub hows: List<How>
+    /// The biome below y 48. The one above is always plains.
+    pub deep_biome: String
+    /// How many sections the whole of it is moved up, for worlds that are lower or higher than usual.
+    pub lift: i32
+    /// The chunk, from 0 to 63, that has `chests` chests in its list of block entities, each full of stacks,
+    /// or, if they're `packed`, of shulker boxes full of stacks.
+    pub chests_in: usize
+    pub chests: i32
+    pub packed: bool
+}
+
+/// Full chests as a chunk keeps them.
+pub fn stock(n: i32, packed: bool) -> Tag {
+    var out: List<Tag> = []
+    for c in 0..n {
+        var items: List<Tag> = []
+        for slot in 0..27 {
+            var item = stack(slot, c * 27 + slot)
+            if packed {
+                var inner: List<Tag> = []
+                for k in 0..27 {
+                    var held = Tag.Compound(LinkedMap())
+                    _ = held.insert("slot", Tag.Int(k))
+                    _ = held.insert("item", stack(k, c * 729 + slot * 27 + k))
+                    inner.push(held)
+                }
+                var components = Tag.Compound(LinkedMap())
+                _ = components.insert("minecraft:container", Tag.List(inner))
+                _ = item.insert("id", Tag.String("minecraft:shulker_box"))
+                _ = item.insert("components", components)
+            }
+            items.push(item)
+        }
+        var chest = Tag.Compound(LinkedMap())
+        _ = chest.insert("id", Tag.String("minecraft:chest"))
+        _ = chest.insert("x", Tag.Int(c % 16))
+        _ = chest.insert("y", Tag.Int(20 + c / 256))
+        _ = chest.insert("z", Tag.Int(c / 16 % 16))
+        _ = chest.insert("Items", Tag.List(items))
+        out.push(chest)
+    }
+    return Tag.List(out)
+}
+
+fn stack(slot: i32, salt: i32) -> Tag {
+    let kinds = ["diamond", "iron_ingot", "gold_ingot", "redstone", "oak_log", "cobblestone", "golden_carrot", "ender_pearl", "firework_rocket", "quartz", "emerald"]
+    var item = Tag.Compound(LinkedMap())
+    _ = item.insert("Slot", Tag.Byte(i8.wrap(slot)))
+    _ = item.insert("id", Tag.String("minecraft:{kinds[usize.wrap((salt * 7919 + slot * 31) % 11)]}"))
+    _ = item.insert("count", Tag.Int(1 + (salt * 1047 + slot * 17) % 64))
+    return item
+}
+
+pub fn flat(name: str, tx: i32, tz: i32) -> Scene {
+    var s = Scene { name: String(name), tx: tx, tz: tz, ids: [0; SIDE * SIDE * HIGH], kinds: ["air"], hows: [], deep_biome: "minecraft:plains", lift: 0, chests_in: 64, chests: 0, packed: false }
+    for _ in 0..64 { s.hows.push(How.Whole) }
+    s.fill(0, 127, -64, -64, 0, 127, "bedrock")
+    s.fill(0, 127, -63, -1, 0, 127, "deepslate")
+    s.fill(0, 127, 0, 60, 0, 127, "stone")
+    s.fill(0, 127, 61, 62, 0, 127, "dirt")
+    s.fill(0, 127, 63, 63, 0, 127, "grass_block")
+    return s
+}
+
+// A palette entry from `oak_slab type=bottom,waterlogged=false`, as the game writes it.
+fn entry(kind: String) -> Tag {
+    let (name, props) = kind.split_once(" ") ?? (kind.copy(), String())
+    let full = if name.contains(":") { name.copy() } else { "minecraft:{name}" }
+    if props.is_empty() { return Tag.String(full) }
+    var held = Tag.Compound(LinkedMap())
+    for p in props.split(",") {
+        let (k, v) = p.split_once("=") ?? (p.copy(), String())
+        _ = held.insert(k, Tag.String(v))
+    }
+    var out = Tag.Compound(LinkedMap())
+    _ = out.insert("id", Tag.String(full))
+    _ = out.insert("properties", held)
+    return out
+}
+
+/// The ways a chunk's heights can be wrong.
+pub const LIES: [str; 14] = [
+    "all at the bottom", "all at the very top", "40 blocks too low", "100 blocks too high", "the surface alone 40 too low", "the ground alone 60 too deep", "all alike at y 64", "at random",
+    "cut short", "empty", "only the surface there", "all but the surface there", "one low column in each", "a bottom that's 5 sections off",
+]
+
+fn lie(root: mut Tag, how: usize) {
+    if how == 13 {
+        // The maps count from the chunk's lowest section, so this moves them all.
+        let y = (root.get("yPos") ?? Tag.End).as_int() ?? -4
+        _ = root.insert("yPos", Tag.Int(i32.wrap(y) - 5))
+        return
+    }
+    let maps = root.get("Heightmaps") ?? Tag.End
+    var out = Tag.Compound(LinkedMap())
+    var dice: u64 = 88172645463325252
+    for name in maps.keys() {
+        let Tag.LongArray(longs) = maps.get(name) ?? Tag.End else { continue }
+        if (how == 10 and name != "WORLD_SURFACE") or (how == 11 and name == "WORLD_SURFACE") { continue }
+        if how == 9 {
+            _ = out.insert(name.copy(), Tag.LongArray([]))
+            continue
+        }
+        var tops: List<i64> = []
+        for i in 0usize..256 { tops.push(i64.wrap((u64.wrap(longs[i / 7]) >> (u32.wrap(i % 7) * 9)) & 511)) }
+        for i in 0usize..256 {
+            dice ^= dice << 13
+            dice ^= dice >> 7
+            dice ^= dice << 17
+            let t = tops[i]
+            tops[i] = match how {
+                0 => 0,
+                1 => 511,
+                2 => t - 40,
+                3 => t + 100,
+                4 => if name == "WORLD_SURFACE" { t - 40 } else { t },
+                5 => if name == "OCEAN_FLOOR" { t - 60 } else { t },
+                6 => 128,
+                7 => i64.wrap(dice % 385),
+                12 => if i == 100 { 3 } else { t },
+                _ => t,
+            }
+            tops[i] = tops[i].max(0).min(511)
+        }
+        var packed: List<i64> = [0; 37]
+        for i in 0usize..256 { packed[i / 7] |= i64.wrap(u64.wrap(tops[i]) << (u32.wrap(i % 7) * 9)) }
+        if how == 8 { packed.truncate(20) }
+        _ = out.insert(name.copy(), Tag.LongArray(packed))
+    }
+    _ = root.insert("Heightmaps", out)
+}
+
+// Whether a mob walks straight through a block, of those the scenes use, though it's no air.
+fn in_nobodys_way(kind: String) -> bool {
+    return ["carpet", "ladder", "torch", "rail", "sign", "banner", "button", "lever", "vine", "grass ", "flower", "tripwire", "redstone_wire"].any(|w| kind.contains(w))
+}
+
+impl Scene {
+    fn at(x: i32, y: i32, z: i32) -> usize {
+        return (usize.wrap(y - FLOOR) * SIDE + usize.wrap(z)) * SIDE + usize.wrap(x)
+    }
+
+    pub fn kind(mut self, name: str) -> u16 {
+        if let i = self.kinds.position(|k| k == name) { return u16.wrap(i) }
+        self.kinds.push(String(name))
+        return u16.wrap(self.kinds.len() - 1)
+    }
+
+    /// The same as `put`, for a block that's worked out.
+    pub fn set(mut self, x: i32, y: i32, z: i32, name: String) {
+        var k = self.kinds.len()
+        if let known = self.kinds.position(|n| n == name) { k = known } else { self.kinds.push(name.copy()) }
+        let i = Scene.at(x, y, z)
+        self.ids[i] = u16.wrap(k)
+    }
+
+    pub fn put(mut self, x: i32, y: i32, z: i32, name: str) {
+        let k = self.kind(name)
+        let i = Scene.at(x, y, z)
+        self.ids[i] = k
+    }
+
+    pub fn fill(mut self, x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32, name: str) {
+        let k = self.kind(name)
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    let i = Scene.at(x, y, z)
+                    self.ids[i] = k
+                }
+            }
+        }
+    }
+
+    pub fn chunk(mut self, cx: usize, cz: usize, how: own How) {
+        self.hows[cz * 8 + cx] = how
+    }
+
+    // Sky light in the high half of each byte and block light in the low half, spread one step at a
+    // time from the brightest down.
+    fn light(self, table: Table) -> List<u8> {
+        var solid: List<bool> = []
+        var dims: List<u8> = []
+        var glows: List<u8> = []
+        for k in self.kinds {
+            let id = table.state(entry(k))
+            solid.push(id == UNKNOWN or table.kinds[usize(id)] == SOLID)
+            dims.push(if id != UNKNOWN and (table.wet[usize(id)] or k.contains("leaves")) { 1u8 } else { 0u8 })
+            glows.push(if id == UNKNOWN { 0u8 } else { table.glows[usize(id)] })
+        }
+        let n = self.ids.len()
+        let layer = SIDE * SIDE
+        var sky: List<u8> = [0; n]
+        var lamp: List<u8> = [0; n]
+        for column in 0usize..layer {
+            var level: u8 = 15
+            for up in 0usize..HIGH {
+                let i = (HIGH - 1 - up) * layer + column
+                let k = usize(self.ids[i])
+                if solid[k] { break }
+                level -= dims[k].min(level)
+                sky[i] = level
+                if level == 0 { break }
+            }
+        }
+        for i in 0usize..n { lamp[i] = glows[usize(self.ids[i])] }
+        spread(self.ids, solid, dims, mut sky)
+        spread(self.ids, solid, dims, mut lamp)
+        for i in 0usize..n { sky[i] = u8.wrap(u32(sky[i]) << 4) | lamp[i] }
+        return sky
+    }
+
+    /// Its chunks, each with where it is.
+    fn chunks(self, table: Table) -> List<(i32, i32, Tag)> {
+        let light = self.light(table)
+        var out: List<(i32, i32, Tag)> = []
+        for c in 0usize..64 {
+            let x = self.tx * 4 + i32.wrap(c % 8)
+            let z = self.tz * 4 + i32.wrap(c / 8)
+            if let root = self.root(table, light, c, x, z) { out.push((x, z, root)) }
+        }
+        return out
+    }
+
+    fn root(self, table: Table, light: List<u8>, c: usize, x: i32, z: i32) -> Tag? {
+        var status = String("minecraft:full")
+        var modern = true
+        var lit = true
+        match self.hows[c] {
+            Missing => { return none }
+            Status(s) => { status = s.copy() }
+            Names118 => { modern = false }
+            Level116 => { return some(self.old(c, x, z, true)) }
+            Level112 => { return some(self.old(c, x, z, false)) }
+            Dark => { lit = false }
+            Whole | NoMaps | NoDeep | BadIndex | BadTop | Lies(_) => {}
+        }
+        var sections: List<Tag> = []
+        for y in -4..20 {
+            if y < 3 and self.hows[c] == How.NoDeep { continue }
+            var s = Tag.Compound(LinkedMap())
+            _ = s.insert("Y", Tag.Byte(i8.wrap(y + self.lift)))
+            let (palette, packed) = self.section(c, y)
+            let broken = (y < 3 and self.hows[c] == How.BadIndex) or (y == 3 and self.hows[c] == How.BadTop)
+            let longs: List<i64> = if broken { [-1; 256] } else { packed }
+            var states = Tag.Compound(LinkedMap())
+            var list: List<Tag> = []
+            for p in palette {
+                let e = entry(p)
+                if modern {
+                    list.push(e)
+                    continue
+                }
+                var old = Tag.Compound(LinkedMap())
+                _ = old.insert("Name", Tag.String(e.as_str() ?? (e.get("id") ?? Tag.End).as_str() ?? String()))
+                if let props = e.get("properties") { _ = old.insert("Properties", props.copy()) }
+                list.push(old)
+            }
+            _ = states.insert("palette", Tag.List(list))
+            if palette.len() > 1 or broken { _ = states.insert("data", Tag.LongArray(longs)) }
+            _ = s.insert("block_states", states)
+            var biomes = Tag.Compound(LinkedMap())
+            _ = biomes.insert("palette", Tag.List([Tag.String(if y < 3 { self.deep_biome.copy() } else { String("minecraft:plains") })]))
+            _ = s.insert("biomes", biomes)
+            if lit {
+                _ = s.insert("SkyLight", Tag.ByteArray(Scene.nibbles(light, c, y, 4)))
+                _ = s.insert("BlockLight", Tag.ByteArray(Scene.nibbles(light, c, y, 0)))
+            }
+            sections.push(s)
+        }
+        var root = Tag.Compound(LinkedMap())
+        _ = root.insert("DataVersion", Tag.Int(if modern { 5141 } else { 2860 }))
+        _ = root.insert("xPos", Tag.Int(x))
+        _ = root.insert("yPos", Tag.Int(-4 + self.lift))
+        _ = root.insert("zPos", Tag.Int(z))
+        _ = root.insert(if modern { "status" } else { "Status" }, Tag.String(status))
+        _ = root.insert("isLightOn", Tag.Byte(if lit { 1 } else { 0 }))
+        _ = root.insert("sections", Tag.List(sections))
+        if self.hows[c] != How.NoMaps { _ = root.insert("Heightmaps", self.heightmaps(table, c)) }
+        if c == self.chests_in { _ = root.insert("block_entities", stock(self.chests, self.packed)) }
+        if let How.Lies(n) = self.hows[c] { lie(mut root, n) }
+        return some(root)
+    }
+
+    // A section's palette and its indexes, at the fewest bits from 4 that hold them.
+    fn section(self, c: usize, y: i32) -> (List<String>, List<i64>) {
+        var palette: List<String> = []
+        var used: List<u16> = []
+        var indexes: List<usize> = []
+        for i in 0usize..4096 {
+            let k = self.ids[Scene.place(c, y, i)]
+            let found = used.position(|u| u == k)
+            if let p = found {
+                indexes.push(p)
+                continue
+            }
+            used.push(k)
+            palette.push(self.kinds[usize(k)].copy())
+            indexes.push(used.len() - 1)
+        }
+        var bits: u32 = 4
+        while (1usize << bits) < palette.len() { bits += 1 }
+        let each = usize(64 / bits)
+        var longs: List<i64> = [0; (4096 + each - 1) / each]
+        for (i, p) in indexes.enumerate() { longs[i / each] |= i64.wrap(u64(p) << (u32.wrap(i % each) * bits)) }
+        return (palette, longs)
+    }
+
+    // Where block `i` of a chunk's section is in the scene.
+    fn place(c: usize, y: i32, i: usize) -> usize {
+        let up = usize.wrap(y + 4) * 16 + i / 256
+        return (up * SIDE + c / 8 * 16 + i / 16 % 16) * SIDE + c % 8 * 16 + i % 16
+    }
+
+    fn nibbles(light: List<u8>, c: usize, y: i32, shift: u32) -> List<i8> {
+        var out: List<i8> = [0; 2048]
+        for i in 0usize..4096 {
+            let v = (u32(light[Scene.place(c, y, i)]) >> shift) & 15
+            out[i / 2] |= i8.wrap(v << (u32.wrap(i % 2) * 4))
+        }
+        return out
+    }
+
+    fn heightmaps(self, table: Table, c: usize) -> Tag {
+
+        // What stops each kind of block's column, in the order of the maps' names below. The game looks for
+        // what's in a mob's way or wet, so it goes straight through a carpet, a ladder or a torch.
+        let stops: List<[bool; 4]> = self.kinds.map(|k| {
+            let id = table.state(entry(k))
+            let there = table.kinds[usize(id)] != AIR
+            let wet = table.wet[usize(id)]
+            let hard = there and not in_nobodys_way(k) and not (k.starts_with("water") or k.starts_with("lava"))
+            [there, hard or wet, (hard or wet) and not k.contains("leaves"), hard]
+        })
+        let names = ["WORLD_SURFACE", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR"]
+        var maps: List<List<i64>> = [[0; 37], [0; 37], [0; 37], [0; 37]]
+        for i in 0usize..256 {
+            var tops: [usize; 4] = [0; 4]
+            for y in 0usize..HIGH {
+                let k = usize(self.ids[(y * SIDE + c / 8 * 16 + i / 16) * SIDE + c % 8 * 16 + i % 16])
+                for m in 0usize..4 { if stops[k][m] { tops[m] = y + 1 } }
+            }
+            for m in 0usize..4 { maps[m][i / 7] |= i64.wrap(u64(tops[m]) << (u32.wrap(i % 7) * 9)) }
+        }
+        var out = Tag.Compound(LinkedMap())
+        for m in 0usize..4 { _ = out.insert(String(names[m]), Tag.LongArray(maps[m].copy())) }
+        return out
+    }
+
+    // A chunk as 1.16 or 1.12 wrote it, from y 0 to 255.
+    fn old(self, c: usize, x: i32, z: i32, flattened: bool) -> Tag {
+        var sections: List<Tag> = []
+        for y in 0..16 {
+            var s = Tag.Compound(LinkedMap())
+            _ = s.insert("Y", Tag.Byte(i8.wrap(y)))
+            let (palette, longs) = self.section(c, y)
+            if flattened {
+                var list: List<Tag> = []
+                for p in palette {
+                    let e = entry(p)
+                    var held = Tag.Compound(LinkedMap())
+                    _ = held.insert("Name", Tag.String(e.as_str() ?? (e.get("id") ?? Tag.End).as_str() ?? String()))
+                    if let props = e.get("properties") { _ = held.insert("Properties", props.copy()) }
+                    list.push(held)
+                }
+                _ = s.insert("Palette", Tag.List(list))
+                _ = s.insert("BlockStates", Tag.LongArray(longs))
+            } else {
+                var blocks: List<i8> = []
+                for i in 0usize..4096 {
+                    let k = self.kinds[usize(self.ids[Scene.place(c, y, i)])].copy()
+                    blocks.push(if k == "air" { 0 } else if k == "grass_block" { 2 } else if k == "dirt" { 3 } else { 1 })
+                }
+                _ = s.insert("Blocks", Tag.ByteArray(blocks))
+                _ = s.insert("Data", Tag.ByteArray([0; 2048]))
+            }
+            sections.push(s)
+        }
+        var level = Tag.Compound(LinkedMap())
+        _ = level.insert("xPos", Tag.Int(x))
+        _ = level.insert("zPos", Tag.Int(z))
+        if flattened { _ = level.insert("Status", Tag.String("full")) } else { _ = level.insert("TerrainPopulated", Tag.Byte(1)) }
+        _ = level.insert("Sections", Tag.List(sections))
+        var root = Tag.Compound(LinkedMap())
+        _ = root.insert("DataVersion", Tag.Int(if flattened { 2586 } else { 1343 }))
+        _ = root.insert("Level", level)
+        return root
+    }
+}
+
+fn spread(ids: List<u16>, solid: List<bool>, dims: List<u8>, light: mut List<u8>) {
+    var levels: List<List<u32>> = []
+    for _ in 0..16 { levels.push([]) }
+    for i in 0usize..light.len() {
+        let l = light[i]
+        if l < 2 { continue }
+        // Open sky lights nothing more than it has already, so only its edges are kept.
+        var dimmer = false
+        for d in 0usize..6 {
+            let n = beside(SIDE, i, d) else { continue }
+            if light[n] + 1 < l and not solid[usize(ids[n])] { dimmer = true }
+        }
+        if dimmer { levels[usize(l)].push(u32.wrap(i)) }
+    }
+    for down in 0usize..14 {
+        let l = 15 - down
+        var at: usize = 0
+        while at < levels[l].len() {
+            let i = usize(levels[l][at])
+            at += 1
+            if usize(light[i]) != l { continue }
+            for d in 0usize..6 {
+                let n = beside(SIDE, i, d) else { continue }
+                let k = usize(ids[n])
+                if solid[k] { continue }
+                let next = l - 1 - usize(dims[k])
+                if usize(light[n]) < next {
+                    light[n] = u8.wrap(next)
+                    levels[next].push(u32.wrap(n))
+                }
+            }
+        }
+    }
+}
+
+/// A level.dat with only what a map needs of it.
+pub fn level_dat() -> Tag ! Error {
+    return try parse_snbt(#"{Data:{LevelName:"traps",DataVersion:5141,version:19133,spawn:{pos:[I;0,64,0],dimension:"minecraft:overworld",yaw:0.0f,pitch:0.0f},SpawnX:0,SpawnY:64,SpawnZ:0}}"#)
+}
+
+/// Makes a world in `world` of these scenes, as its Overworld.
+pub fn write_world(scenes: List<Scene>, world: String, table: Table) ! Error {
+    try write_scenes(scenes, "{world}/dimensions/minecraft/overworld/region", table)
+    try NbtFile.new(try level_dat()).save("{world}/level.dat")
+}
+
+/// Writes scenes into region files in `folder`, worked out four at a time.
+pub fn write_scenes(scenes: List<Scene>, folder: String, table: Table) ! Error {
+    set_workers(4)
+    try make_dir_all(folder)
+    var from: usize = 0
+    while from < scenes.len() {
+        let to = (from + 8).min(scenes.len())
+        var made: List<List<(i32, i32, Tag)>> = []
+        for _ in from..to { made.push([]) }
+        parallel for i in 0usize..made.len() { made[i] = scenes[from + i].chunks(table) }
+        for list in made { try write_chunks(list, folder) }
+        from = to
+    }
+}
+
+/// Writes chunks into region files in `folder`.
+pub fn write_chunks(list: List<(i32, i32, Tag)>, folder: String) ! Error {
+    var open = Map<(i32, i32), RegionFile>()
+    for (x, z, root) in list {
+        let at = (x >> 5, z >> 5)
+        if not open.contains(at) { open.insert(at, try RegionFile.open("{folder}/r.{at.0}.{at.1}.mca")) }
+        if let region = mut open.find(at) { try region.write(x, z, root) }
+    }
+    for region in mut open.values() { try region.close() }
+}
+
+/// Starts the server on a world, with any more options it's given, and waits until it answers. It ends when
+/// this program does.
+pub fn serve(server: String, jar: String, world: String, port: String, more: List<String> = []) -> Child ! Error {
+    let log = "{world}.log"
+    var options: List<String> = [world.copy(), "--jar", jar.copy(), "--port", port.copy()]
+    options.extend(more)
+    let child = try Command.new(server).args(options).stdout(Stdio.File(log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()
+    for _ in 0..600 {
+        unsafe { thread.sleep(20000000) }
+        if child.try_wait() != none { fail "the server stopped as it started; see {log}" }
+        if let ok(_) = ask("http://127.0.0.1:{port}/world.json") { return child }
+    }
+    child.kill()
+    fail "the server didn't answer in time; see {log}"
+}
