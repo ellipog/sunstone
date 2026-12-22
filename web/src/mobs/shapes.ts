@@ -330,4 +330,6 @@ export interface Mob {
   light?: number;
   name?: string;
   look?: Json;
+  /** Whether it's a player whom others aren't told of. */
+  hidden?: boolean;
 }

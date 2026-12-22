@@ -3,16 +3,59 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- A key that signs someone in leaves the address bar before anything is loaded. src/ui/account.ts uses it. -->
+<script>{const k=/[#&]key=([^&]*)/.exec(location.hash);if(k){window.signInKey=k[1];history.replaceState(null,"",location.pathname+location.search+location.hash.replace(k[0],"").replace(/^&/,"#"))}}</script>
 <meta name="theme-color" content="#c3dbe8">
 <title>Sunstone</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M11 2h10l9 9v10l-9 9H11l-9-9V11z' fill='%23e9f1f3' stroke='%2317384a' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M10 10h12v12H10z' fill='%23f2b134'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/style.css">
+<!-- Until the styles are in there's only one line of text. A script or styles that don't come are asked for again,
+     after a pause that's longer each time and never quite the same, since no other script runs then. -->
+<style>.bare body{margin:0;background:#c3dbe8;color:#17384a}.bare body>:not(#status){display:none}.bare #status{position:fixed;inset:46% 16px auto;text-align:center;text-wrap:balance;font:500 17px/1.35 system-ui,sans-serif}</style>
+<script>
+{
+  const root = document.documentElement, tries = {};
+  let dressed, first;
+  root.classList.add("bare");
+  window.styled = new Promise((done) => (dressed = done));
+  const say = (text) => {
+    const line = document.getElementById("status");
+    if (!line) return addEventListener("DOMContentLoaded", () => say(text), { once: true });
+    first ??= line.textContent;
+    line.textContent = text ?? first;
+  };
+  window.came = (e) => {
+    // Something in between may have answered in its place, with a page of its own.
+    if (e.src ? !window.began : !e.sheet?.cssRules.length) return again(e);
+    if (e.href) root.classList.remove("bare"), dressed();
+    if (tries[e.tagName]) say();
+  };
+  window.again = (e) => {
+    const n = (tries[e.tagName] = (tries[e.tagName] ?? 0) + 1);
+    say("Part of the map didn't come. Trying again in a moment.");
+    const go = () => {
+      clearTimeout(timer);
+      removeEventListener("online", go);
+      const next = document.createElement(e.tagName);
+      next.onload = () => came(next);
+      next.onerror = () => again(next);
+      if (e.src) next.src = e.src;
+      else next.rel = "stylesheet", next.href = e.href;
+      e.replaceWith(next);
+    };
+    const timer = setTimeout(go, Math.min(10000, 500 * 1.8 ** n) * (0.6 + Math.random() * 0.8));
+    addEventListener("online", go);
+  };
+}
+</script>
+<link rel="stylesheet" href="/style.css" onload="came(this)" onerror="again(this)">
 </head>
-<!-- The words are in src/ui/words.ts. Only the first line is here, so it shows before any script runs. -->
+<!-- The words are in src/ui/words.ts. Only the first line is here, so it shows before any script runs, and the one above. -->
 <body class="loading">
 <canvas id="map" tabindex="0" role="application" data-name="map"></canvas>
 <svg id="mark" aria-hidden="true"><path id="mark-line"/></svg>
+<div id="glass" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 
+<div id="top">
 <div id="where">
   <header id="place" class="slab" role="group" data-name="place.group">
     <h1 id="world"></h1>
@@ -26,7 +69,37 @@
     </form>
     <p id="at-wrong" role="alert" hidden></p>
   </header>
+</div>
+
+<div id="news">
   <p id="notice" class="slab" role="status" hidden></p>
+  <div id="told" class="slab" hidden>
+    <p id="told-text" role="status"></p>
+    <button id="told-close" type="button" class="close" data-name="account.close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
+  </div>
+</div>
+
+<div id="people" class="slab" role="group" data-name="people.group" hidden>
+  <button id="show-people" type="button" aria-expanded="false" aria-controls="people-panel">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.500 2.500h11v11h-11z"/><path class="fill" d="M4.500 7h2.500v2.500H4.500zM9 7h2.500v2.500H9z"/></svg>
+    <span id="people-name"></span>
+    <span id="people-count"></span>
+    <span id="people-badge" hidden></span>
+  </button>
+  <div id="people-panel" hidden>
+    <p id="people-some" hidden></p>
+    <ul id="people-list"></ul>
+    <div id="account" hidden>
+      <span id="account-name"></span>
+      <button id="sign-out" type="button" data-say="account.signOut"></button>
+    </div>
+  </div>
+  <div id="follow" hidden>
+    <canvas id="follow-face" width="8" height="8" aria-hidden="true"></canvas>
+    <span><small data-say="people.following"></small> <b id="follow-name"></b></span>
+    <button id="follow-stop" type="button" class="close" data-name="people.stop" data-title="people.stop"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
+  </div>
+</div>
 </div>
 
 <div id="pick" class="slab" role="group" data-name="card.group" hidden>
@@ -34,9 +107,13 @@
   <button id="pick-close" type="button" class="close" data-name="card.close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
   <span id="pick-at"></span>
   <span id="pick-biome"></span>
-  <button id="pick-copy" type="button" data-say="card.copy"></button>
+  <div id="pick-does">
+    <button id="pick-copy" type="button" data-say="card.copy"></button>
+    <button id="pick-follow" type="button" data-say="people.follow" hidden></button>
+  </div>
 </div>
 
+<div id="foot">
 <div id="controls">
   <aside id="hint" class="slab" data-name="hint.group" hidden>
     <ul>
@@ -115,8 +192,28 @@
     <div class="bar" id="modes">
     <button id="walk" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.500v3M8 6v5M4.500 7.500h7M8 11l-2.500 3.500M8 11l2.500 3.500"/><rect x="6.500" y="1.500" width="3" height="3"/></svg><span id="walk-label" data-say="walk.enter"></span></button>
     <button id="show-looks" type="button" aria-expanded="false" aria-controls="looks" data-say="looks.open"></button>
+    <button id="show-past" type="button" aria-expanded="false" aria-controls="past" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><path class="fill" d="M3.500 2h3L4 14H1z"/><path class="fill" d="M8.500 2h2L8 14H6z"/><path d="M12.300 2.700h2L12 13.300h-2z"/></svg><span data-say="past.open"></span></button>
     </div>
   </div>
+</div>
+
+<section id="past" class="slab" data-name="past.group" hidden>
+  <button id="play" type="button" class="strong" data-name="past.play"><svg viewBox="0 0 16 16" aria-hidden="true"><path class="fill play" d="M4 2.500v11l9.500-5.500z"/><path class="fill pause" d="M3.500 2.500h3.200v11H3.500zM9.300 2.500h3.200v11H9.300z"/></svg></button>
+  <p id="when"><strong id="when-day"></strong> <span id="when-ago"></span></p>
+  <button id="to-now" type="button" data-say="past.back" hidden></button>
+  <button id="past-close" type="button" class="close" data-name="past.close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"/></svg></button>
+  <div id="days" role="slider" tabindex="0" data-name="past.slider" aria-valuemin="0">
+    <svg id="layers" aria-hidden="true">
+      <defs><clipPath id="grown-part"><path id="grown-edge"/></clipPath><clipPath id="core-part"><path id="core-edge"/></clipPath></defs>
+      <g clip-path="url(#core-part)">
+        <path id="core" class="odd"/><path id="core-even" class="even"/>
+        <g clip-path="url(#grown-part)" class="grown"><path id="grown" class="odd"/><path id="grown-even" class="even"/></g>
+      </g>
+      <path id="day-handle"/>
+    </svg>
+  </div>
+  <div id="ends" aria-hidden="true"><span id="first-day"></span><span data-say="past.now"></span></div>
+</section>
 </div>
 
 <div id="aim" aria-hidden="true"></div>
@@ -163,6 +260,6 @@
 <div id="status" role="status">Reading the world</div>
 <button id="again" type="button" class="strong" data-say="failed.again" hidden></button>
 <p id="said" class="unseen" aria-live="polite"></p>
-<script src="/main.js" defer></script>
+<script src="/main.js" defer onload="came(this)" onerror="again(this)"></script>
 </body>
 </html>

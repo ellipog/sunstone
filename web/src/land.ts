@@ -1,7 +1,9 @@
 // The land past the blocks, and under those still loading: each region's overview as pictures of its
 // heights, colours and slopes, the shadow it casts, and the mist over what nobody has explored.
+import { passes, pauseBefore, spread } from "./again";
 import { inView, type Mat4, type Vec3 } from "./math";
 import { type Around, Brush, CELLS, type Ground, NOWHERE, type Pictures, ROCKY } from "./paint";
+import { OVERVIEW } from "./past";
 import type { Blocks } from "./ready";
 import { FIRST_FAR, HALVE_FRAGMENT, landVertex, LAND_FRAGMENT, link, OVER, type Program, SHADE_FRAGMENT, UNITS, WHOLE_VERTEX } from "./shaders";
 import { REGION, readOverview, TILE } from "./tile";
@@ -549,6 +551,8 @@ export class Land {
   private readonly failed = new Map<number, { tries: number; again: number }>();
   private readonly empty = new Set<number>();
   private path = (x: number, z: number) => `/overview/${x}/${z}`;
+  /** The tags of the versions that are in. */
+  private readonly tags = new Map<number, string>();
   private counted = 0;
   private wantedAt = -1e9;
   private missing = 0;
@@ -636,6 +640,7 @@ export class Land {
   /** Takes over what another holds of the world, to paint it anew with other limits. */
   takeFrom(other: Land) {
     this.path = other.path;
+    for (const [key, tag] of other.tags) this.tags.set(key, tag);
     this.level = other.level;
     this.roofed = other.roofed;
     for (const r of other.regions.values()) this.paint({ ...blank(r.x, r.z, r.ground), shown: r.shown }, r.ground);
@@ -744,6 +749,44 @@ export class Land {
 
   // Loading.
 
+  /** The regions whose overviews are in, the nearest to a place first, with the tag of each. */
+  held(x: number, z: number): { level: number; x: number; z: number; tag?: string }[] {
+    const off = (r: Region) => Math.hypot((r.x + 0.5) * REGION - x, (r.z + 0.5) * REGION - z);
+    return [...this.regions].sort((a, b) => off(a[1]) - off(b[1])).map(([key, r]) => ({ level: OVERVIEW, x: r.x, z: r.z, tag: this.tags.get(key) }));
+  }
+
+  /** Takes in a region's overview, or that there's nothing of it, and swaps it in once it's painted. */
+  give(x: number, z: number, buffer: ArrayBuffer | null, tag: string) {
+    const key = keyOf(x, z);
+    // One on its way from before would come after this one, and be older.
+    this.flying.get(key)?.abort();
+    this.flying.delete(key);
+    this.stale.delete(key);
+    this.settle(key, x, z, buffer, tag);
+    this.wantedAt = -1e9;
+    this.wake();
+  }
+
+  private settle(key: number, x: number, z: number, buffer: ArrayBuffer | null, tag: string | undefined) {
+    this.failed.delete(key);
+    this.empty.delete(key);
+    const had = this.regions.get(key);
+    if (!buffer) {
+      this.empty.add(key);
+      if (had) this.drop(key, had);
+      return;
+    }
+    const { biomes, ...o } = readOverview(buffer);
+    const cells = Uint8Array.from({ length: CELLS * CELLS }, (_, i) => biomes[(i >> 7) * 4 * REGION + (i & 127) * 4]);
+    const ground: Ground = { grain: 1, side: REGION, ...o, cells };
+    // One that hasn't been painted yet is out of date by now.
+    const waits = this.jobs.findIndex((j) => keyOf(j.region.x, j.region.z) === key);
+    if (waits >= 0) this.jobs.splice(waits, 1);
+    if (tag) this.tags.set(key, tag);
+    else this.tags.delete(key);
+    this.paint(had ?? blank(x, z, ground), ground);
+  }
+
   /** Fetches those overviews again, and swaps each in once it's painted. */
   refresh(regions: [number, number][]) {
     for (const [x, z] of regions) {
@@ -800,34 +843,24 @@ export class Land {
     this.stale.delete(key);
     try {
       const res = await fetch(this.path(x, z), { signal: abort.signal });
-      if (res.status === 503) {
-        // The game is halfway through saving a chunk there. What's drawn stays until it's done.
+      if (passes(res.status)) {
+        // The game is halfway through saving a chunk there, or the server is starting. What's drawn stays until it's done.
         this.stale.add(key);
-        this.failed.set(key, { tries: 0, again: performance.now() + Math.min(5, Number(res.headers.get("retry-after")) || 1) * 1000 });
+        this.failed.set(key, { tries: 0, again: performance.now() + Math.min(5, Number(res.headers.get("retry-after")) || 1) * spread(1000) });
         return;
       }
       if (res.status !== 200 && res.status !== 204) throw new Error(`the server answered ${res.status}`);
 
       const buffer = res.status === 200 ? await res.arrayBuffer() : null;
       if (abort.signal.aborted) return;
-      this.failed.delete(key);
       this.away = false;
-      const had = this.regions.get(key);
-      if (!buffer) {
-        this.empty.add(key);
-        if (had) this.drop(key, had);
-      } else {
-        const { biomes, ...o } = readOverview(buffer);
-        const cells = Uint8Array.from({ length: CELLS * CELLS }, (_, i) => biomes[(i >> 7) * 4 * REGION + (i & 127) * 4]);
-        const ground: Ground = { grain: 1, side: REGION, ...o, cells };
-        this.paint(had ?? blank(x, z, ground), ground);
-      }
+      this.settle(key, x, z, buffer, /\d+/.exec(res.headers.get("etag") ?? "")?.[0]);
     } catch (e) {
       if (abort.signal.aborted) return;
       // No answer at all is a server that's gone away. Any other failure is this region's own.
       if (e instanceof TypeError) this.away = true;
       const tries = (this.failed.get(key)?.tries ?? 0) + 1;
-      this.failed.set(key, { tries, again: performance.now() + Math.min(20000, 700 * 2 ** tries) });
+      this.failed.set(key, { tries, again: performance.now() + pauseBefore(tries) });
       if (tries === 1) console.warn(`Overview ${x}, ${z}: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       if (this.flying.get(key) === abort) this.flying.delete(key);
@@ -933,6 +966,7 @@ export class Land {
     this.full.give(key);
     this.coarse.give(key);
     this.stale.delete(key);
+    this.tags.delete(key);
     this.mist.set(r.x, r.z, null);
     for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) if (dx || dz) this.measureMist(r.x + dx, r.z + dz);
   }

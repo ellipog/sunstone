@@ -1,4 +1,6 @@
 // The map: what's loaded, what's drawn, and where it's looked at from.
+import { bytes, insist, json, pauseBefore, Refused } from "./again";
+import { Crew } from "./crew";
 import { FLUID, plainName, SOLID } from "./look";
 import { keyOf, Land, type LandLimits } from "./land";
 import { clamp, dot, inView, looking, type Mat4, mix, multiply, orthographic, perspective, smooth, undo, unit, type Vec3, cross } from "./math";
@@ -7,6 +9,7 @@ import { HIGH } from "./rays/grid";
 import { AROUND, Tracer } from "./rays/tracer";
 import { type Look, lookOf, USUAL } from "./looks";
 import { FaceStore, type Kept } from "./faces/store";
+import { NOTHING_THERE, type Part, type Place, Reel } from "./past";
 import { Blocks, tablesOf } from "./ready";
 import {
   BLOCK_VERTEX, blockFragment, CURTAIN_FRAGMENT, CURTAIN_VERTEX, link, MIST_FRAGMENT, MIST_VERTEX, type Program, SCENE_SIZE, SHADOW_VERTEX, shadowFragment, SKY_FRAGMENT, SKY_VERTEX, UNITS,
@@ -14,7 +17,7 @@ import {
 } from "./shaders";
 import { animate, noise, type Pattern, play, sharpen, sizeOf, type Textures, upload } from "./textures";
 import { blockAt, readTile, REGION, type Tile, TILE } from "./tile";
-import type { FromWorker, ToWorker } from "./worker";
+import type { FromWorker } from "./worker";
 
 export interface Dimension {
   id: string;
@@ -59,6 +62,8 @@ export interface Found {
   z: number;
   name: string;
   biome: string;
+  /** Which player it is, if it's one. */
+  player?: number;
 }
 
 export interface Tally {
@@ -116,7 +121,7 @@ export interface MapLayer {
   /** Draws what casts a shadow, with the shadow map's own view in `frame.view`. */
   cast?(frame: LayerFrame): void;
   /** What's under a pixel, nearest first, for a click. */
-  find?(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3 } | null;
+  find?(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3; player?: number } | null;
   /** The context was lost and made again: everything on the graphics card is gone. */
   restore?(gl: WebGL2RenderingContext): void;
 }
@@ -172,6 +177,14 @@ interface Held {
   curtains: { array: WebGLVertexArrayObject; corners: WebGLBuffer; from: number[] } | null;
 }
 
+/** A tile that's ready to be drawn, with what's asked about it. */
+interface Kit {
+  held: Held;
+  tile: Tile;
+  low: number;
+  top: number;
+}
+
 /**
  * A square of the world at one level: 64 cells across, of 1, 2, 4 or 8 blocks. The four squares a
  * level finer over the same ground are its kids. What's drawn is worked out from the top down, and
@@ -192,6 +205,8 @@ interface Node {
   got: boolean;
   /** Whether it's to be fetched again. What's held is drawn until then. */
   stale: boolean;
+  /** The tag of the version it had last, if the server told of one. */
+  tag: string;
   id: number;
   worker: number;
   tries: number;
@@ -264,6 +279,8 @@ const NO_GROUND = new Float32Array(16).fill(-Infinity);
 /** For a tile with nothing finer over any of its squares. */
 const NONE_OVER = new Float32Array(64);
 
+const shelfKey = (level: number, x: number, z: number, tag: string) => `${level},${x},${z},${tag}`;
+
 /** How many tiles a server is taken to make at once. */
 const AT_ONCE = 4;
 /** How many milliseconds without an answer say that a server is slow. */
@@ -322,6 +339,24 @@ export class SunMap {
   private looks: Look = lookOf(null);
   /** The look that's chosen, until its shaders are compiled. */
   private nextLook: Look | null = null;
+
+  /** Shows the world as it was at another moment. */
+  readonly past: Reel<Kit>;
+  /** The moment that's shown, in milliseconds since 1970, or 0 for now. */
+  private moment = 0;
+  /**
+   * Whether someone goes through the days. The view then keeps its height while the ground under it is built
+   * on, and what's been shown is kept, up to a share of the room there is.
+   */
+  private leafs = false;
+  private readonly shelf = new Map<string, Kit>();
+  private shelved = 0;
+  private steady: { x: number; z: number } | null = null;
+  /**
+   * Whom the view goes along with, while it does: where they are, asked before each frame, or `null` when
+   * that isn't known any more.
+   */
+  leader: (() => Vec3 | null) | null = null;
 
   private readonly dimensions: Dimension[];
   private readonly numbered: boolean;
@@ -417,7 +452,7 @@ export class SunMap {
     /** What everything is drawn with, for layers too. It stays the same when its context is lost and comes back. */
     readonly gl: WebGL2RenderingContext,
     readonly world: World,
-    private readonly workers: Worker[],
+    private readonly workers: Crew,
   ) {
     this.numbered = world.dimensions !== undefined && world.dimensions.length > 0;
     this.dimensions = this.numbered ? world.dimensions! : [{ id: "minecraft:overworld", name: "Overworld", sky: true, regions: world.regions }];
@@ -426,17 +461,14 @@ export class SunMap {
     this.view = { x: world.spawn[0], y: world.spawn[1], z: world.spawn[2], far: 190, turn: -0.62, tilt: 0.62 };
     this.goal = { ...this.view };
     this.last = { ...this.view };
-    this.busy = workers.map(() => 0);
+    this.busy = Array.from({ length: workers.size }, () => 0);
+    this.past = this.reel();
     this.build();
     this.settle(0);
     this.known = this.learn();
     this.landed = new Promise((done) => (this.showed = done));
 
-    for (const w of workers) {
-      w.onmessage = ({ data }: MessageEvent<FromWorker>) => {
-        this.hear(data);
-      };
-    }
+    workers.onmessage = (m) => this.hear(m);
     canvas.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
       this.lost = true;
@@ -448,11 +480,12 @@ export class SunMap {
     new ResizeObserver(() => this.wake()).observe(canvas);
   }
 
-  static async open(canvas: HTMLCanvasElement): Promise<SunMap> {
+  /** Opens the map. `known` is world.json, for a page that has asked for it already. */
+  static async open(canvas: HTMLCanvasElement, known?: Promise<World>): Promise<SunMap> {
     // Workers take a while to start, and so does the server's answer, so neither waits for the other.
     const count = clamp((navigator.hardwareConcurrency || 4) - 2, 1, 4);
-    const workers = Array.from({ length: count }, () => new Worker(`/worker.js${VERSION}`));
-    const world = get("/world.json").then((r) => r.json() as Promise<World>);
+    const workers = new Crew(count, `/worker.js${VERSION}`);
+    const world = known ?? insist("/world.json", json<World>);
     // The page stops for the graphics card here, so it does while there's nothing else to do. What it's
     // asked about later would wait for every shader before it.
     const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" });
@@ -472,11 +505,25 @@ export class SunMap {
   /** Whether every shader is compiled. */
   private built = false;
 
+  // One of the files the server made from the jar, for as long as it takes to come.
+  private async file(name: "blocks" | "textures" | "moving"): Promise<ArrayBuffer> {
+    try {
+      return await insist(this.world.assets[name], bytes);
+    } catch (e) {
+      if (!(e instanceof Refused)) throw e;
+      const { assets } = await insist("/world.json", json<World>, { cache: "no-store" });
+      if (assets[name] === this.world.assets[name]) throw e;
+      // The server has started again with another jar or pack since, and nothing that's here goes with that.
+      location.reload();
+      return new Promise(() => {});
+    }
+  }
+
   private async learn(): Promise<void> {
-    void this.dress();
-    const tables = tablesOf(await (await get(this.world.assets.blocks)).arrayBuffer());
+    this.dress().catch((e) => console.error(e));
+    const tables = tablesOf(await this.file("blocks"));
     // A copy each, which takes a worker less time than working through anything would.
-    for (const w of this.workers) w.postMessage({ tables } satisfies ToWorker);
+    for (let i = 0; i < this.workers.size; i++) this.workers.post(i, { tables });
     this.blocks = new Blocks(tables);
     this.land.equip(this.blocks);
     this.nextLand?.equip(this.blocks);
@@ -486,18 +533,9 @@ export class SunMap {
   private async dress(): Promise<void> {
     this.textures = null;
     this.enlivened = false;
-    for (;;) {
-      try {
-        const file = await (await get(this.world.assets.textures)).arrayBuffer();
-        if (this.gl.isContextLost()) return;
-        this.textures = upload(this.gl, file);
-        break;
-      } catch (e) {
-        if (!(e instanceof TypeError)) throw e;
-        // The server's away, so this waits for it.
-        await new Promise((r) => setTimeout(r, 2000));
-      }
-    }
+    const file = await this.file("textures");
+    if (this.gl.isContextLost()) return;
+    this.textures = upload(this.gl, file);
     sharpen(this.gl, this.textures.texture, this.settings.sharp);
     this.wake();
   }
@@ -512,11 +550,15 @@ export class SunMap {
     if (!textures || this.enlivened || !this.tally.ready) return;
     this.enlivened = true;
     try {
-      animate(textures, await (await get(this.world.assets.moving)).arrayBuffer());
+      const file = await this.file("moving");
+      // Others may have taken their place, when the graphics card lost everything meanwhile.
+      if (this.textures !== textures) return;
+      animate(textures, file);
       this.movers = new Set(textures.moving.map((m) => m.layer));
       this.wake();
-    } catch {
-      this.enlivened = false;
+    } catch (e) {
+      // Everything stands still then, which is no reason to ask for it in every frame.
+      console.warn(e);
     }
   }
 
@@ -671,6 +713,8 @@ export class SunMap {
 
   /** Fetches those tiles and overviews again, and swaps each in once it's ready. */
   refresh(tiles: [number, number][], regions: [number, number][]) {
+    // The past stays as it was, and all of now is asked about again when it's come back to.
+    if (this.moment) return;
     const list = this.dimensions[this.at].regions;
     for (const [x, z] of regions) {
       if (this.there.has(keyOf(x, z))) continue;
@@ -690,6 +734,161 @@ export class SunMap {
     }
     this.land.refresh(regions);
     this.wake();
+  }
+
+  // The past.
+
+  /** Whether someone goes through the days. Closed, it lets go of what was kept for that. */
+  set browsing(on: boolean) {
+    this.leafs = on;
+    this.steady = null;
+    if (on) return;
+    for (const kit of this.shelf.values()) this.scrap(kit);
+    this.shelf.clear();
+    this.shelved = 0;
+  }
+
+  get browsing(): boolean {
+    return this.leafs;
+  }
+
+  private reel(): Reel<Kit> {
+    return new Reel<Kit>({
+      dimension: () => this.at,
+      needed: (coarser) => this.needed(coarser),
+      land: () => this.land.held(this.view.x, this.view.z),
+      unpack: (id, { level, x, z }, packed) => {
+        this.workers.post(-id % this.workers.size, { id, x, z, level, packed }, [packed]);
+      },
+      make: ({ level, x, z }, answer) => this.made(this.node(level, x, z), answer as FromWorker),
+      scrap: (kit) => this.scrap(kit),
+      turn: (moment, parts) => this.turnTo(moment, parts),
+      paint: (x, z, overview, tag) => this.land.give(x, z, overview, tag),
+      wake: () => this.wake(),
+    });
+  }
+
+  // The tiles that are drawn for the view once all are in, each as many levels up as it's told.
+  private needed(coarser: number): Place[] {
+    const s = this.sight;
+    if (!s || this.leaving) return [];
+    const last = this.numbered ? LEVELS : 0;
+    const limits = this.limits();
+    const found = new Map<string, Place & { off: number }>();
+    this.eachRoot(s, limits[last], (root) => {
+      const visit = (n: Node) => {
+        const as = this.reckon(n, s);
+        if (!this.inSightOf(s, n) || (n.level === last && as >= limits[last])) return;
+        if (n.level > 0 && as < limits[n.level - 1]) {
+          n.aimed = this.pass;
+          this.kidsOf(n).forEach(visit);
+          return;
+        }
+        const up = Math.min(last - n.level, coarser);
+        const [level, x, z] = [n.level + up, n.x >> up, n.z >> up];
+        const name = `${level},${x},${z}`;
+        if (!found.has(name)) found.set(name, { level, x, z, tag: this.versionAt(level, x, z), off: Math.hypot(n.across, n.down) });
+      };
+      visit(root);
+    });
+    return [...found.values()].sort((a, b) => a.off - b.off);
+  }
+
+  // The tag of what the page has of a tile, on the screen or kept, or nothing if it has none.
+  private versionAt(level: number, x: number, z: number): string | undefined {
+    const n = this.findNode(level, x, z);
+    if (!n?.tag) return undefined;
+    return n.held || n.tag === NOTHING_THERE || this.shelf.has(shelfKey(level, x, z, n.tag)) ? n.tag : undefined;
+  }
+
+  private findNode(level: number, x: number, z: number, make = false): Node | undefined {
+    const up = LEVELS - level;
+    const key = keyOf(x >> up, z >> up);
+    let n = this.roots.get(key);
+    if (!n && make) this.roots.set(key, (n = this.node(LEVELS, x >> up, z >> up)));
+    while (n && n.level > level) {
+      const down = n.level - 1 - level;
+      const kids: Node[] | null = make ? this.kidsOf(n) : n.kids;
+      n = kids?.find((k) => k.x === x >> down && k.z === z >> down);
+    }
+    return n;
+  }
+
+  // Shows a moment with these tiles. What was shown before goes on the shelf, for when it's come back to. Only
+  // what has come into view since they were asked for stays as it is until its own answer comes, for there to
+  // be no hole.
+  private turnTo(moment: number, parts: Part<Kit>[]) {
+    for (const n of [...this.byId.values()]) this.stop(n);
+    this.moment = moment;
+    const now = performance.now();
+    const ready = parts.map((part) => {
+      const { level, x, z } = part.at;
+      const n = this.findNode(level, x, z, true)!;
+      if (part.made !== undefined) return { n, kit: part.made, tag: part.tag! };
+      // The version it had, on the screen or on the shelf. Where the server couldn't say, what's there stays.
+      const tag = part.tag ?? n.tag;
+      const kit = n.held && n.tag === tag ? this.lift(n) : this.takeDown(shelfKey(level, x, z, tag));
+      return { n, kit, tag, unsure: part.tag === undefined || (!kit && tag !== NOTHING_THERE) };
+    });
+    const own = new Set(ready.map((r) => r.n));
+    const clear = (n: Node, under: boolean): boolean => {
+      const mine = own.has(n);
+      let over = mine;
+      for (const k of n.kids ?? []) over = clear(k, under || mine) || over;
+      n.tries = 0;
+      n.again = 0;
+      if (!mine && !under && !over && n.held && this.inSightOf(this.sight, n)) {
+        n.stale = true;
+        return false;
+      }
+      this.putAway(n);
+      n.got = n.stale = false;
+      return over;
+    };
+    this.roots.forEach((n) => clear(n, false));
+    for (const { n, kit, tag, unsure } of ready) {
+      n.tag = tag;
+      // One that's missing is asked for by itself, as when the view moves.
+      n.got = !unsure || kit !== null;
+      n.stale = unsure === true && n.got;
+      n.used = now;
+      if (kit) this.place(n, kit, 1);
+    }
+    this.cast = null;
+    this.wake();
+  }
+
+  /** What comes after an address for the moment that's shown. */
+  private get whenShown(): string {
+    return this.moment ? `?at=${this.moment}` : "";
+  }
+
+  private takeDown(key: string): Kit | null {
+    const kit = this.shelf.get(key);
+    if (!kit) return null;
+    this.shelf.delete(key);
+    this.shelved -= kit.held.bytes;
+    return kit;
+  }
+
+  // Takes a tile off the screen. It's kept for a while if someone goes through the days, and else let go of.
+  private putAway(n: Node) {
+    const kit = this.lift(n);
+    if (!kit) return;
+    if (!this.leafs || !n.tag) {
+      this.scrap(kit);
+      return;
+    }
+    const key = shelfKey(n.level, n.x, n.z, n.tag);
+    const twin = this.takeDown(key);
+    if (twin) this.scrap(twin);
+    this.shelf.set(key, kit);
+    this.shelved += kit.held.bytes;
+    const most = this.settings.room * 1048576 * 0.35;
+    for (const [old] of this.shelf) {
+      if (this.shelved <= most) break;
+      this.scrap(this.takeDown(old)!);
+    }
   }
 
   // Frames.
@@ -887,7 +1086,7 @@ export class SunMap {
       if (!f || f.distance >= nearest) continue;
       nearest = f.distance;
       const [x, y, z] = f.at.map(Math.floor);
-      found = { x, y, z, name: f.name, biome: this.biome(x, z) };
+      found = { x, y, z, name: f.name, biome: this.biome(x, z), player: f.player };
     }
     this.wake();
     return found;
@@ -1018,6 +1217,9 @@ export class SunMap {
   private async restore() {
     const old = this.land;
     this.nextLand = null;
+    this.shelf.clear();
+    this.shelved = 0;
+    this.past.drop();
     const held = (n: Node) => {
       n.held = null;
       n.tile = null;
@@ -1052,7 +1254,7 @@ export class SunMap {
   private landOf(dimension: number): { path: (x: number, z: number) => string; level: number } {
     const { id } = this.dimensions[dimension];
     return {
-      path: this.numbered ? (x, z) => `/overview/${dimension}/${x}/${z}` : (x, z) => `/overview/${x}/${z}`,
+      path: this.numbered ? (x, z) => `/overview/${dimension}/${x}/${z}${this.whenShown}` : (x, z) => `/overview/${x}/${z}`,
       level: id === "minecraft:the_nether" ? 32 : id === "minecraft:the_end" ? 40 : 62,
     };
   }
@@ -1067,6 +1269,11 @@ export class SunMap {
   private cross(to: number) {
     this.leaving = null;
     this.arriving = performance.now();
+    this.past.drop();
+    for (const kit of this.shelf.values()) this.scrap(kit);
+    this.shelf.clear();
+    this.shelved = 0;
+    this.steady = null;
     for (const [key, n] of this.roots) {
       this.free(n);
       this.roots.delete(key);
@@ -1087,7 +1294,7 @@ export class SunMap {
   private node(level: number, x: number, z: number): Node {
     const cell = 1 << level;
     return {
-      level, x, z, cell, wide: TILE * cell, kids: null, held: null, tile: null, low: 0, top: 0, got: false, stale: false, id: 0, worker: 0, tries: 0, again: 0,
+      level, x, z, cell, wide: TILE * cell, kids: null, held: null, tile: null, low: 0, top: 0, got: false, stale: false, tag: "", id: 0, worker: 0, tries: 0, again: 0,
       split: false, into: 0, cover: new Float32Array(Math.max(4, cell * cell)), pieces: null, off: 0, across: 0, down: 0, sight: false,
       wanted: 0, aimed: 0, seen: 0, worth: 0, gain: 0, target: 0, leaf: false, root: null, among: 0, used: 0,
     };
@@ -1110,7 +1317,7 @@ export class SunMap {
   }
 
   private stop(n: Node) {
-    this.workers[n.worker].postMessage({ stop: n.id } satisfies ToWorker);
+    this.workers.post(n.worker, { stop: n.id });
     this.byId.delete(n.id);
     // One whose answer is already here is no longer under way.
     if (!this.arrived.some((m) => m.id === n.id)) {
@@ -1121,15 +1328,38 @@ export class SunMap {
   }
 
   private release(n: Node) {
-    this.faces.drop(n.held!.kept);
-    this.gl.deleteVertexArray(n.held!.curtains?.array ?? null);
-    this.gl.deleteBuffer(n.held!.curtains?.corners ?? null);
+    const kit = this.lift(n);
+    if (kit) this.scrap(kit);
+    n.got = false;
+  }
+
+  // Takes what a node shows off it, as it is.
+  private lift(n: Node): Kit | null {
+    if (!n.held || !n.tile) return null;
+    const kit: Kit = { held: n.held, tile: n.tile, low: n.low, top: n.top };
     this.tally.tiles--;
-    this.tally.faces -= n.held!.faces;
+    this.tally.faces -= n.held.faces;
     n.held = null;
     n.tile = null;
-    n.got = false;
     n.into = 0;
+    return kit;
+  }
+
+  private place(n: Node, kit: Kit, into: number) {
+    n.held = kit.held;
+    n.tile = kit.tile;
+    n.low = kit.low;
+    n.top = kit.top;
+    n.into = into;
+    n.used = performance.now();
+    this.tally.tiles++;
+    this.tally.faces += kit.held.faces;
+  }
+
+  private scrap(kit: Kit) {
+    this.faces.drop(kit.held.kept);
+    this.gl.deleteVertexArray(kit.held.curtains?.array ?? null);
+    this.gl.deleteBuffer(kit.held.curtains?.corners ?? null);
   }
 
   // How far off each level gives way to the next coarser one, where on the screen aside: when its
@@ -1455,13 +1685,16 @@ export class SunMap {
       this.busy[n.worker]++;
       n.stale = false;
       this.byId.set(n.id, n);
-      const path = !this.numbered ? undefined : n.level === 0 ? `/tile/${this.at}/${n.x}/${n.z}` : `/tile/${this.at}/${n.level}/${n.x}/${n.z}`;
-      this.workers[n.worker].postMessage({ id: n.id, x: n.x, z: n.z, path, level: n.level } satisfies ToWorker);
+      const path = !this.numbered ? undefined : `/tile/${this.at}/${n.level === 0 ? "" : `${n.level}/`}${n.x}/${n.z}${this.whenShown}`;
+      // The browser keeps today's by itself, and knows what it has. Another moment has another address.
+      const tag = this.moment ? this.versionAt(n.level, n.x, n.z) : undefined;
+      this.workers.post(n.worker, { id: n.id, x: n.x, z: n.z, path, level: n.level, tag });
     }
   }
 
   // An answer from a worker. The next one is sent for at once, and this one waits for a frame.
   private hear(m: FromWorker) {
+    if (this.past.hear(m.id, m)) return;
     const n = this.byId.get(m.id);
     if (n) {
       this.under = Math.max(0, this.under - 1);
@@ -1511,6 +1744,7 @@ export class SunMap {
       n.kids?.forEach(walk);
     };
     this.roots.forEach(walk);
+    bytes += this.shelved;
     const room = this.settings.room * 1048576;
     idle.sort((a, b) => a.used - b.used);
     for (const n of idle) {
@@ -1540,7 +1774,7 @@ export class SunMap {
     if (m.failed) {
       if (!n.tries++) this.tally.failed++;
       n.stale = n.got;
-      n.again = performance.now() + Math.min(20000, 500 * 2 ** n.tries);
+      n.again = performance.now() + pauseBefore(n.tries);
       // One line for a server that's gone, not one for each tile.
       if (n.tries === 1 && !this.tally.away) console.warn(`Tile ${n.x}, ${n.z} at level ${n.level}: ${m.failed}`);
       this.tally.away = !/answered/.test(m.failed);
@@ -1558,29 +1792,39 @@ export class SunMap {
       };
       this.roots.forEach(again);
     }
+    if (m.same) {
+      // It looks as it did. What's off the screen is on the shelf, or has to be sent after all.
+      const kit = n.held ? null : this.takeDown(shelfKey(n.level, n.x, n.z, n.tag));
+      if (kit) this.place(n, kit, 0);
+      n.got = n.held !== null || n.tag === NOTHING_THERE;
+      if (!n.got) n.tag = "";
+      return;
+    }
     const { into } = n;
-    if (n.held) this.release(n);
+    this.putAway(n);
     n.got = true;
-    if (!m.tile || !m.faces || !m.starts) return;
+    n.tag = m.tag ?? (m.tile ? "" : NOTHING_THERE);
+    const kit = this.made(this.node(n.level, n.x, n.z), m);
+    // One that takes an older one's place is in at once. The rest fade in.
+    if (kit) this.place(n, kit, into);
+  }
+
+  // Puts a tile on the graphics card, for a node that's only there to say which it is.
+  private made(n: Node, m: FromWorker): Kit | null {
+    if (!m.tile || !m.faces || !m.starts) return null;
     n.tile = readTile(m.tile);
     n.low = n.tile.floor + (m.low ?? 0) * n.cell - n.cell;
     n.top = n.tile.floor + (m.top ?? 0) * n.cell + 1;
     const kept = this.faces.put({ faces: m.faces, starts: m.starts });
-    const { faces } = kept;
-    const held: Held = { kept, serial: ++this.shapes, faces, bytes: kept.bytes, solid: this.solidGround(n), curtains: null };
+    const held: Held = { kept, serial: ++this.shapes, faces: kept.faces, bytes: kept.bytes, solid: this.solidGround(n), curtains: null };
     this.hang(n, held);
-    n.held = held;
-    // One that takes an older one's place is in at once. The rest fade in.
-    n.into = into;
-    n.used = performance.now();
-    this.tally.tiles++;
-    this.tally.faces += faces;
     if (m.took) {
       const share = this.tally.server === 0 ? 1 : 0.06;
       this.tally.server = mix(this.tally.server, m.took.server, share);
       this.tally.mesh = mix(this.tally.mesh, m.took.mesh, share);
       this.tally.sent += m.took.sent;
     }
+    return { held, tile: n.tile, low: n.low, top: n.top };
   }
 
   // How high a tile's ground stands with nothing hollow in it, which hides what's behind it. A part with
@@ -1761,6 +2005,7 @@ export class SunMap {
     // As many tiles as fit in a part of the frame: a small one while the view moves, so it stays smooth.
     const until = performance.now() + (moving ? 5 : 14);
     while (this.textures && this.arrived.length && performance.now() < until) this.take(this.arrived.shift()!);
+    if (!this.leaving) this.past.work(until);
     const light = this.light();
     if (!this.leaving) {
       this.land.want(now, this.view.x, this.view.z, this.view.far, this.dimensions[this.at].regions);
@@ -1797,7 +2042,7 @@ export class SunMap {
     // Another frame at once while something moves, one now and then for water, or none at all.
     const veiled = this.leaving !== null || now - this.arriving < 400;
     const gathers = this.looks.traced === true && (this.tracer?.busy("page") ?? true);
-    const busy = this.castLater || !this.built || this.nextLook !== null || gathers || moving || alive || veiled || this.fading || (this.textures !== null && this.arrived.length > 0) || this.land.busy || this.nextLand !== null || (shade !== null && this.land.left > 0);
+    const busy = this.castLater || !this.built || this.nextLook !== null || gathers || moving || alive || veiled || this.fading || (this.textures !== null && this.arrived.length > 0) || this.land.busy || this.past.stirs || this.nextLand !== null || (shade !== null && this.land.left > 0);
     this.followed = busy;
     if (busy) this.wake();
     else {
@@ -1939,8 +2184,16 @@ export class SunMap {
     const v = this.view;
     const g = this.goal;
     // The middle follows the land, so coming closer ends at the ground.
-    const h = this.leaving ? null : this.ground(g.x, g.z);
-    if (h !== null) {
+    const led = this.leaving ? null : (this.leader?.() ?? null);
+    if (led) {
+      [g.x, , g.z] = led;
+      this.keepInside();
+    }
+    const h = this.leaving ? null : led ? led[1] - 1 : this.ground(g.x, g.z);
+    // While the days go by, what's built right in the middle doesn't lift the view.
+    const stays = this.leafs && this.steady !== null && this.steady.x === g.x && this.steady.z === g.z;
+    if (h !== null) this.steady = { x: g.x, z: g.z };
+    if (h !== null && !stays) {
       g.y = h + 1;
       if (this.unsettled) v.y = g.y;
       this.unsettled = false;
@@ -2437,11 +2690,6 @@ export class SunMap {
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-async function get(path: string): Promise<Response> {
-  const res = await fetch(path);
-  if (!res.ok) throw new Error(`The map server answered ${res.status} for ${path}.`);
-  return res;
-}
 
 /** The quality to start at, by what the browser says of the device. */
 function suits(gl: WebGL2RenderingContext): Quality {

@@ -1,0 +1,501 @@
+// Stands in for a map's server on a Calcite server, to build and test the page against docs/calcite.md. It
+// runs the real server on the world that town.calx made, passes everything on to it, and adds the rest: a
+// history of 30 days, players who come and go, signing in, links with a place in their path, players' own
+// skins, and a slow first start. Nothing here is safe or meant to be reached by others.
+//
+//     calx build --release tools/standin/town.calx -o town && ./town WORLD TOWN
+//     calx build --release tools/standin/standin.calx -o standin
+//     ./standin SERVER CLIENT.jar TOWN --port 8260 --web web/dist
+//
+// Sign in with /#key=staff for someone who may see hidden players, and /#key=member for someone who may not.
+// Any other key is one that's used up. While it runs, these change what it does:
+//
+//     /standin/players/N      how many are on, at most 8
+//     /standin/steady/0       players come and go (1 keeps them all on)
+//     /standin/starting/SECS  as if it had just begun, and is fetching the textures
+//     /standin/stuck/1        as if they can't be had
+//     /standin/history/HOURS  how long the history is, or 0 for none
+//     /standin/end            ends every session, as /map signout does
+//     /standin/fail/HOW/TIMES?PATH
+//         has the next TIMES requests whose path starts with PATH fail: 503 or 502, `cut` for an answer that
+//         stops halfway, or `html` for a page of someone else's. It goes by the name in the address, so pages
+//         at a1.localhost:8260 and a2.localhost:8260 can each have their own.
+import std.cli.{cli}
+import std.fs.{read_text}
+import std.http.{Header, Request as Asking, get, post}
+import std.http.server.{BodyStream, Request, Response, Server}
+import std.http.sse.{connect}
+import std.image.{Color, Image, Kind}
+import std.json.{Json, parse}
+import std.process.{Command, Stdio}
+import std.random.{Random}
+import std.thread
+import std.time.{Instant, Timestamp}
+
+/// Stands in for the map's server on a Calcite server.
+@cli(name: "standin")
+struct Args {
+    /// The built server.
+    @positional
+    server: String
+    /// Minecraft's client jar.
+    @positional
+    jar: String
+    /// The folder town.calx made.
+    @positional
+    town: String
+    /// The port to listen on. The real server gets the one after it.
+    port: u16 = 8260
+    /// The folder with the built page.
+    web: String = "web/dist"
+    /// How many hours the history is long.
+    history: i64 = 720
+    /// How many players are on.
+    players: usize = 6
+}
+
+// Someone who's on: a name, a skin, and why they're hidden, if they are.
+struct Persona {
+    name: str
+    skin: String
+    hidden: str
+    /// For how many seconds of every ninety they're on, and from which.
+    from: f64
+    stays: f64
+    id: u32
+    was: bool
+}
+
+struct Held {
+    req: Request
+    asked: Asking
+    /// Whether it's world.json, which is changed on the way.
+    world: bool
+    due: f64
+    /// Whether only half of it is sent.
+    cut: bool
+}
+
+// What's to fail, for the pages at one name.
+struct Fault {
+    host: String
+    path: String
+    how: String
+    left: i64
+}
+
+struct Listener {
+    stream: BodyStream
+    session: String
+}
+
+struct Site {
+    server: Server
+    up: String
+    steps: usize
+    /// The first of the dimensions that hold the past.
+    first: i64
+    history: i64
+    count: usize
+    steady: bool
+    starts: f64
+    began: f64
+    stuck: bool
+    held: List<Held>
+    faults: List<Fault>
+    listeners: List<Listener>
+    crowd: List<Persona>
+    random: Random
+    skins: Map<String, List<u8>>
+    clock: Instant
+}
+
+fn main() ! Error {
+    let args = Args.parse()
+    let up = args.port + 1
+    let child = try Command.new(args.server).args(["{args.town}/world", "--jar", args.jar.copy(), "--port", "{up}", "--web", args.web.copy(), "--pretend", "8", "--on-demand", "--timings"]).stdout(Stdio.Null).ends_with_this().spawn()
+    let base = "http://127.0.0.1:{up}"
+    var dims = Json.Null
+    for _ in 0..600 {
+        unsafe { thread.sleep(50000000) }
+        if child.try_wait() != none { fail "the real server stopped by itself" }
+        var r = get("{base}/world.json", [], 2000, 1 << 24)
+        if let ok(res) = r.wait() {
+            dims = (try parse(String.from_utf8(try flat(res.body)) ?? String())).get("dimensions") ?? Json.Null
+            break
+        }
+    }
+    var first: i64 = -1
+    if let Json.Array(all) = dims { for (i, d) in all.enumerate() { if first < 0 and ((d.get("id") ?? Json.Null).as_str() ?? String()).starts_with("past:") { first = i64.wrap(i) } } }
+    let steps = usize.parse(((try read_text("{args.town}/town.txt")) ?? String()).split_whitespace()[3]) ?? 0
+    var events = try connect("{base}/events")
+
+    let (hashes, skins) = try make_skins(args.jar)
+    var site = Site {
+        server: try Server.listen(args.port), up: base, steps: steps, first: first, history: args.history, count: args.players, steady: false, starts: 0.0, began: 0.0, stuck: false, held: [], faults: [], listeners: [],
+        crowd: [
+            persona("Elliot", "wide/{hashes[0]}", "", 0.0, 90.0), persona("mirabelle_", "slim/{hashes[1]}", "", 0.0, 90.0), persona("Thorvald", "wide/steve", "", 0.0, 60.0),
+            persona("Watcher", "wide/kai", "vanished", 0.0, 90.0), persona("Solveig", "slim/alex", "sneaking", 0.0, 90.0), persona("xX_DragonSlayerX", "wide/{hashes[2]}", "", 20.0, 55.0),
+            persona("pine", "slim/{hashes[3]}", "", 45.0, 40.0), persona("NorthWind88", "slim/zuri", "", 10.0, 70.0),
+        ],
+        random: Random.system(), skins: skins, clock: unsafe { Instant.now() },
+    }
+    site.server.log = false
+    println("The stand-in: http://127.0.0.1:{args.port}/  ({steps} steps, the first in dimension {first})")
+    println("  signed in as staff: http://127.0.0.1:{args.port}/#key=staff")
+    loop {
+        match site.server.next_event(if site.held.is_empty() { 20 } else { 2 }) {
+            some(Request(req)) => site.take(req),
+            some(Gone(s)) => site.listeners.retain(|l| l.stream != s),
+            _ => {},
+        }
+        site.answer()
+        while try events.ready() {
+            let e = match events.next() {
+                ok(some(e)) => e,
+                _ => break,
+            }
+            if e.event == "players" { site.tell_players(e.data) } else if e.event == "tiles" { site.tell_all("event: tiles\ndata: {e.data}\n\n") }
+        }
+    }
+}
+
+fn persona(name: str, skin: String, hidden: str, from: f64, stays: f64) -> Persona {
+    return Persona { name: name, skin: skin.copy(), hidden: hidden, from: from, stays: stays, id: 0, was: false }
+}
+
+fn flat(b: List<u8>) -> List<u8> ! Error {
+    if b.len() > 2 and b[0] == 0x1f and b[1] == 0x8b { return try std_gunzip(b) }
+    return b.copy()
+}
+
+import std.zlib.{Format, decompress}
+fn std_gunzip(b: List<u8>) -> List<u8> ! Error {
+    return try decompress(b, Format.Gzip, 1 << 28)
+}
+
+// Four skins of players' own: a new one with a second layer, one with slim arms, an old one of 64 × 32, and
+// one that's never found.
+fn make_skins(jar: String) -> (List<String>, Map<String, List<u8>>) ! Error {
+    var out = Map<String, List<u8>>()
+    var names: List<String> = []
+    for (i, from) in ["wide/steve", "slim/alex", "wide/ari"].enumerate() {
+        let png = try Command.new("unzip").args(["-p", jar.copy(), "assets/minecraft/textures/entity/player/{from}.png"]).output()
+        var im = (try Image.decode(png.stdout)).to(Kind.Rgba)
+        // Its shirt in another colour, so it's plain that this one isn't the jar's.
+        let shirt = [Color.rgb(38, 110, 92), Color.rgb(150, 52, 70), Color.rgb(90, 74, 150)][i]
+        for y in 16usize..32 { for x in 16usize..56 { if im.get(x, y).a > 0 and (x < 40 or y < 26) { im.set(x, y, Color.rgb(shade(shirt.r, x, y), shade(shirt.g, x, y), shade(shirt.b, x, y))) } } }
+        if i < 2 {
+            // A hat on the second layer, with a band, and nothing over the face.
+            for y in 0usize..16 {
+                for x in 32usize..64 {
+                    let brim = y == 10
+                    let top = y < 8 and x >= 40 and x < 48
+                    if top or (y >= 8 and y < 10) or brim { im.set(x, y, if brim { Color.rgb(60, 40, 28) } else { Color.rgb(shade(168, x, y), shade(122, x, y), shade(70, x, y)) }) }
+                }
+            }
+        } else {
+            im = im.crop(0, 0, 64, 32)
+            // Old skins have what isn't seen filled in with a solid colour, and that mustn't show as a hat.
+            for y in 0usize..32 { for x in 32usize..64 { if y < 16 or im.get(x, y).a < 128 { im.set(x, y, Color.rgb(0, 0, 0)) } } }
+        }
+        let hash = "{i + 7}f3a9c0e7b5d2486".repeat(4)[..63]
+        out.insert("{hash}", im.encode_png())
+        names.push("{hash}")
+    }
+    names.push("e0".repeat(32))
+    return (names, out)
+}
+
+fn shade(v: u8, x: usize, y: usize) -> u8 {
+    return u8.wrap((i32(v) + i32.wrap((x * 7 + y * 13) % 5) * 5 - 10).max(0).min(255))
+}
+
+impl Site {
+    fn at(self) -> f64 {
+        return unsafe { Instant.now() }.secs_since(self.clock)
+    }
+
+    // When each step was built: about one a day, never at the same time of day.
+    fn step_at(self, ms: i64) -> usize {
+        let now = unsafe { Timestamp.now() }.unix_ms
+        let long = self.history * 3600000
+        let from = now - long
+        var n: usize = 0
+        for k in 1..self.steps + 1 {
+            let jitter = f64.nearest((k * 7919) % 100) / 100.0
+            let share = (f64.nearest(k) - 0.9 + jitter * 0.8) / f64.nearest(self.steps)
+            if from + i64.round(f64.nearest(long) * share) <= ms { n = k }
+        }
+        return n
+    }
+
+
+    fn take(mut self, req: own Request) {
+        let parts = req.path.split("/")
+        if parts.len() > 1 and parts[1] == "standin" {
+            self.control(req, parts)
+            return
+        }
+        var cut = false
+        if let how = self.fault_for(req) {
+            if how == "cut" { cut = true } else {
+                let res = if how == "html" { Response.html("<!doctype html><title>Sign in to this network</title><p>Welcome to the café") } else { Response.error(u16.parse(how) ?? 503) }
+                self.server.respond(req, res)
+                return
+            }
+        }
+        if req.path == "/signin" or req.path == "/signout" {
+            self.sign(req)
+            return
+        }
+        if req.path == "/events" {
+            self.listen(req)
+            return
+        }
+        if req.path == "/history.json" {
+            let now = unsafe { Timestamp.now() }.unix_ms
+            self.server.respond(req, if self.history <= 0 { Response.error(404) } else { plain(200, "\{\"from\":{now - self.history * 3600000},\"to\":{now}\}") })
+            return
+        }
+        if parts.len() == 3 and parts[1] == "skin" {
+            var res = Response.error(404)
+            if let png = self.skins.find(parts[2].trim_suffix(".png")) { res = Response.new(200, "image/png", png.copy()).with_header("Cache-Control", "public, max-age=86400") }
+            self.server.respond(req, res)
+            return
+        }
+        if req.path == "/world.json" {
+            if self.stuck {
+                self.server.respond(req, plain(503, "\{\"stuck\":\"textures\"\}"))
+                return
+            }
+            let gone = self.at() - self.began
+            if gone < self.starts {
+                // Most of it is the jar, and the last part everything else.
+                let share = gone / self.starts / 0.8
+                self.server.respond(req, plain(503, if share < 1.0 { "\{\"starting\":\"textures\",\"share\":{share:.2}\}" } else { "\{\"starting\":\"world\"\}" }).with_header("Retry-After", "1"))
+                return
+            }
+        }
+        var target = req.target.copy()
+        var body = req.body.copy()
+        // A link with a place in its path gets the page itself.
+        if parts.len() > 1 and parts[1] == "at" { target = "/" }
+        if let step = self.asked_for(req.query) {
+            let d = self.first + i64.wrap(step)
+            if (parts[1] == "tile" or parts[1] == "overview") and parts.len() > 4 {
+                target = "/{parts[1]}/{d}/{parts[3..].join("/")}"
+            } else if req.path == "/tiles" {
+                target = "/tiles"
+                if let ok(Json.Array(all)) = parse(req.text() ?? String()) {
+                    var out: List<String> = []
+                    for one in all { if let Json.Array(n) = one { out.push("[{d}{n[1..].map(|v| ",{v}").join("")}]") } }
+                    body = "[{out.join(",")}]".to_bytes()
+                }
+            }
+        }
+        var headers: List<Header> = []
+        for h in req.headers { if ["if-none-match", "accept-encoding", "content-type"].any(|n| h.name.to_lower_root() == n) { headers.push(h.copy()) } }
+        let world = req.path == "/world.json"
+        let asked = if req.method == "POST" { post("{self.up}{target}", headers, body, 60000, 1 << 28) } else { get("{self.up}{target}", headers, 60000, 1 << 28) }
+        // Every answer waits for an even moment, as docs/calcite.md has it.
+        self.held.push(Held { req: req, asked: asked, world: world, due: self.at() + 0.01, cut: cut })
+    }
+
+    // How this request is to fail, if it is, which counts as one of the times.
+    fn fault_for(mut self, req: Request) -> String? {
+        let host = req.header("Host") ?? String()
+        for f in mut self.faults {
+            if f.left > 0 and f.host == host and req.path.starts_with(f.path) {
+                f.left -= 1
+                return some(f.how.copy())
+            }
+        }
+        return none
+    }
+
+    // Which step `?at=MS` means, if it's there.
+    fn asked_for(self, query: String) -> usize? {
+        for p in query.split("&") { if p.starts_with("at=") { return some(self.step_at((i64.parse(p[3..]) ?? 0) / 60000 * 60000)) } }
+        return none
+    }
+
+    fn answer(mut self) {
+        let now = self.at()
+        var i: usize = 0
+        while i < self.held.len() {
+            if self.held[i].due > now or not self.held[i].asked.done() {
+                i += 1
+                continue
+            }
+            var h = self.held.remove(i)
+            let res = match h.asked.wait() {
+                ok(r) => r,
+                err(_) => {
+                    self.server.respond(h.req, Response.error(502))
+                    continue
+                },
+            }
+            var out = Response { status: u16.wrap(res.status), headers: [], body: res.body.copy() }
+            for one in res.headers {
+                let n = one.name.to_lower_root()
+                if ["content-length", "transfer-encoding", "connection", "date", "server"].any(|o| n == o) or (h.world and (n == "content-encoding" or n == "etag")) { continue }
+                out = out.with_header(one.name.copy(), one.value.copy())
+            }
+            if h.world { out.body = present(res.body).to_bytes() }
+            if h.cut and out.body.len() > 10 {
+                let whole = out.body.len()
+                let part = out.body[..whole / 2]
+                out.body = []
+                let s = self.server.respond_stream(h.req, out.with_header("Content-Length", "{whole}"))
+                _ = self.server.write_body(s, part)
+                self.server.end_body(s)
+                continue
+            }
+            self.server.respond(h.req, out)
+        }
+    }
+
+
+    // Signing in and out.
+
+    fn sign(mut self, req: own Request) {
+        let session = session_of(req)
+        if req.path == "/signin" and req.method == "GET" {
+            self.server.respond(req, if session.is_empty() { Response.new(204, "text/plain", []) } else { plain(200, who(session)) })
+            return
+        }
+        let from = req.header("Origin") ?? String()
+        if req.method != "POST" or req.header("Content-Type") != some("application/json") or not from.ends_with(":{self.server.port}") {
+            println("  turned away: {req.method} {req.path} from {from}, {req.header("Content-Type") ?? "no type"}")
+            self.server.respond(req, Response.error(403))
+            return
+        }
+        if req.path == "/signout" {
+            self.server.respond(req, Response.new(204, "text/plain", []).with_header("Set-Cookie", "sunstone=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"))
+            self.close(session)
+            return
+        }
+        let key = match parse(req.text() ?? String()) {
+            ok(v) => (v.get("key") ?? Json.Null).as_str() ?? String(),
+            err(_) => String(),
+        }
+        if key == "staff" or key == "member" {
+            self.server.respond(req, plain(200, who(key)).with_header("Set-Cookie", "sunstone={key}; Path=/; Max-Age=604800; HttpOnly; SameSite=Strict"))
+        } else { self.server.respond(req, plain(403, "\{\}")) }
+    }
+
+    fn close(mut self, session: String) {
+        for l in self.listeners { if l.session == session or session == "*" { self.server.end_body(l.stream) } }
+        self.listeners.retain(|l| l.session != session and session != "*")
+    }
+
+    // Events.
+
+    fn listen(mut self, req: own Request) {
+        let session = session_of(req)
+        let s = self.server.respond_stream(req, Response.new(200, "text/event-stream", []).with_header("Cache-Control", "no-cache"))
+        _ = self.server.write_body(s, ":\n\n".to_bytes())
+        self.listeners.push(Listener { stream: s, session: session })
+    }
+
+    fn tell_all(mut self, text: String) {
+        for l in self.listeners { _ = self.server.write_body(l.stream, text.to_bytes()) }
+    }
+
+    // Turns the real server's made-up players into someone, and tells each listener of those they may see.
+    fn tell_players(mut self, data: String) {
+        let ok(Json.Array(all)) = parse(data) else { return }
+        let now = self.at()
+        var plain_ones: List<String> = []
+        var staff: List<String> = []
+        var members: List<String> = []
+        for (i, p) in all.enumerate() {
+            if i >= self.crowd.len() { break }
+            let c = self.crowd[i].copy()
+            let turn = now % 90.0
+            let on = i < self.count and (self.steady or (turn >= c.from and turn < c.from + c.stays) or c.stays >= 90.0)
+            // Who sneaks does so for a while, and then gets up.
+            let hides = not c.hidden.is_empty() and (c.hidden != "sneaking" or now % 40.0 < 18.0)
+            let shows = on and not hides
+            if shows and not c.was { self.crowd[i].id = self.random.next_u32() >> 1 }
+            if on and hides and c.id == 0 { self.crowd[i].id = self.random.next_u32() >> 1 }
+            self.crowd[i].was = shows
+            if not on { continue }
+            let (at, way, head, tilt) = (p.get("at") ?? Json.Null, p.get("turn") ?? Json.Null, p.get("head") ?? Json.Null, p.get("tilt") ?? Json.Null)
+            let pose = if hides and c.hidden == "sneaking" { "crouching" } else { "standing" }
+            let one = "\"id\":{self.crowd[i].id},\"name\":\"{c.name}\",\"dimension\":0,\"at\":{at},\"turn\":{way},\"head\":{head},\"tilt\":{tilt},\"skin\":\"{c.skin}\",\"pose\":\"{pose}\""
+            if shows {
+                plain_ones.push("\{{one}\}")
+                members.push("\{{one}{if i == 1 { ",\"you\":true" } else { "" }}\}")
+            }
+            staff.push("\{{one}{if i == 0 { ",\"you\":true" } else { "" }}{if hides { ",\"hidden\":[\"{c.hidden}\"]" } else { String() }}\}")
+        }
+        for l in self.listeners {
+            let list = if l.session == "staff" { staff.join(",") } else if l.session == "member" { members.join(",") } else { plain_ones.join(",") }
+            _ = self.server.write_body(l.stream, "event: players\ndata: [{list}]\n\n".to_bytes())
+        }
+    }
+
+    fn control(mut self, req: own Request, parts: List<String>) {
+        let what = if parts.len() > 2 { parts[2].copy() } else { String() }
+        let n = if parts.len() > 3 { i64.parse(parts[3]) ?? 0 } else { 0 }
+        match what {
+            "players" => self.count = usize.wrap(n.max(0)),
+            "steady" => self.steady = n != 0,
+            "stuck" => self.stuck = n != 0,
+            "history" => self.history = n,
+            "starting" => {
+                self.began = self.at()
+                self.starts = f64.nearest(n)
+            },
+            "end" => self.close("*"),
+            "fail" => {
+                let host = req.header("Host") ?? String()
+                self.faults.retain(|f| f.host != host)
+                self.faults.push(Fault { host: host, path: req.query.copy(), how: if parts.len() > 3 { parts[3].copy() } else { String("503") }, left: if parts.len() > 4 { i64.parse(parts[4]) ?? 1 } else { 1 } })
+            },
+            _ => {},
+        }
+        var res = plain(200, "\{\}")
+        if what == "end" { res = res.with_header("Set-Cookie", "sunstone=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict") }
+        self.server.respond(req, res)
+    }
+}
+
+fn session_of(req: Request) -> String {
+    for c in (req.header("Cookie") ?? String()).split(";") {
+        if let (k, v) = c.trim().split_once("=") { if k == "sunstone" and (v == "staff" or v == "member") { return v.copy() } }
+    }
+    return String()
+}
+
+fn who(session: String) -> String {
+    return if session == "staff" { "\{\"name\":\"Elliot\",\"uuid\":\"069a79f4-44e9-4726-a5be-fca90e38aaf5\",\"may\":[\"hidden\",\"caves\"]\}" } else { "\{\"name\":\"mirabelle_\",\"uuid\":\"61699b2e-d327-4a01-9f1e-0ea8c3f06bc6\",\"may\":[]\}" }
+}
+
+// world.json without the past's dimensions, and without a word of anyone made up.
+fn present(body: List<u8>) -> String {
+    let bytes = match flat(body) {
+        ok(b) => b,
+        err(_) => return String("\{\}"),
+    }
+    let v = match parse(String.from_utf8(bytes) ?? String()) {
+        ok(v) => v,
+        err(_) => return String("\{\}"),
+    }
+    var out: List<String> = []
+    for k in v.keys() {
+        if k == "pretend" { continue }
+        var member = v.get(k) ?? Json.Null
+        if k == "dimensions" {
+            if let Json.Array(all) = member.copy() { member = Json.Array(all.filter(|d| not ((d.get("id") ?? Json.Null).as_str() ?? String()).starts_with("past:"))) }
+        }
+        out.push("{Json.Str(k.copy())}:{member}")
+    }
+    return "\{{out.join(",")}\}"
+}
+
+fn plain(status: u16, json: String) -> Response {
+    return Response.new(status, "application/json", json.to_bytes()).with_header("Cache-Control", "no-store")
+}

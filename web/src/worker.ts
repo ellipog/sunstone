@@ -1,13 +1,20 @@
 // Fetches tiles and meshes them, off the page's own thread. It starts before the page knows what
 // blocks look like, so tiles are on their way by the time it's told.
 import { Mesher, readTile } from "./mesh";
+import { passes, spread } from "./again";
+import { unpacked } from "./past";
 import { Blocks } from "./ready";
 
 /**
  * What blocks look like, as `tablesOf` gives it, or a tile to fetch: `path` is where from, or level 0
- * of the Overworld when it isn't given, and `level` how coarse it is.
+ * of the Overworld when it isn't given, `level` how coarse it is, and `tag` the version the page has.
+ * One that's already here, packed as the server sends it, is given as `packed`.
  */
-export type ToWorker = { tables: ArrayBuffer } | { id: number; x: number; z: number; path?: string; level?: number } | { stop: number };
+export type ToWorker =
+  | { tables: ArrayBuffer }
+  | { id: number; x: number; z: number; path?: string; level?: number; tag?: string }
+  | { id: number; x: number; z: number; level: number; packed: ArrayBuffer }
+  | { stop: number };
 
 /** What a tile took: milliseconds on the server, waiting for its bytes, and turning into faces. */
 export interface Took {
@@ -28,6 +35,11 @@ export interface FromWorker {
   top?: number;
   took?: Took;
   failed?: string;
+  /** The tag of the version it is, and whether that's the one the page had, which isn't sent again. */
+  tag?: string;
+  same?: boolean;
+  /** The first message of each: it's there, and takes what it's sent. */
+  up?: boolean;
 }
 
 const scope = self as unknown as { postMessage(m: FromWorker, move?: Transferable[]): void; onmessage: ((e: MessageEvent<ToWorker>) => void) | null };
@@ -54,16 +66,35 @@ scope.onmessage = async ({ data }) => {
     flying.get(data.stop)?.abort();
     return;
   }
-  const { id, x, z, level = 0, path = `/tile/${x}/${z}` } = data;
+  if ("packed" in data) {
+    const { id, x, z, level, packed } = data;
+    try {
+      const buffer = await unpacked(new Uint8Array(packed));
+      const mesher = await ready;
+      const begun = performance.now();
+      const made = mesher.mesh(readTile(buffer), x, z, level);
+      const took: Took = { server: 0, fetch: 0, mesh: performance.now() - begun, sent: packed.byteLength };
+      scope.postMessage({ id, tile: buffer, ...made, took }, [buffer, made.faces, made.starts.buffer as ArrayBuffer]);
+    } catch (e) {
+      scope.postMessage({ id, failed: e instanceof Error ? e.message : String(e) });
+    }
+    return;
+  }
+  const { id, x, z, level = 0, path = `/tile/${x}/${z}`, tag: had } = data;
   const abort = new AbortController();
+  const asks: RequestInit = { signal: abort.signal, headers: had ? { "If-None-Match": `"${had}"` } : undefined };
   flying.set(id, abort);
   try {
     const start = performance.now();
-    let res = await fetch(path, { signal: abort.signal });
+    let res = await fetch(path, asks);
     // The game is halfway through saving a chunk of it, so it's whole again in a moment.
-    for (let tries = 0; res.status === 503 && tries < 8; tries++) {
-      await pause(Math.min(5, Number(res.headers.get("retry-after")) || 1) * 1000, abort.signal);
-      res = await fetch(path, { signal: abort.signal });
+    for (let tries = 0; passes(res.status) && res.status !== 429 && tries < 8; tries++) {
+      await pause(Math.min(5, Number(res.headers.get("retry-after")) || 1) * spread(1000), abort.signal);
+      res = await fetch(path, asks);
+    }
+    if (res.status === 304) {
+      scope.postMessage({ id, same: true, tag: had });
+      return;
     }
     if (res.status === 204) {
       scope.postMessage({ id });
@@ -81,10 +112,14 @@ scope.onmessage = async ({ data }) => {
     const steps = (res.headers.get("server-timing") ?? "").split(", ").filter((p) => !p.startsWith("wait"));
     const server = steps.reduce((n, p) => n + Number(p.split("dur=")[1] ?? 0), 0);
     const took: Took = { server, fetch: got - start, mesh: performance.now() - begun, sent: Number(res.headers.get("content-length") ?? buffer.byteLength) };
-    scope.postMessage({ id, tile: buffer, ...made, took }, [buffer, made.faces, made.starts.buffer as ArrayBuffer]);
+    const tag = /\d+/.exec(res.headers.get("etag") ?? "")?.[0];
+    scope.postMessage({ id, tile: buffer, ...made, took, tag }, [buffer, made.faces, made.starts.buffer as ArrayBuffer]);
   } catch (e) {
     if (!abort.signal.aborted) scope.postMessage({ id, failed: e instanceof Error ? e.message : String(e) });
   } finally {
     flying.delete(id);
   }
 };
+
+// Whoever started this knows by it that the script came.
+scope.postMessage({ id: 0, up: true });

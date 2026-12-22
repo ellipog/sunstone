@@ -2,8 +2,8 @@
 // card stays beside its block, clear of the other slabs and of the screen's edges.
 import type { Found } from "../map";
 import { clamp } from "../math";
-import { writeAddress } from "./address";
-import { $, dimensionNow, type TheMap } from "./page";
+import { writeLink } from "./address";
+import { $, copyText, dimensionNow, type TheMap } from "./page";
 import { words } from "./words";
 
 interface Box {
@@ -19,12 +19,16 @@ const EDGE = 8;
 export class Card {
   private readonly box = $("pick");
   private readonly mark = $<SVGPathElement>("mark-line");
-  private readonly slabs = ["place", "notice", "buttons", "more", "looks", "hint", "dial"].map((id) => $(id));
+  private readonly slabs = ["place", "notice", "told", "people", "buttons", "more", "looks", "hint", "dial", "past"].map((id) => $(id));
   private taken: Box[] = [];
   private size = [0, 0];
   private side = 0;
   private found: Found | null = null;
   private byKey = false;
+  /** Called with a player's number when someone wants to go along with them. */
+  onfollow?: (id: number) => void;
+  /** Which moment is looked at, for a link to it. */
+  moment: () => number = () => 0;
 
   constructor(private readonly map: TheMap) {
     // Sizes are measured when they change, not on every frame.
@@ -37,6 +41,9 @@ export class Card {
     addEventListener("resize", again);
     $("pick-close").addEventListener("click", () => this.close());
     $("pick-copy").addEventListener("click", () => void this.copy());
+    $("pick-follow").addEventListener("click", () => {
+      if (this.found?.player !== undefined) this.onfollow?.(this.found.player);
+    });
   }
 
   get open(): boolean {
@@ -55,6 +62,7 @@ export class Card {
     $("pick-biome").textContent = found.biome;
     $("pick-biome").hidden = !found.biome;
     $("pick-copy").textContent = words.card.copy;
+    $("pick-follow").hidden = found.player === undefined;
     this.box.hidden = false;
     this.measure();
     this.follow();
@@ -137,14 +145,11 @@ export class Card {
     const f = this.found;
     if (!f) return;
     const { heading } = this.map;
-    const hash = writeAddress({ ...heading, x: f.x, y: f.y, z: f.z, tilt: Math.max(heading.tilt, 0.45) }, this.map.time, dimensionNow(this.map));
+    const link = writeLink({ ...heading, x: f.x, y: f.y, z: f.z, tilt: Math.max(heading.tilt, 0.45) }, this.map.time, dimensionNow(this.map), this.moment());
     const button = $("pick-copy");
-    try {
-      await navigator.clipboard.writeText(location.href.split("#")[0] + hash);
-      button.textContent = words.card.copied;
-    } catch {
-      // Pages without HTTPS can't reach the clipboard, so the link goes in the address bar.
-      history.replaceState(null, "", hash);
+    if (await copyText(link)) button.textContent = words.card.copied;
+    else {
+      history.replaceState(null, "", link);
       button.textContent = words.card.inAddress;
     }
     $("said").textContent = button.textContent;
