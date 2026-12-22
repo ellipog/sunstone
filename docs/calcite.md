@@ -1,0 +1,147 @@
+# Sunstone on a Calcite server
+
+This is what the parts agree on when the map runs with a [Calcite](https://github.com/ellipog/calcite) server. [contract.md](contract.md) has the rules for the map itself, and all of them hold here too. Change this file only together with every part that relies on it.
+
+## Three parts
+
+| Part | Where | Does |
+| --- | --- | --- |
+| **Calcite** | Its own repository | Lets a plugin have web pages on the game's port. It knows nothing of maps |
+| **The plugin** | `plugin/` here | Starts the map's server, tells it who's where and what changed, and has `/map` |
+| **The map's server** | `server/` here | Everything else, as it does without Calcite |
+
+The map's server is a program of its own. A plugin's memory doesn't last from one call to the next and its time is counted in milliseconds, so it can't be the server. A slow map can't slow the game down either, or take it along if it crashes.
+
+An owner puts one file, `sunstone.calcite`, in `plugins/` and starts the server. The page, the table of blocks and the map's server are packed inside it. The plugin unpacks them to `plugins/sunstone/` the first time, and again after an update. The map is then at the address players join by, in a browser: `http://play.example.com:25565`. No other port has to be opened.
+
+## Pages on the game's port
+
+Calcite's plugin API gets a feature `web` and a capability `web`. Any plugin may use them.
+
+| Function | Does |
+| --- | --- |
+| `web_route(path, address)` | From now on requests under `path` go to `address`, which must be on this machine: `127.0.0.1` or `[::1]` and a port. `path` starts and ends with `/`. The longest path that fits wins. An empty `address` gives the path up. `conflict` if another plugin has the same path |
+| `web_url(connection, path)` | Where that player's browser finds `path`: by the setting `plugin-web-url`, or else the host and port they joined by. `denied` where that can't be known |
+
+- **Off the tick.** The server's main thread only sees that a connection speaks HTTP and hands it on. Another thread does the rest, so a hundred visitors don't cost a tick anything.
+- **Whole HTTP/1.1.** Many requests on one connection, bodies, answers that go on for hours such as server-sent events, and WebSockets.
+- **Who asks.** It takes out every `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP` and `Forwarded` a client sent, and puts in its own.
+- **Limits** on connections in all and from one address, on how long and how large a request's head may be, and on what waits for a client that doesn't read.
+- **Resource packs** go on as before, on the same port. Theirs are asked for by a SHA-1 and come first.
+- **Without an answer** from `address`, it's a 503 with a line that says the page isn't up yet.
+- Settings: `plugin-web` (on unless it's turned off), `plugin-web-url`, `plugin-web-bind` for a port of its own, and `plugin-web-connections-per-address`.
+
+## Starting the map's server
+
+1. As it loads, the plugin looks in `plugins/sunstone/run.json` for a server that's still there. After a reload or a hot restart there is one, and it goes on.
+2. Otherwise it starts `plugins/sunstone/sunstone` with the world's folder and `--linked plugins/sunstone`. The plugin writes `link.key` there first, 32 random bytes in hex that only this user may read.
+3. The server listens on a free port of `127.0.0.1` and writes `run.json`: `{"port": 51234, "pid": 812, "version": "…"}`.
+4. The plugin says hello, and calls `web_route("/", "127.0.0.1:51234")`.
+
+**When it ends.** Calcite stops calling plugins while nobody has been on for a minute (`pause-when-empty-seconds`), so silence alone doesn't mean that the game is gone. `hello` has the game's process ID, and `started`, the time in milliseconds when it loaded the world. That one stays the same when the plugin is loaded again, and tells a change that isn't saved yet from one that a crash or a backup undid. After 60 quiet seconds the map's server ends if that process is gone, or if players were on at the last word. Otherwise it stays, and the map is there on an empty server too.
+
+Its output goes to `plugins/sunstone/log.txt`, and what an owner must know is passed on to the game's console.
+
+**Textures.** Without `--jar`, a linked server fetches the client jar for the world's version from Mojang, the first time only, checks its SHA-1, and keeps it in `plugins/sunstone/cache`. `download-textures = false` turns that off, and then `jar` must name one.
+
+## The link
+
+The plugin sends `POST` requests to the map's server at paths under `/link/`, with `Authorization: Bearer KEY`. The server takes them only with the key, only from this machine, and only without an `X-Forwarded-For`, which Calcite puts on everything that comes from outside. Anything else gets the same 404 as a page that isn't there.
+
+| Path | Body | When |
+| --- | --- | --- |
+| `/link/hello` | `{"version", "server", "settings"}` | At the start, and when settings change |
+| `/link/players` | `{"players": [PLAYER…]}` | Four times a second while anyone's on or was a moment ago, and every 20 seconds otherwise |
+| `/link/changes` | Blocks that changed, in bytes. See "History" | As they come, a few times a second at most |
+| `/link/signin` | `{"token", "uuid", "name", "may": ["hidden", "caves"]}` | When someone uses `/map` |
+| `/link/signout` | `{"uuid"}` | On `/map signout`, and when a player loses a permission |
+
+An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lines for the console.
+
+A `PLAYER` is what `/events` sends for one, but with the name of its dimension and no `id`, and with `uuid` and `hidden` added: a list of why they shouldn't show, from `sneaking`, `invisible`, `spectator`, `vanished` and `asked`.
+
+`skin` is `wide/NAME` or `slim/NAME` for one of the jar's own, and `wide/HASH` or `slim/HASH` for a player's own, where `HASH` is the hex name of its picture at Mojang.
+
+## While it starts
+
+The server listens before it's ready. Until then `/world.json` answers 503 with `{"starting": "textures", "share": 0.42}` while the client jar comes, and `{"starting": "world"}` for the rest. If it can't get the jar it's `{"stuck": "textures"}`, with no reason: that's in the game's console, for the owner.
+
+## Who's shown
+
+The plugin sends everyone, and **the map's server decides who each visitor is told of**, in one place. A player is left out for ordinary visitors, with no count or gap that shows it, if:
+
+- anything is in `hidden`, unless the owner turned that reason off,
+- or they stand where a mob wouldn't be sent: a cave, a closed room, or anywhere under a roof in the Nether. That goes by the last save with the changes since, or someone who has just roofed themselves in would show until the next save.
+
+Someone who comes out of hiding shows up where they are then, and never with a trail from where they were. Another plugin can hide a player through the service `sunstone.hide`.
+
+- **In `/events`** a session with `hidden` gets those players too, each with its `hidden` list. Nobody else gets the field or the player. The signed-in player has `"you": true`. No one is sent a `uuid`.
+- **An `id` tells nothing.** It's picked at random and is a new one each time someone comes out of hiding, so ids that are skipped or come back don't say that anyone was there.
+- **Skins** come from the map's own server, at `/skin/HASH.png`. It gets them from `textures.minecraft.net` and nowhere else, takes only a PNG of a skin's size, and keeps them in `cache`. A session is only given the skin of a player it has been told of. For any other hash the answer is the same 404, whether or not that player is on. With `download-textures = false` everyone has one of the jar's own.
+
+## Signing in
+
+`/map` gives a link to where the player stands, looking the way they look: `http://HOST/at/X/Y/Z/…#key=TOKEN`.
+
+- **The token is after the `#`**, so it's never in a log, a preview or a `Referer`. It works once, within 5 minutes.
+- The page takes it out of the address bar at once and trades it at `POST /signin` for a cookie: `HttpOnly`, `SameSite=Strict`, for 7 days, and `Secure` when the page came by HTTPS.
+- **`POST /signin`** with `{"key": "TOKEN"}` gives the cookie and `{"name", "uuid", "may": ["hidden", "caves"]}`, or 403 for a link that's used up, too old or never was one, all alike.
+- **`GET /signin`** gives the same for whoever has a cookie that's still good, and 204 for anyone else. It's never in `/world.json`, which is kept and the same for all.
+- **`POST /signout`** ends the session and takes the cookie back.
+- Both `POST`s take only `application/json` from the map's own pages, by `Origin`, so that no other site can sign someone in or out.
+- **When a session ends or changes some other way**, by `/map signout` or a permission that's taken away, its `/events` streams are closed at once. The page connects again and asks `GET /signin` anew.
+- A session knows a player and what they may see. `hidden` is the permission `sunstone.see.hidden`: players who are left out for others. `caves` is `sunstone.see.caves`: what's under ground.
+- What's sent to a session that may see more is never kept where another's answer comes from, and has `Cache-Control: no-store`.
+- **They count for 24 hours** after the player was last on, since a permission can only be checked for someone who's on. After that the session sees what anyone does, until they're on again and still have it.
+- `sunstone.map` is the permission to use `/map`. Everyone has it unless the owner says otherwise.
+- Both permissions to see more are for operators unless the owner says otherwise. Without HTTPS anyone on the same network can read a cookie, and the README says so.
+
+## Links with a picture
+
+What's after a `#` never reaches a server, so a link that's to have a preview has its place in its path: `/at/X/Y/Z/DISTANCE/TURN/TILT/HOUR[/DIMENSION]`, the same parts as after the `#`.
+
+- The answer is the page, with `og:` tags for that place: the world's name, the biome and the coordinates, and `/preview/….jpg` or `.png` as its picture.
+- The picture is 1200 × 630, drawn by the server from what it would send an ordinary visitor for that place, and from nothing else.
+- Pictures are kept in memory within the server's limit. Only a few are drawn at once, and places are rounded so that nobody can have it draw without end.
+- "Copy link" gives such an address. Links with a `#` go on working.
+
+## History
+
+Calcite keeps every change of a block, with what was there before, for plugins that ask (`world_changes_watch`). The plugin passes them on, and the map's server writes them down. The past is what's there now with the changes since taken back, so no second copy of the world is needed.
+
+- **It starts the first time the plugin runs**, whether or not anyone looks. What was before that can't be had.
+- **Only in `plugins/sunstone/history`**, never in the world's folder. It holds what's under ground too, as the world does, so it's as private as the world.
+- **Small:** a few bytes for each change. Changes of one block within a minute are one. `history-days` says how long it's kept, and `history-megabytes` how much, the oldest going first.
+- **Never torn:** a crash loses at most the last few seconds, and what's written is found whole.
+
+A body of `/link/changes` is little-endian: `u8` 1, the `u8` length and name of the dimension, the `i64` time in milliseconds, the `u32` count, then for each the `i32` x, y and z and the `u32` block states before and after. Numbers of states are the server's own, and `hello` says which version's they are. The address has the game's own numbers for them, `/link/changes?from=N&to=M&run=STARTED`, so that those sent twice, as when the plugin is loaded again halfway, are only taken once.
+
+Calcite keeps so many changes for a plugin and drops the oldest past that. A body that starts with `u8` 2 says so: the `u8` length and name of the dimension, the `i64` time in milliseconds and the `u64` count that was lost. That doesn't end the history. Each change has the block before and after, so where they don't fit together, or don't fit what's there now, that block alone is shown as it is now.
+
+| Path | Gives |
+| --- | --- |
+| `/history.json` | `{"from": ms, "to": ms}`, or 404 without one. Never how much changed when or where: that would tell of digging |
+| `/tile/D/L/X/Z?at=MS`, `/overview/D/X/Z?at=MS` | As it was then. `MS` is rounded down to whole minutes |
+| `POST /tiles?at=MS` | Many of them in one request, as [tiles.md](tiles.md) has it. With the tags the page has already, only what looks different is sent |
+
+A tag comes from what's in the answer and nothing else, so a tile that looks the same at two times has the same tag. These answers are held for an even moment like all others: how long the past takes to work out would tell how much was changed under ground.
+
+**The past mustn't tell what the present hides.** Someone may have built a room in the open and covered it. So:
+
+- What an ordinary visitor is sent of the past follows the same rule as the present, worked out on the world as it was then.
+- **A place that's covered now is never sent,** neither as it was nor as it is. Where the past would bare one, there's made-up ground up to ground level and air above it. Ground level and the kind of ground come only from what's sent today around it.
+- **What does the covering tells as much.** A roof of grass over a cellar is sent today, and the hole it closed would show where the cellar is. Call a block a *cover* if it's sent today and closes the way to a place that isn't:
+  - At or under ground level it's shown as it is now, all along.
+  - Above ground level it's shown as it was, so that houses rise as they were built, but only until the first time it was opened. From then on it's as it is now, or a hidden door would show for the minute it stood open.
+- **So the past depends only on what's sent today, and on the past of those same places.** Tests check that byte for byte.
+- In a dimension with a roof, such as the Nether, the past is the present.
+- Before a time when changes were lost, everything at or under ground level is shown as it is now, since nothing says any more what covered what.
+- Mobs and players of the past aren't kept.
+
+What it costs: earth that was moved, such as a valley filled in, looks as it does now all along.
+
+## Settings
+
+`plugins/sunstone/sunstone.toml` is written the first time, with a line on each:
+
+`download-textures`, `jar`, `packs`, `show-nether`, `threads`, `memory`, `show-players`, `hide-sneaking`, `hide-invisible`, `hide-spectators`, `history`, `history-days`, `history-megabytes`, `previews`.
