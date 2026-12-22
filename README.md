@@ -88,4 +88,8 @@ On the machine:
 - `tests/`: the server's own tests, and those for what's hidden.
 - `docs/contract.md`: what the parts agree on.
 
-Familjen Grotesk is used under the SIL Open Font License, in `web/familjen-grotesk.LICENSE`. Not an official Minecraft product, and not approved by or associated with Mojang or Microsoft.
+## License
+
+Sunstone is open source under the [MIT License](LICENSE). The font, Familjen Grotesk, is under the [SIL Open Font License](web/familjen-grotesk.LICENSE).
+
+Not an official Minecraft product, and not approved by or associated with Mojang or Microsoft.
