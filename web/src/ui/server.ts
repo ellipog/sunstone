@@ -1,4 +1,5 @@
 // The line to the server: what has changed in the world, and whether the server is there at all.
+import { pauseBefore, spread } from "../again";
 import { REGION, TILE } from "../tile";
 import { $, dimensionNow, type TheMap } from "./page";
 import { words } from "./words";
@@ -10,9 +11,7 @@ interface Changed {
 }
 
 /** How long to wait before trying again, in milliseconds: soon at first, then less often. */
-const WAITS = [1000, 2000, 4000, 8000];
-/** How often to look whether a server without /events is still there. */
-const LOOK = 10000;
+const WAITS = [1000, 2000, 3000, 5000];
 
 export class Server {
   private stream?: EventSource;
@@ -20,6 +19,14 @@ export class Server {
   private tries = 0;
   private gone = false;
   private failed = 0;
+  /** Whether it answers, but isn't ready yet. */
+  private starting = false;
+  /** Whether who's signed in and such was asked for without a stream that's open. */
+  private asked = false;
+  /** How many times in a row the server was there and gave no events. */
+  private refused = 0;
+  /** Called each time it's there to be asked: at first, and after it was away or closed the stream. */
+  onopen?: () => void;
 
   constructor(private readonly map: TheMap) {
     this.listen();
@@ -32,16 +39,24 @@ export class Server {
 
   /** Without events, a tile that didn't come is the first sign of a server that's gone. */
   watch() {
-    const { failed } = this.map.tally;
+    const { failed, away } = this.map.tally;
+    // Something came, so it's back, and there's no need to wait for the next look.
+    if (this.gone && !away && failed < this.failed) this.soon();
     if (failed > this.failed && !this.gone && this.stream?.readyState !== EventSource.OPEN) this.after(0, () => this.look(false));
     this.failed = failed;
   }
 
+  // Looks in a moment. Asked for again meanwhile it's still that moment, or it'd be put off for ever.
+  private hurries = false;
   private soon() {
-    if (this.gone) this.after(0, () => this.look());
+    if (!this.gone || this.hurries) return;
+    this.after(spread(300), () => this.look());
+    this.hurries = true;
   }
 
+  // Each look ends by setting the next timer, so that's when another may be hurried.
   private after(ms: number, then: () => void) {
+    this.hurries = false;
     clearTimeout(this.timer);
     this.timer = window.setTimeout(then, ms);
   }
@@ -53,10 +68,13 @@ export class Server {
     let opened = false;
     stream.addEventListener("open", () => {
       opened = true;
+      this.asked = false;
+      this.refused = 0;
       this.back();
+      this.onopen?.();
     });
     stream.addEventListener("tiles", (e) => this.changed(JSON.parse((e as MessageEvent<string>).data) as Changed));
-    // The mobs' layer listens for these.
+    // The mobs' layer and the list of who's here listen for these.
     stream.addEventListener("players", (e) => dispatchEvent(new CustomEvent("players", { detail: JSON.parse((e as MessageEvent<string>).data) })));
     stream.addEventListener("error", () => {
       // Closed here and opened again by us, since browsers differ in when they give up.
@@ -68,21 +86,28 @@ export class Server {
   /** Asks the server for something small, to tell a server that's gone from one with no events. */
   private async look(hadEvents = true) {
     let there = false;
+    this.starting = false;
     try {
-      there = (await fetch("/world.json", { cache: "no-store", signal: AbortSignal.timeout(5000) })).ok;
+      const res = await fetch("/world.json", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+      there = res.ok;
+      this.starting = res.status === 503;
     } catch {
       // It isn't there.
     }
     if (!there) {
       this.gone = true;
       this.tell();
-      this.after(WAITS[Math.min(this.tries++, WAITS.length - 1)], () => this.look());
+      // Nobody knows where anyone is now.
+      dispatchEvent(new CustomEvent("players", { detail: [] }));
+      this.after(spread(WAITS[Math.min(this.tries++, WAITS.length - 1)]), () => this.look());
       return;
     }
-    if (hadEvents) this.after(this.gone ? 0 : 1000, () => this.listen());
+    if (hadEvents) this.after(spread(this.gone ? 200 : 1000), () => this.listen());
     else {
       this.back();
-      this.after(LOOK, () => this.look(false));
+      if (!this.asked) this.onopen?.();
+      this.asked = true;
+      this.after(pauseBefore(++this.refused), () => this.listen());
     }
   }
 
@@ -96,10 +121,11 @@ export class Server {
 
   private tell() {
     const notice = $("notice");
-    if (notice.hidden !== this.gone) return;
+    const text = !this.gone ? "" : this.starting ? words.server.starting : words.server.gone;
+    if (notice.textContent === text) return;
     // Shown first and filled after, since screen readers tell what changes in what's there.
     notice.hidden = !this.gone;
-    notice.textContent = this.gone ? words.server.gone : "";
+    notice.textContent = text;
   }
 
   private changed(c: Changed) {

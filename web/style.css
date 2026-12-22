@@ -57,12 +57,14 @@ body {
   --cut: 15px;
   --tr: 0px;
   --br: 0px;
+  --bl: 0px;
   background: var(--spar-clear);
-  clip-path: polygon(0 0, calc(100% - var(--tr)) 0, 100% var(--tr), 100% calc(100% - var(--br)), calc(100% - var(--br)) 100%, 0 100%);
+  clip-path: polygon(0 0, calc(100% - var(--tr)) 0, 100% var(--tr), 100% calc(100% - var(--br)), calc(100% - var(--br)) 100%, var(--bl) 100%, 0 calc(100% - var(--bl)));
   touch-action: manipulation;
 }
-#place, #notice { --br: var(--cut); background-image: linear-gradient(315deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
-#hint, #more, #looks, #buttons, #pick, #resume { --tr: var(--cut); background-image: linear-gradient(225deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
+#people { --bl: var(--cut); background-image: linear-gradient(45deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
+#place, #notice, #told { --br: var(--cut); background-image: linear-gradient(315deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
+#hint, #more, #looks, #buttons, #pick, #resume, #past { --tr: var(--cut); background-image: linear-gradient(225deg, var(--facet) calc(var(--cut) * 0.7071 + 5px), transparent 0); }
 
 /* Buttons, fields and choices. */
 button, input, summary { font: inherit; color: inherit; }
@@ -95,10 +97,13 @@ button:not(.strong, [aria-expanded="true"]):active { background-color: var(--fac
 .choice label:has(:checked) { background: var(--ink); color: var(--spar); }
 .choice label:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; z-index: 1; }
 
-/* Where you are. */
-#where { position: fixed; top: var(--top); left: var(--left); display: grid; gap: 8px; justify-items: start; width: min(340px, calc(100vw - var(--left) - var(--right))); pointer-events: none; }
-#where > * { pointer-events: auto; }
-#place { padding: 12px 16px 14px; min-width: 216px; max-width: 100%; }
+/* Along the top: where you are, who's here, and under them what there is to say. */
+#top { position: fixed; top: var(--top); left: var(--left); right: var(--right); display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; pointer-events: none; }
+#place, #people, #notice, #told { pointer-events: auto; }
+#where { flex: 1 1 216px; min-width: min-content; max-width: 340px; }
+#news { order: 1; flex: 1 0 100%; display: grid; gap: 8px; justify-items: start; }
+#notice, #told { max-width: min(340px, 100%); }
+#place { width: fit-content; padding: 12px 16px 14px; min-width: 216px; max-width: 100%; }
 #world { font-size: 25px; font-weight: 700; line-height: 1.1; letter-spacing: -0.015em; overflow-wrap: anywhere; }
 #biome, #pretend { color: var(--ink-soft); min-height: 1.35em; }
 #dimensions { margin-top: 10px; }
@@ -114,10 +119,79 @@ button:not(.strong, [aria-expanded="true"]):active { background-color: var(--fac
 #at::selection { background: var(--ink); color: #fff; }
 #at-wrong { margin-top: 8px; width: 0; min-width: 100%; }
 #notice { background-color: var(--ink); color: var(--spar); padding: 11px 24px 12px 16px; background-image: none; }
+#told { display: flex; align-items: flex-start; padding: 11px 4px 12px 16px; background-color: var(--spar); }
+#told-close { margin: -9px 4px -8px 8px; }
 
-/* How it's shown. */
-#controls { position: fixed; left: var(--left); bottom: var(--bottom); display: grid; gap: 8px; justify-items: start; pointer-events: none; }
-#controls > * { pointer-events: auto; }
+/* Who's here, and who's signed in. */
+#people { flex: none; margin-left: auto; max-width: min(300px, 100%); }
+#show-people { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; margin-left: auto; padding: 0 14px 0 13px; }
+#show-people svg { flex: none; margin: 0; stroke-width: 1.75; }
+#show-people .fill, #show-past .fill { fill: currentColor; stroke: none; }
+.meeting #show-people { width: 100%; }
+#people-name { font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
+#people-count:empty { display: none; }
+#people-name:has(+ #people-count:not(:empty)) { padding-right: 9px; box-shadow: inset -1.5px 0 0 var(--facet); }
+/* What only staff see is dark, wherever it's told of. */
+#people-badge, #people-list i { font-style: normal; font-size: 13px; line-height: 20px; height: 20px; background: var(--ink); color: var(--spar); padding: 0 7px; }
+[aria-expanded="true"] #people-badge { background: var(--spar); color: var(--ink); }
+#people-panel { background: var(--spar); min-width: 232px; border-top: 1.5px solid var(--facet); }
+#people-list { list-style: none; padding: 0; max-height: min(46dvh, 400px); overflow-y: auto; overscroll-behavior: contain; }
+#people-list button { display: grid; grid-template-columns: 24px auto 1fr auto; align-items: center; gap: 10px; width: 100%; min-height: 42px; padding: 0 14px; text-align: left; }
+#people-list canvas, #follow-face { width: 24px; height: 24px; background: var(--facet); image-rendering: pixelated; display: block; }
+#people-list b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+#people-list small { font-size: inherit; color: var(--ink-soft); overflow: hidden; text-overflow: ellipsis; }
+#people-list [aria-current="true"] { box-shadow: inset 4px 0 0 var(--ink); }
+#people-list [aria-current="true"] b { font-weight: 700; }
+#people-some { padding: 9px 14px 0; color: var(--ink-soft); }
+#account { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px 0 16px; border-top: 1.5px solid var(--facet); }
+#account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alone #people-list { display: none; }
+.alone #account { border: 0; }
+#follow { display: flex; align-items: center; gap: 10px; padding: 0 0 0 14px; min-height: 44px; border-top: 1.5px solid var(--facet); }
+#follow span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#follow small { font-size: inherit; color: var(--ink-soft); }
+
+/* Along the bottom: how it's shown, and the days beside that where there's room and over it where there isn't. */
+#foot { position: fixed; left: var(--left); right: calc(var(--right) + var(--stone) + 16px); bottom: var(--bottom); display: flex; flex-wrap: wrap-reverse; align-items: flex-start; gap: 8px 16px; pointer-events: none; }
+#controls { display: grid; gap: 8px; justify-items: start; pointer-events: none; }
+#controls > *, #past { pointer-events: auto; }
+
+/* Back in time. The slab has a layer for each day, and they're dark up to the one that's shown. */
+#show-past { display: flex; align-items: center; gap: 8px; }
+#show-past svg { flex: none; margin: 0; stroke-width: 1.4; }
+#past { flex: 1 1 400px; min-width: 0; max-width: 860px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; column-gap: 12px; padding: 12px 16px 9px; background-color: var(--spar); }
+#play { width: 44px; min-height: 44px; padding: 0; }
+#play svg { width: 22px; height: 22px; }
+#play .fill { fill: currentColor; stroke: none; }
+#play .pause, .playing #play .play { display: none; }
+.playing #play .pause { display: inline; }
+#when { min-width: 0; line-height: 1.2; }
+#when-day { display: block; font-size: 21px; font-weight: 700; letter-spacing: -0.01em; white-space: nowrap; }
+#when-ago { color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+#to-now { background: var(--ink); color: var(--spar); margin-right: 8px; }
+#to-now:hover { background: #24506a; }
+#to-now:focus-visible { outline-color: var(--spar); outline-offset: -6px; }
+#days { grid-column: 1 / -1; height: 44px; margin-top: 4px; cursor: ew-resize; touch-action: none; outline: none; user-select: none; -webkit-user-select: none; }
+#layers { display: block; width: 100%; height: 40px; margin-top: 2px; overflow: visible; }
+#layers .odd { fill: #d3e0e5; }
+#layers .even { fill: #bccfd7; }
+#layers .grown .odd { fill: #2d5a72; }
+#layers .grown .even { fill: var(--ink); }
+#day-handle { fill: #fff; stroke: var(--ink); stroke-width: 2.5; stroke-linejoin: round; }
+#days:hover #day-handle, .held #day-handle { fill: #dcebf1; }
+#days:focus-visible #day-handle { stroke-width: 5; }
+#days:focus-visible { outline: 3px solid var(--ink); outline-offset: 0; }
+#ends { grid-column: 1 / -1; display: flex; justify-content: space-between; font-size: 13px; color: var(--ink-soft); padding: 0 4px; }
+
+/* What isn't now is seen through the crystal: its cut edge lies round the whole view, in a picture of it too. */
+#glass { position: fixed; inset: 0; z-index: 1; pointer-events: none; visibility: hidden; opacity: 0; transition: opacity 0.25s, visibility 0.25s; --rim: 8px; --corner: 46px; }
+.then #glass { visibility: visible; opacity: 1; }
+#glass::before { content: ""; position: absolute; inset: 0; background: linear-gradient(#f4f9fa, #f4f9fa) top / 100% var(--rim) no-repeat, linear-gradient(#a9c0c9, #a9c0c9) bottom / 100% var(--rim) no-repeat, linear-gradient(90deg, #dfeaee var(--rim), transparent 0 calc(100% - var(--rim)), #c0d2d9 0); }
+#glass i { position: absolute; width: var(--corner); height: var(--corner); }
+#glass i:nth-child(1) { left: 0; top: 0; background: #fff; clip-path: polygon(0 0, 100% 0, 0 100%); }
+#glass i:nth-child(2) { right: 0; top: 0; background: #d5e3e8; clip-path: polygon(0 0, 100% 0, 100% 100%); }
+#glass i:nth-child(3) { right: 0; bottom: 0; background: #93aeb9; clip-path: polygon(100% 0, 100% 100%, 0 100%); }
+#glass i:nth-child(4) { left: 0; bottom: 0; background: #cbdbe1; clip-path: polygon(0 0, 100% 100%, 0 100%); }
 #buttons { display: flex; flex-direction: row-reverse; }
 .bar { display: flex; }
 #modes { box-shadow: inset -1.5px 0 0 var(--facet); }
@@ -176,6 +250,12 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
 .walking #modes button { flex: none; }
 .walking #dial { pointer-events: none; }
 .walking #light .way { display: none; }
+/* Someone walking has the mouse for looking about, so there's only what day it is and the way back. */
+.walking #show-past { display: none; }
+.walking #past { flex: none; grid-template-columns: 1fr auto; padding: 8px 6px 8px 16px; }
+.walking #past > :is(#play, #days, #ends) { display: none; }
+.walking #when-day { font-size: 17px; }
+.walking:not(.then) #past { display: none; }
 #walk-note { position: fixed; left: 50%; bottom: calc(var(--bottom) + 72px); translate: -50% 0; padding: 9px 16px; white-space: nowrap; pointer-events: none; }
 #resume { position: fixed; left: 50%; top: calc(50% + 26px); translate: -50% 0; padding: 16px 18px 14px; width: min(310px, calc(100vw - 32px)); }
 #resume button { width: 100%; }
@@ -185,7 +265,12 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
 #resume dd { color: var(--ink-soft); }
 @media (pointer: coarse) {
   .walking #where { display: none; }
-  .walking #controls { top: var(--top); right: var(--right); bottom: auto; left: auto; justify-items: end; display: flex; flex-direction: column-reverse; align-items: flex-end; justify-content: flex-end; }
+  .walking #people { margin-left: 0; }
+  .walking #show-people { margin-left: 0; }
+  .walking #people-name, .walking #show-people svg { display: none; }
+  .walking #past { position: fixed; top: calc(var(--top) + var(--press) + 8px); right: var(--right); }
+  .walking #show-past { display: none; }
+  .walking #controls { position: fixed; top: var(--top); right: var(--right); bottom: auto; left: auto; justify-items: end; display: flex; flex-direction: column-reverse; align-items: flex-end; justify-content: flex-end; }
   .walking #dial { display: none; }
   .walking #stick { display: block; position: fixed; left: 0; top: 0; pointer-events: none; }
   #stick::before, #stick-knob { content: ""; position: absolute; clip-path: polygon(29% 0, 71% 0, 100% 29%, 100% 71%, 71% 100%, 29% 100%, 0 71%, 0 29%); }
@@ -200,7 +285,7 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
 
 /* The three ways to move. */
 #hint { display: flex; align-items: flex-start; padding: 8px 16px 8px 14px; }
-.more #hint, .looking #hint { display: none; }
+.more #hint, .looking #hint, .days #hint { display: none; }
 #hint ul { list-style: none; padding: 0; }
 #hint li { display: flex; align-items: center; gap: 10px; min-height: 30px; }
 #hint b { font-weight: 500; }
@@ -224,7 +309,8 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
 #pick strong { font-size: 17px; line-height: 1.2; overflow-wrap: anywhere; }
 #pick-close { margin: 4px 6px 0 0; }
 #pick span { grid-column: 1 / -1; color: var(--ink-soft); font-variant-numeric: tabular-nums; }
-#pick-copy { grid-column: 1 / -1; justify-self: start; margin-left: -12px; font-weight: 700; }
+#pick-does { grid-column: 1 / -1; display: flex; margin-left: -12px; }
+#pick-does button { font-weight: 700; }
 
 /* The sunstone. */
 #dial { position: fixed; right: var(--right); bottom: var(--bottom); width: var(--stone); aspect-ratio: 156 / 190; clip-path: polygon(29.5% 0, 70.5% 0, 100% 24.2%, 100% 75.8%, 70.5% 100%, 29.5% 100%, 0 75.8%, 0 24.2%); touch-action: none; user-select: none; -webkit-user-select: none; }
@@ -258,13 +344,13 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
 
 /* While it loads the stone is in the middle, and the day goes round once. Then it takes its corner. */
 #dial { transition: transform 0.9s cubic-bezier(0.5, 0, 0.1, 1); }
-#where, #controls { transition: opacity 0.4s 0.5s; }
+#top, #foot { transition: opacity 0.4s 0.5s; }
 .loading #map { opacity: 0; }
-.loading #where, .loading #controls { opacity: 0; visibility: hidden; transition: none; }
+.loading #top, .loading #foot { opacity: 0; visibility: hidden; transition: none; }
 .loading #dial { transform: translate(calc(var(--right) + var(--stone) / 2 - 50vw), calc(var(--bottom) + var(--stone) * 0.609 - 50dvh - 14px)) scale(1.25); pointer-events: none; }
 .loading #compass, .loading .way { opacity: 0; }
 #compass, .way { transition: opacity 0.4s; }
-#status { position: fixed; left: 16px; right: 16px; top: calc(50% + var(--stone) * 0.76 + 4px); text-align: center; font-size: 17px; pointer-events: none; }
+#status { position: fixed; left: 16px; right: 16px; top: calc(50% + var(--stone) * 0.76 + 4px); text-align: center; text-wrap: balance; font-size: 17px; pointer-events: none; }
 .failed #dial { display: none; }
 .failed #status { top: auto; bottom: calc(50% + 12px); max-width: 44ch; margin: 0 auto; text-wrap: balance; }
 #again { position: fixed; left: 50%; top: calc(50% + 12px); translate: -50% 0; padding: 0 20px; }
@@ -280,19 +366,39 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
   #buttons { flex-direction: column-reverse; }
   #buttons > .bar:first-child { padding-right: 0; }
   #modes { box-shadow: inset 0 -1.5px 0 var(--facet); }
-  #modes button { flex: 1; justify-content: center; }
+  #modes button { flex: 1 1 auto; justify-content: center; }
   #modes #show-looks { padding-right: 18px; }
   #buttons button { padding: 0 8px; }
   #buttons #show-more { padding-right: 12px; }
   #buttons #closer, #buttons #further { width: 40px; min-width: 40px; padding: 0; }
   #hint { padding: 6px 10px 6px 12px; }
   #hint li { min-height: 29px; }
+  #show-past { order: -1; }
+  #past { flex-basis: 330px; padding: 10px 12px 7px; }
+  #when-day { font-size: 19px; }
+  #glass { --rim: 6px; --corner: 34px; }
 }
 
 /* On a phone the open panel takes the width, and the stone makes room for it. */
 @media (max-width: 620px) {
   #more, #looks { width: calc(100vw - var(--left) - var(--right)); }
   .more #dial, .looking #dial { visibility: hidden; }
+  /* The days are over the buttons and as wide as the screen, and the sun's stone goes: there's one time at a time. */
+  #foot { right: var(--right); }
+  #modes { display: grid; grid-template-columns: auto auto; }
+  #show-past { grid-column: 1 / -1; box-shadow: inset 0 -1.5px 0 var(--facet); }
+  .days #dial { visibility: hidden; }
+  .days #show-past { display: none; }
+  /* Two slabs beside each other are too wide for a phone held upright. */
+  .walking #top { top: calc(var(--top) + var(--press) + 8px); }
+  .meeting #where { display: none; }
+  .meeting #people { flex: 1; max-width: none; }
+  /* There's room for how many are on, and the name of who's signed in is in the list. */
+  body:not(.meeting) #people:not(.alone) #people-name { display: none; }
+  body:not(.meeting) #people.alone { max-width: 130px; }
+  body:not(.meeting) #show-people:has(#people-badge:not([hidden])) svg { display: none; }
+  body:not(.meeting) #people-badge { font-size: 0; display: flex; }
+  body:not(.meeting) #people-badge::after { content: attr(data-n); font-size: 13px; line-height: 20px; }
   /* What's being changed must be seen, so only its own slider stays while it slides. */
   #looks { transition: background-color 0.15s; }
   #look-list, #knobs, #knobs > * { transition: opacity 0.15s; }
@@ -303,16 +409,25 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
 }
 
 /* On a phone on its side the panel needs the height too. */
-@media (max-height: 520px) { .more #where, .looking #where { visibility: hidden; } }
+@media (max-height: 520px) { .more #where, .looking #where { visibility: hidden; } .days #dial { visibility: hidden; } .days #foot { right: var(--right); } }
 
 /* The narrowest phones. The last of them zoom with two fingers only. */
 @media (max-width: 384px) {
   :root { --stone: 114px; }
+  #show-people { padding: 0 10px; gap: 6px; }
+  body:not(.meeting) #show-people svg { display: none; }
   #buttons button { padding: 0 5px; }
   #buttons #show-more { padding-right: 12px; }
   #buttons #closer, #buttons #further { width: 34px; min-width: 34px; }
 }
-@media (max-width: 350px) { #closer, #further { display: none; } }
+@media (max-width: 350px) {
+  #closer, #further { display: none; }
+  #where { flex-basis: 196px; }
+  #place { min-width: 196px; padding: 10px 10px 12px; }
+  #to-now { padding: 0 9px; margin-right: 0; }
+  #walk svg { display: none; }
+  #modes #show-looks { padding-right: 8px; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

@@ -1,0 +1,632 @@
+// Builds a town on a copy of a world, a step at a time, and keeps the world as it was after each step. The
+// steps are dimensions of their own, `past:d00` for the wild land and on, which tools/standin/standin.calx
+// shows as the past. The world it's given is only read.
+//
+//     calx run --release tools/standin/town.calx -- WORLD NEW_FOLDER
+//
+// WORLD is a world with a few whole regions around the middle. It takes about 12 MB for each of the steps.
+import std.env.{args}
+import std.fs.{exists, is_dir, list, make_dir_all, write, write_text}
+import std.nbt.{NbtFile, Tag}
+import std.nbt.region.{RegionFile}
+import std.process.{Command}
+
+/// How many steps there are after the wild land, and how far from its middle the town goes.
+const STEPS: i32 = 30
+const HALF: i32 = 40
+
+/// 16 × 16 × 16 blocks: which of the palette's each is, and the palette as text to find one by.
+struct Section {
+    y: i32
+    palette: List<Tag>
+    names: List<String>
+    ids: List<usize>
+    /// The sky's light in each cell, two to a byte, or nothing where the game kept none.
+    sky: List<i8>
+}
+
+struct Chunk {
+    root: Tag
+    sections: List<Section>
+    changed: bool
+    /// The columns something was put in since it was last lit.
+    dark: Set<(i32, i32)>
+}
+
+/// A block that's put down in a step.
+struct Put {
+    step: i32
+    x: i32
+    y: i32
+    z: i32
+    kind: String
+}
+
+struct Town {
+    chunks: Map<(i32, i32), Chunk>
+    puts: List<Put>
+    // The middle, and the height of the ground around it, before anything was built.
+    x: i32
+    z: i32
+    ground: List<i32>
+}
+
+fn compound() -> Tag {
+    return Tag.Compound(LinkedMap())
+}
+
+// A palette's entry from `oak_slab type=bottom,waterlogged=false`, as this version saves them.
+fn entry(kind: String) -> Tag {
+    let (name, props) = kind.split_once(" ") ?? (kind.copy(), String())
+    let full = "minecraft:{name}"
+    if props.is_empty() { return Tag.String(full) }
+    var held = compound()
+    for p in props.split(",") {
+        let (k, v) = p.split_once("=") ?? (p.copy(), String())
+        _ = held.insert(k, Tag.String(v))
+    }
+    var out = compound()
+    _ = out.insert("id", Tag.String(full))
+    _ = out.insert("properties", held)
+    return out
+}
+
+// The bare name of a palette's entry.
+fn name_of(t: Tag) -> String {
+    let id = t.as_str() ?? (t.get("id") ?? t.get("Name") ?? Tag.End).as_str() ?? String()
+    return id.trim_prefix("minecraft:")
+}
+
+fn bits_for(n: usize, least: u32) -> u32 {
+    var bits = least
+    while (1usize << bits) < n { bits += 1 }
+    return bits
+}
+
+fn pack(all: List<usize>, bits: u32) -> List<i64> {
+    let each = 64 / usize(bits)
+    var out: List<i64> = [0; (all.len() + each - 1) / each]
+    for (i, v) in all.enumerate() { out[i / each] |= i64.wrap(u64(v) << (u32.wrap(i % each) * bits)) }
+    return out
+}
+
+fn unpack(data: List<i64>, bits: u32, count: usize) -> List<usize> {
+    let each = 64 / usize(bits)
+    let mask = (1u64 << bits) - 1
+    var out: List<usize> = []
+    out.reserve(count)
+    for i in 0..count { out.push(usize.wrap((u64.wrap(data[i / each]) >> (u32.wrap(i % each) * bits)) & mask)) }
+    return out
+}
+
+fn read_chunk(root: own Tag) -> Chunk {
+    var out: List<Section> = []
+    if let List(all) = root.get("sections") ?? Tag.End {
+        for s in all {
+            let states = s.get("block_states") ?? Tag.End
+            var palette: List<Tag> = []
+            if let List(p) = states.get("palette") ?? Tag.End { for e in p { palette.push(e.copy()) } }
+            var ids: List<usize> = [0; 4096]
+            if let LongArray(data) = states.get("data") ?? Tag.End { ids = unpack(data, bits_for(palette.len(), 4), 4096) }
+            let names = palette.map(|e| "{e}")
+            var sky: List<i8> = []
+            if let ByteArray(light) = s.get("SkyLight") ?? Tag.End { sky = light.copy() }
+            out.push(Section { y: i32.wrap((s.get("Y") ?? Tag.End).as_int() ?? 0), palette: palette, names: names, ids: ids, sky: sky })
+        }
+    }
+    return Chunk { root: root, sections: out, changed: false, dark: Set() }
+}
+
+/// What the sky's light goes through, or gets into: everything that doesn't fill its place.
+const CLEAR: [str; 27] = ["air", "_path", "farmland", "_slab", "_stairs", "_fence", "_wall", "_door", "glass", "lantern", "water", "wheat", "carrots", "_leaves", "grass", "fern", "bush", "flower", "vine", "bamboo", "sugar_cane", "tulip", "daisy", "poppy", "dandelion", "torch", "snow"]
+
+impl Chunk {
+    // Lets the sky into the columns that changed, down to the first block that fills its place.
+    fn relight(mut self) {
+        for (x, z) in self.dark {
+            var open = true
+            for up in 0..100 {
+                let y = 149 - up
+                for s in mut self.sections {
+                    if s.y != y >> 4 or s.sky.is_empty() { continue }
+                    let i = usize.wrap(((y & 15) * 16 + z) * 16 + x)
+                    let name = name_of(s.palette[s.ids[i]])
+                    if not open { continue }
+                    let passes = CLEAR.any(|c| name.ends_with(c))
+                    let had = i32(s.sky[i / 2]) & 255
+                    let light = if passes { 15 } else { 0 }
+                    s.sky[i / 2] = i8.wrap(if i % 2 == 0 { (had & 0xf0) | light } else { (had & 0x0f) | (light << 4) })
+                    // A path takes the light in, and stops it.
+                    if not passes or name == "dirt_path" or name == "farmland" { open = false }
+                }
+                if not open { break }
+            }
+        }
+        self.dark.clear()
+    }
+
+    // The chunk as it's saved, without its heightmaps, which the map's server then works out by itself.
+    fn write(self) -> Tag {
+        var all: List<Tag> = []
+        if let List(old) = self.root.get("sections") ?? Tag.End {
+            for (i, s) in old.enumerate() {
+                var states = compound()
+                let mine = self.sections[i].copy()
+                _ = states.insert("palette", Tag.List(mine.palette.copy()))
+                if mine.palette.len() > 1 { _ = states.insert("data", Tag.LongArray(pack(mine.ids, bits_for(mine.palette.len(), 4)))) }
+                var one = s.copy()
+                _ = one.insert("block_states", states)
+                if not mine.sky.is_empty() { _ = one.insert("SkyLight", Tag.ByteArray(mine.sky.copy())) }
+                all.push(one)
+            }
+        }
+        var root = compound()
+        if let Compound(parts) = self.root {
+            for (k, v) in parts {
+                if k != "Heightmaps" and k != "sections" { _ = root.insert(k.copy(), v.copy()) }
+            }
+        }
+        _ = root.insert("sections", Tag.List(all))
+        return root
+    }
+}
+
+impl Town {
+    fn name_at(self, x: i32, y: i32, z: i32) -> String {
+        let c = self.chunks.find((x >> 4, z >> 4)) else { return String("air") }
+        for s in c.sections {
+            if s.y == y >> 4 { return name_of(s.palette[s.ids[usize.wrap(((y & 15) * 16 + (z & 15)) * 16 + (x & 15))]]) }
+        }
+        return String("air")
+    }
+
+    fn set(mut self, x: i32, y: i32, z: i32, kind: String) {
+        if let c = mut self.chunks.find((x >> 4, z >> 4)) {
+            for s in mut c.sections {
+                if s.y != y >> 4 { continue }
+                let e = entry(kind)
+                let name = "{e}"
+                var k = s.names.len()
+                if let known = s.names.position(|n| n == name) {
+                    k = known
+                } else {
+                    s.names.push(name)
+                    s.palette.push(e)
+                }
+                s.ids[usize.wrap(((y & 15) * 16 + (z & 15)) * 16 + (x & 15))] = k
+            }
+            c.changed = true
+            c.dark.insert((x & 15, z & 15))
+        }
+    }
+
+    // The height of the ground at a place of the town's own, from its middle.
+    fn floor(self, u: i32, v: i32) -> i32 {
+        let a = (u + HALF + 4).max(0).min(HALF * 2 + 7)
+        let b = (v + HALF + 4).max(0).min(HALF * 2 + 7)
+        return self.ground[usize.wrap(b * (HALF * 2 + 8) + a)]
+    }
+
+    fn put(mut self, step: i32, u: i32, y: i32, v: i32, kind: str) {
+        self.puts.push(Put { step: step, x: self.x + u, y: y, z: self.z + v, kind: String(kind) })
+    }
+
+    // The middle height of the ground under a building, so that it's half dug in and half filled up.
+    fn level(self, u: i32, v: i32, wide: i32, deep: i32) -> i32 {
+        var all: List<i32> = []
+        for b in v..v + deep { for a in u..u + wide { all.push(self.floor(a, b)) } }
+        all.sort()
+        return all[all.len() * 2 / 3]
+    }
+
+    // Levels the ground for a building and a block around it, with a wall of `base` down to the ground.
+    fn footing(mut self, step: i32, u: i32, v: i32, wide: i32, deep: i32, y: i32, base: str) {
+        for b in v - 1..v + deep + 1 {
+            for a in u - 1..u + wide + 1 {
+                let g = self.floor(a, b)
+                let inside = a >= u and b >= v and a < u + wide and b < v + deep
+                for h in y + 1..g + 1 { self.put(step, a, h, b, "air") }
+                if inside { for h in g.min(y)..y + 1 { self.put(step, a, h, b, base) } } else if g > y { self.put(step, a, y, b, "grass_block snowy=false") }
+            }
+        }
+    }
+
+    // A house: its footing and posts one day, its walls the next, and its roof the day after. `way` is the side
+    // its door is on, from north as the game has them: 0 north, 1 east, 2 south, 3 west.
+    fn house(mut self, step: i32, u: i32, v: i32, wide: i32, deep: i32, tall: i32, way: i32, look: (str, str, str, str)) {
+        let (wall, post, roof, plank) = look
+        let y = self.level(u, v, wide, deep)
+        self.footing(step, u, v, wide, deep, y, "cobblestone")
+        let (last_u, last_v) = (u + wide - 1, v + deep - 1)
+        for h in y + 1..y + tall + 1 {
+            for (a, b) in [(u, v), (last_u, v), (u, last_v), (last_u, last_v)] { self.put(step, a, h, b, post) }
+        }
+        let next = step + 1
+        for h in y + 1..y + tall + 1 {
+            for b in v..last_v + 1 {
+                for a in u..last_u + 1 {
+                    let (side_u, side_v) = (a == u or a == last_u, b == v or b == last_v)
+                    if side_u and side_v { continue }
+                    if not side_u and not side_v {
+                        continue
+                    }
+                    let along = if side_v { a - u } else { b - v }
+                    let long = if side_v { wide } else { deep }
+                    let window = h == y + 2 and along % 3 == 2 and along < long - 1
+                    self.put(next, a, h, b, if window { "glass" } else if h == y + tall { plank } else { wall })
+                }
+            }
+        }
+        for b in v + 1..last_v { for a in u + 1..last_u { self.put(next, a, y, b, plank) } }
+        let (du, dv, faces) = match way {
+            0 => (u + wide / 2, v, "north"),
+            1 => (last_u, v + deep / 2, "east"),
+            2 => (u + wide / 2, last_v, "south"),
+            _ => (u, v + deep / 2, "west"),
+        }
+        let turned = match faces { "north" => "south", "south" => "north", "east" => "west", _ => "east" }
+        self.puts.push(Put { step: next, x: self.x + du, y: y + 1, z: self.z + dv, kind: "spruce_door facing={turned},half=lower,hinge=left,open=false,powered=false" })
+        self.puts.push(Put { step: next, x: self.x + du, y: y + 2, z: self.z + dv, kind: "spruce_door facing={turned},half=upper,hinge=left,open=false,powered=false" })
+        let (ou, ov) = match way { 0 => (0, -1), 1 => (1, 0), 2 => (0, 1), _ => (-1, 0) }
+        self.put(next, du + ou, y, dv + ov, "cobblestone")
+        self.gable(step + 2, u, v, wide, deep, y + tall + 1, roof, plank)
+        // A chimney on the back corner.
+        if wide > 6 {
+            for h in y + tall + 1..y + tall + 5 { self.put(step + 2, last_u - 1, h, v + 1, "bricks") }
+        }
+    }
+
+    // A roof of stairs over the longer way, a block past the walls, with its ends filled in.
+    fn gable(mut self, step: i32, u: i32, v: i32, wide: i32, deep: i32, y: i32, roof: str, fill: str) {
+        let along_u = wide >= deep
+        let span = if along_u { deep } else { wide }
+        let long = if along_u { wide } else { deep }
+        for i in 0..(span + 2) / 2 + 1 {
+            let (low, high) = (i - 1, span - i)
+            if low > high { break }
+            for a in -1..long + 1 {
+                for (side, at) in [(0, low), (1, high)] {
+                    let (pu, pv) = if along_u { (u + a, v + at) } else { (u + at, v + a) }
+                    let faces = if along_u { if side == 0 { "south" } else { "north" } } else if side == 0 { "east" } else { "west" }
+                    let kind = if low == high { "{roof}_slab type=bottom,waterlogged=false" } else { "{roof}_stairs facing={faces},half=bottom,shape=straight,waterlogged=false" }
+                    self.puts.push(Put { step: step, x: self.x + pu, y: y + i, z: self.z + pv, kind: kind })
+                }
+            }
+            for at in low + 1..high {
+                if at < 0 or at >= span { continue }
+                for a in [0, long - 1] {
+                    let (pu, pv) = if along_u { (u + a, v + at) } else { (u + at, v + a) }
+                    self.put(step, pu, y + i, pv, fill)
+                }
+            }
+        }
+    }
+
+    // A square tower that gains `each` blocks a step, with battlements at the end.
+    fn tower(mut self, step: i32, u: i32, v: i32, wide: i32, tall: i32, each: i32, stone: str) {
+        let y = self.level(u, v, wide, wide)
+        self.footing(step, u, v, wide, wide, y, "cobblestone")
+        let last = wide - 1
+        for h in 1..tall + 1 {
+            let when = step + (h - 1) / each
+            for b in 0..wide {
+                for a in 0..wide {
+                    let edge = a == 0 or b == 0 or a == last or b == last
+                    if h == tall { self.put(when, u + a, y + h, v + b, "spruce_planks") } else if edge {
+                        let slit = h % 5 == 3 and (a == wide / 2 or b == wide / 2)
+                        self.put(when, u + a, y + h, v + b, if slit { "air" } else if (a * 7 + b * 3 + h * 5) % 11 == 0 { "cracked_stone_bricks" } else { stone })
+                    }
+                }
+            }
+        }
+        let top = step + (tall - 1) / each
+        for b in -1..wide + 1 {
+            for a in -1..wide + 1 {
+                if a != -1 and b != -1 and a != wide and b != wide { continue }
+                self.put(top, u + a, y + tall, v + b, stone)
+                if (a + b) % 2 == 0 { self.put(top, u + a, y + tall + 1, v + b, stone) }
+            }
+        }
+    }
+
+    fn farm(mut self, step: i32, u: i32, v: i32, wide: i32, deep: i32, crop: str) {
+        let y = self.level(u, v, wide, deep)
+        self.footing(step, u, v, wide, deep, y, "dirt")
+        for b in 0..deep {
+            for a in 0..wide {
+                if a == 0 or b == 0 or a == wide - 1 or b == deep - 1 {
+                    self.put(step, u + a, y, v + b, "stripped_oak_log axis=y")
+                } else if a == wide / 2 {
+                    self.put(step, u + a, y, v + b, "water level=0")
+                } else {
+                    self.put(step, u + a, y, v + b, "farmland moisture=7")
+                    self.put(step + 3, u + a, y + 1, v + b, crop)
+                }
+            }
+        }
+    }
+
+    fn road(mut self, step: i32, u0: i32, v0: i32, u1: i32, v1: i32) {
+        for v in v0..v1 + 1 {
+            for u in u0..u1 + 1 {
+                let y = self.floor(u, v)
+                self.put(step, u, y, v, if (u * 13 + v * 7) % 9 == 0 { "gravel" } else { "dirt_path" })
+                self.put(step, u, y + 1, v, "air")
+            }
+        }
+    }
+
+    // A piece of the town's wall from one place to the next, along one way.
+    fn wall(mut self, step: i32, u0: i32, v0: i32, u1: i32, v1: i32) {
+        let along_u = v0 == v1
+        for i in 0..(if along_u { u1 - u0 } else { v1 - v0 }) + 1 {
+            for deep in 0..2 {
+                let (u, v) = if along_u { (u0 + i, v0 + deep) } else { (u0 + deep, v0 + i) }
+                // Open where a road goes through.
+                let gate = (if along_u { u } else { v }).abs() <= 2
+                let g = self.floor(u, v)
+                let top = self.level(if along_u { (u / 8) * 8 } else { u }, if along_u { v } else { (v / 8) * 8 }, if along_u { 8 } else { 1 }, if along_u { 1 } else { 8 }) + 6
+                for h in g..top + 1 {
+                    if gate and h > g and h < g + 5 {
+                        self.put(step, u, h, v, "air")
+                        continue
+                    }
+                    self.put(step, u, h, v, if (u * 5 + v * 11 + h * 3) % 7 == 0 { "mossy_stone_bricks" } else { "stone_bricks" })
+                }
+                if deep == 0 and i % 2 == 0 { self.put(step, u, top + 1, v, "stone_bricks") }
+            }
+        }
+    }
+
+    fn stall(mut self, step: i32, u: i32, v: i32, cloth: str) {
+        let y = self.level(u, v, 4, 3)
+        for (a, b) in [(0, 0), (3, 0), (0, 2), (3, 2)] { for h in 1..4 { self.put(step, u + a, y + h, v + b, "oak_fence") } }
+        for b in 0..3 { for a in 0..4 { self.put(step, u + a, y + 4, v + b, if a % 2 == 0 { cloth } else { "white_wool" }) } }
+        for a in 0..4 { self.put(step, u + a, y + 1, v, "barrel facing=up,open=false") }
+    }
+
+    fn lamp(mut self, step: i32, u: i32, v: i32) {
+        let y = self.floor(u, v)
+        for h in 1..4 { self.put(step, u, y + h, v, "oak_fence") }
+        self.put(step, u, y + 4, v, "lantern hanging=false,waterlogged=false")
+    }
+
+    // Everything there will be, and in which step it's built.
+    fn draw(mut self) {
+        // The trees go first.
+        for v in -HALF - 2..HALF + 3 {
+            for u in -HALF - 2..HALF + 3 {
+                let g = self.floor(u, v)
+                for y in g + 1..g + 26 {
+                    let n = self.name_at(self.x + u, y, self.z + v)
+                    if n.ends_with("_log") or n.ends_with("_leaves") or n == "vine" { self.put(if u * u + v * v < 700 { 1 } else { 9 }, u, y, v, "air") }
+                }
+            }
+        }
+        // A well, and tents around it while there's nothing else.
+        let y = self.level(-2, -2, 5, 5)
+        for b in -2..3 {
+            for a in -2..3 {
+                let edge = a.abs() == 2 or b.abs() == 2
+                self.put(1, a, y, b, if edge { "cobblestone" } else { "water level=0" })
+                for h in y + 1..y + 6 { self.put(1, a, h, b, "air") }
+                if edge { self.put(1, a, y + 1, b, "cobblestone_wall") }
+                self.put(2, a, y + 5, b, "spruce_slab type=bottom,waterlogged=false")
+            }
+        }
+        for (a, b) in [(-2, -2), (2, -2), (-2, 2), (2, 2)] { for h in 2..5 { self.put(2, a, y + h, b, "spruce_fence") } }
+        for (u, v, cloth) in [(-11, -8, "red_wool"), (8, -10, "white_wool"), (7, 8, "orange_wool")] {
+            let f = self.level(u, v, 4, 5)
+            for b in 0..5 {
+                for (a, h) in [(0, 1), (3, 1), (1, 2), (2, 2)] {
+                    self.put(1, u + a, f + h, v + b, cloth)
+                    self.put(6, u + a, f + h, v + b, "air")
+                }
+            }
+        }
+
+        self.road(2, -1, 3, 1, 24)
+        self.road(2, -1, -24, 1, -3)
+        self.road(3, -24, -1, -3, 1)
+        self.road(3, 3, -1, 24, 1)
+        self.road(12, -1, 25, 1, HALF + 3)
+        self.road(12, -1, -HALF - 3, 1, -25)
+        self.road(15, -HALF - 3, -1, -25, 1)
+        self.road(15, 25, -1, HALF + 3, 1)
+        self.road(13, -21, -21, -19, 21)
+        self.road(13, 19, -21, 21, 21)
+        self.road(14, -18, 19, 18, 21)
+        self.road(14, -18, -21, 18, -19)
+
+        let oak = ("white_terracotta", "oak_log axis=y", "dark_oak", "oak_planks")
+        let birch = ("birch_planks", "spruce_log axis=y", "spruce", "spruce_planks")
+        let brick = ("bricks", "stripped_dark_oak_log axis=y", "dark_oak", "dark_oak_planks")
+        let clay = ("white_terracotta", "stripped_spruce_log axis=y", "brick", "spruce_planks")
+        let stone = ("stone_bricks", "spruce_log axis=y", "deepslate_tile", "spruce_planks")
+        self.house(3, 4, 4, 7, 6, 4, 3, oak)
+        self.house(4, -11, 4, 7, 7, 4, 1, birch)
+        self.farm(4, 4, -17, 13, 9, "wheat age=7")
+        self.house(5, 4, 12, 8, 6, 5, 3, clay)
+        self.house(6, -12, -10, 8, 6, 4, 1, oak)
+        self.farm(7, -17, 12, 13, 6, "carrots age=7")
+        self.house(8, -11, -18, 7, 7, 5, 1, stone)
+        self.house(10, 24, 4, 9, 7, 5, 3, birch)
+        self.house(11, 24, -11, 8, 9, 5, 3, clay)
+        self.house(13, -33, 4, 9, 7, 5, 1, brick)
+        self.house(14, -32, -10, 8, 8, 5, 1, clay)
+        self.house(16, 4, 24, 7, 9, 5, 3, oak)
+        self.house(17, -12, 24, 8, 7, 6, 1, stone)
+        self.house(18, 24, 14, 9, 8, 5, 3, brick)
+        self.house(19, -33, 14, 9, 8, 6, 1, birch)
+        self.house(20, -32, -22, 8, 9, 5, 1, oak)
+        self.house(21, 24, -24, 9, 9, 6, 3, stone)
+        for (n, (u, v, cloth)) in [(12, 5, "red_wool"), (13, -6, "blue_wool"), (-16, 5, "yellow_wool"), (-17, -6, "green_wool")].enumerate() { self.stall(9 + i32.wrap(n), u, v, cloth) }
+        for (n, (u, v)) in [(3, 3), (-3, -3), (18, 3), (-18, -3), (3, 18), (-3, -18), (-3, 22), (18, -18), (-18, 18)].enumerate() { self.lamp(8 + i32.wrap(n), u, v) }
+
+        // The church, with its tower first.
+        self.tower(15, -5, -33, 7, 24, 5, "stone_bricks")
+        let f = self.level(4, -34, 15, 9)
+        self.footing(16, 4, -34, 15, 9, f, "stone_bricks")
+        for h in 1..8 {
+            for b in 0..9 {
+                for a in 0..15 {
+                    if a != 0 and b != 0 and a != 14 and b != 8 { continue }
+                    let window = h > 2 and h < 7 and (a % 4 == 2) and a > 0 and a < 14
+                    self.put(17 + h / 3, 4 + a, f + h, -34 + b, if window { "light_blue_stained_glass" } else { "stone_bricks" })
+                }
+            }
+        }
+        self.gable(20, 4, -34, 15, 9, f + 8, "deepslate_tile", "stone_bricks")
+
+        // The wall goes round last, from corner tower to corner tower.
+        let w = HALF - 3
+        self.tower(21, -w - 2, -w - 2, 6, 12, 6, "stone_bricks")
+        self.tower(23, w - 3, -w - 2, 6, 12, 6, "stone_bricks")
+        self.tower(25, w - 3, w - 3, 6, 12, 6, "stone_bricks")
+        self.tower(27, -w - 2, w - 3, 6, 12, 6, "stone_bricks")
+        self.wall(22, -w + 4, -w, -1, -w)
+        self.wall(23, 0, -w, w - 4, -w)
+        self.wall(24, w - 1, -w + 4, w - 1, 0)
+        self.wall(25, w - 1, 1, w - 1, w - 4)
+        self.wall(26, 0, w - 1, w - 4, w - 1)
+        self.wall(27, -w + 4, w - 1, -1, w - 1)
+        self.wall(28, -w, 1, -w, w - 4)
+        self.wall(29, -w, -w + 4, -w, 0)
+        for (n, (u, v, cloth)) in [(-w - 1, -w - 1, "red_wool"), (w - 2, -w - 1, "blue_wool"), (w - 2, w - 2, "yellow_wool"), (-w - 1, w - 2, "green_wool")].enumerate() {
+            let g = self.level(if u < 0 { u - 1 } else { u - 1 }, if v < 0 { v - 1 } else { v - 1 }, 6, 6) + 13
+            for h in 0..7 { self.put(30, u + 1, g + h, v + 1, "spruce_fence") }
+            for h in 4..7 { for a in 1..4 { self.put(30, u + 1 + a, g + h, v + 1, if (n + usize.wrap(h)) % 2 == 0 { cloth } else { "white_wool" }) } }
+        }
+    }
+}
+
+// The height of the top block that stops someone, for each column of a chunk.
+fn tops_of(root: Tag) -> List<i32> {
+    let low = i32.wrap((root.get("yPos") ?? Tag.End).as_int() ?? -4) * 16
+    if let LongArray(data) = (root.get("Heightmaps") ?? Tag.End).get("MOTION_BLOCKING_NO_LEAVES") ?? Tag.End { return unpack(data, 9, 256).map(|v| i32.wrap(v) + low - 1) }
+    return [low; 256]
+}
+
+fn whole(r: RegionFile, x: i32, z: i32) -> Tag? {
+    let root = match r.read(x, z) {
+        ok(some(t)) => t,
+        _ => return none,
+    }
+    return if (root.get("status") ?? Tag.End).as_str() == some("minecraft:full") { some(root) } else { none }
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() != 2 { fail "it takes WORLD NEW_FOLDER" }
+    let (world, out) = (a[0].copy(), a[1].copy())
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    let from = "{world}/dimensions/minecraft/overworld"
+
+    // The region with the flattest dry land for a town, and where in it that is.
+    var best = (i64.MAX, String(), 0, 0)
+    for file in try list("{from}/region") {
+        let bits = file.split(".")
+        if bits.len() != 4 or bits[3] != "mca" { continue }
+        let (rx, rz) = (i32.parse(bits[1]) ?? 0, i32.parse(bits[2]) ?? 0)
+        let r = try RegionFile.open_read("{from}/region/{file}")
+        var tops: List<i32> = [0; 262144]
+        for (cx, cz) in r.chunks() {
+            let root = whole(r, cx, cz) else { continue }
+            for (i, h) in tops_of(root).enumerate() { tops[((usize.wrap(cz & 31) * 16 + i / 16) * 512) + usize.wrap(cx & 31) * 16 + i % 16] = h }
+        }
+        for mz in 6..26 {
+            for mx in 6..26 {
+                let (x, z) = (mx * 16 + 8, mz * 16 + 8)
+                var cost: i64 = 0
+                let middle = tops[usize.wrap(z * 512 + x)]
+                for dz in -13..14 {
+                    for dx in -13..14 {
+                        let h = tops[usize.wrap((z + dz * 3) * 512 + x + dx * 3)]
+                        cost += if h < 63 { 60 } else { i64((h - middle).abs()).min(30) }
+                    }
+                }
+                if cost < best.0 { best = (cost, file.copy(), rx * 512 + x, rz * 512 + z) }
+            }
+        }
+    }
+    let (cost, file, x, z) = best
+    if file.is_empty() { fail "{world} has no whole region to build in" }
+    println("The town goes at {x}, {z}, in {file} (roughness {cost})")
+
+    var town = Town { chunks: Map(), puts: [], x: x, z: z, ground: [] }
+    let source = try RegionFile.open_read("{from}/region/{file}")
+    var highest = Map<(i32, i32), List<i32>>()
+    for cz in (z - HALF - 8) >> 4..((z + HALF + 8) >> 4) + 1 {
+        for cx in (x - HALF - 8) >> 4..((x + HALF + 8) >> 4) + 1 {
+            let root = whole(source, cx, cz) else { continue }
+            highest.insert((cx, cz), tops_of(root))
+            town.chunks.insert((cx, cz), read_chunk(root))
+        }
+    }
+    let loose = ["_log", "_leaves", "grass", "fern", "bush", "flower", "vine", "bamboo", "sugar_cane", "melon", "pumpkin", "tulip", "daisy", "poppy", "dandelion", "air"]
+    for v in -HALF - 4..HALF + 4 {
+        for u in -HALF - 4..HALF + 4 {
+            let (px, pz) = (x + u, z + v)
+            var y = 63
+            if let tops = highest.find((px >> 4, pz >> 4)) { y = tops[usize.wrap((pz & 15) * 16 + (px & 15))] }
+            while y > 40 and loose.any(|w| town.name_at(px, y, pz).ends_with(w)) { y -= 1 }
+            town.ground.push(y)
+        }
+    }
+    town.draw()
+
+    // Where each step's world is, beginning with one that's as it was.
+    let past = "{out}/world/dimensions/past"
+    let others = (try list("{from}/region")).filter(|f| f != file)
+    for step in 0..STEPS + 1 {
+        let name = "{step:02}"
+        let folder = "{past}/d{name}/region"
+        try make_dir_all(folder)
+        for f in others { try link("{from}/region/{f}", "{folder}/{f}") }
+        let before = if step == 0 { "{from}/region/{file}" } else { "{past}/d{step - 1:02}/region/{file}" }
+        try Command.new("cp").args([before, "{folder}/{file}"]).run()
+        let todo = town.puts.filter(|p| p.step == step)
+        for p in todo { town.set(p.x, p.y, p.z, p.kind) }
+        if not todo.is_empty() {
+            var r = try RegionFile.open("{folder}/{file}")
+            var written = 0
+            var all: List<(i32, i32)> = []
+            for (at, _) in town.chunks { all.push(at) }
+            for at in all {
+                if let c = mut town.chunks.find(at) {
+                    if not c.changed { continue }
+                    c.changed = false
+                    c.relight()
+                    try r.write(at.0, at.1, c.write())
+                    written += 1
+                }
+            }
+            try r.close()
+            println("d{name}: {todo.len()} blocks in {written} chunks")
+        }
+        try make_dir_all("{out}/world/datapacks/past/data/past/dimension")
+        try write_text("{out}/world/datapacks/past/data/past/dimension/d{name}.json", "\{\"type\":\"minecraft:overworld\"\}")
+    }
+    // Today is the last of them.
+    let now = "{out}/world/dimensions/minecraft/overworld"
+    try make_dir_all("{now}/region")
+    for f in others { try link("{from}/region/{f}", "{now}/region/{f}") }
+    try link("{past}/d{STEPS:02}/region/{file}", "{now}/region/{file}")
+    if is_dir("{from}/entities") { try Command.new("cp").args(["-R", "{from}/entities", "{now}/entities"]).run() }
+    try write_text("{out}/world/datapacks/past/pack.mcmeta", "\{\"pack\":\{\"description\":\"The past\",\"min_format\":1,\"max_format\":999\}\}")
+
+    let level = try NbtFile.open("{world}/level.dat")
+    var root = level.root.copy()
+    var data = root.get("Data") ?? compound()
+    _ = data.insert("LevelName", Tag.String("Oakhollow"))
+    var spawn = data.get("spawn") ?? compound()
+    _ = spawn.insert("pos", Tag.IntArray([x, town.floor(0, 0) + 1, z]))
+    _ = data.insert("spawn", spawn)
+    _ = root.insert("Data", data)
+    try NbtFile.new(root).save("{out}/world/level.dat")
+    try write("{out}/town.txt", "{x} {town.floor(0, 0) + 1} {z} {STEPS}".to_bytes())
+}
+
+fn link(from: String, to: String) ! Error {
+    try Command.new("ln").args([from.copy(), to.copy()]).run()
+}

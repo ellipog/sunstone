@@ -9,7 +9,8 @@ interface Spot {
   y: number;
 }
 
-export function pointers(map: TheMap, hint: Hint, press: (x: number, y: number) => void) {
+/** `press` is called with a pixel that was pressed, and `moves` when the map is moved to somewhere else. */
+export function pointers(map: TheMap, hint: Hint, press: (x: number, y: number) => void, moves: () => void) {
   const canvas = $("map");
   const down = new Map<number, Spot>();
   let moved = 0;
@@ -43,7 +44,10 @@ export function pointers(map: TheMap, hint: Hint, press: (x: number, y: number) 
     moved += Math.hypot(now.x - was.x, now.y - was.y);
     if (down.size === 1) {
       if (turning) map.turnBy((now.x - was.x) * 0.006, (now.y - was.y) * 0.005);
-      else map.drag(was.x, was.y, now.x, now.y);
+      else {
+        if (moved > 8) moves();
+        map.drag(was.x, was.y, now.x, now.y);
+      }
       if (moved > 60) hint.did(turning ? "turn" : "move");
     } else {
       // Two fingers: apart to come closer, round to turn, together up or down to tilt.
@@ -92,7 +96,7 @@ const MOVES = new Set(["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", 
 const TURNS = new Set(["q", "e", "r", "f"]);
 const ZOOMS = new Set(["+", "=", "-"]);
 
-export function keys(map: TheMap, hint: Hint) {
+export function keys(map: TheMap, hint: Hint, moves: () => void) {
   const held = new Set<string>();
   addEventListener("keydown", (e) => {
     const k = e.key.toLowerCase();
@@ -102,6 +106,7 @@ export function keys(map: TheMap, hint: Hint) {
     if ((e.target as Element).closest?.("input, summary, [role=slider]")) return;
     land();
     held.add(k);
+    if (MOVES.has(k)) moves();
     hint.did(MOVES.has(k) ? "move" : TURNS.has(k) ? "turn" : "zoom");
     e.preventDefault();
     if (held.size === 1 && !e.repeat) {

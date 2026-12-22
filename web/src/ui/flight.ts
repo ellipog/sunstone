@@ -5,14 +5,23 @@ import { clamp, mix } from "../math";
 import { calm, type TheMap } from "./page";
 
 let flight = 0;
+let under = false;
+
+/** Whether the view is on its way somewhere by itself. */
+export const isFlying = () => under;
 
 /** Stops a flight where it is, as when someone takes hold of the map. */
 export function land() {
   flight++;
+  under = false;
 }
 
-export function fly(map: TheMap, to: Partial<View>, ease: "both" | "out" = "both") {
+/** Flies to a view. `done` is called once it's there, and not if it was stopped on the way. */
+export function fly(map: TheMap, to: Partial<View>, ease: "both" | "out" = "both", done?: () => void) {
   const mine = ++flight;
+  under = false;
+  // What isn't told stays with whoever else moves the view, such as someone it goes along with.
+  const goes = to.x !== undefined || to.z !== undefined;
   const from = { ...map.view };
   const end = { ...from, ...to };
   // The short way round.
@@ -20,6 +29,7 @@ export function fly(map: TheMap, to: Partial<View>, ease: "both" | "out" = "both
   const turn = ((((end.turn - from.turn) % around) + around * 1.5) % around) - Math.PI;
   if (calm()) {
     map.jump({ ...to });
+    done?.();
     return;
   }
 
@@ -28,6 +38,7 @@ export function fly(map: TheMap, to: Partial<View>, ease: "both" | "out" = "both
   const spin = Math.max(Math.abs(turn), Math.abs(end.tilt - from.tilt));
   const ms = clamp(260 + Math.max(path.length * 420, spin * 330), 300, 2400);
   let began = 0;
+  under = true;
   const step = (now: number) => {
     if (mine !== flight) return;
     began ||= now;
@@ -35,13 +46,16 @@ export function fly(map: TheMap, to: Partial<View>, ease: "both" | "out" = "both
     const k = ease === "out" ? 1 - (1 - t) ** 3 : t < 0.5 ? 4 * t ** 3 : 1 - (2 - 2 * t) ** 3 / 2;
     const [far, gone] = path.at(k);
     map.jump({
-      x: mix(from.x, end.x, gone),
-      z: mix(from.z, end.z, gone),
+      ...(goes ? { x: mix(from.x, end.x, gone), z: mix(from.z, end.z, gone) } : {}),
       far: Math.min(far, FARTHEST),
       turn: from.turn + turn * k,
       tilt: mix(from.tilt, end.tilt, k),
     });
     if (t < 1) requestAnimationFrame(step);
+    else {
+      under = false;
+      done?.();
+    }
   };
   requestAnimationFrame(step);
 }

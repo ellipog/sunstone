@@ -16,6 +16,9 @@ const AROUND = Math.PI * 2;
 const DOWN = 1100;
 /** Two presses within this many milliseconds are one double press. */
 const TWICE = 300;
+/** How far behind and over someone's feet they're looked at from, when they're gone along with, in blocks. */
+const BEHIND = 4.4;
+const OVER = 1.75;
 /** How far from its middle a thumb has the stick all the way over, in pixels. */
 const STICK = 46;
 
@@ -50,6 +53,12 @@ export class PlayerMode {
   /** Called with a pixel when someone presses a block. */
   onpress?: (x: number, y: number) => void;
   onchange?: () => void;
+  /** Called once someone has come down to the ground or gone up again, and when they walk off from whom they were beside. */
+  onwalk?: () => void;
+  onalone?: () => void;
+  private lead: (() => Vec3 | null) | null = null;
+  private led = "";
+  private solid: Blocked | null = null;
 
   constructor(private readonly map: TheMap) {
     $("walk").addEventListener("click", () => (this.on ? this.leave() : this.enter()));
@@ -82,12 +91,17 @@ export class PlayerMode {
     );
     const v = map.view;
     const feet: Vec3 = at ? [at.eye[0], at.eye[1] - 1.62, at.eye[2]] : this.landing(v);
+    this.solid = ground;
     this.walker = new Walker(ground, feet, at?.turn ?? this.outlook(ground, feet, v.turn), at?.tilt ?? 0.12);
     this.walker.onend = () => this.tell(words.walk.end);
     this.leaving = false;
     this.held.clear();
     const from = map.stand;
-    this.flight = at || calm() ? null : { from, to: () => this.stands(), began: 0 };
+    const to = () => {
+      const lead = this.lead?.();
+      return lead ? this.along(lead) : this.stands();
+    };
+    this.flight = at || calm() ? null : { from, to, began: 0 };
     map.walker = (gone) => this.follow(gone);
     document.body.classList.add("walking");
     $("walk").setAttribute("aria-pressed", "true");
@@ -97,7 +111,33 @@ export class PlayerMode {
     else this.lock();
     this.canvas.focus({ preventScroll: true });
     this.onchange?.();
+    this.onwalk?.();
     map.wake();
+  }
+
+  /** Goes along beside someone, whom `lead` tells the place of, until a key or the stick walks off. */
+  beside(lead: (() => Vec3 | null) | null) {
+    if (lead) this.held.clear();
+    this.lead = lead;
+    this.led = "";
+    this.map.wake();
+  }
+
+  // Where someone beside whom they go along with looks from: over the shoulder, and nearer where a wall's behind.
+  private along(at: Vec3): Eyes {
+    const w = this.walker!;
+    const eyes = this.stands();
+    const c = Math.cos(w.tilt);
+    const back = [-Math.sin(w.turn) * c, Math.sin(w.tilt), Math.cos(w.turn) * c];
+    const from = [at[0], at[1] + OVER, at[2]];
+    const point = (far: number) => from.map((v, k) => v + back[k] * far) as Vec3;
+    let far = 0.4;
+    while (far < BEHIND) {
+      const [x, y, z] = point(far + 0.35).map(Math.floor);
+      if (this.solid!.boxes(x, y, z).length) break;
+      far += 0.15;
+    }
+    return { ...eyes, at: point(far) };
   }
 
   /** Goes back up to look at the map from above. */
@@ -109,9 +149,11 @@ export class PlayerMode {
     this.resume.hidden = true;
 
     const view: View = { x: walker.at[0], y: walker.at[1], z: walker.at[2], far: 70, turn: walker.turn, tilt: HOME.tilt };
+    this.lead = null;
     const end = () => {
       map.comeBack(view);
       this.over();
+      this.onwalk?.();
     };
     if (calm()) return end();
     const to = map.standAt(view);
@@ -132,6 +174,7 @@ export class PlayerMode {
   private over() {
     this.walker = null;
     this.flight = null;
+    this.lead = null;
     this.leaving = false;
     this.held.clear();
     this.thumb = this.looks = null;
@@ -224,18 +267,34 @@ export class PlayerMode {
         };
       }
       this.flight = null;
+      this.led = "";
       if (f.done) {
         // The map has its own view back from here on, where this one ended.
         f.done();
         return { eyes: to, moved: true };
       }
     }
-    this.free(w);
     const t = gone / 1000;
     const on = (k: string) => (this.held.has(k) ? 1 : 0);
     w.turn += (on("east") - on("west")) * t * 2.2;
     w.tilt = clamp(w.tilt + (on("lower") - on("raise")) * t * 1.6, -STEEP, STEEP);
     const pushed = this.thumb ? Math.hypot(this.thumb.dx, this.thumb.dy) : 0;
+    if (this.lead) {
+      const at = this.lead();
+      const off = pushed > 0.2 || this.buttons.up || this.buttons.down || ["ahead", "back", "left", "right", "up", "down"].some((k) => this.held.has(k));
+      if (at && !off) {
+        w.at = [at[0], at[1], at[2]];
+        w.stop();
+        const eyes = this.along(at);
+        const now = [...eyes.at, w.turn, w.tilt].map((v) => v.toFixed(4)).join();
+        const moved = now !== this.led;
+        this.led = now;
+        return { eyes, moved };
+      }
+      this.lead = null;
+      if (off) this.onalone?.();
+    }
+    this.free(w);
     const wish: Wish = {
       ahead: this.thumb ? -this.thumb.dy : on("ahead") - on("back"),
       right: this.thumb ? this.thumb.dx : on("right") - on("left"),

@@ -27,6 +27,32 @@ export const kept = {
   },
 };
 
+/** Puts text on the clipboard. Says whether that went. */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Pages without HTTPS, as most servers' are, only have the old way: what's marked in a field is copied.
+  }
+  const had = document.activeElement as HTMLElement | null;
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.readOnly = true;
+  field.className = "unseen";
+  document.body.append(field);
+  field.select();
+  let went = false;
+  try {
+    went = document.execCommand("copy");
+  } catch {
+    // Then not at all.
+  }
+  field.remove();
+  had?.focus({ preventScroll: true });
+  return went;
+}
+
 export interface Dimension {
   id: string;
   name: string;

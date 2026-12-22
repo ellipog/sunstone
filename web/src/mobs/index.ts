@@ -1,8 +1,9 @@
 // The mobs and players on the map: a layer that loads those of the tiles near the view and draws
 // them with the game's own models, in the same light and shade as the blocks.
+import { bytes, insist, json, sleep, spread } from "../again";
 import { type Json, plainName, readLook } from "../look";
 import { Models } from "../models";
-import type { LayerFrame, MapLayer, SunMap } from "../map";
+import type { LayerFrame, MapLayer, SunMap, World } from "../map";
 import { clamp, multiply, type Vec3 } from "../math";
 import { TILE } from "../tile";
 import { dress, type How, type Outfit, type Piece } from "./dress";
@@ -11,7 +12,9 @@ import { link, type Program } from "../shaders";
 import { BONES_UNIT, DOT_FRAGMENT, DOT_VERTEX, MOB_CAST, MOB_FRAGMENT, MOB_VERTEX, SHEET_UNIT, TEXT_UNIT } from "./shaders";
 import { CORNER, grow, type Mob, move, own, pose, type Poses, type Shape, type Shapes, Sides, type Solid, solidOf, type Stance } from "./shapes";
 import { Sheet, type Spot } from "./sheet";
+import { Skins } from "./skins";
 import { Letters, type Runs, type Style } from "./text";
+import { words } from "../ui/words";
 import { type Blocks, Things } from "./things";
 
 /** The map's field of view up and down, in radians, which says how big something is on the screen. */
@@ -146,6 +149,7 @@ export class MobLayer implements MapLayer {
   /** Whether mobs are drawn, and players. */
   shown = true;
   readonly players: Players;
+  private readonly skins: Skins;
 
   private gl!: WebGL2RenderingContext;
   private sheet!: Sheet;
@@ -208,7 +212,8 @@ export class MobLayer implements MapLayer {
   private readonly calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   constructor(map: SunMap) {
-    this.players = new Players();
+    this.skins = new Skins(() => (this.shapes ? this.sheet : undefined), () => map.wake());
+    this.players = new Players((skin) => this.skins.of(skin));
     addEventListener("players", (e) => {
       this.players.take((e as CustomEvent<Player[]>).detail);
       // Nobody in sight, nothing to draw.
@@ -229,8 +234,8 @@ export class MobLayer implements MapLayer {
     this.build(map.gl);
     const at = await addresses(map);
     const [shapes, look, blocks] = await Promise.all([
-      asset(at.shapes).then((r) => r.json() as Promise<Shapes>),
-      asset(at.mobs).then(async (r) => readLook(await r.arrayBuffer())),
+      insist(at.shapes, json<Shapes>),
+      insist(at.mobs, bytes).then(readLook),
       blocksOf(map),
     ]);
     const more = look as unknown as { items: Record<string, Json>; itemModels: Record<string, Json>; kinds: Record<string, Json> };
@@ -239,6 +244,7 @@ export class MobLayer implements MapLayer {
     this.things.take(more.items, more.itemModels);
     this.kinds = more.kinds;
     this.shapes = shapes;
+    this.skins.start();
     map.wake();
   }
 
@@ -305,6 +311,24 @@ export class MobLayer implements MapLayer {
     const fresh = this.fresh;
     this.fresh = false;
     return walking || fresh;
+  }
+
+  /** Draws a player's face on a canvas of 8 × 8 pixels, with what they wear over it. Says whether it's the one that stays. */
+  face(skin: string, to: HTMLCanvasElement): boolean {
+    if (!this.shapes) return false;
+    const [, build, name] = /^(wide|slim)\/(.+)$/.exec(this.skins.of(skin)) ?? ["", "wide", "steve"];
+    const p = this.sheet.picture(name.includes(":") ? name : `minecraft:entity/player/${build}/${name}`);
+    if (!p) return p === null;
+    const out = new ImageData(8, 8);
+    const by = p.wide / 64;
+    for (const from of [8, 40]) {
+      for (let i = 0; i < 64; i++) {
+        const o = (Math.floor((8 + (i >> 3)) * by) * p.wide + Math.floor((from + (i & 7)) * by)) * 4;
+        if (p.data[o + 3] > 127) out.data.set(p.data.subarray(o, o + 4), i * 4);
+      }
+    }
+    to.getContext("2d")!.putImageData(out, 0, 0);
+    return !/^[^/]+\/[0-9a-f]{32,}$/i.test(skin) || name.includes(":");
   }
 
   /** Fetches some tiles' mobs again, keeping what's there until they come. */
@@ -661,19 +685,23 @@ export class MobLayer implements MapLayer {
   private readonly names = new Map<string, Words | null>();
   private nameTag(s: Stood): Words | null {
     const name = s.mob.name!;
-    let w = this.names.get(name);
+    // Someone only staff see says so over their head, on a ground of its own.
+    const key = s.mob.hidden ? `\0${name}` : name;
+    let w = this.names.get(key);
     if (w === undefined) {
       if (performance.now() > this.until) {
         this.late = true;
         return null;
       }
       try {
-        w = this.words([[name, "white", false]], 0x40000000, { single: true });
+        w = s.mob.hidden
+          ? this.words([[name, "#ffffff", false], [`  ${words.people.tag}`, "#a9d3e6", false]], 0xf017384a, { single: true })
+          : this.words([[name, "white", false]], 0x40000000, { single: true });
       } catch (e) {
         this.say(s.mob.type, e);
         w = null;
       }
-      this.names.set(name, w);
+      this.names.set(key, w);
     }
     return w;
   }
@@ -712,6 +740,8 @@ export class MobLayer implements MapLayer {
       if (!d) return;
       s.size = (d.tall * this.perBlock) / Math.max(s.off, 0.1);
       if (s.size < DOT) return;
+      // Someone only staff see is never drawn without the tag that says so.
+      if (s.mob.hidden && (!this.letters.ready || s.size < MODEL)) return;
       if (s.size < MODEL) this.dots.push(s);
       else this.models.push(s);
       s.bones = d.still;
@@ -835,7 +865,7 @@ export class MobLayer implements MapLayer {
         data[o + 9] = light >> 4;
         data[o + 10] = light & 15;
         data[o + 11] = p.casts ? (p.piece.flat ? 0.5 : 0) : 1;
-        const t = p.piece.tint ?? WHITE;
+        const t = s.mob.hidden ? UNSEEN_BY_OTHERS : (p.piece.tint ?? WHITE);
         data[o + 12] = t[0];
         data[o + 13] = t[1];
         data[o + 14] = t[2];
@@ -979,10 +1009,12 @@ export class MobLayer implements MapLayer {
         count++;
         this.movingEnd += 3;
         const x = s.at[0] - frame.eye[0];
-        const y = s.at[1] + s.dressed!.high[1] + 0.4 - frame.eye[1];
+        let y = s.at[1] + s.dressed!.high[1] + 0.4 - frame.eye[1];
         const z = s.at[2] - frame.eye[2];
         // As big as in the game near by, and never too small to read while the mob can be told apart.
         const by = Math.max(1, (0.02 * Math.hypot(x, y, z) * 900) / this.high / 0.25);
+        // Over the others' names, so that nobody's lies before the word that this one is hidden.
+        if (s.mob.hidden) y += w.high * by * 1.15;
         const [c, n] = [Math.cos(up) * by, Math.sin(up) * by];
         this.boneData.set([by * w.wide, 0, 0, 0, 0, c * w.high, -n, 0, 0, n * w.high, c, 0], at * 4);
         tags.push(x, y, z, this.map!.view.turn, w.spot.u, w.spot.v, w.spot.w, w.spot.h, at, 15, 15, 1, 1, 1, 1, 1);
@@ -1030,8 +1062,8 @@ export class MobLayer implements MapLayer {
 
   // Finding what's clicked.
 
-  find(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3 } | null {
-    let best: { distance: number; name: string; at: Vec3 } | null = null;
+  find(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3; player?: number } | null {
+    let best: { distance: number; name: string; at: Vec3; player?: number } | null = null;
     for (const s of this.models) {
       const d = s.dressed!;
       const p = [0, 1, 2].map((k) => from[k] - s.at[k]);
@@ -1051,34 +1083,24 @@ export class MobLayer implements MapLayer {
         far = Math.min(far, Math.max(t0, t1));
       }
       if (near > far || (best && near >= best.distance)) continue;
-      best = { distance: near, name: nameOf(s.mob), at: s.at };
+      best = { distance: near, name: nameOf(s.mob), at: s.at, player: s.mob.type === "player" ? s.mob.id : undefined };
     }
     return best;
   }
 }
 
-// One of the server's files, asked for again while the server is still making it.
 // Where the mobs' own files are. The server takes a second or two after its start to make them.
 async function addresses(map: SunMap): Promise<{ shapes: string; mobs: string }> {
   for (let { assets } = map.world; ; ) {
     if (assets.shapes && assets.mobs) return { shapes: assets.shapes, mobs: assets.mobs };
-    await new Promise((r) => setTimeout(r, 1000));
-    assets = (await (await asset("/world.json")).json()).assets;
-  }
-}
-
-async function asset(path: string): Promise<Response> {
-  for (let tries = 0; ; tries++) {
-    const res = await fetch(path);
-    if (res.ok) return res;
-    if (res.status !== 503 || tries > 60) throw new Error(`the server answered ${res.status} for ${path}`);
-    await new Promise((r) => setTimeout(r, 500));
+    await sleep(spread(1000));
+    ({ assets } = await insist("/world.json", json<World>));
   }
 }
 
 // What the map draws blocks with, which blocks in displays and hands are drawn with too.
 async function blocksOf(map: SunMap): Promise<Blocks> {
-  const [look] = await Promise.all([asset(map.world.assets.models).then((r) => r.json()), map.known]);
+  const [look] = await Promise.all([insist(map.world.assets.models, json<Json>), map.known]);
   const states = map.blocks!;
   return { look, models: new Models(look, look.names, look.kinds), states };
 }
@@ -1093,6 +1115,8 @@ export function nameOf(mob: Mob): string {
 }
 
 const WHITE = [1, 1, 1];
+/** The colour someone only staff see is drawn in, so nobody takes them for one that all can see. */
+const UNSEEN_BY_OTHERS = [0.5, 0.9, 1.35];
 const RAD = Math.PI / 180;
 const STILL: Stance = { yaw: 0, pitch: 0, idle: -1, walked: 0, speed: 0 };
 /** A sheet of text, a block across, that faces south. All text is drawn on this one, each its own size. */

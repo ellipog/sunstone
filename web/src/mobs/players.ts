@@ -14,6 +14,10 @@ export interface Player {
   skin: string;
   pose: string;
   light?: number;
+  /** Why others aren't told of them. Only staff are sent this, and players that have it. */
+  hidden?: string[];
+  /** Whether it's whoever is signed in. */
+  you?: boolean;
 }
 
 interface Track {
@@ -38,6 +42,15 @@ export class Players {
   private every = 200;
   private stepped = 0;
 
+  /** `wears` gives what someone is dressed in for the skin the server told of. */
+  constructor(private readonly wears: (skin: string) => string = (skin) => skin) {}
+
+  /** Where someone is now, and in which dimension, or `null` if they aren't there any more. */
+  find(id: number): { dimension: number; at: [number, number, number]; pose: string } | null {
+    const t = this.tracks.get(id);
+    return t ? { dimension: t.to.dimension, at: t.stood.at, pose: t.to.pose } : null;
+  }
+
   /** Whether anyone is within `reach` blocks of a place. */
   near(x: number, z: number, reach: number): boolean {
     for (const t of this.tracks.values()) if (Math.hypot(t.to.at[0] - x, t.to.at[2] - z) < reach) return true;
@@ -50,9 +63,10 @@ export class Players {
     for (const p of players) {
       here.add(p.id);
       const t = this.tracks.get(p.id);
-      const look = `${p.skin} ${p.pose} ${p.dimension}`;
+      const skin = this.wears(p.skin);
+      const look = `${skin} ${p.pose} ${p.dimension} ${p.hidden?.length ?? 0}`;
       if (!t || t.look !== look || Math.hypot(p.at[0] - t.to.at[0], p.at[2] - t.to.at[2]) > 12) {
-        this.tracks.set(p.id, { stood: stand(p), from: p, to: p, fromAt: now, toAt: now, look });
+        this.tracks.set(p.id, { stood: stand({ ...p, skin }), from: p, to: p, fromAt: now, toAt: now, look });
         continue;
       }
       t.from = { ...t.to, at: [...t.stood.at], turn: t.stood.turn, head: t.stood.mob.head, tilt: t.stood.mob.tilt };
@@ -99,7 +113,7 @@ export class Players {
 
 function stand(p: Player): Stood {
   return {
-    mob: { id: p.id, type: "player", at: [...p.at], turn: p.turn, head: p.head, tilt: p.tilt, baby: false, light: p.light, name: p.name, look: { skin: p.skin, pose: p.pose } },
+    mob: { id: p.id, type: "player", at: [...p.at], turn: p.turn, head: p.head, tilt: p.tilt, baby: false, light: p.light, name: p.name, look: { skin: p.skin, pose: p.pose }, hidden: !!p.hidden?.length },
     at: [...p.at], turn: p.turn, phase: (p.id * 17) % 80, walked: 0, speed: 0, tried: -1, bones: -1, size: 0, off: 0, seen: true, faced: 0, lift: 0,
   };
 }
