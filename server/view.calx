@@ -1,0 +1,296 @@
+/// Where a picture is taken from: a place in an address, the eye it puts there, and the light at that hour.
+/// It's the same view as the page has for the same numbers: `camera`, `move` and `lightOf` in web/src/map.ts, and
+/// web/src/ui/address.ts for what the parts of an address are.
+module server.view
+
+import std.math.{PI, asin, atan, cos, exp, log, sin, tan}
+
+/// As far from the middle as a world goes, and as high and low as a data pack may make one.
+const EDGE: f64 = 30000000.0
+const HIGHEST: f64 = 4096.0
+/// How near and how far off a place is looked at from.
+const NEAREST: f64 = 6.0
+const FARTHEST: f64 = 5200.0
+/// The most characters a number and a dimension's name may have.
+const LONG_NUMBER: usize = 12
+const LONG_NAME: usize = 120
+const DEGREE: f64 = PI / 180.0
+/// How much is seen up and down, in radians: from the map, and by someone who walks about.
+const FIELD: f64 = 0.82
+const WALKERS_FIELD: f64 = 70.0 * PI / 180.0
+const STEEPEST: f64 = PI / 2.0 - 0.001
+
+/// How far off the page's own picture has blocks, on a good graphics card. The haze goes by it.
+const END: f64 = 4200.0
+const OVERWORLD: str = "minecraft:overworld"
+
+/// A place, how far off it's looked at from, which way, and when. Angles are in degrees.
+pub struct Place {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// 0 for someone who stands there, with `y` as high as their eyes.
+    pub far: f64
+    pub turn: f64
+    pub tilt: f64
+    pub hour: f64
+    pub dimension: String
+}
+
+/// The place that parts of an address name, the first of them x. Nothing if they're odd in any way: too few or too
+/// many, not plain numbers, or further off than a world goes.
+pub fn read_place(parts: List<String>) -> Place? {
+    if parts.len() < 7 or parts.len() > 16 { return none }
+    var n: [f64; 7] = [0.0; 7]
+    for i in 0usize..7 {
+        let v = plain_number(parts[i]) else { return none }
+        n[i] = v
+    }
+    if n[0].abs() > EDGE or n[2].abs() > EDGE or n[1].abs() > HIGHEST { return none }
+    if n[3] < 0.0 or n[3] > FARTHEST or n[4].abs() > 3600.0 or n[5].abs() > 90.0 or n[6] < 0.0 or n[6] > 24.0 { return none }
+    var id = String(OVERWORLD)
+    if parts.len() > 7 {
+        let named = parts[7..].join("/")
+        if not is_id(named) or named.split("/").any(|w| w.is_empty() or w.starts_with(".")) { return none }
+        id = if named.contains(":") { named } else { "minecraft:{named}" }
+    }
+    let walks = n[3] == 0.0
+    let (low, high) = if walks { (-88.0, 88.0) } else { (7.0, 89.9) }
+    return some(Place {
+        x: n[0], y: n[1], z: n[2], far: if walks { 0.0 } else { n[3].max(NEAREST) }, turn: around(n[4], 360.0), tilt: n[5].max(low).min(high), hour: n[6], dimension: id,
+    })
+}
+
+// A number as people write one: digits, perhaps with a minus before them and a point among them.
+fn plain_number(text: String) -> f64? {
+    if text.is_empty() or text.len() > LONG_NUMBER { return none }
+    var digits: usize = 0
+    var points: usize = 0
+    for i in 0..text.len() {
+        let c = text.byte_at(i)
+        if c >= 48 and c <= 57 { digits += 1 } else if c == 46 { points += 1 } else if c != 45 or i > 0 { return none }
+    }
+    if digits == 0 or points > 1 { return none }
+    return f64.parse(text)
+}
+
+// Whether something may be a dimension's name.
+fn is_id(text: String) -> bool {
+    if text.is_empty() or text.len() > LONG_NAME { return false }
+    var colons: usize = 0
+    for i in 0..text.len() {
+        let c = text.byte_at(i)
+        if c == 58 { colons += 1 }
+        let fine = (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 46 or c == 47 or c == 58
+        if not fine { return false }
+    }
+    return colons <= 1
+}
+
+fn around(v: f64, whole: f64) -> f64 {
+    let left = v - (v / whole).floor() * whole
+    return if left >= whole { 0.0 } else { left }
+}
+
+fn to_step(v: f64, step: f64) -> f64 {
+    return (v / step + 0.5).floor() * step
+}
+
+impl Place {
+    /// The place this one's picture is taken from. Places close to each other share one, so there's an end to how many
+    /// pictures there can be, and what's off by it is too little to see.
+    pub fn rounded(self) -> Place {
+        let walks = self.far == 0.0
+        // Each distance is a sixteenth of a doubling from the next.
+        let far = if walks { 0.0 } else { to_step(NEAREST * exp(to_step(log(self.far / NEAREST) * 23.0, 1.0) / 23.0), 1.0).max(NEAREST).min(FARTHEST) }
+        var step = 1.0
+        while step * 128.0 <= far { step *= 2.0 }
+        if walks { step = 0.2 }
+        let turn = around(to_step(self.turn, 2.0), 360.0)
+        let steepest = if walks { 88.0 } else { 90.0 }
+        return Place {
+            x: to_step(self.x, step), y: to_step(self.y, if walks { 0.2 } else { 8.0 }), z: to_step(self.z, step), far: far, turn: turn,
+            tilt: to_step(self.tilt, 2.0).max(if walks { -88.0 } else { 8.0 }).min(steepest), hour: around(to_step(self.hour, 0.2), 24.0), dimension: self.dimension.copy(),
+        }
+    }
+
+    /// Its parts as an address has them.
+    pub fn path(self) -> String {
+        let fine = self.far == 0.0
+        let short = if self.dimension.starts_with("minecraft:") { self.dimension[10..].copy() } else { self.dimension.copy() }
+        let last = if self.dimension == OVERWORLD { String() } else { "/{short}" }
+        return "{written(self.x, fine)}/{written(self.y, fine)}/{written(self.z, fine)}/{self.far:.0}/{self.turn:.0}/{tidy(self.tilt):.0}/{self.hour:.1}{last}"
+    }
+}
+
+fn written(v: f64, fine: bool) -> String {
+    return if fine { "{tidy(v):.1}" } else { "{tidy(v):.0}" }
+}
+
+// Without a minus before a nothing.
+fn tidy(v: f64) -> f64 {
+    return if v.abs() < 0.05 { 0.0 } else { v }
+}
+
+/// What a camera needs to know of the ground, in the world's own coordinates.
+pub interface Ground {
+    /// The height of the top block at a place, or nothing where it isn't known.
+    fn height(self, x: f64, z: f64) -> f64?
+    /// Under a roof, how high rock is where the world's cut open, or nothing.
+    fn rock(self, x: f64, z: f64) -> f64?
+}
+
+/// Where a picture is seen from.
+pub struct Sight {
+    pub eye: [f64; 3]
+    /// The way it looks, what's to the right and what's up, each one long.
+    pub forward: [f64; 3]
+    pub right: [f64; 3]
+    pub up: [f64; 3]
+    /// What's in the middle, and how far off that is. For someone who walks about it's a bit ahead of them.
+    pub middle: [f64; 3]
+    pub far: f64
+    /// How far up from the middle the picture goes at a distance of one.
+    pub slope: f64
+    /// Anything nearer than this isn't drawn.
+    pub near: f64
+    pub walks: bool
+    /// How far from the middle the haze starts, and where there's nothing but it.
+    pub haze: (f64, f64)
+}
+
+/// The eye for a place, once the ground there is known. `roofed` for a dimension that's cut open to look into.
+pub fn sight_of<G: Ground>(p: Place, ground: G, roofed: bool) -> Sight {
+    let turn = p.turn * DEGREE
+    let walks = p.far == 0.0
+    var tilt = p.tilt * DEGREE
+    if not walks { tilt = tilt.max(0.12).min(STEEPEST) }
+    var y = p.y
+    if not walks {
+        // The middle follows the land.
+        if let h = ground.height(p.x, p.z) { y = h + 1.0 }
+        if roofed { tilt = tilt.max(over_rock(p, y, turn, tilt, ground)) }
+    }
+    let c = cos(tilt)
+    let forward = [sin(turn) * c, -sin(tilt), -cos(turn) * c]
+    let right = [cos(turn), 0.0, sin(turn)]
+    let up = [right[1] * forward[2] - right[2] * forward[1], right[2] * forward[0] - right[0] * forward[2], right[0] * forward[1] - right[1] * forward[0]]
+    let clear = (END * 0.9).max(p.far * 2.6)
+    let haze = (clear * 0.5, clear * 1.6)
+    if walks {
+        let middle = [p.x + sin(turn) * 8.0, y - 1.6, p.z - cos(turn) * 8.0]
+        return Sight { eye: [p.x, y, p.z], forward: forward, right: right, up: up, middle: middle, far: 64.0, slope: tan(WALKERS_FIELD / 2.0), near: 0.11, walks: true, haze: haze }
+    }
+    var eye = [p.x - forward[0] * p.far, y - forward[1] * p.far, p.z - forward[2] * p.far]
+    var under = ground.height(eye[0], eye[2])
+    // Under a roof it stays over where the world is cut open, or it'd be in the rock and look out of it.
+    if roofed {
+        if let h = under {
+            if let r = ground.rock(eye[0], eye[2]) { under = some(h.max(r + 1.0)) }
+        }
+    }
+    if let h = under { eye[1] = eye[1].max(h + 2.5) }
+    let near = (p.far * 0.05).min((eye[1] - (under ?? y)) * 0.35).max(0.15).min(60.0)
+    return Sight { eye: eye, forward: forward, right: right, up: up, middle: [p.x, y, p.z], far: p.far, slope: tan(FIELD / 2.0), near: near, walks: false, haze: haze }
+}
+
+// How steeply to look at a room under a roof at least, to see over the rock around it.
+fn over_rock<G: Ground>(p: Place, y: f64, turn: f64, tilt: f64, ground: G) -> f64 {
+    let flat = p.far * cos(tilt)
+    var slope = 0.0
+    for i in 2..9 {
+        let off = flat * f64(i) * 0.125
+        if off <= 0.0 { continue }
+        if let h = ground.rock(p.x - sin(turn) * off, p.z + cos(turn) * off) { slope = slope.max((h + 3.0 - y) / off) }
+    }
+    return atan(slope).min(STEEPEST)
+}
+
+/// How far down a sight looks, in radians.
+pub fn steepness(s: Sight) -> f64 {
+    return -asin(s.forward[1].max(-1.0).min(1.0))
+}
+
+/// The light on everything. Each colour is red, green and blue, and a number the vectors have room for and nobody uses.
+pub struct Daylight {
+    pub to_sun: [f32; 3]
+    pub sun: [f32; 4]
+    pub sky: [f32; 4]
+    pub horizon: [f32; 4]
+    pub zenith: [f32; 4]
+    /// Light that's the same everywhere.
+    pub base: [f32; 4]
+    pub night: f32
+    /// Whether there's a sun and a moon at all.
+    pub has_sun: bool
+    /// The least sky light anything gets, for places without a sky.
+    pub least_sky: f32
+    pub stars: f32
+}
+
+fn mix(a: f64, b: f64, t: f64) -> f64 {
+    return a + (b - a) * t
+}
+
+fn smooth(a: f64, b: f64, v: f64) -> f64 {
+    let t = ((v - a) / (b - a)).max(0.0).min(1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+fn unit(v: [f64; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+    return [f32.nearest(v[0] / l), f32.nearest(v[1] / l), f32.nearest(v[2] / l)]
+}
+
+fn color(r: f64, g: f64, b: f64) -> [f32; 4] {
+    return [f32.nearest(r), f32.nearest(g), f32.nearest(b), 1.0]
+}
+
+// A colour between those of the day, of a low sun and of the night.
+fn blend(day: [f64; 3], dusk: [f64; 3], dark: [f64; 3], low: f64, night: f64, much: f64) -> [f32; 4] {
+    var out: [f64; 3] = [0.0; 3]
+    for k in 0usize..3 { out[k] = mix(mix(day[k], dusk[k], low), dark[k], night) * much }
+    return color(out[0], out[1], out[2])
+}
+
+/// The light at an hour of the day: the sun rises in the east at 6 and sets in the west at 18.
+pub fn daylight(hour: f64) -> Daylight {
+    let a = (hour - 6.0) / 12.0 * PI
+    let height = sin(a)
+    let night = 1.0 - smooth(-0.1, 0.12, height)
+    let low = smooth(0.5, 0.02, height) * (1.0 - night)
+    // The light fades as the sun gives way to the moon, so their shadows never jump.
+    let strength = smooth(0.0, 0.14, height.abs())
+    return Daylight {
+        to_sun: unit([cos(a) * (if height >= 0.0 { 1.0 } else { -1.0 }), height.abs() + 0.06, 0.38]),
+        sun: blend([0.72, 0.65, 0.52], [1.0, 0.58, 0.28], [0.1, 0.13, 0.22], low, night, strength),
+        sky: blend([0.53, 0.59, 0.68], [0.6, 0.54, 0.6], [0.13, 0.16, 0.27], low, night, 1.0),
+        horizon: blend([0.76, 0.86, 0.93], [0.93, 0.7, 0.52], [0.06, 0.085, 0.15], low, night, 1.0),
+        zenith: blend([0.34, 0.57, 0.88], [0.34, 0.4, 0.62], [0.015, 0.025, 0.06], low, night, 1.0),
+        base: color(0.045, 0.05, 0.07), night: f32.nearest(night), has_sun: true, least_sky: 0.0, stars: f32.nearest(smooth(0.4, 1.0, night)),
+    }
+}
+
+/// The light in a dimension. The Nether, the End and those without a sky have the same light all day.
+pub fn light_of(id: String, sky: bool, hour: f64) -> Daylight {
+    if sky and id != "minecraft:the_end" and id != "minecraft:the_nether" { return daylight(hour) }
+    var l = Daylight {
+        to_sun: unit([0.45, 0.8, 0.35]), sun: color(0.2, 0.2, 0.2), sky: color(0.5, 0.52, 0.56), horizon: color(0.22, 0.24, 0.28), zenith: color(0.1, 0.11, 0.14), base: color(0.1, 0.1, 0.11),
+        night: 0.0, has_sun: false, least_sky: 1.0, stars: 0.0,
+    }
+    if id == "minecraft:the_nether" {
+        l.sun = color(0.2, 0.13, 0.08)
+        l.sky = color(0.72, 0.6, 0.57)
+        l.horizon = color(0.2, 0.075, 0.06)
+        l.zenith = color(0.1, 0.03, 0.03)
+        l.base = color(0.09, 0.06, 0.055)
+    } else if id == "minecraft:the_end" {
+        l.sun = color(0.22, 0.2, 0.26)
+        l.sky = color(0.52, 0.5, 0.6)
+        l.horizon = color(0.105, 0.08, 0.14)
+        l.zenith = color(0.03, 0.02, 0.05)
+        l.base = color(0.1, 0.09, 0.13)
+        l.stars = 0.55
+    }
+    return l
+}

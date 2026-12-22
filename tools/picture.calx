@@ -1,0 +1,92 @@
+/// Draws link previews from a server that's running, with nothing but what it sends anyone, and says what each took. It's
+/// for looking at them and measuring them without asking the server to draw.
+///
+///     calx run --release tools/picture.calx -- http://127.0.0.1:8123 PLACE OUT.jpg [PLACE OUT.jpg]...
+///
+/// A PLACE is as in an address after /at/, such as 160/71/800/190/324/36/9.4.
+module tools.picture
+
+import std.env.{args}
+import std.fs.{write}
+import std.http.{fetch}
+import std.json.{Json, parse}
+import std.process.{cpu_time}
+import std.time.{Instant}
+import std.zlib.{Format, decompress}
+import server.desk.{Answer}
+import server.ground.{Around, Overview, read_overview}
+import server.paintbox.{Paintbox}
+import server.picture.{Painter, Realm, Scene, wanted}
+import server.ready.{Ready}
+import server.view.{light_of, read_place, sight_of}
+
+fn load(url: String) -> List<u8> ! Error {
+    let res = try fetch(url)
+    return try decompress(res.body, Format.Gzip, 1 << 28)
+}
+
+// A tile or an overview as it's sent, still packed.
+fn sent(url: String) -> Shared<Answer> ! Error {
+    var tries: usize = 0
+    loop {
+        let res = try fetch(url)
+        if res.status == 200 or res.status == 204 { return Shared(Answer.new(res.body.copy())) }
+        tries += 1
+        if tries > 20 { fail "{url} answered {res.status}" }
+    }
+}
+
+fn main() ! Error {
+    let a = args()
+    let base = a[0].copy()
+    let world = try parse(String.from_utf8(try load("{base}/world.json")) ?? String())
+    let blocks = (world.pointer("/assets/blocks") ?? Json.Null).as_str() ?? String()
+    let textures = (world.pointer("/assets/textures") ?? Json.Null).as_str() ?? String()
+    let r = Ready { tables: try load("{base}{blocks}"), pixels: try load("{base}{textures}"), moving: [], models: [] }
+    let paints = Shared(Paintbox.new(r))
+    var painter = Painter.new(paints.copy())
+    var i: usize = 1
+    while i + 1 < a.len() {
+        let place = read_place(a[i].split("/")) else { fail "{a[i]} isn't a place" }
+        var d: usize = 0
+        var realm = Realm { id: String(), sky: true }
+        var regions: List<(i32, i32)> = []
+        if let Json.Array(all) = world.get("dimensions") ?? Json.Null {
+            for (n, one) in all.enumerate() {
+                if (one.get("id") ?? Json.Null).as_str() != some(place.dimension.copy()) { continue }
+                d = n
+                realm = Realm { id: place.dimension.copy(), sky: (one.get("sky") ?? Json.Null).as_bool() ?? true }
+                if let Json.Array(list) = one.get("regions") ?? Json.Null {
+                    for at in list { regions.push((i32.wrap((at.at(0) ?? Json.Null).as_i64() ?? 0), i32.wrap((at.at(1) ?? Json.Null).as_i64() ?? 0))) }
+                }
+            }
+        }
+        if realm.id.is_empty() { fail "there's no {place.dimension} here" }
+        let start = unsafe { Instant.now() }
+        var known: List<(i32, i32, Overview)> = []
+        let (rx, rz) = (i32.saturate((place.x / 512.0).floor()), i32.saturate((place.z / 512.0).floor()))
+        for z in rz - 1..rz + 2 {
+            for x in rx - 1..rx + 2 {
+                if not regions.contains((x, z)) { continue }
+                let one = try sent("{base}/overview/{d}/{x}/{z}")
+                if one.value.body.is_empty() { continue }
+                if let o = read_overview(try decompress(one.value.body, Format.Gzip, 1 << 24), paints.value) { known.push((x, z, o)) }
+            }
+        }
+        let sight = sight_of(place, Around.new(known, realm.is_roofed()), realm.is_roofed())
+        let (near, far) = wanted(sight, realm, regions)
+        var tiles: List<(usize, i32, i32, Shared<Answer>)> = []
+        for (level, x, z) in near { tiles.push((level, x, z, try sent("{base}/tile/{d}/{level}/{x}/{z}"))) }
+        var overviews: List<(i32, i32, Shared<Answer>)> = []
+        for (x, z) in far { overviews.push((x, z, try sent("{base}/overview/{d}/{x}/{z}"))) }
+        let light = light_of(realm.id, realm.sky, place.hour)
+        let got = unsafe { Instant.now() }
+        let before = unsafe { cpu_time() }
+        let out = painter.draw(Scene { sight: sight, light: light, realm: realm, tiles: tiles, overviews: overviews, regions: regions })
+        let after = unsafe { cpu_time() }
+        let took = unsafe { Instant.now() }.secs_since(got)
+        try write(a[i + 1], out)
+        println("{a[i]}: {near.len()} tiles and {far.len()} overviews in {got.secs_since(start) * 1000.0:.0} ms, drawn in {took * 1000.0:.0} ms, {f64.nearest(after - before) / 1000000.0:.0} of the processor's, {out.len() >> 10} KB")
+        i += 2
+    }
+}

@@ -1,0 +1,462 @@
+/// Tests for links with a picture, on small worlds built by hand and with a pack of flat colours made here. From the
+/// project's folder:
+///
+///     calx test tests/preview.calx --release
+///
+/// Without --release drawing takes many times as long.
+module tests.preview
+
+import std.fs.{make_dir_all, read_text, remove_dir_all, temp_dir, write}
+import std.html.{start_tags}
+import std.http.{Header, Request, get}
+import std.http.server.{Response, Server}
+import std.image.{Color, Image, Kind}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.thread
+import std.time.{Instant}
+import std.zip.{Writer}
+import server.assets.{gather}
+import server.desk.{Desk}
+import server.dimensions.{Dimension, open_packs}
+import server.paintbox.{Paintbox}
+import server.preview.{DRAWING, Previews, base_of, is_host, plain_name, plain_text, with_tags}
+import server.ready.{make_ready}
+import server.tile.{Shape}
+import server.view.{read_place}
+import server.work.{Maker}
+import tests.ground.{Ground, SKY, compound, table}
+
+/// The page as it is anywhere else, in short.
+const PAGE: str = "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>Sunstone</title>\n</head>\n<body></body>\n</html>\n"
+const PLACE: str = "24/64/24/40/330/50/12"
+
+fn place(text: String) -> String {
+    return if let p = read_place(text.split("/")) { p.rounded().path() } else { String("odd") }
+}
+
+// Addresses.
+
+@test
+fn odd_and_huge_numbers_are_no_place() {
+    for bad in [
+        "", "1/2/3", "1/2/3/4/5/6", "a/64/0/190/0/30/12", "NaN/64/0/190/0/30/12", "Infinity/64/0/190/0/30/12", "1e3/64/0/190/0/30/12", "+1/64/0/190/0/30/12", "0x10/64/0/190/0/30/12", " 1/64/0/190/0/30/12",
+        "1.2.3/64/0/190/0/30/12", "-/64/0/190/0/30/12", "./64/0/190/0/30/12", "--1/64/0/190/0/30/12", "1-/64/0/190/0/30/12", "99999999/64/0/190/0/30/12", "0/64/-30000001/190/0/30/12",
+        "0/4097/0/190/0/30/12", "0/64/0/5201/0/30/12", "0/64/0/-5/0/30/12", "0/64/0/190/9999/30/12", "0/64/0/190/0/91/12", "0/64/0/190/0/30/25", "0/64/0/190/0/30/-1",
+        "0000000000000000/64/0/190/0/30/12", "0/64/0/190/0/30/12/", "0/64/0/190/0/30/12/..", "0/64/0/190/0/30/12/../../etc", "0/64/0/190/0/30/12/The_End", "0/64/0/190/0/30/12/a:b:c",
+        "0/64/0/190/0/30/12/<script>", "0/64/0/190/0/30/12/a b", "0/64/0/190/0/30/12//the_end", "0/64/0/190/0/30/12/a/b/c/d/e/f/g/h/i/j",
+    ] { assert(place(bad) == "odd", "{bad} is {place(bad)}") }
+}
+
+@test
+fn good_places_keep_what_they_say() {
+    let p = read_place("160.4/71/-800/190/-36/36/9.4".split("/"))!
+    assert(p.x == 160.4 and p.z == -800.0 and p.far == 190.0 and p.turn == 324.0 and p.dimension == "minecraft:overworld")
+    assert(p.path() == "160/71/-800/190/324/36/9.4", "{p.path()}")
+    // Someone who stands there does so to a tenth of a block, and may look up.
+    assert(read_place("0.5/65.6/0.5/0/90/-20/12".split("/"))!.path() == "0.5/65.6/0.5/0/90/-20/12.0")
+    assert(place("0/60/0/220/30/32/12/the_end").ends_with("/the_end") and place("0/60/0/220/30/32/12/mod:worlds/deep").ends_with("/mod:worlds/deep"))
+    // Too near and too flat are as near and as flat as the map goes.
+    assert(read_place("0/60/0/2/0/1/12".split("/"))!.far == 6.0 and read_place("0/60/0/2/0/1/12".split("/"))!.tilt == 7.0)
+}
+
+@test
+fn places_are_rounded_once_and_stay() {
+    var all = Set<String>()
+    for far in 6..5201 {
+        let once = place("1234.5/71/-987/{far}/33.3/41/13.37")
+        assert(place(once) == once, "{far}: {once} is then {place(once)}")
+        all.insert(once)
+    }
+    assert(all.len() < 170, "{all.len()} distances")
+    for h in 0..241 {
+        let once = place("0.3/64.2/7.7/0/{h * 3 - 360}/{h % 170 - 85}/{f64(h) / 10.0}")
+        assert(place(once) == once, "{once} is then {place(once)}")
+    }
+    // From far off, places a few steps apart have the same picture.
+    assert(place("1008/64/1008/2000/0/40/12") == place("1013/66/1003/2010/0.4/40.3/12.05"))
+}
+
+// What a request says of its host.
+
+fn headers(all: List<(String, String)>) -> List<Header> {
+    return all.map(|h| Header { name: h.0.copy(), value: h.1.copy() })
+}
+
+@test
+fn only_a_name_or_an_address_is_a_host() {
+    for good in ["example.com", "map.example.com:25565", "127.0.0.1:8123", "localhost", "[::1]", "[2001:db8::1]:443", "a_b.example", "xn--bcher-kva.example"] { assert(is_host(good), good) }
+    for bad in [
+        "", " ", "a b", "a..b", ".a", "-a.com", "a-.com", "a.com:", "a.com:0", "a.com:65536", "a.com:123456", "a.com:80:90", "a.com/x", "a.com?x", "a.com#x", "user@a.com", "a.com\"", "a.com'", "<b>", "a.com\\x", "a.com\n",
+        "[::1", "::1", "[]", "[::1]x", "[g::1]", "[::1]:", "é.com", "a.com,b.com",
+    ] { assert(not is_host(bad), bad) }
+    var long = String()
+    for _ in 0..64 { long.push_str("a") }
+    assert(not is_host("{long}.com"))
+}
+
+@test
+fn the_address_is_taken_from_nothing_unchecked() {
+    assert(base_of(headers([("Host", "Map.Example.com:25565")]), false) == "http://map.example.com:25565")
+    assert(base_of(headers([]), false) == "" and base_of(headers([("Host", "a\"><script>")]), false) == "")
+    // Two of them is somebody trying something.
+    assert(base_of(headers([("Host", "a.com"), ("host", "b.com")]), false) == "")
+    // What a proxy adds counts only behind one, and only the last of it.
+    let forwarded = headers([("Host", "127.0.0.1:8123"), ("X-Forwarded-Host", "evil.com, map.example.com"), ("X-Forwarded-Proto", "http, https")])
+    assert(base_of(forwarded, false) == "http://127.0.0.1:8123" and base_of(forwarded, true) == "https://map.example.com")
+    assert(base_of(headers([("Host", "a.com"), ("X-Forwarded-Proto", "javascript")]), true) == "http://a.com")
+    assert(base_of(headers([("Host", "a.com"), ("X-Forwarded-Host", "b.com/<b>")]), true) == "")
+}
+
+// Words.
+
+@test
+fn names_are_plain_text() {
+    assert(plain_text("§aGreen §lworld") == "Green world" and plain_text("  a\n\tb  ") == "ab")
+    assert(plain_text("§") == "Minecraft world" and plain_text("") == "Minecraft world" and plain_text("\u{202E}\u{200B}") == "Minecraft world")
+    var long = String()
+    for _ in 0..500 { long.push_str("å") }
+    assert(plain_text(long).len() == 80 * 2 + 3, "{plain_text(long).len()} bytes")
+    assert(plain_name("minecraft:old_growth_birch_forest") == "Old growth birch forest" and plain_name("mod:deep/dark") == "Deep dark" and plain_name("") == "")
+}
+
+@test
+fn tags_take_the_titles_place() {
+    let made = with_tags(PAGE, "<title>A</title>\n<meta name=\"b\">")
+    assert(made.contains("<title>A</title>\n<meta name=\"b\">\n</head>") and not made.contains("Sunstone"))
+    // A page that isn't as it should be is left as it is.
+    for odd in ["", "<p>", "<title>x", "</title><title>"] { assert(with_tags(odd, "T") == odd) }
+}
+
+// A small server of its own, with one thread that makes tiles in between.
+
+struct Little {
+    server: Server
+    previews: Previews
+    desk: Desk
+    maker: Maker
+    next_id: u32
+    name: String
+    // Whether tiles are made at all, and whether every one fails for now.
+    makes: bool
+    torn: bool
+}
+
+// A picture of one colour, 16 pixels wide.
+fn square(r: u8, g: u8, b: u8) -> List<u8> {
+    return Image.new(16, 16, Kind.Rgb, Color.rgb(r, g, b)).encode_png(1)
+}
+
+// The looks of a few blocks in flat colours, as a client jar would have them. A diamond block is pure magenta, which
+// nothing else comes near.
+fn paints() -> Shared<Paintbox> {
+    let folder = temp_dir()!
+    var w = Writer.new()
+    var elements: List<String> = []
+    for side in ["down", "up", "north", "south", "west", "east"] { elements.push("\"{side}\":\{\"texture\":\"#all\",\"cullface\":\"{side}\"\}") }
+    w.add("assets/minecraft/models/block/cube_all.json", "\{\"elements\":[\{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":\{{elements.join(",")}\}\}]\}".to_bytes())
+    for (name, r, g, b) in [("grass_block", 90u8, 160u8, 60u8), ("stone", 128, 128, 128), ("diamond_block", 255, 0, 255), ("oak_planks", 160, 130, 80)] {
+        w.add("assets/minecraft/blockstates/{name}.json", "\{\"variants\":\{\"\":\{\"model\":\"minecraft:block/{name}\"\}\}\}".to_bytes())
+        w.add("assets/minecraft/models/block/{name}.json", "\{\"parent\":\"minecraft:block/cube_all\",\"textures\":\{\"all\":\"minecraft:block/{name}\"\}\}".to_bytes())
+        w.add("assets/minecraft/textures/block/{name}.png", square(r, g, b))
+    }
+    let jar = "{folder}/flat.jar"
+    write(jar, w.finish())!
+    let packs = open_packs([jar], folder)!
+    let ready = make_ready(gather(packs.zips, 1)!, read_text("data/blocks.json")! ?? String())!
+    remove_dir_all(folder)!
+    return Shared(Paintbox.new(ready))
+}
+
+impl Little {
+    fn new(world: String, name: String = "world", room: usize = 1 << 27) -> Little {
+        let server = Server.listen(0)!
+        let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+        let desk = Desk.new([d], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], room)
+        let previews = Previews.start(true, paints(), room, server.waker()!)
+        return Little { server: server, previews: previews, desk: desk, maker: Maker.new(Shared(table())), next_id: 0, name: name.copy(), makes: true, torn: false }
+    }
+
+    fn ask(self, path: String, more: List<(String, String)> = []) -> Request {
+        return get("http://127.0.0.1:{self.server.port}{path}", headers(more), 60000, 1 << 24)
+    }
+
+    // One time round, as the server's own loop goes.
+    fn turn(mut self) {
+        if let req = self.server.next(1) {
+            let client = req.header("X-Client") ?? String("someone")
+            let parts = req.path.split("/")
+            if parts[1] == "preview" { self.previews.picture(req, client, parts, self.desk) } else {
+                self.previews.visit(req, client, parts, Response.html(PAGE), self.name, true, mut self.desk, mut self.next_id)
+            }
+        }
+        self.previews.step(mut self.desk, mut self.next_id)
+        while self.makes {
+            let j = self.desk.next() else break
+            var made = self.maker.make(j)
+            made.torn = made.torn or self.torn
+            for (asker, r) in self.desk.done(made) { self.previews.hear(asker, r) }
+        }
+        while let s = self.previews.next_ready() { self.server.respond(s.req, s.res) }
+    }
+
+    fn finish(mut self, r: mut Request) -> (i32, List<u8>, List<Header>) {
+        let start = unsafe { Instant.now() }
+        while not r.done() {
+            self.turn()
+            assert(unsafe { Instant.now() }.secs_since(start) < 60.0, "no answer in a minute")
+        }
+        let res = r.wait()!
+        return (i32.wrap(res.status), res.body.copy(), res.headers.copy())
+    }
+
+    fn fetch(mut self, path: String, more: List<(String, String)> = []) -> (i32, List<u8>, List<Header>) {
+        var r = self.ask(path, more)
+        return self.finish(mut r)
+    }
+
+    fn picture(mut self, at: String) -> List<u8> {
+        let (status, body, _) = self.fetch("/preview/{at}.jpg")
+        assert(status == 200, "{at} answered {status}")
+        return body
+    }
+}
+
+fn picture_of(world: String, at: String) -> List<u8> {
+    var l = Little.new(world)
+    return l.picture(at)
+}
+
+// How many pixels of a picture are anything like magenta: more red and more blue than green by a good deal.
+fn magenta(file: List<u8>) -> usize {
+    let im = Image.decode(file)!
+    assert(im.width() == 1200 and im.height() == 630)
+    var n: usize = 0
+    for i in 0..im.pixels.len() / 3 {
+        let (r, g, b) = (i32(im.pixels[i * 3]), i32(im.pixels[i * 3 + 1]), i32(im.pixels[i * 3 + 2]))
+        if r > g + 24 and b > g + 24 { n += 1 }
+    }
+    return n
+}
+
+// Flat ground with a room of diamond blocks under it, five blocks each way, or with nothing there.
+fn cellar(has_room: bool) -> Ground {
+    var g = Ground.new()
+    if not has_room { return g }
+    g.fill((20, 28), (50, 58), (20, 28), "diamond_block")
+    g.fill((21, 27), (51, 57), (21, 27), "air")
+    return g
+}
+
+@test
+fn a_closed_room_is_in_no_picture() {
+    var worlds: List<String> = []
+    // Without a room, with one, and with one that has a hole up to the sky.
+    for i in 0..3 {
+        var g = cellar(i > 0)
+        if i == 2 { g.fill((21, 27), (58, 63), (21, 27), "air") }
+        worlds.push(g.world())
+    }
+    for at in [PLACE, "24/64/24/30/0/88/12", "24/64/24/60/200/20/22"] {
+        var files: List<List<u8>> = []
+        for w in worlds { files.push(picture_of(w, at)) }
+        assert(magenta(files[1]) == 0, "{at}: {magenta(files[1])} pixels of the closed room")
+        // It isn't only out of sight: not one byte of the picture says that it's there.
+        assert(files[0] == files[1], "{at}: the room changes the picture")
+        // And where it's open to the sky it shows, so this would have seen it.
+        if at != "24/64/24/60/200/20/22" { assert(magenta(files[2]) > 200, "{at}: only {magenta(files[2])} pixels of the open room") }
+    }
+    for w in worlds { remove_dir_all(w)! }
+}
+
+// Puts mobs and a player's likes in the chunk at 0, 0.
+fn save_mobs(world: String, all: List<(String, f64, f64, f64)>) {
+    var list: List<Tag> = []
+    for (id, x, y, z) in all {
+        var one = compound()
+        _ = one.insert("id", Tag.String(id.copy()))
+        _ = one.insert("Pos", Tag.List([Tag.Double(x), Tag.Double(y), Tag.Double(z)]))
+        list.push(one)
+    }
+    var root = compound()
+    _ = root.insert("Entities", Tag.List(list))
+    make_dir_all("{world}/entities")!
+    var r = RegionFile.open("{world}/entities/r.0.0.mca")!
+    r.write(0, 0, root)!
+    r.close()!
+}
+
+@test
+fn nobody_is_in_a_picture() {
+    let world = cellar(true).world()
+    let empty = picture_of(world, "8/64/8/20/330/50/12")
+    // One in the open, one under ground, and a mannequin, which looks as a player does.
+    save_mobs(world, [("minecraft:cow", 8.5, 64.0, 8.5), ("minecraft:pig", 4.5, 20.0, 4.5), ("minecraft:mannequin", 6.5, 64.0, 9.5)])
+    assert(picture_of(world, "8/64/8/20/330/50/12") == empty)
+    remove_dir_all(world)!
+}
+
+@test
+fn no_picture_goes_out_once_they_are_off() {
+    let world = Ground.new().world()
+    var l = Little.new(world)
+    assert(l.fetch("/preview/{PLACE}.jpg").0 == 200)
+    // One that's kept, one that's waited for, and one that's being drawn.
+    var waits = l.ask("/preview/1/64/1/40/0/50/12.jpg")
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(start) < 0.05 { l.turn() }
+    l.previews.on = false
+    let (status, body, _) = l.finish(mut waits)
+    assert(status == 404 and not body.contains(0xFF), "a picture that was waited for answered {status}")
+    assert(l.fetch("/preview/{PLACE}.jpg").0 == 404)
+    // The page still says what's there, but of no picture.
+    let page = String.from_utf8(l.fetch("/at/{PLACE}", [("X-Forwarded-Host", "a.com")]).1) ?? String()
+    assert(page.contains("og:title") and not page.contains("og:image") and not page.contains("/preview/") and not page.contains("summary_large_image"), page)
+    // On again, it's drawn anew.
+    l.previews.on = true
+    assert(l.fetch("/preview/{PLACE}.jpg").0 == 200)
+    remove_dir_all(world)!
+}
+
+@test
+fn a_name_with_markup_is_only_text() {
+    let world = Ground.new().world()
+    let name = "§c</title><script>alert(1)</script>\"' onload=x <b>&amp;"
+    var l = Little.new(world, name)
+    let (status, body, sent) = l.fetch("/at/{PLACE}", [("X-Forwarded-Host", "a.com")])
+    let page = String.from_utf8(body) ?? String()
+    assert(status == 200 and sent.any(|h| h.name.to_lower_root() == "cache-control" and h.value.contains("private")))
+    let tags = start_tags(page)
+    assert(not tags.any(|t| t.name == "script" or t.name == "b"), page)
+    for t in tags {
+        assert(not t.attrs.any(|a| a.name.starts_with("on")), page)
+        if t.get("property") == some("og:site_name") { assert(t.get("content") == some("</title><script>alert(1)</script>\"' onload=x <b>&amp;"), "{t}") }
+    }
+    assert(tags.count(|t| t.get("property") == some("og:image")) == 1 and tags.any(|t| t.get("content") == some("http://a.com/preview/24/64/24/41/330/50/12.0.jpg")), page)
+    assert(page.contains("Plains at 24, 64, 24"), page)
+    // An odd host is in nothing, and an odd address is the page as it always is.
+    let odd = String.from_utf8(l.fetch("/at/{PLACE}", [("X-Forwarded-Host", "x\"><script>")]).1) ?? String()
+    assert(not odd.contains("og:image") and not start_tags(odd).any(|t| t.name == "script"), odd)
+    let odd_ones: List<String> = ["/at/1/2/3", "/at/NaN/0/0/40/0/50/12", "/at/{PLACE}/the_nether", "/at/{PLACE}/nonsense"]
+    for bad in odd_ones { assert(l.fetch(bad).1 == PAGE.to_bytes(), bad) }
+    remove_dir_all(world)!
+}
+
+@test
+fn who_asks_for_thousands_gets_a_few() {
+    let world = Ground.new().world()
+    var l = Little.new(world)
+    // Nothing is made for now, so all of them have to wait.
+    l.makes = false
+    var asked: List<Request> = []
+    for i in 0..40 { asked.push(l.ask("/preview/{i * 8}/64/0/40/0/50/12.jpg", [("X-Client", "greedy")])) }
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(start) < 1.5 { l.turn() }
+    var turned_away: usize = 0
+    for r in mut asked {
+        if r.done() {
+            let res = r.wait()!
+            assert(res.status == 429, "{res.status}")
+            turned_away += 1
+        }
+    }
+    assert(turned_away == 32, "{turned_away} of 40 were turned away")
+    // Someone else still gets in line, and is the next one served.
+    var other = l.ask("/preview/{PLACE}.jpg", [("X-Client", "someone else")])
+    l.makes = true
+    assert(l.finish(mut other).0 == 200)
+    // The desk hasn't been asked for more than a visitor's share at any time.
+    assert(l.desk.busy() <= 1)
+    remove_dir_all(world)!
+}
+
+@test
+fn a_line_that_is_full_says_so() {
+    let world = Ground.new().world()
+    var l = Little.new(world)
+    l.makes = false
+    var asked: List<Request> = []
+    for i in 0..30 { asked.push(l.ask("/preview/{i * 8}/64/0/40/0/50/12.jpg", [("X-Client", "number {i}")])) }
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(start) < 1.5 { l.turn() }
+    var full: usize = 0
+    for r in mut asked {
+        if r.done() {
+            let res = r.wait()!
+            assert(res.status == 503 and res.headers.any(|h| h.name.to_lower_root() == "retry-after"), "{res.status}")
+            full += 1
+        }
+    }
+    assert(full == 14, "{full} of 30 found the line full")
+    remove_dir_all(world)!
+}
+
+@test
+fn the_same_picture_is_drawn_once() {
+    let world = Ground.new().world()
+    var l = Little.new(world)
+    var a = l.ask("/preview/{PLACE}.jpg")
+    var b = l.ask("/preview/24/66/24/41/330.6/50.4/12.05.jpg")
+    let (one, two) = (l.finish(mut a), l.finish(mut b))
+    assert(one.0 == 200 and one.1 == two.1)
+    let start = unsafe { Instant.now() }
+    assert(l.picture(PLACE) == one.1 and unsafe { Instant.now() }.secs_since(start) < 0.1)
+    // A chat that has it needn't have it sent again.
+    var tag = String()
+    for h in one.2 {
+        if h.name.to_lower_root() == "etag" { tag = h.value.copy() }
+    }
+    assert(l.fetch("/preview/{PLACE}.jpg", [("If-None-Match", tag)]).0 == 304)
+    remove_dir_all(world)!
+}
+
+@test
+fn a_place_that_cannot_be_read_yet_is_no_empty_picture() {
+    let world = Ground.new().world()
+    var l = Little.new(world)
+    l.torn = true
+    assert(l.fetch("/preview/{PLACE}.jpg").0 == 503)
+    // Once it can be, it's drawn.
+    l.torn = false
+    unsafe { thread.sleep(1100000000) }
+    assert(l.fetch("/preview/{PLACE}.jpg").0 == 200)
+    remove_dir_all(world)!
+}
+
+@test
+fn a_place_nobody_has_been_to_has_a_picture_too() {
+    let world = Ground.new().world()
+    var l = Little.new(world)
+    assert(magenta(l.picture("3000/64/3000/190/30/30/12")) == 0)
+    let page = String.from_utf8(l.fetch("/at/3000/64/3000/190/30/30/12", [("X-Forwarded-Host", "a.com")]).1) ?? String()
+    assert(page.contains("Unexplored at 3000, 64, 3000"), page)
+    remove_dir_all(world)!
+}
+
+@test
+fn a_roof_that_is_hidden_is_like_one_that_is_not_there() {
+    let world = Ground.new().world()
+    var l = Little.new(world)
+    let (a, b) = (l.fetch("/preview/{PLACE}/the_nether.jpg"), l.fetch("/preview/{PLACE}/nonsense.jpg"))
+    assert(a.0 == 404 and b.0 == 404 and a.1 == b.1)
+    assert(l.fetch("/at/{PLACE}/the_nether").1 == l.fetch("/at/{PLACE}/nonsense").1)
+    remove_dir_all(world)!
+}
+
+@test
+fn under_a_roof_and_with_too_little_memory() {
+    // Shown, a dimension with a roof is drawn cut open.
+    let world = Ground.new().world()
+    let server = Server.listen(0)!
+    let roofed = Shared(Dimension { id: "minecraft:the_nether", name: "Nether", folder: "{world}/region", shape: Shape { sky: false, low: 0, roof: 128 } })
+    let desk = Desk.new([roofed], [[(-1, -1), (0, -1), (-1, 0), (0, 0)]], 1 << 27)
+    let previews = Previews.start(true, paints(), 1 << 27, server.waker()!)
+    var l = Little { server: server, previews: previews, desk: desk, maker: Maker.new(Shared(table())), next_id: 0, name: String("world"), makes: true, torn: false }
+    assert(l.fetch("/preview/{PLACE}/the_nether.jpg").0 == 200)
+    // With less room than drawing takes there are none, and the desk never gives up what it hasn't got.
+    var small = Little.new(world, "world", 12 << 20)
+    assert(small.previews.lacks_room() and small.fetch("/preview/{PLACE}.jpg").0 == 404)
+    small.desk.lend(DRAWING)
+    small.desk.lend(0)
+    remove_dir_all(world)!
+}

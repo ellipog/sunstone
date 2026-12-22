@@ -1,0 +1,616 @@
+/// The land in a picture past its blocks, from the overviews a visitor would be sent: how high it is, its colours, the
+/// shadow it casts, and the mist over what nobody has explored. What it looks like is as in web/src/paint.ts and
+/// web/src/land.ts, but only what a picture needs is worked out, and coarser the further off it is.
+module server.ground
+
+import std.bytes.{i16_le, u16_le, u32_le}
+import server.carve.{CARVED, Rough, carve}
+import server.paintbox.{Paintbox, Tints}
+import server.view.{Ground}
+
+/// How many blocks a region is wide.
+pub const REGION: i32 = 512
+const SIDE: usize = 512
+const COLUMNS: usize = 262144
+/// How many chunks a region is wide, and how many squares of 4 × 4 columns.
+const CHUNKS: usize = 32
+const CELLS: usize = 128
+/// Heights are kept in sixteenths of a block, and those past `SPECIAL` say what else a column is: not there, there with
+/// nothing in it, or rock.
+pub const UNIT: f32 = 16.0
+pub const SPECIAL: i16 = 32760
+pub const GONE: i16 = 32767
+pub const EMPTY: i16 = 32766
+pub const ROCK: i16 = 32765
+/// The height an overview has for a column that isn't there, and for one of rock.
+const NOWHERE: i16 = -32768
+const ROCKY: i16 = -32767
+/// Lower than any land.
+const ABYSS: f32 = -2040.0
+/// How far in from the unexplored a chunk can be, as far as the mist goes by it.
+const DEEPEST: usize = 4
+/// How much of its light water gives back by itself.
+const WATER_LIGHT: f32 = 1.3
+/// Which of a biome's colours a top takes for water that's open to the sky.
+const OPEN_WATER: usize = 5
+
+/// A region's land. A cell is `grain` columns wide.
+pub struct Sheet {
+    pub x: i32
+    pub z: i32
+    pub grain: i32
+    pub side: usize
+    pub high: List<i16>
+    /// Red, green and blue, and how much water there is over 128, or none. Only for the tiles that are wanted.
+    pub color: List<u32>
+    /// The colour of each cell's sides.
+    pub wall: List<u32>
+    /// Which way the land slopes, east and south, in 127ths.
+    pub slope: List<(i8, i8)>
+    /// How high the land's shadow stands over each cell, and how far off what casts it is, in blocks.
+    pub shade: List<i16>
+    pub off: List<u8>
+    /// Which of its 8 × 8 tiles are drawn as land.
+    pub wanted: [bool; 64]
+    /// How low and how high the land of each tile goes.
+    pub lows: [f32; 64]
+    pub tops: [f32; 64]
+    chunks: List<bool>
+    /// Under a roof: how high rock is where the world is cut open.
+    rough: Rough?
+    pub carved: List<f32>
+}
+
+/// All the land there is for a picture.
+pub struct Land {
+    pub sheets: List<Sheet>
+    // Where each region's sheet is, or -1 for one that isn't here, or -2 for one that's there and hasn't come.
+    index: List<i32>
+    x0: i32
+    z0: i32
+    wide: i32
+    deep: i32
+    // How far each chunk is from the nearest that isn't there, 255 for `DEEPEST` or further.
+    near: List<u8>
+    /// How high the mist lies.
+    pub level: f32
+    pub roofed: bool
+}
+
+/// A colour as four bytes, the last what's given.
+pub fn packed(c: f32x4, last: u32) -> u32 {
+    let v = (c * f32x4.splat(255.0) + f32x4.splat(0.5)).max(f32x4.zero()).min(f32x4.splat(255.0)).trunc_i32x4()
+    return u32.wrap(v[0]) | u32.wrap(v[1]) << 8 | u32.wrap(v[2]) << 16 | last << 24
+}
+
+/// The colour in four bytes.
+pub fn unpacked(c: u32) -> f32x4 {
+    return i32x4.from_u32_bytes(c).to_f32x4() * f32x4.splat(0.003921569)
+}
+
+// What one column comes to: how high it is, or one of the special heights, and its colour, with the depth of water over
+// it in the last place, or less than 0 for none.
+struct Column {
+    high: f32
+    special: i16
+    color: f32x4
+    wall: f32x4
+    deep: f32
+}
+
+/// An overview, unpacked, with its biomes' colours.
+pub struct Overview {
+    bytes: List<u8>
+    tints: List<Tints>
+}
+
+/// Reads an overview as web/src/tile.ts does, or gives nothing if it isn't one.
+pub fn read_overview(bytes: own List<u8>, paints: Paintbox) -> Overview? {
+    if bytes.len() < 5 + COLUMNS * 6 or u32_le(bytes, 0) != 0x314F5553 { return none }
+    var tints: List<Tints> = []
+    for n in names_in(bytes, 4 + COLUMNS * 6) { tints.push(paints.biome(n)) }
+    if tints.is_empty() { tints.push(paints.biome("minecraft:plains")) }
+    return some(Overview { bytes: bytes, tints: tints })
+}
+
+/// The names at the end of a tile or an overview, or fewer if it ends too soon.
+pub fn names_in(b: List<u8>, start: usize) -> List<String> {
+    var out: List<String> = []
+    if start >= b.len() { return out }
+    var at = start + 1
+    for _ in 0..b[start] {
+        if at >= b.len() or at + 1 + usize(b[at]) > b.len() { break }
+        let long = usize(b[at])
+        out.push(String.from_utf8(b[at + 1..at + 1 + long]) ?? String())
+        at += 1 + long
+    }
+    return out
+}
+
+impl Overview {
+    /// The height of the top block of a column, given within its region, or nothing where there's none.
+    pub fn height(self, x: usize, z: usize) -> f64? {
+        let h = i16_le(self.bytes, 4 + COLUMNS * 2 + (z * SIDE + x) * 2)
+        if h <= ROCKY or u16_le(self.bytes, 4 + (z * SIDE + x) * 2) == 0 { return none }
+        return some(f64(h))
+    }
+
+    /// Goes through the states its columns have on top, each once or more.
+    pub fn each_top(self, use_it: FnMut(u16)) {
+        var last: u16 = 0
+        for i in 0..COLUMNS {
+            let id = u16_le(self.bytes, 4 + i * 2)
+            if id != last { use_it(id) }
+            last = id
+        }
+    }
+
+    /// Whether a column is there, but nothing in it is open.
+    pub fn is_rock(self, x: usize, z: usize) -> bool {
+        return i16_le(self.bytes, 4 + COLUMNS * 2 + (z * SIDE + x) * 2) == ROCKY
+    }
+
+    /// What's known of its ground for cutting it open.
+    pub fn rough(self) -> Rough {
+        var out = Rough.new()
+        for z in 0..SIDE {
+            for x in 0..SIDE {
+                let i = z * SIDE + x
+                let h = i16_le(self.bytes, 4 + COLUMNS * 2 + i * 2)
+                if h > ROCKY and u16_le(self.bytes, 4 + i * 2) != 0 { out.count(z / 4 * CELLS + x / 4, f32(h)) }
+            }
+        }
+        return out
+    }
+
+    // How a biome's colours at a column are mixed from the squares of 4 × 4 around it, as the blocks' are.
+    fn tint(self, x: usize, z: usize, which: usize) -> f32x4 {
+        let biomes = 4 + COLUMNS * 5
+        let (gx, gz) = ((x + 2) / 4, (z + 2) / 4)
+        let (x0, z0) = (gx.max(1) - 1, gz.max(1) - 1)
+        let (x1, z1) = (gx.min(CELLS - 1), gz.min(CELLS - 1))
+        let a = usize(self.bytes[biomes + (z0 * SIDE + x0) * 4])
+        let b = usize(self.bytes[biomes + (z0 * SIDE + x1) * 4])
+        let c = usize(self.bytes[biomes + (z1 * SIDE + x0) * 4])
+        let d = usize(self.bytes[biomes + (z1 * SIDE + x1) * 4])
+        if a == b and a == c and a == d { return self.own_tint(a, which) }
+        let wx = f32.nearest(u32.wrap((x + 2) % 4)) * 0.25 + 0.125
+        let wz = f32.nearest(u32.wrap((z + 2) % 4)) * 0.25 + 0.125
+        let north = self.own_tint(a, which) * f32x4.splat(1.0 - wx) + self.own_tint(b, which) * f32x4.splat(wx)
+        let south = self.own_tint(c, which) * f32x4.splat(1.0 - wx) + self.own_tint(d, which) * f32x4.splat(wx)
+        return north * f32x4.splat(1.0 - wz) + south * f32x4.splat(wz)
+    }
+
+    fn own_tint(self, biome: usize, which: usize) -> f32x4 {
+        let b = if biome < self.tints.len() { biome } else { 0 }
+        return f32x4.load_array(if which == 4 { self.tints[b].floor } else { self.tints[b].of[which] })
+    }
+
+    // Works out a column. Without `painted` its colour is left out.
+    fn column(self, paints: Paintbox, walls: List<u32>, x: usize, z: usize, painted: bool) -> Column {
+        let i = z * SIDE + x
+        let h = i16_le(self.bytes, 4 + COLUMNS * 2 + i * 2)
+        let state = usize(u16_le(self.bytes, 4 + i * 2))
+        var out = Column { high: 0.0, special: 0, color: f32x4.zero(), wall: f32x4.zero(), deep: -1.0 }
+        if h == NOWHERE { out.special = GONE } else if h == ROCKY { out.special = ROCK } else if state == 0 or state >= paints.tops.len() { out.special = EMPTY }
+        if out.special != 0 { return out }
+        let top = usize(paints.tops[state]) * 4
+        let a = paints.colors[top + 3]
+        let kind = usize.wrap(i32.saturate(a * 0.5 - 0.02))
+        out.high = f32(h) + a - f32.nearest(u32.wrap(kind)) * 2.0
+        let water = kind == OPEN_WATER
+        if water { out.deep = f32(self.bytes[4 + COLUMNS * 4 + i]) }
+        if not painted { return out }
+        var c = f32x4.load_array([paints.colors[top], paints.colors[top + 1], paints.colors[top + 2], 0.0]) * f32x4.splat(0.003921569)
+        if kind > 0 { c = c * self.tint(x, z, kind.min(4) - 1) }
+        if water {
+            // As the see-through water near looks: the floor under it gets darker with each block.
+            let l = (15.0 - out.deep).max(0.0) / 15.0
+            let s = ((l - 0.25) / 0.5).max(0.0).min(1.0)
+            let reach = 0.38 * (0.5 * (l / (4.0 - 3.0 * l)) + 0.5 * s * s * (3.0 - 2.0 * s))
+            c = (c * f32x4.splat(0.62 * WATER_LIGHT) + self.tint(x, z, 4) * f32x4.splat(reach)).min(f32x4.splat(1.0))
+        }
+        out.color = c
+        // What has no colour of its own from the side has the one from above.
+        out.wall = if walls[state] >> 24 == 255 { unpacked(walls[state]) } else { c }
+        return out
+    }
+}
+
+impl Sheet {
+    /// A region's land from its overview, `grain` columns to a cell, with colours for the tiles that are `wanted`.
+    pub fn new(o: Overview, paints: Paintbox, walls: List<u32>, x: i32, z: i32, grain: i32, wanted: [bool; 64], level: f32, roofed: bool) -> Sheet {
+        let g = usize.wrap(grain)
+        let side = SIDE / g
+        let all = side * side
+        var s = Sheet {
+            x: x, z: z, grain: grain, side: side, high: [GONE; all], color: [0; all], wall: [0; all], slope: [], shade: [i16.MIN; all], off: [0; all], wanted: wanted, lows: [level; 64], tops: [level; 64],
+            chunks: [false; CHUNKS * CHUNKS], rough: if roofed { some(o.rough()) } else { none }, carved: [],
+        }
+        for c in 0..CHUNKS * CHUNKS {
+            let (cx, cz) = (c % CHUNKS * 16, c / CHUNKS * 16)
+            // A chunk is there if anything in it is.
+            for (dx, dz) in [(8usize, 8usize), (0, 0), (15, 0), (0, 15), (15, 15)] {
+                if i16_le(o.bytes, 4 + COLUMNS * 2 + ((cz + dz) * SIDE + cx + dx) * 2) != NOWHERE { s.chunks[c] = true }
+            }
+        }
+        // A coarser cell is the average of four of its columns.
+        let part = (g / 2).max(1)
+        let first = g / 4
+        let many = if g > 1 { 2usize } else { 1 }
+        let across = side / 8
+        for t in 0usize..64 {
+            var low: f32 = 2048.0
+            var top: f32 = -2048.0
+            for cz in t / 8 * across..(t / 8 + 1) * across {
+                for cx in t % 8 * across..(t % 8 + 1) * across {
+                    var sum = f32x4.zero()
+                    var sides = f32x4.zero()
+                    var high: f32 = 0.0
+                    var deep: f32 = 0.0
+                    var n: f32 = 0.0
+                    var wet: f32 = 0.0
+                    var special: i16 = 0
+                    for dz in 0..many {
+                        for dx in 0..many {
+                            let c = o.column(paints, walls, cx * g + first + dx * part, cz * g + first + dz * part, wanted[t])
+                            if c.special != 0 {
+                                special = c.special
+                                continue
+                            }
+                            n += 1.0
+                            high += c.high
+                            sum = sum + c.color
+                            sides = sides + c.wall
+                            if c.deep >= 0.0 {
+                                wet += 1.0
+                                deep += c.deep
+                            }
+                        }
+                    }
+                    let at = cz * side + cx
+                    if n * 2.0 < f32.nearest(u32.wrap(many * many)) or n == 0.0 {
+                        s.high[at] = special
+                        continue
+                    }
+                    let h = high / n
+                    low = low.min(h)
+                    top = top.max(h)
+                    s.high[at] = i16.wrap(i32.round(h * UNIT))
+                    if wanted[t] {
+                        let water = if wet * 2.0 >= n { 128 + u32.wrap(i32.saturate((deep / wet * 8.0).min(127.0))) } else { 0 }
+                        s.color[at] = packed(sum * f32x4.splat(1.0 / n), water)
+                        s.wall[at] = packed(sides * f32x4.splat(1.0 / n), 0)
+                    }
+                }
+            }
+            if low <= top {
+                s.lows[t] = low
+                s.tops[t] = top
+            }
+        }
+        return s
+    }
+}
+
+impl Land {
+    /// The land of these regions. `there` lists all the world has, of which some may not have come in time.
+    pub fn new(sheets: own List<Sheet>, there: List<(i32, i32)>, level: f32, roofed: bool) -> Land {
+        var land = Land { sheets: sheets, index: [], x0: 0, z0: 0, wide: 0, deep: 0, near: [], level: level, roofed: roofed }
+        if land.sheets.is_empty() { return land }
+        var (low_x, low_z, top_x, top_z) = (i32.MAX, i32.MAX, i32.MIN, i32.MIN)
+        for s in land.sheets {
+            low_x = low_x.min(s.x)
+            low_z = low_z.min(s.z)
+            top_x = top_x.max(s.x)
+            top_z = top_z.max(s.z)
+        }
+        // One more around, for the edge of what's explored.
+        land.x0 = low_x - 1
+        land.z0 = low_z - 1
+        land.wide = top_x - low_x + 3
+        land.deep = top_z - low_z + 3
+        land.index = [-1; usize.wrap(land.wide * land.deep)]
+        for (x, z) in there {
+            if let i = land.slot(x, z) { land.index[i] = -2 }
+        }
+        for k in 0..land.sheets.len() {
+            if let i = land.slot(land.sheets[k].x, land.sheets[k].z) { land.index[i] = i32.wrap(k) }
+        }
+        land.measure_mist()
+        if roofed { land.cut_open() }
+        return land
+    }
+
+    fn slot(self, x: i32, z: i32) -> usize? {
+        let (i, k) = (x - self.x0, z - self.z0)
+        if i < 0 or k < 0 or i >= self.wide or k >= self.deep { return none }
+        return some(usize.wrap(k * self.wide + i))
+    }
+
+    /// Which sheet a place is on: its number, or less than 0 for none.
+    pub fn sheet_at(self, x: i32, z: i32) -> i32 {
+        let (i, k) = ((x >> 9) - self.x0, (z >> 9) - self.z0)
+        if i < 0 or k < 0 or i >= self.wide or k >= self.deep { return -1 }
+        return self.index[usize.wrap(k * self.wide + i)]
+    }
+
+    /// Whether a place is in a region that's there and hasn't come in time.
+    pub fn is_late(self, x: i32, z: i32) -> bool {
+        return self.sheet_at(x, z) == -2
+    }
+
+    // How far each chunk is from the nearest one that isn't there: `measureMist` in web/src/land.ts.
+    fn measure_mist(mut self) {
+        let wide = usize.wrap(self.wide) * CHUNKS
+        let deep = usize.wrap(self.deep) * CHUNKS
+        var there: List<bool> = [false; wide * deep]
+        for (i, s) in self.index.enumerate() {
+            if s == -1 { continue }
+            let (x, z) = (i % usize.wrap(self.wide) * CHUNKS, i / usize.wrap(self.wide) * CHUNKS)
+            for c in 0..CHUNKS * CHUNKS { there[(z + c / CHUNKS) * wide + x + c % CHUNKS] = s == -2 or self.sheets[usize.wrap(s)].chunks[c] }
+        }
+        // How many are there up to each place, so that a square with none missing is told by its corners.
+        let line = wide + 1
+        var sums: List<u32> = [0; line * (deep + 1)]
+        for z in 0..deep {
+            var row: u32 = 0
+            for x in 0..wide {
+                if there[z * wide + x] { row += 1 }
+                sums[(z + 1) * line + x + 1] = sums[z * line + x + 1] + row
+            }
+        }
+        self.near = [0; wide * deep]
+        let far = DEEPEST
+        for z in 0..deep {
+            for x in 0..wide {
+                if not there[z * wide + x] { continue }
+                if x < far or z < far or x + far >= wide or z + far >= deep { continue }
+                let (a, b) = ((z - far) * line + x - far, (z + far + 1) * line + x - far)
+                let whole = far * 2 + 1
+                if usize(sums[b + whole] + sums[a] - sums[b] - sums[a + whole]) == whole * whole {
+                    self.near[z * wide + x] = 255
+                    continue
+                }
+                var least = f32.nearest(u32.wrap(far))
+                for k in 0..whole {
+                    for i in 0..whole {
+                        if there[(z + k - far) * wide + x + i - far] { continue }
+                        let (dx, dz) = (f32.nearest(i32.wrap(i)) - 4.0, f32.nearest(i32.wrap(k)) - 4.0)
+                        least = least.min((dx * dx + dz * dz).sqrt())
+                    }
+                }
+                self.near[z * wide + x] = u8.wrap(i32.saturate(least / 4.0 * 255.0))
+            }
+        }
+    }
+
+    /// How far in from the unexplored a place is, up to 4 chunks: `explored` in web/src/shaders.ts.
+    pub fn explored(self, x: f32, z: f32) -> f32 {
+        let wide = self.wide * 32
+        let deep = self.deep * 32
+        let u = x / 16.0 - f32.nearest(self.x0 * 32) - 0.5
+        let v = z / 16.0 - f32.nearest(self.z0 * 32) - 0.5
+        let (a, b) = (u.floor(), v.floor())
+        let (i, k) = (i32.saturate(a), i32.saturate(b))
+        if i < 0 or k < 0 or i + 1 >= wide or k + 1 >= deep { return 0.0 }
+        let at = usize.wrap(k * wide + i)
+        let down = at + usize.wrap(wide)
+        let (p, q, r, s) = (self.near[at], self.near[at + 1], self.near[down], self.near[down + 1])
+        if p == 255 and q == 255 and r == 255 and s == 255 { return 4.0 }
+        let (wx, wz) = (u - a, v - b)
+        return ((f32(p) * (1.0 - wx) + f32(q) * wx) * (1.0 - wz) + (f32(r) * (1.0 - wx) + f32(s) * wx) * wz) * (4.0 / 255.0)
+    }
+
+    // Works out how high rock is in each region where the world is cut open.
+    fn cut_open(mut self) {
+        var made: List<List<f32>> = []
+        for s in self.sheets { made.push(carve(|dx, dz| self.rough_at(s.x + dx, s.z + dz))) }
+        for i in 0..made.len() {
+            self.sheets[i].carved = made[i].copy()
+            // Rock and walls reach up to it, so a tile is as high as that at least.
+            for z in 0..CELLS {
+                for x in 0..CELLS {
+                    let t = z / 16 * 8 + x / 16
+                    self.sheets[i].tops[t] = self.sheets[i].tops[t].max(made[i][(z + 1) * CARVED + x + 1] + 1.0)
+                }
+            }
+            self.sheets[i].rough = none
+        }
+    }
+
+    fn rough_at(self, x: i32, z: i32) -> Rough? {
+        let i = self.slot(x, z) else { return none }
+        let s = self.index[i]
+        return if s < 0 { none } else { self.sheets[usize.wrap(s)].rough.copy() }
+    }
+
+    /// How high rock is where the world is cut open at a place, or far over everything where that isn't known.
+    pub fn rock_at(self, x: f32, z: f32) -> f32 {
+        let i = self.sheet_at(i32.saturate(x.floor()), i32.saturate(z.floor()))
+        if i < 0 { return 10000.0 }
+        let s = usize.wrap(i)
+        if self.sheets[s].carved.is_empty() { return 10000.0 }
+        return rock_in(self.sheets[s].carved, x - f32.nearest(self.sheets[s].x * REGION), z - f32.nearest(self.sheets[s].z * REGION))
+    }
+
+    /// The height of the land at a place, or one of the special heights.
+    pub fn high_at(self, x: i32, z: i32) -> i16 {
+        let i = self.sheet_at(x, z)
+        if i < 0 { return GONE }
+        let s = usize.wrap(i)
+        let g = self.sheets[s].grain
+        return self.sheets[s].high[usize.wrap((z & 511) / g) * self.sheets[s].side + usize.wrap((x & 511) / g)]
+    }
+
+    // How high the land or its shadow stands at a place, whichever is higher, and how far off what casts that is.
+    fn over_at(self, x: i32, z: i32) -> (f32, f32) {
+        let i = self.sheet_at(x, z)
+        if i < 0 { return (ABYSS, 0.0) }
+        let s = usize.wrap(i)
+        let g = self.sheets[s].grain
+        return over(self.sheets[s], usize.wrap((z & 511) / g) * self.sheets[s].side + usize.wrap((x & 511) / g))
+    }
+
+    /// Works out the shadow the land casts, away from the sun line by line, so each only looks at the one before it.
+    pub fn cast(mut self, to_sun: [f32; 3]) {
+        let flat = (to_sun[0] * to_sun[0] + to_sun[2] * to_sun[2]).sqrt()
+        if flat < 0.0001 { return }
+        let (ux, uz, rise) = (to_sun[0] / flat, to_sun[2] / flat, to_sun[1] / flat)
+        // The regions nearer to the sun first.
+        var order: List<(i64, usize)> = []
+        for (i, s) in self.sheets.enumerate() { order.push((-i64.saturate(f64(f32.nearest(s.x) * ux + f32.nearest(s.z) * uz) * 4096.0), i)) }
+        order.sort()
+        let along_x = ux.abs() >= uz.abs()
+        let (main, side_way) = if along_x { (ux, uz) } else { (uz, ux) }
+        for (_, k) in order {
+            let (g, side) = (self.sheets[k].grain, self.sheets[k].side)
+            let (left, top) = (self.sheets[k].x * REGION, self.sheets[k].z * REGION)
+            let long = f32.nearest(g) / main.abs()
+            let drop = rise * long
+            let lean = side_way / main.abs()
+            let whole = lean.floor()
+            let part = lean - whole
+            let shift = i32.saturate(whole)
+            let ways = i32.wrap(side)
+            // The line before, with one more at each end.
+            var tops: List<f32> = [ABYSS; side + 2]
+            var offs: List<f32> = [0.0; side + 2]
+            for n in 0..ways {
+                let line = if main > 0.0 { ways - 1 - n } else { n }
+                let before = if main > 0.0 { line + 1 } else { line - 1 }
+                for j in -1..ways + 1 {
+                    let inner = j >= 0 and j < ways and before >= 0 and before < ways
+                    let (h, t) = if inner {
+                        over(self.sheets[k], if along_x { usize.wrap(j) * side + usize.wrap(before) } else { usize.wrap(before) * side + usize.wrap(j) })
+                    } else if along_x {
+                        self.over_at(left + before * g, top + j * g)
+                    } else {
+                        self.over_at(left + j * g, top + before * g)
+                    }
+                    tops[usize.wrap(j + 1)] = h
+                    offs[usize.wrap(j + 1)] = t
+                }
+                for j in 0..ways {
+                    let a = usize.wrap(j + 1 + shift)
+                    let b = (a + 1).min(side + 1)
+                    let high = tops[a] * (1.0 - part) + tops[b] * part - drop
+                    let off = offs[a] * (1.0 - part) + offs[b] * part + long
+                    let at = if along_x { usize.wrap(j) * side + usize.wrap(line) } else { usize.wrap(line) * side + usize.wrap(j) }
+                    self.sheets[k].shade[at] = i16.wrap(i32.saturate(high.max(ABYSS) * UNIT))
+                    self.sheets[k].off[at] = u8.wrap(i32.saturate(off.min(255.0)))
+                }
+            }
+        }
+    }
+
+    /// Works out which way the wanted tiles slope, and darkens what lies lower than what's beside it.
+    pub fn settle(mut self) {
+        for k in 0..self.sheets.len() {
+            let (g, side, wanted) = (self.sheets[k].grain, self.sheets[k].side, self.sheets[k].wanted)
+            if not wanted.any(|w| w) {
+                self.sheets[k].color = []
+                self.sheets[k].wall = []
+                continue
+            }
+            self.sheets[k].slope = [(0, 0); side * side]
+            let (left, top) = (self.sheets[k].x * REGION, self.sheets[k].z * REGION)
+            let across = side / 8
+            for t in 0usize..64 {
+                if not wanted[t] { continue }
+                for z in t / 8 * across..(t / 8 + 1) * across {
+                    for x in t % 8 * across..(t % 8 + 1) * across {
+                        let at = z * side + x
+                        let mine = self.sheets[k].high[at]
+                        if mine >= SPECIAL { continue }
+                        let inner = x > 0 and z > 0 and x + 1 < side and z + 1 < side
+                        let (wx, wz) = (left + i32.wrap(x) * g, top + i32.wrap(z) * g)
+                        let w = if inner { self.sheets[k].high[at - 1] } else { self.high_at(wx - 1, wz) }
+                        let e = if inner { self.sheets[k].high[at + 1] } else { self.high_at(wx + g, wz) }
+                        let n = if inner { self.sheets[k].high[at - side] } else { self.high_at(wx, wz - 1) }
+                        let s = if inner { self.sheets[k].high[at + side] } else { self.high_at(wx, wz + g) }
+                        let h = f32(mine)
+                        let (west, east) = (if w >= SPECIAL { h } else { f32(w) }, if e >= SPECIAL { h } else { f32(e) })
+                        let (north, south) = (if n >= SPECIAL { h } else { f32(n) }, if s >= SPECIAL { h } else { f32(s) })
+                        let each = 1.0 / (UNIT * f32.nearest(g))
+                        if self.sheets[k].color[at] >> 31 == 0 {
+                            let dip = ((west + east + north + south) * 0.25 - h).max(0.0) * each
+                            if dip > 0.0 {
+                                let c = self.sheets[k].color[at]
+                                self.sheets[k].color[at] = packed(unpacked(c) * f32x4.splat(1.0 - (dip * 0.07).min(0.24)), 0)
+                            }
+                        }
+                        let (sx, sz) = ((west - east) * 0.35 * each, (north - south) * 0.35 * each)
+                        let long = 127.0 / (sx * sx + sz * sz + 1.0).sqrt()
+                        self.sheets[k].slope[at] = (i8.wrap(i32.saturate(sx * long)), i8.wrap(i32.saturate(sz * long)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn over(s: Sheet, at: usize) -> (f32, f32) {
+    let h = s.high[at]
+    let shade = s.shade[at]
+    if h < SPECIAL and h >= shade { return (f32(h) / UNIT, 0.0) }
+    return (f32(shade) / UNIT, f32(s.off[at]))
+}
+
+/// How high rock is at a place in a region, from what `carve` made of it.
+pub fn rock_in(carved: List<f32>, x: f32, z: f32) -> f32 {
+    let (u, v) = ((x / 4.0 + 0.5).max(0.0).min(128.99), (z / 4.0 + 0.5).max(0.0).min(128.99))
+    let (a, b) = (u.floor(), v.floor())
+    let (wx, wz) = (u - a, v - b)
+    let at = usize.wrap(i32.saturate(b)) * CARVED + usize.wrap(i32.saturate(a))
+    return (carved[at] * (1.0 - wx) + carved[at + 1] * wx) * (1.0 - wz) + (carved[at + CARVED] * (1.0 - wx) + carved[at + CARVED + 1] * wx) * wz
+}
+
+/// The ground around a place, for working out where it's looked at from: whole overviews, by their regions.
+pub struct Around {
+    pub known: List<(i32, i32, Overview)>
+    // Under a roof, how high rock is in each of them.
+    carved: List<List<f32>>
+}
+
+impl Around {
+    pub fn new(known: own List<(i32, i32, Overview)>, roofed: bool) -> Around {
+        var carved: List<List<f32>> = []
+        if roofed {
+            var all: List<Rough> = []
+            for (_, _, o) in known { all.push(o.rough()) }
+            for i in 0..known.len() {
+                carved.push(carve(|dx, dz| {
+                    let at = known.position(|k| k.0 == known[i].0 + dx and k.1 == known[i].1 + dz)
+                    if let k = at { some(all[k].copy()) } else { none }
+                }))
+            }
+        }
+        return Around { known: known, carved: carved }
+    }
+
+    fn find(self, x: f64, z: f64) -> usize? {
+        let (rx, rz) = (i32.saturate((x / 512.0).floor()), i32.saturate((z / 512.0).floor()))
+        return self.known.position(|k| k.0 == rx and k.1 == rz)
+    }
+}
+
+fn within(v: f64) -> usize {
+    return usize.wrap(i32.saturate(v.floor()) & 511)
+}
+
+impl Ground for Around {
+    fn height(self, x: f64, z: f64) -> f64? {
+        let k = self.find(x, z) else { return none }
+        if self.known[k].2.is_rock(within(x), within(z)) {
+            if let r = self.rock(x, z) { return some(r.floor() - 1.0) }
+        }
+        return self.known[k].2.height(within(x), within(z))
+    }
+
+    fn rock(self, x: f64, z: f64) -> f64? {
+        let k = self.find(x, z) else { return none }
+        if k >= self.carved.len() { return none }
+        return some(f64(rock_in(self.carved[k], f32.nearest(x - f64(self.known[k].0) * 512.0), f32.nearest(z - f64(self.known[k].1) * 512.0))))
+    }
+}

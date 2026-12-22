@@ -1,0 +1,607 @@
+/// What blocks look like, for drawing pictures of them here: the tables and the textures `ready` makes for the page,
+/// read as web/src/ready.ts reads them, and what web/src/mesh.ts works out of them for each state. A state is only
+/// looked up once it's in a picture.
+module server.paintbox
+
+import std.bytes.{f32_le, i32_le, u16_le, u32_le}
+import server.ready.{Ready}
+
+/// How a texture lets light through, as `bake` has it.
+pub const OPAQUE: u8 = 0
+pub const CUTOUT: u8 = 1
+pub const TRANSLUCENT: u8 = 2
+
+/// What fluid a state is or stands in.
+pub const NO_FLUID: u8 = 0
+pub const WATERY: u8 = 1
+pub const LAVA: u8 = 2
+
+/// Which of a biome's colours a quad takes: none, or the first to the fourth of grass, leaves, dry leaves and water, or
+/// one of its own.
+pub const PLAIN_TINT: u8 = 0
+pub const WATER_TINT: u8 = 4
+pub const OWN_TINT: u8 = 5
+/// A layer that isn't there, and a side a quad doesn't lie on.
+pub const NO_LAYER: u32 = 4294967295
+pub const NO_SIDE: u8 = 6
+
+/// The most pixels a texture is wide in a picture. A sharp pack's are larger, and nobody could see that here.
+const WIDEST: usize = 32
+const FLUID: u8 = 2
+const SOLID: u8 = 4
+/// How many steps a cell is cut into, as the page has it for the corners of what isn't a cube.
+const STEPS: f32 = 64.0
+
+/// The axis across each side, the first of the pair its corners' shades are counted by, then the second.
+pub const ACROSS: [[usize; 2]; 6] = [[0, 2], [0, 2], [0, 1], [0, 1], [2, 1], [2, 1]]
+
+// The game moves these off the middle of their place, by up to an eighth or a quarter of a block, and lowers some.
+const SWAY: [str; 39] = [
+    "mangrove_propagule", "short_grass", "fern", "short_dry_grass", "tall_dry_grass", "tall_seagrass", "dandelion", "golden_dandelion", "torchflower", "poppy", "blue_orchid", "allium",
+    "azure_bluet", "red_tulip", "orange_tulip", "white_tulip", "pink_tulip", "oxeye_daisy", "cornflower", "wither_rose", "lily_of_the_valley", "sunflower", "lilac", "rose_bush", "peony",
+    "tall_grass", "large_fern", "pitcher_plant", "bamboo_sapling", "bamboo", "warped_roots", "nether_sprouts", "crimson_roots", "pointed_dripstone", "sulfur_spike", "small_dripleaf",
+    "hanging_roots", "open_eyeblossom", "closed_eyeblossom",
+]
+const SINKS: [str; 5] = ["short_grass", "fern", "short_dry_grass", "tall_dry_grass", "small_dripleaf"]
+const GRASSY: [str; 10] = ["grass_block", "short_grass", "tall_grass", "fern", "large_fern", "potted_fern", "sugar_cane", "bush", "pink_petals", "wildflowers"]
+const LEAFY: [str; 6] = ["oak_leaves", "jungle_leaves", "acacia_leaves", "dark_oak_leaves", "mangrove_leaves", "vine"]
+
+/// A part of a cell's side, in steps: from where to where, across it both ways.
+pub struct Wall {
+    pub side: u8
+    pub a0: i32
+    pub a1: i32
+    pub b0: i32
+    pub b1: i32
+}
+
+/// A flat piece of a block, with all that's the same wherever it stands.
+pub struct Quad {
+    /// Its corners, in blocks.
+    pub at: [[f32; 3]; 4]
+    /// The way it faces, one long.
+    pub out: [f32; 3]
+    /// How far along its texture a place is, from 0 to 1: so much for each block east, up and south, and what's added.
+    pub u: [f32; 4]
+    pub v: [f32; 4]
+    pub layer: u32
+    /// What's laid over it, such as the grass on dirt.
+    pub over: u32
+    pub tint: u8
+    pub color: [f32; 4]
+    /// The way it looks by the game's count, and the side of the block it lies on.
+    pub dir: u8
+    pub cull: u8
+    pub cube: bool
+    pub shade: bool
+    pub glow: bool
+    pub pass: u8
+    pub leafy: bool
+    pub water: bool
+    /// How far the game moves its block about, and down.
+    pub sway: f32
+    pub sink: f32
+    /// Whether it's all of its texture's average colour, as from far off.
+    pub even: bool
+    pub wall: Wall?
+}
+
+/// What there is to know about a state to draw it.
+pub struct Kind {
+    pub solid: bool
+    pub leaves: bool
+    pub fluid: u8
+    /// Whether it's the fluid itself, how much of it there is in eighths, and whether it falls.
+    pub plain: bool
+    pub amount: u8
+    pub glow: u8
+    /// Whether water runs round it rather than through it, and whether water beside it is seen as through glass.
+    pub blocks: bool
+    pub clear: bool
+    /// The sides its own model covers whole.
+    pub covers: u8
+    /// How far the game moves it about, and down.
+    pub sway: f32
+    pub sink: f32
+    /// The quads of each look it can have, one of which its place picks: where they start and end in `quads`.
+    pub looks: List<(u32, u32)>
+    pub walls: List<Wall>
+    /// The same with those that have holes.
+    pub alike: List<Wall>
+    /// The quad each side has from far off, or `NO_LAYER` for none.
+    pub far: [u32; 6]
+}
+
+/// A biome's grass, leaves, dry leaves and water, each from 0 to 1.
+pub struct Tints {
+    pub of: [[f32; 4]; 4]
+    pub swamp: bool
+    pub floor: [f32; 4]
+}
+
+pub struct Paintbox {
+    facts: List<i32>
+    pub flags: List<u8>
+    ends: List<u32>
+    text: List<u8>
+    blocks: List<u32>
+    props: List<u32>
+    values: List<u32>
+    points: List<f32>
+    places: List<u32>
+    spots: List<f32>
+    packed: List<u32>
+    paints: List<u32>
+    shape_starts: List<u32>
+    members: List<u32>
+    coat_starts: List<u32>
+    coats: List<u32>
+    looks: List<u32>
+    set_starts: List<u32>
+    choices: List<u32>
+    sets: List<u32>
+    /// Which of `colors` each state has from above, which has four numbers each: see `ready`.
+    pub tops: List<u32>
+    pub colors: List<f32>
+    biomes: List<u32>
+    /// The textures: how many pixels wide, and every layer at each size, the largest first.
+    pub size: usize
+    pub layers: usize
+    pub pixels: List<u8>
+    /// Where each size starts in `pixels`.
+    pub levels: List<usize>
+    /// The layers of still water and lava, of their flow, straight and askew, and of water behind glass.
+    pub still: [i32; 3]
+    pub flows: [[i32; 3]; 3]
+    pub overlay: i32
+}
+
+// A part of a file `ready` wrote.
+fn part(b: List<u8>, i: usize) -> List<u8> {
+    let start = usize(u32_le(b, 8 + i * 8))
+    return b[start..start + usize(u32_le(b, 12 + i * 8))]
+}
+
+fn numbers(b: List<u8>) -> List<u32> {
+    var out: List<u32> = []
+    out.reserve(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(u32_le(b, i * 4)) }
+    return out
+}
+
+fn shorts(b: List<u8>) -> List<u32> {
+    var out: List<u32> = []
+    out.reserve(b.len() / 2)
+    for i in 0..b.len() / 2 { out.push(u32(u16_le(b, i * 2))) }
+    return out
+}
+
+fn floats(b: List<u8>) -> List<f32> {
+    var out: List<f32> = []
+    out.reserve(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(f32_le(b, i * 4)) }
+    return out
+}
+
+// The numbers of a part, which take two bytes each unless there are too many of something for that.
+fn small(t: List<u8>, i: usize, wide: bool) -> List<u32> {
+    return summed(if wide { numbers(part(t, i)) } else { shorts(part(t, i)) }, wide)
+}
+
+// Numbers that are written as how far each is from the one before it.
+fn summed(all: own List<u32>, wide: bool) -> List<u32> {
+    var out = all
+    var last: u32 = 0
+    for i in 0..out.len() {
+        last = last.wrapping_add(out[i])
+        if not wide { last = last & 65535 }
+        out[i] = last
+    }
+    return out
+}
+
+fn rgb(n: u32) -> [f32; 4] {
+    return [f32.nearest(n >> 16 & 255) / 255.0, f32.nearest(n >> 8 & 255) / 255.0, f32.nearest(n & 255) / 255.0, 1.0]
+}
+
+const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+
+impl Paintbox {
+    /// Takes what a picture needs out of the files the page gets.
+    pub fn new(r: Ready) -> Paintbox {
+        var facts: List<i32> = []
+        let first = part(r.tables, 0)
+        for i in 0..first.len() / 4 { facts.push(i32_le(first, i * 4)) }
+        let wide = facts[0] != 0
+        let about = numbers(part(r.pixels, 0))
+        let all = part(r.pixels, 1)
+        let layers = usize(about[1])
+        // The largest sizes of a sharp pack are left out.
+        var size = usize(about[0])
+        var from: usize = 0
+        while size > WIDEST {
+            from += size * size * 4 * layers
+            size /= 2
+        }
+        var levels: List<usize> = []
+        var at: usize = 0
+        var s = size
+        while s > 0 {
+            levels.push(at)
+            at += s * s * 4 * layers
+            s /= 2
+        }
+        let own_still = [-1, facts[1], facts[5]]
+        let own_flows = [[-1, -1, -1], [facts[2], facts[3], facts[4]], [facts[6], facts[7], facts[8]]]
+        let overlay = facts[9]
+        return Paintbox {
+            flags: part(r.tables, 1), ends: summed(numbers(part(r.tables, 2)), true), text: part(r.tables, 3), blocks: numbers(part(r.tables, 4)), props: numbers(part(r.tables, 5)), values: small(r.tables, 6, wide), points: floats(part(r.tables, 7)),
+            places: small(r.tables, 8, wide), spots: floats(part(r.tables, 9)), packed: small(r.tables, 10, wide), paints: numbers(part(r.tables, 11)), shape_starts: summed(numbers(part(r.tables, 12)), true), members: small(r.tables, 13, wide),
+            coat_starts: summed(numbers(part(r.tables, 14)), true), coats: small(r.tables, 15, wide), looks: small(r.tables, 16, wide), set_starts: summed(numbers(part(r.tables, 17)), true), choices: small(r.tables, 18, wide), sets: small(r.tables, 19, wide), tops: small(r.tables, 20, wide),
+            colors: floats(part(r.tables, 21)), biomes: numbers(part(r.tables, 22)), size: size, layers: layers, pixels: all[from..from + at], levels: levels, still: own_still, flows: own_flows, overlay: overlay, facts: facts,
+        }
+    }
+
+    /// About how many bytes it takes.
+    pub fn weight(self) -> usize {
+        return self.pixels.len() + (self.packed.len() + self.places.len() + self.values.len() + self.members.len() + self.coats.len() + self.looks.len() + self.choices.len() + self.sets.len() + self.tops.len()) * 4 + self.facts.len()
+    }
+
+    fn word(self, n: u32) -> String {
+        return String.from_utf8(self.text[usize(self.ends[usize(n)])..usize(self.ends[usize(n) + 1])]) ?? String()
+    }
+
+    // The place of a state's block in `blocks`.
+    fn block_of(self, id: u16) -> usize {
+        var low: usize = 0
+        var high = self.blocks.len() / 5 - 1
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if self.blocks[middle * 5] <= u32(id) { low = middle } else { high = middle - 1 }
+        }
+        return low * 5
+    }
+
+    /// The name of a state's block.
+    pub fn name(self, id: u16) -> String {
+        return self.word(self.blocks[self.block_of(id) + 2])
+    }
+
+    /// What a state has for one of its properties.
+    pub fn property(self, id: u16, key: str) -> String {
+        let b = self.block_of(id)
+        let first = self.blocks[b]
+        for i in self.blocks[b + 3]..self.blocks[b + 3] + self.blocks[b + 4] {
+            let p = usize(i) * 4
+            if self.word(self.props[p]) != key { continue }
+            let k = (u32(id) - first) / self.props[p + 1].max(1) % self.props[p + 3].max(1)
+            return self.word(self.values[usize(self.props[p + 2] + k)])
+        }
+        return String()
+    }
+
+    /// A biome's colours. One the jar and the packs don't have gets the usual ones.
+    pub fn biome(self, name: String) -> Tints {
+        var at: usize = 0
+        var b: usize = 5
+        while b < self.biomes.len() {
+            if self.word(self.biomes[b]) == name { at = b }
+            b += 5
+        }
+        return Tints {
+            of: [rgb(self.biomes[at + 1]), rgb(self.biomes[at + 2]), rgb(self.biomes[at + 3]), rgb(self.biomes[at + 4] & 16777215)], swamp: self.biomes[at + 4] >> 24 == 1, floor: floor_of(name),
+        }
+    }
+
+    // The quads of one look, painted with its coat, as `quads` in web/src/ready.ts gives them.
+    fn bake(self, look: u32) -> List<Quad> {
+        let shape = usize(self.looks[usize(look)])
+        let coat = self.looks[self.looks.len() / 2 + usize(look)]
+        let count = self.packed.len() / 4
+        let each = self.places.len() / 4
+        var out: List<Quad> = []
+        for k in self.shape_starts[shape]..self.shape_starts[shape + 1] {
+            let n = usize(self.members[usize(k)])
+            let place = usize(self.packed[n])
+            let spot = usize(self.packed[count + n]) * 8
+            let paint = usize(self.coats[usize(self.coat_starts[usize(coat)] + self.packed[count * 2 + n])])
+            let bits = self.packed[count * 3 + n]
+            var at: [[f32; 3]; 4] = [[0.0; 3]; 4]
+            var uv: [[f32; 2]; 4] = [[0.0; 2]; 4]
+            for i in 0usize..4 {
+                let p = usize(self.places[each * i + place]) * 3
+                for a in 0usize..3 { at[i][a] = settled(self.points[p + a]) }
+                uv[i] = [self.spots[spot + i * 2] / 16.0, self.spots[spot + i * 2 + 1] / 16.0]
+            }
+            let color = self.paints[paint * 2 + 1]
+            let tint = i32.wrap(color >> 24) - 2
+            var q = flat(at, uv)
+            q.layer = self.paints[paint * 2]
+            // A layer that isn't there has nothing to draw.
+            if usize(q.layer) >= self.layers { continue }
+            // Which of the biome's colours that is, or what colour of its block's, is for `know` to say.
+            q.tint = if tint == -2 { OWN_TINT } else if tint >= 0 { 1 } else { PLAIN_TINT }
+            if tint == -2 { q.color = [f32.nearest(color & 255) / 255.0, f32.nearest(color >> 8 & 255) / 255.0, f32.nearest(color >> 16 & 255) / 255.0, 1.0] }
+            q.dir = u8.wrap(bits & 7)
+            let side = bits >> 3 & 7
+            q.cull = if side == 0 { NO_SIDE } else { u8.wrap(side - 1) }
+            q.shade = bits & 64 != 0
+            q.glow = bits & 128 != 0
+            q.pass = u8.wrap(bits >> 8 & 3)
+            q.cube = q.cull != NO_SIDE and q.dir == q.cull and is_whole(q)
+            out.push(q)
+        }
+        return out
+    }
+
+    /// Works out how a state is drawn, and puts its quads after the others in `quads`.
+    pub fn know(self, id: u16, quads: mut List<Quad>) -> Kind {
+        let full = self.name(id)
+        let name = if let (_, rest) = full.split_once(":") { rest } else { full.copy() }
+        let flags = if usize(id) < self.flags.len() { self.flags[usize(id)] } else { 0 }
+        let plain = name == "water" or name == "lava" or name == "bubble_column"
+        let level = if plain and name != "bubble_column" { i32.parse(self.property(id, "level")) ?? 0 } else { 0 }
+        let solid = flags & SOLID != 0
+        let leaves = name.ends_with("_leaves")
+        let (tint, color) = self.tint_of(id, name)
+        let set = usize(self.sets[usize(id)])
+        var baked: List<List<Quad>> = []
+        for i in self.set_starts[set]..self.set_starts[set + 1] { baked.push(self.bake(self.choices[usize(i)])) }
+        var made = Kind {
+            solid: solid, leaves: leaves, fluid: if name == "lava" { LAVA } else if plain or flags & FLUID != 0 { WATERY } else { NO_FLUID }, plain: plain,
+            amount: if plain and level > 0 and level < 8 { u8.wrap(8 - level) } else { 8 }, glow: u8.wrap(u32(flags) >> 4), blocks: false, clear: is_clear(name), covers: 0,
+            sway: if not SWAY.any(|n| name == n) { 0.0 } else if name.ends_with("_dripstone") or name.ends_with("_spike") { 0.125 } else { 0.25 },
+            sink: if not SINKS.any(|n| name == n) { 0.0 } else if name.ends_with("dripleaf") { 0.1 } else { 0.2 }, looks: [], walls: walls_of(baked, false), alike: walls_of(baked, true), far: [NO_LAYER; 6],
+        }
+        if not baked.is_empty() {
+            for q in baked[0] {
+                if q.cull != NO_SIDE { made.blocks = true }
+                if q.cube and q.pass == OPAQUE { made.covers |= u8.wrap(1u32 << u32(q.cull)) }
+            }
+        }
+        if not baked.is_empty() {
+            for d in 0usize..6 {
+                // Its first, without what's laid over it.
+                let k = baked[0].position(|q| usize(q.cull) == d and q.cube) ?? baked[0].position(|q| usize(q.dir) == d) else { continue }
+                let o = baked[0][k]
+                var q = side_of(d, 1.0)
+                q.layer = o.layer
+                q.tint = if o.tint == 1 { tint } else { o.tint }
+                q.color = if o.tint == 1 { color } else { o.color }
+                // Leaves are drawn as if they had no holes, and a bit darker for that.
+                if leaves { q.color = q.color.map(|v| v * 0.84765625) }
+                q.glow = made.glow > 0
+                q.pass = if o.pass == TRANSLUCENT and not leaves { TRANSLUCENT } else { OPAQUE }
+                q.even = true
+                made.far[d] = u32.wrap(quads.len())
+                quads.push(q)
+            }
+        }
+        for look in baked {
+            let start = u32.wrap(quads.len())
+            var laid: List<bool> = [false; look.len()]
+            for i in 0..look.len() {
+                if laid[i] { continue }
+                var q = look[i]
+                if q.tint == 1 {
+                    q.tint = tint
+                    q.color = color
+                }
+                q.leafy = leaves
+                q.sway = made.sway
+                q.sink = made.sink
+                if made.glow > 0 { q.glow = true }
+                if q.cube and q.pass == OPAQUE and solid and q.tint == PLAIN_TINT {
+                    // What's laid over a side is drawn with it, if it's lit the same.
+                    for k in 0..look.len() {
+                        let o = look[k]
+                        if k == i or laid[k] or not o.cube or o.pass != CUTOUT or o.cull != q.cull or o.shade != q.shade or o.glow != look[i].glow or o.u != q.u or o.v != q.v { continue }
+                        laid[k] = true
+                        q.over = o.layer
+                        q.tint = if o.tint == 1 { tint } else { o.tint }
+                        q.color = if o.tint == 1 { color } else { o.color }
+                        break
+                    }
+                }
+                if not q.cube and q.cull != NO_SIDE { q.wall = wall_of(q, q.cull) }
+                // One that's seen from behind too shows from inside its own block, whatever's beside it.
+                if q.wall != none and look.any(|o| is_back(q, o)) { q.wall = none }
+                quads.push(q)
+            }
+            made.looks.push((start, u32.wrap(quads.len())))
+        }
+        return made
+    }
+
+    // Which of a biome's colours a state's tinted faces take, or a colour of its own: web/src/tint.ts.
+    fn tint_of(self, id: u16, name: String) -> (u8, [f32; 4]) {
+        if GRASSY.any(|n| name == n) { return (1, WHITE) }
+        if LEAFY.any(|n| name == n) { return (2, WHITE) }
+        if name == "leaf_litter" { return (3, WHITE) }
+        if name == "water" or name == "bubble_column" or name == "water_cauldron" { return (WATER_TINT, WHITE) }
+        if name == "birch_leaves" { return (OWN_TINT, rgb(0x80A755)) }
+        if name == "spruce_leaves" { return (OWN_TINT, rgb(0x619961)) }
+        if name == "lily_pad" { return (OWN_TINT, rgb(0x208030)) }
+        if name == "redstone_wire" {
+            let f = (f32.parse(self.property(id, "power")) ?? 0.0) / 15.0
+            return (OWN_TINT, [f * 0.6 + (if f > 0.0 { 0.4 } else { 0.3 }), (f * f * 0.7 - 0.5).max(0.0), (f * f * 0.6 - 0.7).max(0.0), 1.0])
+        }
+        if name == "attached_melon_stem" or name == "attached_pumpkin_stem" { return (OWN_TINT, rgb(0xE0C71C)) }
+        if name == "melon_stem" or name == "pumpkin_stem" {
+            let age = f32.parse(self.property(id, "age")) ?? 0.0
+            return (OWN_TINT, [age * 32.0 / 255.0, (255.0 - age * 8.0) / 255.0, age * 4.0 / 255.0, 1.0])
+        }
+        return (OWN_TINT, WHITE)
+    }
+
+    /// The colour a state has from the side, far off, or nothing if that's what it has from above.
+    pub fn wall_color(self, id: u16) -> [f32; 4]? {
+        let set = usize(self.sets[usize(id)])
+        for q in self.bake(self.choices[usize(self.set_starts[set])]) {
+            if q.dir == 2 { return if q.tint == PLAIN_TINT { some(self.average(q.layer)) } else { none } }
+        }
+        return none
+    }
+
+    /// The average colour of a layer.
+    pub fn average(self, layer: u32) -> [f32; 4] {
+        let at = self.levels[self.levels.len() - 1] + usize(layer) * 4
+        return [f32(self.pixels[at]) / 255.0, f32(self.pixels[at + 1]) / 255.0, f32(self.pixels[at + 2]) / 255.0, f32(self.pixels[at + 3]) / 255.0]
+    }
+}
+
+/// A quad from its corners and their places on its texture, from 0 to 1, facing the way they go round.
+pub fn flat(at: [[f32; 3]; 4], uv: [[f32; 2]; 4]) -> Quad {
+    let a = less(at[1], at[0])
+    let b = less(at[3], at[0])
+    // How the texture runs along the two sides that meet in the first corner says how it runs everywhere on it.
+    let (aa, ab, bb) = (dot(a, a), dot(a, b), dot(b, b))
+    let whole = aa * bb - ab * ab
+    var u: [f32; 4] = [0.0; 4]
+    var v: [f32; 4] = [0.0; 4]
+    if whole > 1.0e-9 {
+        for (k, along) in [(0usize, 0usize), (1, 1)] {
+            let (da, db) = (uv[1][along] - uv[0][along], uv[3][along] - uv[0][along])
+            let (s, t) = ((da * bb - db * ab) / whole, (db * aa - da * ab) / whole)
+            let g = [a[0] * s + b[0] * t, a[1] * s + b[1] * t, a[2] * s + b[2] * t]
+            let made = [g[0], g[1], g[2], uv[0][along] - dot(g, at[0])]
+            if k == 0 { u = made } else { v = made }
+        }
+    }
+    let c = less(at[2], at[0])
+    let out = [a[1] * c[2] - a[2] * c[1] + c[1] * b[2] - c[2] * b[1], a[2] * c[0] - a[0] * c[2] + c[2] * b[0] - c[0] * b[2], a[0] * c[1] - a[1] * c[0] + c[0] * b[1] - c[1] * b[0]]
+    let long = dot(out, out).sqrt().max(1.0e-9)
+    return Quad {
+        at: at, out: [out[0] / long, out[1] / long, out[2] / long], u: u, v: v, layer: 0, over: NO_LAYER, tint: PLAIN_TINT, color: WHITE, dir: 1, cull: NO_SIDE, cube: false, shade: true, glow: false, pass: OPAQUE, leafy: false, water: false, sway: 0.0, sink: 0.0, even: false,
+        wall: none,
+    }
+}
+
+/// A side of a whole block, or of one that only goes up to `high`.
+pub fn side_of(d: usize, high: f32) -> Quad {
+    var q = match d {
+        0 => flat([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]], SQUARE),
+        1 => flat([[0.0, high, 0.0], [0.0, high, 1.0], [1.0, high, 1.0], [1.0, high, 0.0]], SQUARE),
+        2 => flat([[1.0, high, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, high, 0.0]], SQUARE),
+        3 => flat([[0.0, high, 1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, high, 1.0]], SQUARE),
+        4 => flat([[0.0, high, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, high, 1.0]], SQUARE),
+        _ => flat([[1.0, high, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, high, 0.0]], SQUARE),
+    }
+    q.dir = u8.wrap(d)
+    q.cull = u8.wrap(d)
+    q.cube = true
+    return q
+}
+
+const SQUARE: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]
+
+fn less(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+// A corner's place in whole steps of a cell. What's less than a step off a side stays a step away from it, or flames
+// and the like would lie in one plane with the block beside them.
+fn settled(v: f32) -> f32 {
+    let exact = v * STEPS
+    let n = (exact + 0.5).floor()
+    let on_side = n == (n / STEPS).floor() * STEPS
+    if on_side and (exact - n).abs() > 0.01 { return (n + (if exact > n { 1.0f32 } else { -1.0f32 })) / STEPS }
+    return n / STEPS
+}
+
+// Whether a quad covers a whole side of its block.
+fn is_whole(q: Quad) -> bool {
+    var full: usize = 0
+    for k in 0usize..3 {
+        var low: f32 = 2.0
+        var high: f32 = -1.0
+        for i in 0usize..4 {
+            low = low.min(q.at[i][k])
+            high = high.max(q.at[i][k])
+        }
+        if low < 0.01 and high > 0.99 { full += 1 }
+    }
+    return full == 2
+}
+
+// Where on its cell's side a quad lies, if it lies right on it.
+fn wall_of(q: Quad, side: u8) -> Wall? {
+    if side == NO_SIDE or q.dir != side { return none }
+    let (a, b) = (ACROSS[usize(side)][0], ACROSS[usize(side)][1])
+    let k = 3 - a - b
+    var w = Wall { side: side, a0: i32.MAX, a1: i32.MIN, b0: i32.MAX, b1: i32.MIN }
+    for i in 0usize..4 {
+        if (q.at[i][k] - f32(side & 1)).abs() > 0.0001 { return none }
+        let u = i32.round(q.at[i][a] * STEPS)
+        let v = i32.round(q.at[i][b] * STEPS)
+        w.a0 = w.a0.min(u)
+        w.a1 = w.a1.max(u)
+        w.b0 = w.b0.min(v)
+        w.b1 = w.b1.max(v)
+    }
+    return some(w)
+}
+
+// What of each side a state's solid quads cover, or all of them, whichever of its looks a block has.
+fn walls_of(baked: List<List<Quad>>, holes: bool) -> List<Wall> {
+    var out: List<Wall> = []
+    if baked.is_empty() { return out }
+    for q in baked[0] {
+        if not holes and q.pass != OPAQUE { continue }
+        let w = wall_of(q, q.cull) else { continue }
+        if baked.all(|look| look.any(|o| (holes or o.pass == OPAQUE) and wall_of(o, o.cull) == some(w))) { out.push(w) }
+    }
+    return out
+}
+
+// Whether two quads are the front and the back of the same one.
+fn is_back(q: Quad, o: Quad) -> bool {
+    if dot(q.out, o.out) >= -0.000001 { return false }
+    for i in 0usize..4 {
+        var found = false
+        for k in 0usize..4 {
+            let d = less(q.at[i], o.at[k])
+            if dot(d, d) < 0.000001 { found = true }
+        }
+        if not found { return false }
+    }
+    return true
+}
+
+fn is_clear(name: String) -> bool {
+    return name.ends_with("_leaves") or name.ends_with("glass") or name.ends_with("ice") or name == "slime_block" or name == "honey_block"
+}
+
+// What lies under shallow water, as far as anyone can tell from its biome: `floorOf` in web/src/paint.ts.
+fn floor_of(biome: String) -> [f32; 4] {
+    if biome.contains("river") or biome.contains("swamp") { return rgb(0x807460) }
+    if (biome.contains("warm") or biome.contains("beach") or biome.contains("desert")) and not biome.contains("luke") { return rgb(0xD9CDA2) }
+    return if biome.contains("cold") or biome.contains("frozen") { rgb(0x7E7A78) } else { rgb(0xB8AE8E) }
+}
+
+/// The game's own choice among `n` looks for the block at a place: `pick` in web/src/mesh.ts.
+pub fn pick(x: i32, y: i32, z: i32, n: usize) -> usize {
+    if n < 2 { return 0 }
+    let l = i64(x.wrapping_mul(3129871)) ^ i64(z).wrapping_mul(116129781) ^ i64(y)
+    let mixed = l.wrapping_mul(l).wrapping_mul(42317861).wrapping_add(l.wrapping_mul(11))
+    // The top 48 bits seed the game's random numbers, and the first of them picks.
+    let seed = ((mixed >> 16) ^ 0x5DEECE66D) & 0xFFFFFFFFFFFF
+    let next = (seed.wrapping_mul(0x5DEECE66D).wrapping_add(11)) & 0xFFFFFFFFFFFF
+    let bits = next >> 17
+    if n & (n - 1) == 0 { return usize.wrap((i64.wrap(n) * bits) >> 31) }
+    return usize.wrap(bits % i64.wrap(n))
+}
+
+/// What the game moves a plant at a place by, for what `Kind` says of how far: east, down and south.
+pub fn moved(x: i32, z: i32, sway: f32, sink: f32) -> [f32; 3] {
+    let l = x.wrapping_mul(3129871) ^ z.wrapping_mul(116129781)
+    let s = u32.wrap(l.wrapping_mul(l).wrapping_mul(42317861).wrapping_add(l.wrapping_mul(11))) >> 16 & 4095
+    let a = f32.nearest(s & 15) / 15.0
+    let b = f32.nearest(s >> 4 & 15) / 15.0
+    let c = f32.nearest(s >> 8) / 15.0
+    return [((a - 0.5) * 0.5).max(-sway).min(sway), (b - 1.0) * sink, ((c - 0.5) * 0.5).max(-sway).min(sway)]
+}

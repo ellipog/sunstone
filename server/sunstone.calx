@@ -23,6 +23,7 @@ import server.dimensions.{Dimension, find_dimensions, open_packs, regions_in}
 import server.front.{Front}
 import server.jar.{Jar}
 import server.levels.{COARSEST}
+import server.preview.{Previews}
 import server.ready.{make_ready}
 import server.mobs.{Pretenders}
 import server.shapes.{Outfits, Tailor}
@@ -99,6 +100,8 @@ struct Args {
     on_demand: bool
     /// Make up this many players who walk about near the spawn, since a world on disk has none.
     pretend: usize = 0
+    /// Draw no pictures for links to a place. Such a link still says what's there.
+    no_previews: bool
     /// Print how much is kept in memory every ten seconds.
     report: bool
     /// The folder with blocks.json, `data` unless it's given.
@@ -176,6 +179,7 @@ struct Site {
     spawn: (i64, i64, i64)
     about: Fixed
     front: Front
+    previews: Previews
     // What mobs are drawn with, empty until it's ready.
     behind_proxy: bool
     timings: bool
@@ -280,17 +284,21 @@ fn main() ! Error {
         }
     }
     let now = unsafe { Instant.now() }
+    let room = to_keep(args.memory ?? MEMORY, threads) << 20
+    let previews = Previews.start(not args.no_previews, front.paints, room, try server.waker())
+    if previews.lacks_room() { println("Links to a place have no picture, as there's too little memory for drawing them. Give more with --memory, or use fewer --threads.") }
     let web = args.web.copy() ?? String("web/dist")
     let web_at = match real_path(web) {
         ok(at) => at,
         err(_) => web.copy(),
     }
     var site = Site {
-        server: server, desk: Desk.new(dimensions, finished, to_keep(args.memory ?? MEMORY, threads) << 20), web: web, name: name, spawn: spawn,
-        about: fixed("application/json", []), front: front,
+        server: server, desk: Desk.new(dimensions, finished, room), web: web, name: name, spawn: spawn,
+        about: fixed("application/json", []), front: front, previews: previews,
         behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: [], batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, listeners: [], events: Deque(), event_count: 0,
         run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now,
     }
+    site.desk.readers = threads
     site.retell()
     println("Sunstone: {site.server.url()}  ({args.world})")
     if not is_file(path.join(site.web, "index.html")) { println("There's no page in {site.web}, so visitors see nothing yet. Build it with `bun run build` in web/, or give its folder with --web.") }
@@ -333,6 +341,7 @@ fn main() ! Error {
             site.desk.hear(n)
         }
         site.feed()
+        site.show_previews()
         if site.desk.has_news {
             site.desk.has_news = false
             site.retell()
@@ -434,6 +443,8 @@ impl Site {
             self.listen(req, client)
         } else if parts.len() > 1 and (parts[1] == "tile" or parts[1] == "overview" or parts[1] == "entities") {
             self.make(req, client, parts)
+        } else if parts.len() > 2 and (parts[1] == "at" or parts[1] == "preview") {
+            self.preview(req, client, parts)
         } else {
             self.front.look(self.web)
             let (res, packed_now) = match isolate(|| self.page(req)) {
@@ -443,6 +454,34 @@ impl Site {
             if let one = packed_now { self.front.keep(one) }
             self.give(req, client, res)
         }
+    }
+
+    // /at/... is the page, with what a chat needs to show a preview of that place, and /preview/... is its picture.
+    fn preview(mut self, req: own Request, client: String, parts: List<String>) {
+        if parts[1] == "preview" {
+            self.previews.picture(req, client, parts, self.desk)
+            return
+        }
+        // The page as it is anywhere else, whatever's asked about the one here.
+        var plain = req.copy()
+        plain.path = "/"
+        plain.target = "/"
+        plain.query = ""
+        plain.headers.retain(|h| h.name.to_lower_root() != "if-none-match")
+        self.front.look(self.web)
+        let (res, packed_now) = match isolate(|| self.page(plain)) {
+            ok(r) => r,
+            err(p) => (mistake(p, req), none),
+        }
+        if let one = packed_now { self.front.keep(one) }
+        self.previews.visit(req, client, parts, res, self.name, self.behind_proxy, mut self.desk, mut self.next_id)
+    }
+
+    // Goes on with previews, and sends those that are ready.
+    fn show_previews(mut self) {
+        self.previews.step(mut self.desk, mut self.next_id)
+        while let s = self.previews.next_ready() { self.give(s.req, s.client, s.res) }
+        while let note = self.previews.notes.pop() { eprintln(note) }
     }
 
     // /tile/X/Z, /tile/D/X/Z or /tile/D/L/X/Z, or the first two for an overview.
@@ -521,7 +560,11 @@ impl Site {
     }
 
     fn reply(mut self, asker: u32, reply: Reply, took: u64) {
-        let w = self.waiting.remove(asker) else { return }
+        let w = self.waiting.remove(asker) else {
+            // What nobody waits for here was asked for by the previews.
+            self.previews.hear(asker, reply)
+            return
+        }
         match w {
             Alone(req, client) => {
                 self.waits_less(client)
@@ -545,7 +588,7 @@ impl Site {
 
     // How many milliseconds to wait for a request before looking at the rest.
     fn patience(self) -> i64 {
-        var most: i64 = if self.listeners.is_empty() { 1000 } else { 250 }
+        var most: i64 = (if self.listeners.is_empty() { 1000i64 } else { 250 }).min(self.previews.patience())
         let now = unsafe { Instant.now() }
         for h in self.held {
             let gone = now.nanos_since(h.asked)

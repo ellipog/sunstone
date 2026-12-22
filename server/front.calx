@@ -7,6 +7,7 @@ import std.fs.{metadata, read}
 import std.http.server.{Request, Response}
 import std.path
 import std.zlib.{Format, compress}
+import server.paintbox.{Paintbox}
 import server.ready.{Ready}
 import server.store.{mark_of}
 
@@ -24,6 +25,8 @@ pub struct Front {
     models: Lasting
     // What mobs are drawn with, a second or two after the start.
     outfits: List<Lasting>
+    /// What pictures drawn here are painted with.
+    pub paints: Shared<Paintbox>
     // The page's files packed, by their marks.
     packed: Map<u64, List<u8>>
     // What tells this build of the page from another, and the times and sizes of the files it was made from.
@@ -46,7 +49,7 @@ impl Front {
         return Front {
             tables: lasting("blocks", "bin", "application/octet-stream", r.tables), pixels: lasting("textures", "bin", "application/octet-stream", r.pixels),
             moving: lasting("moving", "bin", "application/octet-stream", r.moving),
-            models: lasting("models", "json", "application/json", r.models), outfits: [], packed: Map(), version: String(), stamps: [(0, 0); 4],
+            models: lasting("models", "json", "application/json", r.models), outfits: [], paints: Shared(Paintbox.new(r)), packed: Map(), version: String(), stamps: [(0, 0); 4],
         }
     }
 

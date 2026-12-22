@@ -48,6 +48,10 @@ const IN_ORDER: str = "near in order "
 const AHEAD: str = "ahead"
 // The line of what someone has been sent an old version of, made again behind their back.
 const BEHIND: str = "behind"
+/// Whom tiles for link previews are asked for by. They go after everyone's near tiles, and while anyone else has asked for
+/// something in the last few seconds, only half the readers make them.
+pub const ASIDE: str = "previews"
+const ASIDE_AFTER: u64 = 3000000000
 /// How long a changed tile waits to be told, at most, for the coarser tiles over it to be made again too.
 const HELD_BACK: u64 = 3000000000
 /// How far around the spawn, and around where someone looks, coarse tiles and overviews are made ahead, in
@@ -89,6 +93,13 @@ pub struct Answer {
     // For a coarser tile, the mark of each tile's summaries it was made of, in the order of its parts, or 0 for one
     // that wasn't known. It says for certain whether it shows what's there now.
     made_of: List<u64>
+}
+
+impl Answer {
+    /// One with this body, for drawing a picture from what was sent.
+    pub fn new(body: own List<u8>) -> Answer {
+        return Answer { body: body, raw: 0, mark: 0, timing: String(), made_of: [] }
+    }
 }
 
 /// What to tell whoever asked.
@@ -150,6 +161,10 @@ pub struct Desk {
     // How many bytes there's room for in all, and how much of that answers always leave to what they're made of.
     room: usize
     making: usize
+    lent: usize
+    /// How many readers there are, and when anyone but the previews last asked for something.
+    pub readers: usize
+    asked_at: Instant
     chunks: Store<Chunk>
     // The summaries of each level, and the patches of overviews, by their kinds. Each kind has room of its
     // own, so that the big ones for level 1 don't push out the small ones that the far view is made of.
@@ -207,7 +222,7 @@ impl Desk {
         let now = unsafe { Instant.now() }
         let making = (memory / 3).min(LEAST_FOR_MAKING)
         var desk = Desk {
-            places: [], room: memory, making: making, chunks: Store.new(making), parts: [], answers: Store.new(memory - making), old: Set(), failed: Set(), made_at: Map(),
+            places: [], room: memory, making: making, lent: 0, readers: 4, asked_at: now, chunks: Store.new(making), parts: [], answers: Store.new(memory - making), old: Set(), failed: Set(), made_at: Map(),
             sent: Marks.new(REMEMBERED), unchecked: Set(), asked_old: Set(), telling: Set(), tasks: Map(), running: Map(), next_id: 0, lines: Map(), near_turns: Deque(), turns: Deque(), ahead: Deque(), was_ahead: Set(), ready: Deque(),
             later: [], has_news: false, makes_ahead: false, listening: false, told_at: now, turn: 0, notes: [],
         }
@@ -217,10 +232,21 @@ impl Desk {
         return desk
     }
 
+    /// Gives up this much of its room for as long as something else needs it, or takes it back with 0. What answers are
+    /// made of goes first, and then the answers that haven't been used for longest.
+    pub fn lend(mut self, bytes: usize) {
+        self.lent = bytes
+        let room = self.room - bytes.min(self.room)
+        self.answers.set_limit(room - (room / 3).min(self.making))
+        self.share_room()
+    }
+
     // Lends the room that finished answers don't need yet to what they're made of, and takes it back as they need it.
     fn share_room(mut self) {
         let held = self.answers.weight()
-        let making = if held < self.room { (self.room - held).max(self.making) } else { self.making }
+        let room = self.room - self.lent.min(self.room)
+        let least = (room / 3).min(self.making)
+        let making = if held < room { (room - held).max(least) } else { least }
         let chunks = (making / 2).min(MOST_CHUNKS)
         self.chunks.set_limit(chunks)
         for (i, share) in PART_SHARES.enumerate() { self.parts[i].set_limit((making - chunks) / 24 * share) }
@@ -269,6 +295,7 @@ impl Desk {
     pub fn ask(mut self, d: usize, level: usize, overview: bool, x: i32, z: i32, asker: u32, client: String, in_order: bool = false) -> Reply? {
         let kind = if overview { OVERVIEW } else { u64(level) }
         let k = key(kind, d, x, z)
+        if client != ASIDE { self.asked_at = unsafe { Instant.now() } }
         if let a = self.answers.find(k) {
             // Mobs are asked for again and again, so those that rest are looked at the next time.
             let rests = kind == MOBS and self.is_resting(k)
@@ -467,7 +494,7 @@ impl Desk {
 
     fn line_up(mut self, client: String, k: u64, in_order: bool = false) {
         let (kind, _, _, _) = unkey(k)
-        let near = kind == TILE and not is_nobody(client)
+        let near = kind == TILE and not is_nobody(client) and client != ASIDE
         let by = if near and in_order { "{IN_ORDER}{client}" } else if near { "{NEAR}{client}" } else { client.copy() }
         if let line = mut self.lines.find(by) {
             line.push(k)
@@ -481,9 +508,26 @@ impl Desk {
     // Whose turn it is.
     fn next_turn(mut self) -> String? {
         if let by = self.near_turns.pop_first() { return some(by) }
-        if let by = self.turns.pop_first() { return some(by) }
+        let waits = self.is_aside_full()
+        for _ in 0..self.turns.len() {
+            let by = self.turns.pop_first() else break
+            if not waits or by != ASIDE { return some(by) }
+            self.turns.push_last(by)
+        }
         if self.running.is_empty() and self.next_ahead() { return some(String(AHEAD)) }
         return none
+    }
+
+    // Whether previews have as many readers as they may while visitors are about.
+    fn is_aside_full(self) -> bool {
+        if not self.lines.contains(ASIDE) or unsafe { Instant.now() }.nanos_since(self.asked_at) > ASIDE_AFTER { return false }
+        var n: usize = 0
+        for (_, k) in self.running {
+            if let t = self.tasks.find(k) {
+                if t.by == ASIDE { n += 1 }
+            }
+        }
+        return n >= (self.readers / 2).max(1)
     }
 
     // Making.

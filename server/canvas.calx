@@ -1,0 +1,232 @@
+/// Where faces are drawn: what's nearest in each of four places in every pixel, as a graphics card does it with four
+/// samples. Which face that is gets written down, and its colour is worked out afterwards, once for each pixel it's in.
+module server.canvas
+
+import server.paintbox.{Paintbox}
+
+/// How large a picture is.
+pub const WIDE: usize = 1200
+pub const HIGH: usize = 630
+/// How many places in a pixel are looked at, each in a row of its own.
+pub const SAMPLES: usize = 4
+/// A picture is drawn in as many bands, one after another, so that it takes less memory.
+pub const BANDS: usize = 3
+/// How many pixels high a band is.
+pub const BAND: usize = 210
+/// How far along its pixel each row's place is. They're spread so that no two are over each other.
+pub const ALONG: [f32; 4] = [0.375, 0.875, 0.125, 0.625]
+/// How far past its edges a face goes, in pixels, so that no light shows between two that meet.
+const HAIR: f32 = 0.003
+/// Faces smaller than this from the side, in rows and pixels, have one depth all over.
+const THIN: f32 = 0.02
+
+/// A texture with holes, for leaving them out as a face is drawn.
+pub struct Holes {
+    pub layer: usize
+    /// Which of its sizes to look at, and how solid it must be there, of 255.
+    pub level: usize
+    pub least: f32
+    /// Where each corner is on it.
+    pub u: [f32; 4]
+    pub v: [f32; 4]
+}
+
+/// A grid of places, each with how near what's there is and what it is.
+pub struct Canvas {
+    pub wide: usize
+    /// The first of its rows, and how many it has.
+    pub top: usize
+    pub rows: usize
+    /// One over how far off, or how far towards the sun: more is nearer.
+    pub near: List<f32>
+    /// What's there, or 0 for nothing. Empty for a shadow map, which only needs how near it is.
+    pub what: List<u32>
+    along: [f32; 4]
+}
+
+impl Canvas {
+    pub fn picture() -> Canvas {
+        let all = WIDE * BAND * SAMPLES
+        return Canvas { wide: WIDE, top: 0, rows: BAND * SAMPLES, near: [0.0; all], what: [0; all], along: ALONG }
+    }
+
+    /// Starts over with another band of the picture.
+    pub fn move_to(mut self, band: usize) {
+        self.top = band * BAND * SAMPLES
+        for i in 0..self.near.len() {
+            self.near[i] = 0.0
+            self.what[i] = 0
+        }
+    }
+
+    /// For what the sun sees, `size` places wide and high.
+    pub fn shadow(size: usize) -> Canvas {
+        return Canvas { wide: size, top: 0, rows: size, near: [-1.0e9; size * size], what: [], along: [0.5; 4] }
+    }
+
+    /// Draws a flat face with these four corners: where they are across and down, in places and rows, and how near. Says
+    /// whether any of it shows.
+    pub fn face(mut self, x: [f32; 4], y: [f32; 4], z: [f32; 4], id: u32) -> bool {
+        let s = Span.new(x, y, z, self.wide, self.top, self.top + self.rows, HAIR) else { return false }
+        var shows = false
+        let (wide, top, along, marks) = (self.wide, self.top, self.along, not self.what.is_empty())
+        assert(self.near.len() == wide * self.rows and (not marks or self.what.len() == wide * self.rows))
+        unsafe {
+            let near = self.near.as_mut_ptr()
+            let what = self.what.as_mut_ptr()
+            for r in s.first..s.end {
+                let (from, to, start) = s.row(r, along[r & 3], wide)
+                let line = (r - top) * wide
+                var v = start
+                for i in line + from..line + to {
+                    if v >= near.read_at(i) {
+                        near.write_at(i, v)
+                        if marks { what.write_at(i, id) }
+                        shows = true
+                    }
+                    v += s.across
+                }
+            }
+        }
+        return shows
+    }
+
+    /// Which places a face covers, right up to its edges and no further.
+    pub fn span(self, x: [f32; 4], y: [f32; 4], z: [f32; 4]) -> Span? {
+        return Span.new(x, y, z, self.wide, self.top, self.top + self.rows, 0.0)
+    }
+
+    /// The same for a face whose texture has holes in it.
+    pub fn face_with_holes(mut self, x: [f32; 4], y: [f32; 4], z: [f32; 4], id: u32, paints: Paintbox, h: Holes) -> bool {
+        let s = Span.new(x, y, z, self.wide, self.top, self.top + self.rows, HAIR) else { return false }
+        let size = paints.size >> h.level
+        let first = paints.levels[h.level] + h.layer * size * size * 4
+        let most = f32.nearest(u32.wrap(size))
+        let last = most - 1.0
+        let far = self.what.is_empty()
+        // Where a place is on the texture runs evenly across the screen once it's divided by how far off it is.
+        let u = Plane.new(x, y, if far { h.u } else { [h.u[0] * z[0], h.u[1] * z[1], h.u[2] * z[2], h.u[3] * z[3]] })
+        let v = Plane.new(x, y, if far { h.v } else { [h.v[0] * z[0], h.v[1] * z[1], h.v[2] * z[2], h.v[3] * z[3]] })
+        var shows = false
+        let (wide, top, along) = (self.wide, self.top, self.along)
+        assert(self.near.len() == wide * self.rows and (far or self.what.len() == wide * self.rows) and first + size * size * 4 <= paints.pixels.len())
+        unsafe {
+            let near = self.near.as_mut_ptr()
+            let what = self.what.as_mut_ptr()
+            let pixels = paints.pixels.as_ptr().add(first)
+            for r in s.first..s.end {
+                let (from, to, start) = s.row(r, along[r & 3], wide)
+                let line = (r - top) * wide
+                var z_here = start
+                let (px, py) = (f32.nearest(u32.wrap(from)) + along[r & 3], f32.nearest(u32.wrap(r)) + 0.5)
+                var u_here = u.at(px, py)
+                var v_here = v.at(px, py)
+                for i in line + from..line + to {
+                    if z_here >= near.read_at(i) {
+                        let w = if far { 1.0f32 } else { 1.0 / z_here }
+                        let tx = usize.wrap(i32.saturate((u_here * w * most).max(0.0).min(last)))
+                        let ty = usize.wrap(i32.saturate((v_here * w * most).max(0.0).min(last)))
+                        if f32(pixels.read_at((ty * size + tx) * 4 + 3)) >= h.least {
+                            near.write_at(i, z_here)
+                            if not far { what.write_at(i, id) }
+                            shows = true
+                        }
+                    }
+                    z_here += s.across
+                    u_here += u.across
+                    v_here += v.across
+                }
+            }
+        }
+        return shows
+    }
+}
+
+/// Something that changes evenly across the screen.
+struct Plane {
+    x: f32
+    y: f32
+    start: f32
+    across: f32
+    down: f32
+}
+
+impl Plane {
+    fn new(x: [f32; 4], y: [f32; 4], v: [f32; 4]) -> Plane {
+        // From the three corners that are furthest apart.
+        let a = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0])
+        let b = (x[2] - x[0]) * (y[3] - y[0]) - (x[3] - x[0]) * (y[2] - y[0])
+        let (i, k, whole) = if a.abs() >= b.abs() { (1usize, 2usize, a) } else { (2usize, 3usize, b) }
+        if whole.abs() < THIN { return Plane { x: x[0], y: y[0], start: (v[0] + v[1] + v[2] + v[3]) * 0.25, across: 0.0, down: 0.0 } }
+        let (dv, ev) = (v[i] - v[0], v[k] - v[0])
+        let part = 1.0 / whole
+        return Plane {
+            x: x[0], y: y[0], start: v[0], across: (dv * (y[k] - y[0]) - ev * (y[i] - y[0])) * part, down: (ev * (x[i] - x[0]) - dv * (x[k] - x[0])) * part,
+        }
+    }
+
+    fn at(self, x: f32, y: f32) -> f32 {
+        return self.start + (x - self.x) * self.across + (y - self.y) * self.down
+    }
+}
+
+/// Which places a face covers, row by row.
+pub struct Span {
+    pub first: usize
+    pub end: usize
+    // Where each of its sides that are on the left of it is at the first row, and how that changes, and the same for the right.
+    left: f32x4
+    left_by: f32x4
+    right: f32x4
+    right_by: f32x4
+    depth: Plane
+    /// How much nearer it gets from one place to the next.
+    pub across: f32
+}
+
+impl Span {
+    pub fn new(x: [f32; 4], y: [f32; 4], z: [f32; 4], wide: usize, top: usize, bottom: usize, more: f32) -> Span? {
+        let low = y[0].min(y[1]).min(y[2].min(y[3]))
+        let high = y[0].max(y[1]).max(y[2].max(y[3]))
+        let first = (low - 0.5 - more).ceil().max(f32.nearest(u32.wrap(top)))
+        let end = (high - 0.5 + more).ceil().min(f32.nearest(u32.wrap(bottom)))
+        if not (first < end) or x[0].max(x[1]).max(x[2].max(x[3])) <= 0.0 or x[0].min(x[1]).min(x[2].min(x[3])) >= f32.nearest(u32.wrap(wide)) { return none }
+        // Which way round its corners go says which of its sides are on the left.
+        let whole = (x[2] - x[0]) * (y[3] - y[1]) - (x[3] - x[1]) * (y[2] - y[0])
+        if whole.abs() < 0.000001 { return none }
+        var left: [f32; 4] = [-1.0e9; 4]
+        var left_by: [f32; 4] = [0.0; 4]
+        var right: [f32; 4] = [1.0e9; 4]
+        var right_by: [f32; 4] = [0.0; 4]
+        for i in 0usize..4 {
+            let k = (i + 1) & 3
+            let down = y[k] - y[i]
+            if down.abs() < 0.0001 { continue }
+            let by = (x[k] - x[i]) / down
+            let start = x[i] + (first + 0.5 - y[i]) * by
+            if (down > 0.0) == (whole > 0.0) {
+                right[i] = start + more
+                right_by[i] = by
+            } else {
+                left[i] = start - more
+                left_by[i] = by
+            }
+        }
+        let depth = Plane.new(x, y, z)
+        return some(Span {
+            first: usize.wrap(i32.saturate(first)), end: usize.wrap(i32.saturate(end)), left: f32x4.load_array(left), left_by: f32x4.load_array(left_by), right: f32x4.load_array(right),
+            right_by: f32x4.load_array(right_by), depth: depth, across: depth.across,
+        })
+    }
+
+    /// The first place in a row, one past the last, and how near the first is. `along` is how far along each place is looked at.
+    pub fn row(self, r: usize, along: f32, wide: usize) -> (usize, usize, f32) {
+        let n = f32x4.splat(f32.nearest(u32.wrap(r - self.first)))
+        let from = (self.left + self.left_by * n).reduce_max()
+        let to = (self.right + self.right_by * n).reduce_min()
+        let a = i32.saturate((from - along).ceil().max(0.0))
+        let b = i32.saturate((to - along).ceil().min(f32.nearest(u32.wrap(wide))))
+        if b <= a { return (0, 0, 0.0) }
+        return (usize.wrap(a), usize.wrap(b), self.depth.at(f32.nearest(a) + along, f32.nearest(u32.wrap(r)) + 0.5))
+    }
+}

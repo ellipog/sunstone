@@ -1,0 +1,883 @@
+/// Links with a picture: `/at/...` is the page with what a chat or a search engine needs to show a preview of the place, and
+/// `/preview/...` is the picture. docs/calcite.md has what the parts of such an address are.
+///
+/// A picture is made of tiles and overviews that are asked for as any visitor would ask, all in one line, so however many
+/// pictures are wanted, they hold up the map no more than one more visitor does. Two threads do the work: a clerk who
+/// writes pages and works out what a picture needs, and an artist who draws one picture at a time.
+module server.preview
+
+import std.bytes.{u32_le}
+import std.html.{escape}
+import std.http.{Header}
+import std.http.server.{Request, Response}
+import std.math.{PI, cos, sin}
+import std.memory.{trim}
+import std.net.{Waker}
+import std.panic.{isolate, isolate_owned}
+import std.thread.{Task}
+import std.time.{Instant}
+import std.zlib.{Format, compress, decompress}
+import server.desk.{ASIDE, Answer, Desk, Reply}
+import server.ground.{Around, Overview, names_in, read_overview}
+import server.paintbox.{Paintbox}
+import server.picture.{Painter, Realm, Scene, wanted}
+import server.store.{Store, mark_of}
+import server.view.{Place, Sight, light_of, read_place, sight_of}
+
+/// How much memory drawing a picture takes, by the measure of `to_keep`. The desk makes room for it while one's drawn.
+pub const DRAWING: usize = 48 << 20
+/// The least the desk must have left then, or there are no pictures.
+const LEAST_LEFT: usize = 8 << 20
+/// The most room for finished pictures, which take up to 0.4 MB each.
+const MOST_KEPT: usize = 12 << 20
+/// For how many seconds a picture is good, and one that something was missing from.
+const GOOD_FOR: f64 = 600.0
+const PARTLY_FOR: f64 = 20.0
+/// How many pictures' tiles are fetched at once, how many pictures may be in line, and how many answers a client and all of
+/// them together may wait for.
+const FETCHES: usize = 2
+const LINE: usize = 16
+const EACH_WAITS: usize = 8
+const ALL_WAIT: usize = 64
+/// How many of its tiles a picture asks for at once.
+const ASKS: usize = 48
+/// How many seconds a picture waits for its tiles, and a page for its place's biome. Discord gives up after 10 in all.
+const PATIENCE: f64 = 5.0
+const PAGE_PATIENCE: f64 = 1.5
+/// How many new pictures a client and all of them together may have one after another, and after how many seconds they may
+/// have one more.
+const EACH_BURST: f64 = 10.0
+const EACH_AFTER: f64 = 6.0
+const ALL_BURST: f64 = 24.0
+const ALL_AFTER: f64 = 2.0
+/// How many clients that's counted for. Past that it's counted anew.
+const COUNTED: usize = 10000
+/// How many pages may wait for a biome. Past that they go out without.
+const PAGES: usize = 200
+/// The most characters of the world's name in a preview.
+const LONG_NAME: usize = 80
+
+// A finished picture.
+struct Picture {
+    body: List<u8>
+    tag: String
+    // For how many seconds anyone may keep it.
+    lasts: f64
+}
+
+// A tile or an overview that's asked for.
+struct Want {
+    level: usize
+    overview: bool
+    x: i32
+    z: i32
+}
+
+enum Stage {
+    /// In line.
+    New
+    /// Waiting for the ground around the place, which says where it's looked at from.
+    Looking
+    /// Being worked out by the clerk.
+    Planned
+    Fetching
+    /// Has all it'll get, and waits for the artist.
+    Ready
+    Drawn
+}
+
+struct Job {
+    key: u64
+    place: Place
+    d: usize
+    client: String
+    stage: Stage
+    waits: List<(Request, String)>
+    since: Instant
+    // What's still to be asked for, the last first, and what has been, by the numbers the desk knows it by.
+    asks: List<Want>
+    out: Map<u32, Want>
+    tiles: List<(usize, i32, i32, Shared<Answer>)>
+    overviews: List<(i32, i32, Shared<Answer>)>
+    sight: Sight?
+    // Whether something it should have had is missing.
+    partly: bool
+}
+
+// Someone who asked for a page, and what goes into it.
+struct Visit {
+    req: Request
+    client: String
+    page: Response
+    place: Place
+    dimension: String
+    has_time: bool
+    world: String
+    // Where the page is, as far as the request says, or nothing if that's no address.
+    base: String
+    has_picture: bool
+    tile: Shared<Answer>?
+    since: Instant
+}
+
+// What the clerk is asked to do.
+enum Errand {
+    Write(Visit)
+    Plan(u64, Place, Realm, List<(i32, i32, Shared<Answer>)>, List<(i32, i32)>)
+}
+
+// What the clerk and the artist hand back.
+enum Made {
+    Page(Request, String, Response)
+    Plan(u64, Sight, List<(usize, i32, i32)>, List<(i32, i32)>)
+    Picture(u64, List<u8>)
+    Failed(u64, String)
+}
+
+/// An answer that's ready to be sent.
+pub struct Sending {
+    pub req: Request
+    pub client: String
+    pub res: Response
+}
+
+// How many more pictures someone may have for now.
+struct Purse {
+    left: f64
+    at: Instant
+}
+
+impl Purse {
+    fn take(mut self, burst: f64, after: f64, now: Instant) -> bool {
+        self.left = (self.left + now.secs_since(self.at) / after).min(burst)
+        self.at = now
+        if self.left < 1.0 { return false }
+        self.left -= 1.0
+        return true
+    }
+}
+
+pub struct Previews {
+    /// Whether there are pictures. Turning it off takes effect at once.
+    pub on: bool
+    // Whether there's room for them at all.
+    fits: bool
+    to_clerk: Sender<Errand>
+    to_artist: Sender<(u64, Scene)>
+    made: Receiver<Made>
+    kept: Store<Picture>
+    // When each kept picture is to be drawn anew.
+    until: Map<u64, (Instant, f64)>
+    jobs: List<Job>
+    draws: bool
+    visits: Map<u32, Visit>
+    purses: Map<String, Purse>
+    purse: Purse
+    // Whose picture was begun last, and who had theirs before.
+    served: Map<String, u64>
+    count: u64
+    ready: List<Sending>
+    /// What the person running the server should know.
+    pub notes: List<String>
+}
+
+impl Previews {
+    /// Starts the two threads. `room` is how much the desk may keep.
+    pub fn start(on: bool, paints: Shared<Paintbox>, room: usize, waker: Waker) -> Previews {
+        let errands = Receiver<Errand>()
+        let scenes = Receiver<(u64, Scene)>()
+        let made = Receiver<Made>()
+        let (to_clerk, to_artist) = (errands.sender(), scenes.sender())
+        _ = unsafe { Thread.spawn(Clerk { errands: errands, out: made.sender(), waker: waker, paints: paints.copy() }) }
+        _ = unsafe { Thread.spawn(Artist { scenes: scenes, out: made.sender(), waker: waker, paints: paints.copy() }) }
+        let now = unsafe { Instant.now() }
+        return Previews {
+            on: on, fits: room >= DRAWING + LEAST_LEFT, to_clerk: to_clerk, to_artist: to_artist, made: made, kept: Store.new((room / 6).min(MOST_KEPT)), until: Map(), jobs: [], draws: false, visits: Map(),
+            purses: Map(), purse: Purse { left: ALL_BURST, at: now }, served: Map(), count: 0, ready: [], notes: [],
+        }
+    }
+
+    /// Whether pictures are given now.
+    pub fn draws_any(self) -> bool {
+        return self.on and self.fits
+    }
+
+    /// Whether there'd be pictures with more memory.
+    pub fn lacks_room(self) -> bool {
+        return self.on and not self.fits
+    }
+
+    /// An answer that's ready to go out, if there is one.
+    pub fn next_ready(mut self) -> Sending? {
+        return self.ready.pop()
+    }
+
+    /// How many milliseconds may go by before `step` has something to do by itself.
+    pub fn patience(self) -> i64 {
+        return if self.jobs.is_empty() and self.visits.is_empty() { 1000 } else { 100 }
+    }
+
+    fn send(mut self, req: own Request, client: own String, res: own Response) {
+        self.ready.push(Sending { req: req, client: client, res: res })
+    }
+
+    // Pictures.
+
+    /// Takes a request for a picture. `parts` are those of its address.
+    pub fn picture(mut self, req: own Request, client: String, parts: List<String>, desk: Desk) {
+        // Whatever there's no picture of, and why, gets the same answer.
+        if not self.draws_any() or not req.path.ends_with(".jpg") {
+            self.send(req, client.copy(), Response.error(404))
+            return
+        }
+        var named = parts[2..]
+        if let last = named.pop() { named.push(last[..last.len() - 4].copy()) }
+        let found = read_place(named) else {
+            self.send(req, client.copy(), Response.error(404))
+            return
+        }
+        let d = find_dimension(desk, found.dimension) else {
+            self.send(req, client.copy(), Response.error(404))
+            return
+        }
+        let place = found.rounded()
+        let key = mark_of(place.path().to_bytes())
+        let now = unsafe { Instant.now() }
+        if let p = self.kept.find(key) {
+            let is_good = if let (at, long) = self.until.get(key) { now.secs_since(at) < long } else { false }
+            if is_good {
+                let res = answer(req, p.value)
+                self.send(req, client.copy(), res)
+                return
+            }
+        }
+        if self.jobs.count(|j| j.waits.any(|w| w.1 == client)) >= EACH_WAITS or self.waiting() >= ALL_WAIT {
+            self.send(req, client.copy(), later(429))
+            return
+        }
+        if let i = self.jobs.position(|j| j.key == key) {
+            self.jobs[i].waits.push((req, client.copy()))
+            return
+        }
+        if self.jobs.len() >= LINE {
+            self.send(req, client.copy(), later(503))
+            return
+        }
+        if self.purses.len() >= COUNTED { self.purses.clear() }
+        var own_purse = self.purses.get(client) ?? Purse { left: EACH_BURST, at: now }
+        let may = own_purse.take(EACH_BURST, EACH_AFTER, now)
+        self.purses.insert(client.copy(), own_purse)
+        if not may {
+            self.send(req, client.copy(), later(429))
+            return
+        }
+        if not self.purse.take(ALL_BURST, ALL_AFTER, now) {
+            self.send(req, client.copy(), later(503))
+            return
+        }
+        self.jobs.push(Job {
+            key: key, place: place, d: d, client: client.copy(), stage: Stage.New, waits: [(req, client.copy())], since: now, asks: [], out: Map(), tiles: [], overviews: [], sight: none, partly: false,
+        })
+    }
+
+    fn waiting(self) -> usize {
+        var n: usize = 0
+        for j in self.jobs { n += j.waits.len() }
+        return n
+    }
+
+    /// Goes on with everything as far as it can now. Call it each time round.
+    pub fn step(mut self, desk: mut Desk, next_id: mut u32) {
+        while let m = self.made.next() { self.take_made(m, mut desk) }
+        if self.jobs.is_empty() and self.visits.is_empty() { return }
+        let now = unsafe { Instant.now() }
+        if not self.draws_any() { self.stop_all(mut desk) }
+        self.begin(desk)
+        for i in 0..self.jobs.len() {
+            if self.jobs[i].stage != Stage.Looking and self.jobs[i].stage != Stage.Fetching { continue }
+            self.ask(i, mut desk, mut next_id)
+            if now.secs_since(self.jobs[i].since) > PATIENCE { self.give_up(i, mut desk) }
+            if self.jobs[i].asks.is_empty() and self.jobs[i].out.is_empty() { self.go_on(i, desk) }
+        }
+        self.draw_next(mut desk)
+        // A page doesn't wait long for its biome.
+        var slow: List<u32> = []
+        for (id, v) in self.visits {
+            if now.secs_since(v.since) > PAGE_PATIENCE { slow.push(id) }
+        }
+        for id in slow {
+            if let v = self.visits.remove(id) {
+                if let d = find_dimension(desk, v.place.dimension) { desk.forget(d, 0, false, tile_of(v.place.x), tile_of(v.place.z), id) }
+                self.to_clerk.send(Errand.Write(v))
+            }
+        }
+    }
+
+    // Begins with the next in line. Those who've had none for longest go first.
+    fn begin(mut self, desk: Desk) {
+        while self.jobs.count(|j| j.stage == Stage.Looking or j.stage == Stage.Planned or j.stage == Stage.Fetching or j.stage == Stage.Ready) < FETCHES {
+            var next: usize? = none
+            var least = u64.MAX
+            for (i, j) in self.jobs.enumerate() {
+                let had = self.served.get(j.client) ?? 0
+                if j.stage == Stage.New and (next == none or had < least) {
+                    next = some(i)
+                    least = had
+                }
+            }
+            let i = next else return
+            self.count += 1
+            if self.served.len() >= COUNTED { self.served.clear() }
+            self.served.insert(self.jobs[i].client.copy(), self.count)
+            // The ground in the middle and under the eye. Under a roof, more of it says how high rock is.
+            let p = self.jobs[i].place.copy()
+            let roofed = realm_of(desk, self.jobs[i].d).is_roofed()
+            let (rx, rz) = (region_of(p.x), region_of(p.z))
+            var regions: List<(i32, i32)> = [(rx, rz)]
+            let turn = p.turn * PI / 180.0
+            let back = p.far * cos(p.tilt * PI / 180.0)
+            regions.push((region_of(p.x - sin(turn) * back), region_of(p.z + cos(turn) * back)))
+            if roofed {
+                for k in 0..9 { regions.push((rx + k % 3 - 1, rz + k / 3 - 1)) }
+            }
+            var asks: List<Want> = []
+            for (x, z) in regions {
+                if not asks.any(|w| w.x == x and w.z == z) { asks.push(Want { level: 0, overview: true, x: x, z: z }) }
+            }
+            self.jobs[i].asks = asks
+            self.jobs[i].stage = Stage.Looking
+            self.jobs[i].since = unsafe { Instant.now() }
+        }
+    }
+
+    // Asks for more of what a picture needs, as far as its limit allows.
+    fn ask(mut self, i: usize, desk: mut Desk, next_id: mut u32) {
+        while self.jobs[i].out.len() < ASKS {
+            let w = self.jobs[i].asks.pop() else return
+            let id = next_id
+            next_id = next_id.wrapping_add(1)
+            let d = self.jobs[i].d
+            if let reply = desk.ask(d, w.level, w.overview, w.x, w.z, id, ASIDE) { self.keep(i, w, reply) } else { self.jobs[i].out.insert(id, w) }
+        }
+    }
+
+    // Puts what's come for a picture with the rest of it.
+    fn keep(mut self, i: usize, w: Want, reply: Reply) {
+        match reply {
+            Ready(a) => self.put(i, w, a),
+            Kept(a) => self.put(i, w, a),
+            _ => self.jobs[i].partly = true,
+        }
+    }
+
+    fn put(mut self, i: usize, w: Want, a: Shared<Answer>) {
+        if w.overview {
+            if not self.jobs[i].overviews.any(|o| o.0 == w.x and o.1 == w.z) { self.jobs[i].overviews.push((w.x, w.z, a.copy())) }
+        } else {
+            self.jobs[i].tiles.push((w.level, w.x, w.z, a.copy()))
+        }
+    }
+
+    /// Takes in an answer from the desk to something asked for here. Any other is nobody's any more.
+    pub fn hear(mut self, id: u32, reply: Reply) {
+        if let found = self.visits.remove(id) {
+            var v = found
+            v.tile = match reply {
+                Ready(a) => some(a.copy()),
+                Kept(a) => some(a.copy()),
+                _ => none,
+            }
+            self.to_clerk.send(Errand.Write(v))
+            return
+        }
+        for i in 0..self.jobs.len() {
+            if let w = self.jobs[i].out.remove(id) {
+                self.keep(i, w, reply)
+                return
+            }
+        }
+    }
+
+    // Lets go of what hasn't come in time. The picture is drawn without.
+    fn give_up(mut self, i: usize, desk: mut Desk) {
+        if self.jobs[i].asks.is_empty() and self.jobs[i].out.is_empty() { return }
+        self.jobs[i].partly = true
+        self.jobs[i].asks.clear()
+        for (id, w) in self.jobs[i].out { desk.forget(self.jobs[i].d, w.level, w.overview, w.x, w.z, id) }
+        self.jobs[i].out.clear()
+    }
+
+    // Goes on with a picture once all it asked for has come.
+    fn go_on(mut self, i: usize, desk: Desk) {
+        if self.jobs[i].stage == Stage.Fetching {
+            self.jobs[i].stage = Stage.Ready
+            return
+        }
+        self.jobs[i].stage = Stage.Planned
+        self.to_clerk.send(Errand.Plan(self.jobs[i].key, self.jobs[i].place.copy(), realm_of(desk, self.jobs[i].d), self.jobs[i].overviews.copy(), desk.regions(self.jobs[i].d)))
+    }
+
+    // Gives the artist the next picture, if they have none.
+    fn draw_next(mut self, desk: mut Desk) {
+        if self.draws { return }
+        let i = self.jobs.position(|j| j.stage == Stage.Ready) else return
+        let sight = self.jobs[i].sight else return
+        let realm = realm_of(desk, self.jobs[i].d)
+        let regions = desk.regions(self.jobs[i].d)
+        if self.jobs[i].partly and self.jobs[i].overviews.is_empty() and self.jobs[i].tiles.is_empty() {
+            // There's nothing at all to draw yet, and that's not the same as nothing being there.
+            self.finish(i, later(503))
+            return
+        }
+        let light = light_of(realm.id, realm.sky, self.jobs[i].place.hour)
+        var tiles: List<(usize, i32, i32, Shared<Answer>)> = []
+        while let t = self.jobs[i].tiles.pop() { tiles.push(t) }
+        // They came in any order, and what's nearest is drawn first.
+        tiles.sort_by_key(|t| i64.saturate(distance(sight, t.0, t.1, t.2) * 16.0))
+        var overviews: List<(i32, i32, Shared<Answer>)> = []
+        while let o = self.jobs[i].overviews.pop() { overviews.push(o) }
+        self.jobs[i].stage = Stage.Drawn
+        self.draws = true
+        desk.lend(DRAWING)
+        self.to_artist.send((self.jobs[i].key, Scene { sight: sight, light: light, realm: realm, tiles: tiles, overviews: overviews, regions: regions }))
+    }
+
+    fn take_made(mut self, m: own Made, desk: mut Desk) {
+        match m {
+            Page(req, client, res) => self.send(req, client, res),
+            Plan(key, sight, tiles, overviews) => {
+                let i = self.jobs.position(|j| j.key == key) else return
+                self.jobs[i].sight = some(sight)
+                self.jobs[i].stage = Stage.Fetching
+                // Asked for from the end: the land around the place, blocks, more land, and then coarser blocks.
+                var order: List<Want> = []
+                for (n, o) in overviews.enumerate() {
+                    if n < 4 { order.push(Want { level: 0, overview: true, x: o.0, z: o.1 }) }
+                }
+                for t in tiles {
+                    if t.0 == 0 { order.push(Want { level: 0, overview: false, x: t.1, z: t.2 }) }
+                }
+                for (n, o) in overviews.enumerate() {
+                    if n >= 4 { order.push(Want { level: 0, overview: true, x: o.0, z: o.1 }) }
+                }
+                for level in 1usize..4 {
+                    for t in tiles {
+                        if t.0 == level { order.push(Want { level: level, overview: false, x: t.1, z: t.2 }) }
+                    }
+                }
+                order.retain(|w| not (w.overview and self.jobs[i].overviews.any(|o| o.0 == w.x and o.1 == w.z)))
+                order.reverse()
+                self.jobs[i].asks = order
+            },
+            Picture(key, body) => {
+                self.draws = false
+                desk.lend(0)
+                let i = self.jobs.position(|j| j.key == key) else return
+                let tag = "\"{mark_of(body)}\""
+                let weight = body.len() + 200
+                let lasts = if self.jobs[i].partly { PARTLY_FOR } else { GOOD_FOR }
+                let p = Shared(Picture { body: body, tag: tag, lasts: lasts })
+                self.kept.insert(key, p.copy(), weight)
+                if self.until.len() >= COUNTED { self.until.clear() }
+                self.until.insert(key, (unsafe { Instant.now() }, lasts))
+                let job = self.jobs.remove(i)
+                for (req, client) in job.waits {
+                    let res = if self.draws_any() { answer(req, p.value) } else { Response.error(404) }
+                    self.send(req.copy(), client.copy(), res)
+                }
+            },
+            Failed(key, why) => {
+                self.notes.push(why)
+                let i = self.jobs.position(|j| j.key == key) else return
+                if self.jobs[i].stage == Stage.Drawn {
+                    self.draws = false
+                    desk.lend(0)
+                }
+                self.finish(i, Response.error(500, "The map can't draw this. The server's log says why."))
+            },
+        }
+    }
+
+    // Ends a picture's job with the same answer for all who wait for it.
+    fn finish(mut self, i: usize, res: Response) {
+        let job = self.jobs.remove(i)
+        for (req, client) in job.waits { self.send(req.copy(), client.copy(), res.copy()) }
+    }
+
+    // Once pictures are turned off, whoever waits for one is told there's none. One that's being drawn is let go of when
+    // it's done.
+    fn stop_all(mut self, desk: mut Desk) {
+        self.until.clear()
+        var i = self.jobs.len()
+        while i > 0 {
+            i -= 1
+            self.give_up(i, mut desk)
+            let waits = self.jobs[i].waits.len()
+            for _ in 0..waits {
+                if let (req, client) = self.jobs[i].waits.pop() { self.send(req, client, Response.error(404)) }
+            }
+            if self.jobs[i].stage != Stage.Drawn { _ = self.jobs.remove(i) }
+        }
+    }
+
+    // Pages.
+
+    /// Takes a request for the page at a place. `page` is the page as it is anywhere else, which is what odd addresses get.
+    pub fn visit(mut self, req: own Request, client: String, parts: List<String>, page: own Response, world: String, behind_proxy: bool, desk: mut Desk, next_id: mut u32) {
+        let place = if page.status == 200 { read_place(parts[2..]) } else { none }
+        let p = place else {
+            self.send(req, client.copy(), page)
+            return
+        }
+        // A dimension that isn't shown is like one that isn't there, and nothing says that it's hidden.
+        let d = find_dimension(desk, p.dimension) else {
+            self.send(req, client.copy(), page)
+            return
+        }
+        let base = base_of(req.headers, behind_proxy)
+        let v = Visit {
+            req: req, client: client.copy(), page: page, place: p.copy(), dimension: desk.dimension(d).value.name.copy(), has_time: desk.dimension(d).value.shape.sky and p.dimension != "minecraft:the_end",
+            world: world.copy(), base: base, has_picture: self.draws_any(), tile: none, since: unsafe { Instant.now() },
+        }
+        if self.visits.len() >= PAGES {
+            self.to_clerk.send(Errand.Write(v))
+            return
+        }
+        let id = next_id
+        next_id = next_id.wrapping_add(1)
+        self.visits.insert(id, v)
+        if let reply = desk.ask(d, 0, false, tile_of(p.x), tile_of(p.z), id, ASIDE) { self.hear(id, reply) }
+    }
+}
+
+fn find_dimension(desk: Desk, id: String) -> usize? {
+    for d in 0..desk.dimensions() {
+        // One with nothing in it yet isn't told of anywhere else either.
+        if desk.dimension(d).value.id == id { return if desk.regions(d).is_empty() { none } else { some(d) } }
+    }
+    return none
+}
+
+fn realm_of(desk: Desk, d: usize) -> Realm {
+    return Realm { id: desk.dimension(d).value.id.copy(), sky: desk.dimension(d).value.shape.sky }
+}
+
+fn tile_of(v: f64) -> i32 {
+    return i32.saturate((v / 64.0).floor())
+}
+
+fn region_of(v: f64) -> i32 {
+    return i32.saturate((v / 512.0).floor())
+}
+
+fn distance(s: Sight, level: usize, x: i32, z: i32) -> f64 {
+    let wide = 64.0 * f64(1i32 << u32.wrap(level))
+    let dx = (f64(x) * wide - s.eye[0]).max(s.eye[0] - f64(x) * wide - wide).max(0.0)
+    let dz = (f64(z) * wide - s.eye[2]).max(s.eye[2] - f64(z) * wide - wide).max(0.0)
+    return (dx * dx + dz * dz).sqrt()
+}
+
+// A finished picture as an answer. A browser or a chat may keep it for a while.
+fn answer(req: Request, p: Picture) -> Response {
+    let res = Response.new(200, String("image/jpeg"), p.body.copy()).with_header(String("ETag"), p.tag.copy()).with_header(String("Cache-Control"), "public, max-age={p.lasts:.0}").with_header(String("X-Content-Type-Options"), String("nosniff"))
+    if let given = req.header("If-None-Match") {
+        if given.contains(p.tag) { return Response { status: 304, headers: res.headers.copy(), body: [] } }
+    }
+    return res
+}
+
+fn later(status: u16) -> Response {
+    return Response.error(status, "There are too many pictures to draw just now.").with_header(String("Retry-After"), String("5")).with_header(String("Cache-Control"), String("no-store"))
+}
+
+/// Where a request says the page is, such as `https://map.example.com`, or nothing if what it says is no address. Anyone can
+/// send any `Host`, so only what a name and a port can be made of is let through.
+pub fn base_of(headers: List<Header>, behind_proxy: bool) -> String {
+    var hosts: List<String> = []
+    for h in headers {
+        if h.name.to_lower_root() == "host" { hosts.push(h.value.trim()) }
+    }
+    if hosts.len() > 1 { return String() }
+    var host = if hosts.is_empty() { String() } else { hosts[0].copy() }
+    var scheme = "http"
+    if behind_proxy {
+        // Only the proxy's own word counts, which is the last.
+        if let list = header_in(headers, "x-forwarded-host") { host = last_of(list) }
+        if let list = header_in(headers, "x-forwarded-proto") {
+            if last_of(list).to_lower_root() == "https" { scheme = "https" }
+        }
+    }
+    return if is_host(host) { "{scheme}://{host.to_lower_root()}" } else { String() }
+}
+
+// The last header by a name, in small letters.
+fn header_in(headers: List<Header>, name: str) -> String? {
+    var found: String? = none
+    for h in headers {
+        if h.name.to_lower_root() == name { found = some(h.value.copy()) }
+    }
+    return found
+}
+
+fn last_of(list: String) -> String {
+    let all = list.split(",")
+    return all[all.len() - 1].trim()
+}
+
+/// Whether something is a name or an address, with a port or without.
+pub fn is_host(host: String) -> bool {
+    if host.is_empty() or host.len() > 259 { return false }
+    var name = host.copy()
+    var port = String()
+    if host.starts_with("[") {
+        let (inner, rest) = host[1..].split_once("]") ?? (String(), String("no"))
+        if inner.len() < 2 or not (rest.is_empty() or rest.starts_with(":")) { return false }
+        for i in 0..inner.len() {
+            let c = inner.byte_at(i)
+            if not (is_digit(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70) or c == 58 or c == 46) { return false }
+        }
+        if rest.is_empty() { return true }
+        return is_port(rest[1..].copy())
+    }
+    if let (before, after) = host.split_once(":") {
+        name = before
+        port = after
+        if not is_port(port) { return false }
+    }
+    if name.is_empty() or name.len() > 253 { return false }
+    for part in name.split(".") {
+        if part.is_empty() or part.len() > 63 or part.starts_with("-") or part.ends_with("-") { return false }
+        for i in 0..part.len() {
+            let c = part.byte_at(i)
+            if not (is_digit(c) or (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 45 or c == 95) { return false }
+        }
+    }
+    return true
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= 48 and c <= 57
+}
+
+fn is_port(text: String) -> bool {
+    if text.is_empty() or text.len() > 5 { return false }
+    for i in 0..text.len() {
+        if not is_digit(text.byte_at(i)) { return false }
+    }
+    let n = u32.parse(text) ?? 0
+    return n > 0 and n < 65536
+}
+
+/// A name as plain text: without the codes the game colours it by, and without anything that isn't there to be read.
+pub fn plain_text(name: String) -> String {
+    var out = String()
+    var skips = false
+    var many: usize = 0
+    for c in name.runes() {
+        if skips {
+            skips = false
+            continue
+        }
+        if c == '§' {
+            skips = true
+            continue
+        }
+        let n = u32(c)
+        // Controls, and marks that turn text around or can't be seen.
+        if n < 32 or (n >= 127 and n < 160) or (n >= 0x200B and n <= 0x200F) or (n >= 0x2028 and n <= 0x202E) or (n >= 0x2060 and n <= 0x206F) or n == 0xFEFF { continue }
+        if many == LONG_NAME {
+            out.push_str("…")
+            break
+        }
+        out.push(c)
+        many += 1
+    }
+    let short = out.trim()
+    return if short.is_empty() { String("Minecraft world") } else { short }
+}
+
+/// `minecraft:old_growth_birch_forest` as people read it: Old growth birch forest.
+pub fn plain_name(id: String) -> String {
+    let name = if let (_, rest) = id.split_once(":") { rest } else { id.copy() }
+    let words = name.replace("_", " ").replace("/", " ")
+    return if words.is_empty() { words } else { "{words[0..1].to_upper_root()}{words[1..]}" }
+}
+
+/// The biome in a tile at a place, or nothing if the tile isn't there.
+pub fn biome_in(tile: Answer, x: f64, z: f64) -> String {
+    if tile.body.is_empty() { return String() }
+    let b = match decompress(tile.body, Format.Gzip, 1 << 26) {
+        ok(b) => b,
+        err(_) => return String(),
+    }
+    if b.len() < 28 { return String() }
+    let n = [1usize, 2, 3, 4, 5, 6].map(|i| usize(u32_le(b, i * 4)))
+    let at = 28 + n[1] * 4 + n[5] * 2 + n[2] * 5 + n[4] + n[3]
+    if at + 577 > b.len() { return String() }
+    let (qx, qz) = (usize.wrap(i32.saturate(x.floor()) & 63) / 4, usize.wrap(i32.saturate(z.floor()) & 63) / 4)
+    let which = usize(b[at + (qz + 4) * 24 + qx + 4])
+    let names = names_in(b, at + 576)
+    return if which < names.len() { names[which].copy() } else { String() }
+}
+
+// What's put in the page's head for a place.
+fn tags_of(v: Visit) -> String {
+    let p = v.place.copy()
+    let at = "{p.x:.0}, {p.y:.0}, {p.z:.0}".replace("-0,", "0,")
+    // Whether it's there and what's there, as far as it's known by now.
+    var what = String()
+    if let t = v.tile { what = if t.value.body.is_empty() { String("Unexplored") } else { plain_name(biome_in(t.value, p.x, p.z)) } }
+    let title = if what.is_empty() { "The map at {at}" } else { "{what} at {at}" }
+    let minutes = i32.round(f32.nearest(p.hour * 60.0)) % 1440
+    let when = if v.has_time { " at {minutes / 60:02}:{minutes % 60:02}" } else { String() }
+    let world = plain_text(v.world)
+    let about = "{world}, {plain_text(v.dimension)}{when}. Open it to look around in 3D."
+    var out: List<String> = []
+    out.push("<title>{escape("{title} – {world}")}</title>")
+    out.push("<meta name=\"description\" content=\"{escape(about)}\">")
+    let properties: List<(str, String)> = [("og:type", String("website")), ("og:site_name", world.copy()), ("og:title", title.copy()), ("og:description", about.copy())]
+    for (key, value) in properties { out.push("<meta property=\"{key}\" content=\"{escape(value)}\">") }
+    if not v.base.is_empty() {
+        out.push("<meta property=\"og:url\" content=\"{escape("{v.base}/at/{p.path()}")}\">")
+        if v.has_picture {
+            let picture = escape("{v.base}/preview/{p.rounded().path()}.jpg")
+            let seen = escape("{title}, as the map shows it")
+            for (key, value) in [("og:image", picture.copy()), ("og:image:type", String("image/jpeg")), ("og:image:width", String("1200")), ("og:image:height", String("630")), ("og:image:alt", seen.copy())] {
+                out.push("<meta property=\"{key}\" content=\"{value}\">")
+            }
+            for (key, value) in [("twitter:card", String("summary_large_image")), ("twitter:image", picture.copy()), ("twitter:image:alt", seen.copy())] { out.push("<meta name=\"{key}\" content=\"{value}\">") }
+        }
+    }
+    out.push("<meta name=\"twitter:title\" content=\"{escape(title)}\">")
+    out.push("<meta name=\"twitter:description\" content=\"{escape(about)}\">")
+    return out.join("\n")
+}
+
+/// The page with a place's tags in its head, right at the start of it, since some read only the first part of a page.
+pub fn with_tags(html: String, tags: String) -> String {
+    let from = html.find("<title>") else return html.copy()
+    let to = html.find("</title>") else return html.copy()
+    if to < from { return html.copy() }
+    return "{html[..from]}{tags}{html[to + 8..]}"
+}
+
+// Writes the page for a visit.
+fn write(v: Visit) -> Response {
+    var packed_page = false
+    var out = Response { status: 200, headers: [], body: [] }
+    for h in v.page.headers {
+        let name = h.name.to_lower_root()
+        if name == "content-encoding" { packed_page = true }
+        // What's true of the page as it is anywhere else isn't of this one.
+        if name == "content-encoding" or name == "etag" or name == "cache-control" or name == "content-length" { continue }
+        out.headers.push(h.copy())
+    }
+    var bytes = v.page.body.copy()
+    if packed_page {
+        match decompress(bytes, Format.Gzip, 1 << 24) {
+            ok(b) => bytes = b,
+            err(_) => return v.page.copy(),
+        }
+    }
+    let html = with_tags(String.from_utf8(bytes) ?? String(), tags_of(v))
+    let body = html.to_bytes()
+    let tag = "\"{mark_of(body)}\""
+    // It has the address it was asked for at in it, so nothing in between may give it to anyone else.
+    out = out.with_header(String("ETag"), tag.copy()).with_header(String("Cache-Control"), String("private, no-cache")).with_header(String("Vary"), String("Accept-Encoding, Host"))
+    if let given = v.req.header("If-None-Match") {
+        if given.contains(tag) {
+            out.status = 304
+            return out
+        }
+    }
+    // Not every reader of previews can unpack it.
+    let takes = v.req.header("Accept-Encoding") ?? String()
+    if takes.to_lower_root().contains("gzip") {
+        out = out.with_header(String("Content-Encoding"), String("gzip"))
+        out.body = compress(body, Format.Gzip, 6)
+    } else {
+        out.body = body
+    }
+    return out
+}
+
+struct Clerk {
+    errands: Receiver<Errand>
+    out: Sender<Made>
+    waker: Waker
+    paints: Shared<Paintbox>
+}
+
+impl Task for Clerk {
+    fn run(own self) {
+        var (errands, out) = (self.errands, self.out)
+        let (waker, paints) = (self.waker, self.paints)
+        while let e = errands.wait() {
+            match e {
+                Write(v) => {
+                    // The page goes out as it is anywhere else if something's wrong with what's put in it.
+                    let res = match isolate(|| write(v)) {
+                        ok(r) => r,
+                        err(_) => v.page.copy(),
+                    }
+                    out.send(Made.Page(v.req.copy(), v.client.copy(), res))
+                },
+                Plan(key, place, realm, overviews, regions) => {
+                    out.send(match isolate(|| plan(key, place, realm, overviews, regions, paints.value)) {
+                        ok(m) => m,
+                        err(p) => Made.Failed(key, "A mistake in the server stopped the picture of {place.path()}, at {p.location}: {p.message}."),
+                    })
+                },
+            }
+            waker.wake()
+        }
+    }
+}
+
+// Works out where a place is looked at from, and what's in sight.
+fn plan(key: u64, place: Place, realm: Realm, overviews: List<(i32, i32, Shared<Answer>)>, regions: List<(i32, i32)>, paints: Paintbox) -> Made {
+    var known: List<(i32, i32, Overview)> = []
+    for (x, z, a) in overviews {
+        if a.value.body.is_empty() { continue }
+        if let ok(b) = decompress(a.value.body, Format.Gzip, 1 << 24) {
+            if let o = read_overview(b, paints) { known.push((x, z, o)) }
+        }
+    }
+    let sight = sight_of(place, Around.new(known, realm.is_roofed()), realm.is_roofed())
+    let (tiles, far) = wanted(sight, realm, regions)
+    return Made.Plan(key, sight, tiles, far)
+}
+
+struct Artist {
+    scenes: Receiver<(u64, Scene)>
+    out: Sender<Made>
+    waker: Waker
+    paints: Shared<Paintbox>
+}
+
+impl Task for Artist {
+    fn run(own self) {
+        var (scenes, out) = (self.scenes, self.out)
+        let (waker, paints) = (self.waker, self.paints)
+        var painter: Painter? = none
+        while let (key, scene) = scenes.wait() {
+            let p = painter.take() ?? Painter.new(paints.copy())
+            match isolate_owned((p, scene), draw_one) {
+                ok((back, body)) => {
+                    painter = some(back)
+                    // What it took goes back to the system before the desk takes its room back.
+                    trim()
+                    out.send(Made.Picture(key, body))
+                },
+                err(e) => out.send(Made.Failed(key, "A mistake in the server stopped a picture, at {e.location}: {e.message}.")),
+            }
+            waker.wake()
+        }
+    }
+}
+
+fn draw_one(given: own (Painter, Scene)) -> (Painter, List<u8>) {
+    var painter = given.0
+    let body = painter.draw(given.1)
+    return (painter, body)
+}

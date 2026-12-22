@@ -23,6 +23,7 @@ Sunstone is a 3D map of a Minecraft world in the browser. A small Calx server re
 | Start-up | `server/assets.calx`, `server/bake.calx`, `server/figures.calx`, `server/front.calx`, `server/paint.calx`, `server/ready.calx`, `tools/ready.calx`, `web/src/look.ts`, `web/src/models.ts`, `web/src/paint.ts`, `web/src/ready.ts`, `web/src/textures.ts`, `web/src/tint.ts`, `web/src/land.ts`, `web/src/worker.ts` |
 | Faces | `web/src/mesh.ts`, `web/src/faces/`, `tools/blocks/` |
 | Drawing | `web/src/map.ts`, `web/src/shaders.ts`, `web/src/math.ts` |
+| Links with a picture | `server/preview.calx`, `server/picture.calx`, `server/canvas.calx`, `server/ground.calx`, `server/carve.calx`, `server/paintbox.calx`, `server/view.calx`, `tools/picture.calx`, `tools/preview_load.calx`, `tests/preview.calx` |
 | Server | The rest of `server/`, `tools/measure.calx`, `tools/check_hidden.calx`, `tests/` |
 | Hidden blocks | `tests/hidden/` |
 | Edge cases | `tests/edges/` |
@@ -49,6 +50,8 @@ Sunstone is a 3D map of a Minecraft world in the browser. A small Calx server re
 | `POST /tiles` | Many tiles in one request, as a stream. See docs/tiles.md. The page doesn't use it yet: on one machine, single tiles are quicker |
 | `/entities/D/X/Z` | The mobs and things standing in a level 0 tile. See "Mobs and players" |
 | `/events` | Server-sent events, below |
+| `/at/X/Y/Z/DISTANCE/TURN/TILT/HOUR[/DIMENSION]` | The page, with `og:` tags for that place. See "Links with a picture" |
+| `/preview/X/Y/Z/DISTANCE/TURN/TILT/HOUR[/DIMENSION].jpg` | A picture of that place, 1200 × 630, or 404 where there's none |
 
 A tile, an overview or a list of entities may answer 503 with `Retry-After` while the game is halfway through saving a chunk. That's neither empty nor failed: ask again after that many seconds, and keep showing what was there.
 
@@ -125,6 +128,17 @@ Mobs, and things such as armor stands, paintings and boats, are read from the wo
 - **Shapes come from the client jar.** Models aren't data in the game: its code builds them. The server works them out from the jar's classes at start, so no shape is kept in the repo and a new version's or a mod's mobs can work too.
 
 A world on disk has no live players. Until the map runs inside a server, `--pretend N` makes up N players who walk about on the surface, so there's something to see. `/world.json` then has `"pretend": true`, and the page says they're made up. `/events` sends them a few times a second as `players`, with `[{ "id": 1, "name": "Pretend 1", "dimension": 0, "at": [0, 64, 0], "turn": 0, "head": 0, "tilt": 0, "skin": "wide/steve", "pose": "standing" }]`. A real player's rules will be the same as a mob's, and one who sneaks, is invisible, spectates or has vanished is never sent.
+
+## Links with a picture
+
+[calcite.md](calcite.md) has what they're for. This is how they're made.
+
+- **A picture is drawn from tiles and overviews as they're sent**, still packed, and from nothing else. `Scene` in `server/picture.calx` is all it gets: no chunk, no list of mobs and no player.
+- **It looks as Standard does in the page.** Each part has the page's own file named at its top, and changes to `web/src/shaders.ts`, `mesh.ts`, `paint.ts` or `land.ts` that alter how things look belong in `server/picture.calx`, `paintbox.calx` or `ground.calx` too. `tools/picture.calx` draws one from a running server, for holding beside a screenshot of the page.
+- **Odd addresses get the plain page, or 404 for a picture.** So does a dimension that isn't shown, with the same answer as for one that isn't there.
+- **`Previews` asks the desk under the name `ASIDE`.** Those tiles go after everyone's near ones, and take half of the reading threads at most while a visitor is about.
+- **While one is drawn the desk lends it room** (`Desk.lend`), so that all of it together stays within `--memory`.
+- **`Previews.on` can be changed while it runs.** Turned off, no picture is sent from then on, not even one that's kept or being drawn.
 
 ## Looks
 

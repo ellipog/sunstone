@@ -1,0 +1,261 @@
+/// How high rock is where a dimension with a roof is cut open to look into. It starts a little over the ground at a
+/// room's edge and rises from there, so rooms lie in bowls and their floors can be seen from the side, though no higher
+/// than most of the ground around. The page works it out the same way: `carve` in web/src/land.ts.
+module server.carve
+
+/// How many squares of 4 × 4 columns lie along a region's side, and how many chunks.
+const CELLS: usize = 128
+const CHUNKS: usize = 32
+/// How many squares the surface a region is cut at has along a side, with one of the next region's at each end.
+pub const CARVED: usize = 130
+/// How many steps the ground's heights are counted in.
+const BINS: usize = 48
+/// How many squares around a region count for it.
+const PAD: usize = 12
+const WIDE: usize = 152
+/// How far over a room's edge its rock starts, and how steeply it rises from there.
+const LIP: f32 = 4.0
+const RISE: f32 = 0.85
+/// Further than any square is from the nearest room.
+const NEVER: f32 = 10000.0
+/// How many chunks around a region count for how high it's cut at most.
+const LID_PAD: usize = 5
+const LID: usize = 42
+
+/// A region's open ground in squares of 4 × 4 columns: how many are open, and how high they are in all.
+pub struct Rough {
+    open: List<u8>
+    sum: List<f32>
+}
+
+impl Rough {
+    pub fn new() -> Rough {
+        return Rough { open: [0; CELLS * CELLS], sum: [0.0; CELLS * CELLS] }
+    }
+
+    /// Counts a column with its ground at a height.
+    pub fn count(mut self, square: usize, high: f32) {
+        self.open[square] += 1
+        self.sum[square] += high
+    }
+}
+
+/// Where a region is cut open, from what's known of the ones around it, itself in the middle at 0, 0.
+pub fn carve<F: Fn(i32, i32) -> Rough?>(at: F) -> List<f32> {
+    var around: List<Rough?> = []
+    for dz in -1..2 {
+        for dx in -1..2 { around.push(at(dx, dz)) }
+    }
+    let n = WIDE * WIDE
+    var most: u8 = 1
+    if let own_ground = around[4].copy() {
+        for o in own_ground.open { most = most.max(o) }
+    }
+    var open: List<bool> = [false; n]
+    var ground: List<f32> = [0.0; n]
+    for z in 0..WIDE {
+        for x in 0..WIDE {
+            // Which region a square is in, and where in it.
+            let (gx, gz) = (x + CELLS - PAD, z + CELLS - PAD)
+            if let r = around[gz / CELLS * 3 + gx / CELLS] {
+                let c = gz % CELLS * CELLS + gx % CELLS
+                if r.open[c] == 0 { continue }
+                ground[z * WIDE + x] = r.sum[c] / f32(r.open[c])
+                open[z * WIDE + x] = u32(r.open[c]) * 2 >= u32(most)
+            }
+        }
+    }
+    // How far each square is from where rock and rooms meet, and the ground at the nearest room's edge. Twice over the
+    // grid, once each way, finds the nearest by way of its neighbours.
+    var off: List<f32> = [NEVER; n]
+    var edge: List<f32> = [0.0; n]
+    for z in 1..WIDE - 1 {
+        for x in 1..WIDE - 1 {
+            let i = z * WIDE + x
+            if open[i] == open[i - 1] and open[i] == open[i + 1] and open[i] == open[i - WIDE] and open[i] == open[i + WIDE] { continue }
+            off[i] = 0.5
+            var sum: f32 = 0.0
+            var many: f32 = 0.0
+            for j in [i, i - 1, i + 1, i - WIDE, i + WIDE] {
+                if open[j] {
+                    sum += ground[j]
+                    many += 1.0
+                }
+            }
+            edge[i] = sum / many
+        }
+    }
+    for z in 1..WIDE - 1 {
+        for x in 1..WIDE - 1 {
+            let i = z * WIDE + x
+            for (j, far) in [(i - 1, 1.0f32), (i - WIDE - 1, 1.414), (i - WIDE, 1.0), (i - WIDE + 1, 1.414)] { reach(mut off, mut edge, i, j, far) }
+        }
+    }
+    for back_z in 1..WIDE - 1 {
+        for back_x in 1..WIDE - 1 {
+            let i = (WIDE - 1 - back_z) * WIDE + WIDE - 1 - back_x
+            for (j, far) in [(i + 1, 1.0f32), (i + WIDE + 1, 1.414), (i + WIDE, 1.0), (i + WIDE - 1, 1.414)] { reach(mut off, mut edge, i, j, far) }
+        }
+    }
+    // Eased across, since two places side by side may have different edges nearest.
+    let low = soften(soften(edge, WIDE, 4, |i| off[i] < NEVER), WIDE, 3, |i| off[i] < NEVER)
+    // A lone pillar or a lava fall in a room is only a stump, however far it is from the room's edge.
+    let floor = soften(ground, WIDE, 1, |i| open[i])
+    let lids = lid_of(around)
+    var raw: List<f32> = [0.0; n]
+    for z in 0..WIDE {
+        for x in 0..WIDE {
+            let i = z * WIDE + x
+            let high = lid_at(lids, (f32.nearest(i32.wrap(x)) - 11.5) / 4.0, (f32.nearest(i32.wrap(z)) - 11.5) / 4.0)
+            // It falls away the same from a room that's higher than most.
+            let slope = off[i] * 4.0 * RISE
+            raw[i] = if off[i] < NEVER { (low[i] + LIP + slope).min(high.max(low[i] + LIP - slope)) } else { high }
+            if open[i] {
+                let deep = ((off[i] - 1.0) / 3.0).max(0.0).min(1.0)
+                raw[i] += (floor[i] + 1.0 - raw[i]) * deep
+            }
+        }
+    }
+    let even = soften(raw, WIDE, 2, |_| true)
+    var out: List<f32> = []
+    out.reserve(CARVED * CARVED)
+    for z in 0..CARVED {
+        for x in 0..CARVED { out.push(even[(z + PAD - 1) * WIDE + x + PAD - 1]) }
+    }
+    return out
+}
+
+fn reach(off: mut List<f32>, edge: mut List<f32>, i: usize, j: usize, far: f32) {
+    if off[j] + far >= off[i] { return }
+    off[i] = off[j] + far
+    edge[i] = edge[j]
+}
+
+// The average around each square, `far` squares each way, of those that count.
+fn soften<F: Fn(usize) -> bool>(from: List<f32>, wide: usize, far: usize, counts: F) -> List<f32> {
+    let n = from.len()
+    var now: List<f32> = [0.0; n]
+    var many: List<f32> = [0.0; n]
+    for i in 0..n {
+        if counts(i) {
+            now[i] = from[i]
+            many[i] = 1.0
+        }
+    }
+    // Along each line, what comes in at one end of the stretch is added and what goes out at the other taken off.
+    for (step, line) in [(1usize, wide), (wide, 1usize)] {
+        var next: List<f32> = [0.0; n]
+        var count: List<f32> = [0.0; n]
+        for l in 0..wide {
+            var sum: f32 = 0.0
+            var all: f32 = 0.0
+            for k in 0..wide + far {
+                if k < wide {
+                    sum += now[l * line + k * step]
+                    all += many[l * line + k * step]
+                }
+                if k > far * 2 {
+                    sum -= now[l * line + (k - far * 2 - 1) * step]
+                    all -= many[l * line + (k - far * 2 - 1) * step]
+                }
+                if k < far { continue }
+                next[l * line + (k - far) * step] = sum
+                count[l * line + (k - far) * step] = all
+            }
+        }
+        now = next
+        many = count
+    }
+    for i in 0..n { now[i] = if many[i] > 0.5 { now[i] / many[i] } else { from[i] } }
+    return now
+}
+
+// The highest the world is cut at over each chunk, over most of the ground around: 42 × 42 of them, with 5 of the regions
+// beside on each side, and then how high it is where nothing's known.
+fn lid_of(around: List<Rough?>) -> List<f32> {
+    let more = LID_PAD + 2
+    let all = CHUNKS + more * 2
+    let each = CELLS / CHUNKS
+    let across = all * each
+    var ground: List<f32> = [0.0; across * across]
+    var count: List<u8> = [0; across * across]
+    var low: f32 = 100000.0
+    var top: f32 = -100000.0
+    for z in 0..across {
+        for x in 0..across {
+            let (gx, gz) = (x + CELLS - more * each, z + CELLS - more * each)
+            if let r = around[gz / CELLS * 3 + gx / CELLS] {
+                let c = gz % CELLS * CELLS + gx % CELLS
+                if r.open[c] == 0 { continue }
+                let h = r.sum[c] / f32(r.open[c])
+                ground[z * across + x] = h
+                count[z * across + x] = r.open[c]
+                low = low.min(h)
+                top = top.max(h)
+            }
+        }
+    }
+    // How many columns of each chunk have their ground at each height, from the lowest of all to the highest.
+    let step = ((top - low + 1.0) / 48.0).max(1.0)
+    var bins: List<f32> = [0.0; all * all * BINS]
+    for i in 0..across * across {
+        if count[i] == 0 { continue }
+        let b = usize.wrap(i32.saturate((ground[i] - low) / step)).min(BINS - 1)
+        bins[(i / across / each * all + i % across / each) * BINS + b] += f32(count[i])
+    }
+    // With those around it, the further off the less, first along one way and then the other.
+    let sums = gather(gather(bins, LID, all, all, 1), LID, LID, LID, LID)
+    var heights: List<f32> = [0.0; LID * LID]
+    var known: List<bool> = [false; LID * LID]
+    for i in 0..LID * LID {
+        var total: f32 = 0.0
+        for b in 0..BINS { total += sums[i * BINS + b] }
+        if total <= 0.0 { continue }
+        heights[i] = (share(sums, i * BINS, total * 0.85, low, top, step) + 8.0).max(share(sums, i * BINS, total * 0.5, low, top, step) + 16.0)
+        known[i] = true
+    }
+    var out = soften(heights, LID, 2, |i| known[i])
+    var total: f32 = 0.0
+    var many: f32 = 0.0
+    for h in out {
+        if h != 0.0 {
+            total += h
+            many += 1.0
+        }
+    }
+    out.push(if many > 0.0 { total / many } else { 90.0 })
+    return out
+}
+
+// How high this much of the ground goes.
+fn share(sums: List<f32>, from: usize, much: f32, low: f32, top: f32, step: f32) -> f32 {
+    var left = much
+    for b in 0..BINS {
+        let v = sums[from + b]
+        if v >= left and v > 0.0 { return low + (f32.nearest(i32.wrap(b)) + left / v) * step }
+        left -= v
+    }
+    return top
+}
+
+fn gather(from: List<f32>, width: usize, height: usize, stride: usize, along: usize) -> List<f32> {
+    var out: List<f32> = [0.0; width * height * BINS]
+    for z in 0..height {
+        for x in 0..width {
+            let to = (z * width + x) * BINS
+            for (k, weight) in [1.0f32, 2.0, 3.0, 2.0, 1.0].enumerate() {
+                let at = (z * stride + x + k * along) * BINS
+                for b in 0..BINS { out[to + b] += from[at + b] * weight }
+            }
+        }
+    }
+    return out
+}
+
+fn lid_at(lids: List<f32>, x: f32, z: f32) -> f32 {
+    let (cx, cz) = ((x + 4.5).max(0.0).min(41.0), (z + 4.5).max(0.0).min(41.0))
+    let (x0, z0) = (usize.wrap(i32.saturate(cx)).min(LID - 2), usize.wrap(i32.saturate(cz)).min(LID - 2))
+    let (wx, wz) = (cx - f32.nearest(i32.wrap(x0)), cz - f32.nearest(i32.wrap(z0)))
+    let h = [lids[z0 * LID + x0], lids[z0 * LID + x0 + 1], lids[(z0 + 1) * LID + x0], lids[(z0 + 1) * LID + x0 + 1]].map(|v| if v == 0.0 { lids[LID * LID] } else { v })
+    return (h[0] * (1.0 - wx) + h[1] * wx) * (1.0 - wz) + (h[2] * (1.0 - wx) + h[3] * wx) * wz
+}

@@ -65,10 +65,21 @@ Ray traced sends rays through the blocks within about 94 blocks of the middle of
 | `--behind-proxy` | Tells visitors apart by the last address in `X-Forwarded-For` | By the address that connects |
 | `--show-nether` | Shows the Nether and any other dimension with a roof | They're left out |
 | `--on-demand` | Makes nothing before someone asks | The far view near the spawn is made ahead |
+| `--no-previews` | Draws no pictures for links to a place | A link to a place shows a picture of it in a chat |
 | `--timings` | Says with each tile how long it took to make | Left out |
 | `--pretend N` | Makes up N players who walk about near the spawn | None |
 | `--report` | Prints how much is kept in memory every ten seconds | Left out |
 | `--data DIR`, `--web DIR` | Where `blocks.json` and the built page are | `data`, `web/dist` |
+
+## Links with a picture
+
+A link such as `/at/160/71/800/190/324/36/9.4` opens the map at that place, and when someone pastes it in a chat such as Discord, a picture of that spot shows. The parts are x, y, z, how far off, which way and how steeply it looks, and the hour, with the dimension after them if it isn't the Overworld.
+
+- **The server draws the picture itself**, with no browser and no graphics card, from the same tiles any visitor is sent. Mobs and players are never in one.
+- **It takes 0.1 to 0.5 seconds of one core** on an M4, and what it needs has to be read first. A place nobody had looked at yet took 0.2 to 1.7 seconds in all, and up to 6 on a very busy machine. After 5 seconds of reading it's drawn with what there is.
+- **One is drawn at a time.** What it needs goes after what visitors look at, and an address that asks for more than 10 in a row gets one every 6 seconds.
+- **It needs room.** With 4 threads that's `--memory 160` or more, and with 2 it's 128. With less there are no pictures, and the server says so when it starts.
+- **Behind a web server**, send on the `Host` that was asked for, or `X-Forwarded-Host`, and `X-Forwarded-Proto` for HTTPS. The picture's full address is made of those.
 
 ## Running it for others
 
@@ -111,7 +122,7 @@ On the machine:
 - `web/`: the page, in TypeScript and WebGL 2, with no libraries. `web/src/walk.ts` is how someone walks, `web/src/looks.ts` the shaders to choose from, and `web/src/rays/` the ray traced one. `bun test` in it tests the walking.
 - `data/blocks.json`: the game's block states, and which sides of each are closed, written from Calcite's own tables by `tools/blocktable/`.
 - `tools/`: measuring, checking and taking pictures.
-- `tests/`: the server's own tests, and those for what's hidden.
+- `tests/`: the server's own tests, and those for what's hidden. `tests/preview.calx` is for links with a picture, and `tools/preview_load.calx` measures what they cost everyone else.
 - `docs/contract.md`: what the parts agree on.
 
 ## License

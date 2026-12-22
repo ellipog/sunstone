@@ -1,0 +1,2095 @@
+/// Draws a picture of a place, with no browser and no graphics card, so that it looks as the map does there: blocks near
+/// by, land far off, water, the hour's light and shadows, haze, mist and the sky. It's drawn from tiles and overviews as
+/// they're sent to anyone who asks, and from nothing else, so it can't show more than they do. There are no mobs and no
+/// players in it.
+///
+/// What things look like is as in web/src/shaders.ts, and which faces blocks have as in web/src/mesh.ts.
+module server.picture
+
+import std.bytes.{u16_le, u32_le}
+import std.image.jpeg.{Sampling, encode}
+import std.math.{exp, log, sin}
+import std.zlib.{Format, decompress}
+import server.canvas.{ALONG, BAND, BANDS, Canvas, HIGH, Holes, SAMPLES, WIDE}
+import server.desk.{Answer}
+import server.ground.{EMPTY, GONE, Land, REGION, ROCK, SPECIAL, Sheet, UNIT, names_in, packed, read_overview, unpacked}
+import server.paintbox.{ACROSS, CUTOUT, Kind, LAVA, NO_FLUID, NO_LAYER, NO_SIDE, OPAQUE, OWN_TINT, PLAIN_TINT, Paintbox, Quad, TRANSLUCENT, Tints, WATER_TINT, flat, moved, pick, side_of}
+import server.view.{Daylight, Sight}
+
+const TILE: usize = 64
+const TILE_BLOCKS: i32 = 64
+/// How well the picture is kept, of 100.
+const QUALITY: u32 = 88
+/// How far off blocks are drawn one by one, and then two, four and eight of them together. Overviews do for what's past
+/// the coarsest that's drawn. Between the End's islands there's nothing, so tiles cost little there, and only they have the
+/// islands' undersides.
+const BLOCKS_TO: [f64; 4] = [430.0, 860.0, 1500.0, 3000.0]
+const COARSEST_DRAWN: usize = 2
+const COARSEST_IN_VOID: usize = 3
+/// How many tiles a picture has at most.
+const MOST_TILES: usize = 170
+/// How far off land is drawn with every column, and twice as far with every other, and so on.
+const FINE_TO: f64 = 560.0
+/// How many overviews a picture has at most.
+const MOST_OVERVIEWS: usize = 90
+/// How many places wide what the sun sees is.
+const SHADOW: usize = 1536
+/// The top of the sea.
+const SEA: f32 = 62.875
+/// How wide a block is in pixels when leaves have no holes any more, and how light it is between them.
+const LEAF_PIXELS: f64 = 6.0
+const LEAF_DARK: f32 = 0.76
+const WATER_LIGHT: f32 = 1.3
+/// How light each of a corner's shades is.
+const OPEN: [f32; 4] = [0.47058824, 0.6666667, 0.84313726, 1.0]
+/// How light a side is by the way it looks, and that way.
+const FACE: [f32; 6] = [0.55, 1.0, 0.82, 0.82, 0.68, 0.68]
+const NORMALS: [[f32; 3]; 6] = [[0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+const STEP: [[i32; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]]
+/// What marks a place in the canvas as land's.
+const LANDS: u32 = 2147483648
+const COLORS: usize = 18
+/// How many pixels wide the pattern ripples and mist are made of is.
+const NOISE: usize = 256
+/// How far over a floor under a roof things still stand on it, and don't hang from the ceiling.
+const OVER_FLOOR: f32 = 3.0
+
+/// A dimension as it's drawn.
+pub struct Realm {
+    pub id: String
+    pub sky: bool
+}
+
+impl Realm {
+    /// Whether it has a roof, so that it's cut open to look into.
+    pub fn is_roofed(self) -> bool {
+        return not self.sky and self.id != "minecraft:the_end"
+    }
+
+    /// Whether columns may have nothing in them, as between the End's islands.
+    pub fn is_void(self) -> bool {
+        return self.id == "minecraft:the_end"
+    }
+
+    /// How high the mist over the unexplored lies.
+    pub fn level(self) -> f32 {
+        return if self.id == "minecraft:the_nether" { 32.0 } else if self.is_void() { 40.0 } else { 62.0 }
+    }
+}
+
+/// What a picture is made of, as anyone would be sent it.
+pub struct Scene {
+    pub sight: Sight
+    pub light: Daylight
+    pub realm: Realm
+    /// The tiles and the overviews that are here, with where they are.
+    /// A tile's first number is its level.
+    pub tiles: List<(usize, i32, i32, Shared<Answer>)>
+    pub overviews: List<(i32, i32, Shared<Answer>)>
+    /// All the regions the dimension has.
+    pub regions: List<(i32, i32)>
+}
+
+/// What to fetch for a picture from here, the nearest first: tiles, each with its level, and regions' overviews.
+pub fn wanted(s: Sight, realm: Realm, regions: List<(i32, i32)>) -> (List<(usize, i32, i32)>, List<(i32, i32)>) {
+    let across = s.slope * f64.nearest(u64(WIDE)) / f64.nearest(u64(HIGH))
+    var there = Set<(i32, i32)>()
+    for r in regions { there.insert(r) }
+    // The coarsest tiles that are near enough, and in place of those that are nearer the four that each is made of.
+    var left: List<(usize, i32, i32)> = []
+    let coarsest = if realm.is_void() { COARSEST_IN_VOID } else { COARSEST_DRAWN }
+    let wide = 64i32 << u32.wrap(coarsest)
+    let reach = i32.saturate((BLOCKS_TO[coarsest] / f64(wide)).ceil()) + 1
+    let (ex, ez) = (i32.saturate((s.eye[0] / f64(wide)).floor()), i32.saturate((s.eye[2] / f64(wide)).floor()))
+    for z in ez - reach..ez + reach + 1 {
+        for x in ex - reach..ex + reach + 1 { left.push((coarsest, x, z)) }
+    }
+    var tiles: List<(i64, usize, i32, i32)> = []
+    while let (level, x, z) = left.pop() {
+        let shift = u32.wrap(level)
+        if not there.contains((x << shift >> 3, z << shift >> 3)) { continue }
+        let size = 64.0 * f64(1i32 << shift)
+        let off = off_by(s, f64(x) * size, f64(z) * size, size)
+        // Only the coarsest ends anywhere. A finer tile is there because the one over it is near.
+        if (level == coarsest and off >= BLOCKS_TO[level]) or not sees(s, across, f64(x) * size, f64(z) * size, size, 14.0) { continue }
+        if level > 0 and off < BLOCKS_TO[level - 1] {
+            for i in 0..4 { left.push((level - 1, x * 2 + i % 2, z * 2 + i / 2)) }
+            continue
+        }
+        tiles.push((i64.saturate(off * 16.0), level, x, z))
+    }
+    tiles.sort()
+    tiles.truncate(MOST_TILES)
+    var far: List<(i64, i32, i32)> = []
+    for (x, z) in regions {
+        let off = off_by(s, f64(x) * 512.0, f64(z) * 512.0, 512.0)
+        let (dx, dz) = (f64(x) * 512.0 + 256.0 - s.middle[0], f64(z) * 512.0 + 256.0 - s.middle[2])
+        if (dx * dx + dz * dz).sqrt() - 362.0 > s.haze.1 { continue }
+        if sees(s, across, f64(x) * 512.0, f64(z) * 512.0, 512.0, 24.0) { far.push((i64.saturate(off * 16.0), x, z)) }
+    }
+    far.sort()
+    far.truncate(MOST_OVERVIEWS)
+    return (tiles.map(|t| (t.1, t.2, t.3)), far.map(|r| (r.1, r.2)))
+}
+
+// How far off the nearest of a square of ground is, that lies as deep under the eye as what's in the middle.
+fn off_by(s: Sight, x: f64, z: f64, wide: f64) -> f64 {
+    let dx = (x - s.eye[0]).max(s.eye[0] - x - wide).max(0.0)
+    let dz = (z - s.eye[2]).max(s.eye[2] - z - wide).max(0.0)
+    let dy = (s.eye[1] - s.middle[1]).max(0.0)
+    return (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+// Whether anything over a square of ground may be in the picture.
+fn sees(s: Sight, across: f64, x: f64, z: f64, wide: f64, grow: f64) -> bool {
+    let (x0, x1) = (x - grow - s.eye[0], x + wide + grow - s.eye[0])
+    let (z0, z1) = (z - grow - s.eye[2], z + wide + grow - s.eye[2])
+    if x0 < 0.0 and x1 > 0.0 and z0 < 0.0 and z1 > 0.0 { return true }
+    let (y0, y1) = (s.middle[1] - 90.0 - s.eye[1], s.middle[1] + 130.0 - s.eye[1])
+    // It isn't if all of its corners are on the outer side of one of the picture's edges.
+    for (side, much) in [(s.right, across), (s.up, s.slope)] {
+        for way in [-1.0, 1.0] {
+            let n = [s.forward[0] * much + side[0] * way, s.forward[1] * much + side[1] * way, s.forward[2] * much + side[2] * way]
+            let most = (n[0] * x0).max(n[0] * x1) + (n[1] * y0).max(n[1] * y1) + (n[2] * z0).max(n[2] * z1)
+            if most < 0.0 { return false }
+        }
+    }
+    return true
+}
+
+// A face that shows: where its block is in its tile, which quad it is, and the light on it.
+struct Face {
+    // Its place across, south and up, and from the 24th bit its tile's number.
+    cell: u32
+    quad: u32
+    light: u8
+    shade: u8
+    // How many more blocks east it goes on for. Only calm water does.
+    more: u8
+}
+
+fn cell_at(x: i32, y: usize, z: i32, tile: usize) -> u32 {
+    return u32.wrap(x) | u32.wrap(z) << 6 | u32.wrap(y) << 12 | u32.wrap(tile) << 24
+}
+
+// A tile of blocks, read as web/src/tile.ts does.
+struct Blocks {
+    x: i32
+    z: i32
+    // How many blocks a cell of it is wide.
+    size: i32
+    floor: i32
+    high: usize
+    b: List<u8>
+    // Where each layer's blocks start, and their lights and shades.
+    rows: List<u32>
+    lights: List<u32>
+    shades: List<u32>
+    // What each of its palette's states is, by its place among all that are known.
+    kinds: List<u32>
+    kinds_at: usize
+    spots_at: usize
+    masks_at: usize
+    lights_at: usize
+    shades_at: usize
+    // The biomes' colours: one for all of it, or one for each 4 × 4 columns with one more around.
+    one: [f32x4; 5]
+    same: [bool; 5]
+    grid: List<f32x4>
+    // Where its first cell is from the eye.
+    ox: f32
+    oy: f32
+    oz: f32
+    // Which of its sides have something of another level past them, a bit for each from north to east.
+    edges: u32
+}
+
+// Three of a tile's layers at a time, as a grid to look up what's beside a block.
+struct Near {
+    grids: List<u32>
+    has: [i64; 3]
+}
+
+// The pattern ripples and mist are made of, at every size: which way it slopes, and how high it is.
+struct Pattern {
+    pixels: List<u32>
+    starts: List<usize>
+}
+
+// All that light, haze and mist are worked out from.
+struct Air {
+    sun_way: [f32; 3]
+    sun: f32x4
+    sky: f32x4
+    base: f32x4
+    horizon: f32x4
+    zenith: f32x4
+    night: f32
+    has_sun: bool
+    least_sky: f32
+    stars: f32
+    // The middle of what's looked at, from the eye, and where the haze starts and ends.
+    middle: [f32; 2]
+    haze: (f32, f32)
+    eye: [f64; 3]
+    is_void: bool
+    is_cut: bool
+    level: f32
+    // How high the sea's surface is, or far under everything where there's none.
+    sea: f32
+    // How wide a pixel is at a distance of one.
+    pixel: f32
+    // From how far off water is closed.
+    closed: f32
+    leaves: f32
+}
+
+// What the sun sees around the middle of the picture.
+struct Shadow {
+    canvas: Canvas
+    right: [f32; 3]
+    up: [f32; 3]
+    // Where the eye is on it, how many places a block is wide, and where the view's middle is, as shares of its half.
+    x: f32
+    y: f32
+    scale: f32
+    middle: [f32; 2]
+    ratio: f32
+    texel: f32
+    // How far it's given way to the land's own shadow, from high up.
+    fade: f32
+}
+
+/// Draws pictures, one at a time. It remembers what blocks look like from one to the next.
+pub struct Painter {
+    paints: Shared<Paintbox>
+    quads: List<Quad>
+    kinds: List<Kind>
+    known: Map<u16, u32>
+    biomes: Map<String, Tints>
+    pattern: Pattern
+    // The colour each state has from the side, or 0 where that hasn't been asked, or 1 where it's the one from above.
+    walls: List<u32>
+    // The sides of calm water and of lava as whole cubes, those that reach the top of their cell first.
+    calm: [[u32; 12]; 3]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn smooth(a: f32, b: f32, v: f32) -> f32 {
+    let t = ((v - a) / (b - a)).max(0.0).min(1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+fn splat(v: f32) -> f32x4 {
+    return f32x4.splat(v)
+}
+
+fn blend(a: f32x4, b: f32x4, t: f32) -> f32x4 {
+    return a + (b - a) * f32x4.splat(t)
+}
+
+fn level_of(l: f32) -> f32 {
+    return l / (4.0 - 3.0 * l)
+}
+
+fn near32(v: f64) -> f32 {
+    return f32.nearest(v)
+}
+
+fn e_to(v: f32) -> f32 {
+    return f32.nearest(exp(f64(v)))
+}
+
+fn power(v: f32, n: f32) -> f32 {
+    return if v <= 0.0 { 0.0 } else { f32.nearest(exp(log(f64(v)) * f64(n))) }
+}
+
+// A biome's colour for swamp grass at a place: two shades in patches the game lays out by noise that's the same in every
+// world. web/src/tint.ts has where it comes from.
+struct Swamp {
+    table: List<u8>
+}
+
+impl Swamp {
+    fn new() -> Swamp {
+        let most: u64 = (1u64 << 48) - 1
+        var seed: u64 = 2345u64 ^ 0x5DEECE66D
+        var out: List<u8> = []
+        for i in 0u32..256 { out.push(u8.wrap(i)) }
+        // The first six go to the noise's place, which here is 0.
+        for _ in 0..6 { seed = seed.wrapping_mul(0x5DEECE66D).wrapping_add(11) & most }
+        for i in 0usize..256 {
+            let left = 256 - u64(i)
+            seed = seed.wrapping_mul(0x5DEECE66D).wrapping_add(11) & most
+            let bits = seed >> 17
+            out.swap(i, i + usize.wrap(if left & (left - 1) == 0 { (bits * left) >> 31 } else { bits % left }))
+        }
+        return Swamp { table: out }
+    }
+
+    fn corner(self, i: i64, k: i64, dx: f64, dy: f64) -> f64 {
+        let t = 0.5 - dx * dx - dy * dy
+        if t < 0.0 { return 0.0 }
+        let ways = [[1.0, 1.0], [-1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [1.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0], [0.0, 1.0], [0.0, -1.0]]
+        let g = ways[usize(self.table[usize.wrap((i + i64(self.table[usize.wrap(k & 255)])) & 255)]) % 12]
+        return t * t * t * t * (g[0] * dx + g[1] * dy)
+    }
+
+    fn color(self, wx: i32, wz: i32) -> f32x4 {
+        let (x, y) = (f64(wx) * 0.0225, f64(wz) * 0.0225)
+        let root = 3.0.sqrt()
+        let slant = (3.0 - root) / 6.0
+        let s = (x + y) * 0.5 * (root - 1.0)
+        let (i, k) = (i64.saturate((x + s).floor()), i64.saturate((y + s).floor()))
+        let (x0, y0) = (x - (f64.nearest(i) - f64.nearest(i + k) * slant), y - (f64.nearest(k) - f64.nearest(i + k) * slant))
+        let (a, b) = if x0 > y0 { (1i64, 0i64) } else { (0i64, 1i64) }
+        let n = 70.0 * (self.corner(i, k, x0, y0) + self.corner(i + a, k + b, x0 - f64.nearest(a) + slant, y0 - f64.nearest(b) + slant) + self.corner(i + 1, k + 1, x0 - 1.0 + 2.0 * slant, y0 - 1.0 + 2.0 * slant))
+        return if n < -0.1 { f32x4.load_array([0.29803923, 0.4627451, 0.23529412, 1.0]) } else { f32x4.load_array([0.41568628, 0.4392157, 0.22352941, 1.0]) }
+    }
+}
+
+impl Pattern {
+    // `noise` in web/src/textures.ts, drawn here.
+    fn new() -> Pattern {
+        var hills: List<List<f32>> = []
+        var seed: u32 = 7
+        for cells in [4usize, 8, 16, 32, 64] {
+            var one: List<f32> = []
+            for _ in 0..cells * cells {
+                seed = seed.wrapping_mul(1103515245).wrapping_add(12345)
+                one.push(f32.nearest(seed >> 8 & 0xFFFF) / 65535.0)
+            }
+            hills.push(one)
+        }
+        var high: List<f32> = [0.0; NOISE * NOISE]
+        for z in 0..NOISE {
+            for x in 0..NOISE {
+                var sum: f32 = 0.0
+                var share: f32 = 0.5
+                for (n, cells) in [4usize, 8, 16, 32, 64].enumerate() {
+                    let wide = NOISE / cells
+                    let (a, b) = (x / wide, z / wide)
+                    let (c, d) = ((a + 1) % cells, (b + 1) % cells)
+                    let (fx, fz) = (f32.nearest(u32.wrap(x % wide)) / f32.nearest(u32.wrap(wide)), f32.nearest(u32.wrap(z % wide)) / f32.nearest(u32.wrap(wide)))
+                    let (wx, wz) = (fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz))
+                    let top = hills[n][b * cells + a] * (1.0 - wx) + hills[n][b * cells + c] * wx
+                    let low = hills[n][d * cells + a] * (1.0 - wx) + hills[n][d * cells + c] * wx
+                    sum += (top * (1.0 - wz) + low * wz) * share
+                    share *= 0.5
+                }
+                high[z * NOISE + x] = sum
+            }
+        }
+        var out = Pattern { pixels: [], starts: [0] }
+        let last = NOISE - 1
+        for z in 0..NOISE {
+            for x in 0..NOISE {
+                let dx = high[z * NOISE + ((x + 1) & last)] - high[z * NOISE + ((x + last) & last)]
+                let dz = high[((z + 1) & last) * NOISE + x] - high[((z + last) & last) * NOISE + x]
+                let v = [128.0 - dx * 900.0, 128.0 - dz * 900.0, (high[z * NOISE + x] - 0.2) * 420.0].map(|n| u32.wrap(i32.saturate(n.max(0.0).min(255.0))))
+                out.pixels.push(v[0] | v[1] << 8 | v[2] << 16)
+            }
+        }
+        var size = NOISE / 2
+        while size > 0 {
+            let from = out.starts[out.starts.len() - 1]
+            out.starts.push(out.pixels.len())
+            for z in 0..size {
+                for x in 0..size {
+                    let at = from + (z * 2 * size + x) * 2
+                    let four = [out.pixels[at], out.pixels[at + 1], out.pixels[at + size * 2], out.pixels[at + size * 2 + 1]]
+                    var made: u32 = 0
+                    for c in [0u32, 8, 16] { made |= (((four[0] >> c & 255) + (four[1] >> c & 255) + (four[2] >> c & 255) + (four[3] >> c & 255) + 2) / 4) << c }
+                    out.pixels.push(made)
+                }
+            }
+            size /= 2
+        }
+        return out
+    }
+
+    // The pattern at a place on it, which goes round and round, for a pixel that's `wide` of it across.
+    fn at(self, u: f32, v: f32, wide: f32) -> f32x4 {
+        let blur = (wide * 256.0).max(1.0)
+        var n: usize = 0
+        while n < 7 and blur > f32.nearest(3u32 << u32.wrap(n)) * 0.5 { n += 1 }
+        let size = NOISE >> n
+        let (x, y) = (u * f32.nearest(u32.wrap(size)) - 0.5, v * f32.nearest(u32.wrap(size)) - 0.5)
+        let (a, b) = (x.floor(), y.floor())
+        let last = i32.wrap(size) - 1
+        let (i, k) = (i32.saturate(a), i32.saturate(b))
+        let (x0, x1) = (usize.wrap(i & last), usize.wrap((i + 1) & last))
+        let (y0, y1) = (usize.wrap(k & last) * size + self.starts[n], usize.wrap((k + 1) & last) * size + self.starts[n])
+        let top = blend(unpacked(self.pixels[y0 + x0]), unpacked(self.pixels[y0 + x1]), x - a)
+        let low = blend(unpacked(self.pixels[y1 + x0]), unpacked(self.pixels[y1 + x1]), x - a)
+        return blend(top, low, y - b)
+    }
+}
+
+impl Air {
+    fn new(s: Scene, reach: f64) -> Air {
+        let l = s.light
+        let eye = s.sight.eye
+        let pixel = 2.0 * s.sight.slope / f64.nearest(u64(HIGH))
+        return Air {
+            sun_way: l.to_sun, sun: f32x4.load_array(l.sun), sky: f32x4.load_array(l.sky), base: f32x4.load_array(l.base), horizon: f32x4.load_array(l.horizon), zenith: f32x4.load_array(l.zenith),
+            night: l.night, has_sun: l.has_sun, least_sky: l.least_sky, stars: l.stars, middle: [near32(s.sight.middle[0] - eye[0]), near32(s.sight.middle[2] - eye[2])],
+            haze: (near32(s.sight.haze.0.min(reach * 0.55)), near32(s.sight.haze.1.min(reach))), eye: eye, is_void: s.realm.is_void(), is_cut: s.realm.is_roofed() and not s.sight.walks, level: s.realm.level(),
+            sea: if s.realm.id == "minecraft:overworld" { SEA } else { -9999.0 },
+            pixel: near32(pixel), closed: 484.0, leaves: near32(1.0 / pixel / LEAF_PIXELS),
+        }
+    }
+
+    // One horizon for the sky, the haze and what water mirrors: warm towards a low sun, cooler away from it.
+    fn horizon_at(self, x: f32, z: f32) -> f32x4 {
+        if not self.has_sun or self.sun_way[1] > 0.6 { return self.horizon }
+        let long = (x * x + z * z).sqrt().max(0.00001)
+        let wide = (self.sun_way[0] * self.sun_way[0] + self.sun_way[2] * self.sun_way[2]).sqrt().max(0.00001)
+        let toward = (x * self.sun_way[0] + z * self.sun_way[2]) / long / wide
+        let away = (1.0 - toward) * 0.5 * (1.0 - smooth(0.1, 0.6, self.sun_way[1]))
+        return blend(self.horizon, blend(self.horizon, self.zenith, 0.6), away)
+    }
+
+    fn sky_at(self, x: f32, y: f32, z: f32) -> f32x4 {
+        return blend(self.horizon_at(x, z), self.zenith, smooth(-0.02, 0.42, y))
+    }
+
+    // The light on something: how it faces, its sky and lamp light, how open it is, and how much sun reaches it.
+    fn lit(self, color: f32x4, toward: f32, face: f32, given: f32, glow: f32, open: f32, sun: f32) -> f32x4 {
+        let sky = given.max(self.least_sky)
+        let direct = toward.max(0.0) * sun * smooth(0.25, 0.75, sky)
+        let day = self.sky * splat(level_of(sky) * face) + self.base
+        var all = day * splat(open)
+        if glow > 0.0 {
+            // Under a roof there's no day for lamps to pale in.
+            let pale: f32 = if self.is_cut { 0.15 } else { 0.6 }
+            let lamp = f32x4.load_array([1.0, 0.78, 0.5, 0.0]) * splat(level_of(glow) * 1.05 * (face + (1.0 - face) * 0.4))
+            all = (day + (lamp - day * splat(pale)).max(f32x4.zero())) * splat(open)
+        }
+        return color * (all + self.sun * splat(direct * (open + (1.0 - open) * 0.5)))
+    }
+
+    // What lies over the places nobody has been to.
+    fn mist(self, p: Pattern, x: f32, z: f32, wide: f32) -> f32x4 {
+        let (wx, wz) = self.placed(x, z)
+        let a = p.at(wx / 1489.0 + 0.31, wz / 1489.0 + 0.31, wide / 1489.0)
+        let b = p.at(wz / 397.0 + a[0] * 0.12, wx / 397.0 + a[1] * 0.12, wide / 397.0)
+        let high = a[2] * 0.62 + b[2] * 0.38
+        let sun: f32 = if self.has_sun { 1.0 } else { 0.0 }
+        let slope_x = (a[0] - 0.5) * 1.2 + (b[0] - 0.5) * 0.6
+        let slope_z = (a[1] - 0.5) * 1.2 + (b[1] - 0.5) * 0.6
+        let side = (slope_x * self.sun_way[0] + slope_z * self.sun_way[2]) * 0.55 * sun
+        let gray = (self.horizon[0] + self.horizon[1] + self.horizon[2]) * 0.34 * 1.12
+        return blend(self.horizon, splat(gray), 0.1 + 0.35 * sun) * splat(0.84 + 0.2 * high - side) + self.sun * splat(0.05)
+    }
+
+    // A place's x and z in the world, but never so large that parts of a block are lost.
+    fn placed(self, x: f32, z: f32) -> (f32, f32) {
+        let (ex, ez) = (self.eye[0], self.eye[2])
+        return (near32(ex - (ex / 16384.0).floor() * 16384.0) + x, near32(ez - (ez / 16384.0).floor() * 16384.0) + z)
+    }
+
+    // The mist and the haze over a lit colour. `edge` is how far in from the unexplored it is.
+    fn finish(self, p: Pattern, given: f32x4, x: f32, y: f32, z: f32, edge: f32) -> f32x4 {
+        var color = given
+        if edge < 2.6 {
+            let (wx, wz) = self.placed(x, z)
+            let off = (x * x + y * y + z * z).sqrt()
+            let wide = off * self.pixel * 2.0
+            let n = p.at(wx / 71.0, wz / 71.0, wide / 71.0)[2] * 0.6 + p.at(wx / 19.0, wz / 19.0, wide / 19.0)[2] * 0.4
+            color = blend(self.mist(p, x, z, wide), color, smooth(0.8, 1.75, edge - n * 0.75))
+        }
+        let (dx, dz) = (x - self.middle[0], z - self.middle[1])
+        let far = (dx * dx + dz * dz).sqrt()
+        if self.is_cut { color = self.heated(p, color, x, y, z) }
+        if far > self.haze.0 { color = blend(color, self.horizon_at(x, z), smooth(self.haze.0, self.haze.1, far)) }
+        return soft_top(color)
+    }
+
+    // The heat of the lava below in the air of a dimension with a roof, and what lava far off looks like.
+    fn heated(self, p: Pattern, given: f32x4, x: f32, y: f32, z: f32) -> f32x4 {
+        var color = given
+        let off = (x * x + y * y + z * z).sqrt()
+        let hot = smooth(0.55, 0.8, color[0]) * (1.0 - smooth(0.2, 0.36, color[2])) * smooth(60.0, 260.0, off)
+        if hot > 0.0 {
+            let (wx, wz) = self.placed(x, z)
+            let wide = off * self.pixel * 2.0
+            let n = p.at(wx / 97.0, wz / 97.0, wide / 97.0)[2] * 0.6 + p.at(wz / 31.0, wx / 31.0, wide / 31.0)[2] * 0.4
+            color = color * blend(splat(1.0), blend(f32x4.load_array([0.8, 0.58, 0.42, 1.0]), f32x4.load_array([1.04, 1.16, 1.2, 1.0]), smooth(0.28, 0.62, n)), hot)
+        }
+        let deep = smooth(68.0, -8.0, y + near32(self.eye[1]) - self.level)
+        let way = 1.0 - e_to(-off / 1500.0)
+        return blend(color, f32x4.load_array([0.34, 0.115, 0.07, 1.0]), (deep * 0.12 + way * 0.3).min(0.32))
+    }
+
+    // Water's own colour with the sky and the sun on it, and how much of it is what's mirrored.
+    fn surface(self, p: Pattern, given: f32x4, x: f32, y: f32, z: f32, sun: f32, sky: f32) -> (f32x4, f32) {
+        let off = (x * x + y * y + z * z).sqrt()
+        let (lx, ly, lz) = (x / off, y / off, z / off)
+        let calm = e_to(-off / 120.0)
+        var n: [f32; 3] = [0.0, 1.0, 0.0]
+        if calm > 0.01 {
+            // Two layers of ripples crossing at odd angles, so no pattern shows, and flat where they'd be too fine to see.
+            let (wx, wz) = self.placed(x, z)
+            let wide = off * self.pixel / (-ly).max(0.25).sqrt()
+            let a = p.at((wx * 0.83 + wz * 0.55) / 23.0, (wz * 0.83 - wx * 0.55) / 23.0, wide / 23.0)
+            let b = p.at((wx * 0.36 - wz * 0.93) / 57.0, (wx * 0.93 + wz * 0.36) / 57.0, wide / 57.0)
+            let (sx, sz) = ((a[0] + b[0] - 1.0) * 0.34 * calm, (a[1] + b[1] - 1.0) * 0.34 * calm)
+            let long = (sx * sx + sz * sz + 1.0).sqrt()
+            n = [sx / long, 1.0 / long, sz / long]
+        }
+        let toward = lx * n[0] + ly * n[1] + lz * n[2]
+        let up = 1.0 - (-toward).max(0.0)
+        let edge = up * up * up * up
+        let mirrored = self.sky_at(lx - 2.0 * toward * n[0], (ly - 2.0 * toward * n[1]).abs(), lz - 2.0 * toward * n[2])
+        var color = blend(given, mirrored * splat(sky.max(self.least_sky)), edge * 0.72)
+        if self.has_sun and sun > 0.0 {
+            // Water mirrors little of what's straight above it, so the sun is a path towards the horizon.
+            let m = [self.sun_way[0] - lx, self.sun_way[1] - ly, self.sun_way[2] - lz]
+            let long = dot3(m, m).sqrt().max(0.00001)
+            let facing = dot3(n, m) / long
+            if facing > 0.9 {
+                let own_way = 1.0 + (m[0] * lx + m[1] * ly + m[2] * lz) / long
+                let mirror = 0.03 + 0.97 * own_way.max(0.0).min(1.0) * power(own_way.max(0.0).min(1.0), 4.0)
+                let shine = power(facing.min(1.0), 180.0 + 720.0 * calm) * (5.0 + 21.0 * calm)
+                color = color + self.sun * splat((shine * mirror).min(1.6) * sun)
+            }
+        }
+        return (color, edge)
+    }
+}
+
+// The brightest colours bend towards white instead of stopping flat at it.
+fn soft_top(color: f32x4) -> f32x4 {
+    let over = (color - splat(0.78)).max(f32x4.zero())
+    if over[0] <= 0.0 and over[1] <= 0.0 and over[2] <= 0.0 { return color }
+    return color.min(splat(0.78)) + f32x4.load_array([0.22 * (1.0 - e_to(-over[0] / 0.22)), 0.22 * (1.0 - e_to(-over[1] / 0.22)), 0.22 * (1.0 - e_to(-over[2] / 0.22)), 0.0])
+}
+
+impl Shadow {
+    // Looks from the sun at the middle of the picture, as `castShadows` in web/src/map.ts does.
+    fn new(s: Sight, to_sun: [f32; 3]) -> Shadow {
+        let reach = near32((s.far * 0.95).max(36.0).min(420.0))
+        let half = reach * 1.15
+        let flat_long = (to_sun[0] * to_sun[0] + to_sun[1] * to_sun[1]).sqrt()
+        // What's to the right of the light's way, level with the world's south, and what's up from it.
+        let right = [-to_sun[1] / flat_long, to_sun[0] / flat_long, 0.0f32]
+        let up = [right[1] * to_sun[2] - right[2] * to_sun[1], right[2] * to_sun[0] - right[0] * to_sun[2], right[0] * to_sun[1] - right[1] * to_sun[0]]
+        let before = if s.walks { f64(reach) * 0.6 } else { 0.0 }
+        let long = (s.forward[0] * s.forward[0] + s.forward[2] * s.forward[2]).sqrt().max(0.0001)
+        let m = [near32(s.middle[0] + s.forward[0] / long * before - s.eye[0]), near32(s.middle[1] - s.eye[1]), near32(s.middle[2] + s.forward[2] / long * before - s.eye[2])]
+        let size = f32.nearest(u32.wrap(SHADOW))
+        let scale = size / (half * 2.0)
+        return Shadow {
+            canvas: Canvas.shadow(SHADOW), right: right, up: up, x: size * 0.5 - dot3(m, right) * scale, y: size * 0.5 - dot3(m, up) * scale, scale: scale,
+            middle: [size * 0.5, size * 0.5], ratio: half / reach / (size * 0.5), texel: half * 2.0 / size, fade: smooth(380.0, 620.0, near32(s.far)),
+        }
+    }
+
+    // How much sun a place gets by it, and how far that's given way to the land's own shadow there.
+    fn at(self, x: f32, y: f32, z: f32, n: [f32; 3], to_sun: [f32; 3]) -> (f32, f32) {
+        let out = 0.05 + self.texel * 1.5
+        let p = [x + n[0] * out, y + n[1] * out, z + n[2] * out]
+        let (u, v) = (dot3(p, self.right) * self.scale + self.x, dot3(p, self.up) * self.scale + self.y)
+        let (mx, my) = (u - self.middle[0], v - self.middle[1])
+        let fade = self.fade.max(smooth(0.72, 0.96, (mx * mx + my * my).sqrt() * self.ratio))
+        if fade >= 1.0 { return (1.0, 1.0) }
+        let (a, b) = ((u - 1.0).floor(), (v - 1.0).floor())
+        let (i, k) = (i32.saturate(a), i32.saturate(b))
+        if i < 0 or k < 0 or i + 3 > i32.wrap(SHADOW) or k + 3 > i32.wrap(SHADOW) { return (1.0, 1.0) }
+        let depth = dot3(p, to_sun) + 0.42
+        // Nine places around it, those at the edges by how much of them is within reach.
+        let (fx, fy) = (u - 1.0 - a, v - 1.0 - b)
+        let first = usize.wrap(k) * SHADOW + usize.wrap(i)
+        var sum: f32 = 0.0
+        for (row, much) in [1.0 - fy, 1.0f32, fy].enumerate() {
+            let at = first + row * SHADOW
+            let l: f32 = if self.canvas.near[at] <= depth { 1.0 - fx } else { 0.0 }
+            let c: f32 = if self.canvas.near[at + 1] <= depth { 1.0 } else { 0.0 }
+            let r: f32 = if self.canvas.near[at + 2] <= depth { fx } else { 0.0 }
+            sum += (l + c + r) * much
+        }
+        return (sum * 0.25, fade)
+    }
+}
+
+impl Near {
+    // The number of the block at a place in a tile, or -1 if none was sent there.
+    fn at(mut self, t: Blocks, x: i32, y: i32, z: i32) -> i64 {
+        if x < 0 or z < 0 or x >= TILE_BLOCKS or z >= TILE_BLOCKS or y < 0 or usize.wrap(y) >= t.high { return -1 }
+        let k = usize.wrap(y % 3)
+        let (from, to) = (t.rows[usize.wrap(y)], t.rows[usize.wrap(y) + 1])
+        if self.has[k] != i64(y) {
+            self.has[k] = i64(y)
+            for b in from..to { self.grids[k * TILE * TILE + usize(u16_le(t.b, t.spots_at + usize(b) * 2))] = b }
+        }
+        // What's left there from another layer or tile isn't one of this layer's, or isn't at this place.
+        let spot = usize.wrap(z * TILE_BLOCKS + x)
+        let b = self.grids[k * TILE * TILE + spot]
+        return if b >= from and b < to and usize(u16_le(t.b, t.spots_at + usize(b) * 2)) == spot { i64(b) } else { -1 }
+    }
+}
+
+// The colours of a picture: one for each pixel, and for those with several faces in them one for each of its places too.
+struct Colors {
+    whole: List<u32>
+    // Which of `parts` a pixel has, plus one, or 0.
+    split: List<u32>
+    parts: List<[u32; 4]>
+}
+
+impl Colors {
+    fn new() -> Colors {
+        return Colors { whole: [0; WIDE * BAND], split: [0; WIDE * BAND], parts: [] }
+    }
+
+    // Lays a surface that light goes through over some of a pixel's places. The last byte of its colour is how solid it is,
+    // times the share of the pixel that it covers.
+    fn lay(mut self, at: usize, over: u32, mask: u8) {
+        let solid = f32.nearest(over >> 24) / 255.0
+        if self.split[at] == 0 {
+            self.whole[at] = laid(self.whole[at], over, solid)
+            return
+        }
+        let i = usize(self.split[at]) - 1
+        let each = (solid * 4.0 / places_in(mask)).min(1.0)
+        for k in 0usize..4 {
+            if u32(mask) >> u32.wrap(k) & 1 != 0 { self.parts[i][k] = laid(self.parts[i][k], over, each) }
+        }
+    }
+
+    // One colour for each pixel in the end.
+    fn done(mut self) {
+        for at in 0..WIDE * BAND {
+            if self.split[at] == 0 { continue }
+            let p = self.parts[usize(self.split[at]) - 1]
+            self.whole[at] = packed((unpacked(p[0]) + unpacked(p[1]) + unpacked(p[2]) + unpacked(p[3])) * splat(0.25), 255)
+        }
+    }
+}
+
+// A picture as it's being drawn.
+struct Work {
+    canvas: Canvas
+    faces: List<Face>
+    // Those that light goes through, which come last.
+    clear: List<Face>
+    // How far across, down and off a block's length each way in the world goes.
+    east: f32x4
+    above: f32x4
+    south: f32x4
+    near: f32
+    leaves: f32
+    pixel: f32
+    // How many pixels something is wide at a distance as long as it, and a bit more.
+    lens: f32
+}
+
+impl Work {
+    fn new(s: Sight, air: Air) -> Work {
+        let half_wide = f64.nearest(u64(WIDE)) * 0.5
+        let half_high = f64.nearest(u64(HIGH * SAMPLES)) * 0.5
+        let across = half_wide / (s.slope * f64.nearest(u64(WIDE)) / f64.nearest(u64(HIGH)))
+        let down = half_high / s.slope
+        var axes: [[f32; 4]; 3] = [[0.0; 4]; 3]
+        for k in 0usize..3 { axes[k] = [near32(s.right[k] * across + s.forward[k] * half_wide), near32(s.forward[k] * half_high - s.up[k] * down), near32(s.forward[k]), 0.0] }
+        return Work {
+            canvas: Canvas.picture(), faces: [], clear: [], east: f32x4.load_array(axes[0]), above: f32x4.load_array(axes[1]), south: f32x4.load_array(axes[2]), near: near32(s.near), leaves: air.leaves, pixel: air.pixel, lens: near32(down / 4.0 * 1.6),
+        }
+    }
+
+    // Keeps a face that light goes through for later. The top of calm water joins the block of it to the west.
+    fn lay(mut self, face: Face, q: Quad) {
+        let n = self.clear.len()
+        if n > 0 and q.water and q.dir == 1 and q.at[0][1] == q.at[2][1] and q.at[1][1] == q.at[3][1] {
+            let l = self.clear[n - 1]
+            if l.quad == face.quad and l.light == face.light and l.more < 63 and l.cell + u32(l.more) + 1 == face.cell and face.cell & 63 != 0 {
+                self.clear[n - 1].more += 1
+                return
+            }
+        }
+        self.clear.push(face)
+    }
+
+    // Whether something `far` across around a place can't be in the band that's being drawn.
+    fn misses(self, x: f32, y: f32, z: f32, far: f32) -> bool {
+        let p = self.put(x, y, z)
+        let w = p[2]
+        if w < -far { return true }
+        if w < far * 2.0 + self.near { return false }
+        let (across, down) = (far * self.lens, far * self.lens * 4.0)
+        let (top, bottom) = (f32.nearest(u32.wrap(self.canvas.top)), f32.nearest(u32.wrap(self.canvas.top + self.canvas.rows)))
+        return p[0] < -across or p[0] > 1200.0 * w + across or p[1] < top * w - down or p[1] > bottom * w + down
+    }
+
+    fn put(self, x: f32, y: f32, z: f32) -> f32x4 {
+        return self.east * splat(x) + self.above * splat(y) + self.south * splat(z)
+    }
+
+    // Draws a face with its corners put on the screen, or what's left of it before the eye.
+    fn draw(mut self, given: [f32x4; 4], id: u32, paints: Paintbox, holes: Holes?) -> bool {
+        let w = [given[0][2], given[1][2], given[2][2], given[3][2]]
+        if w[0] >= self.near and w[1] >= self.near and w[2] >= self.near and w[3] >= self.near { return self.draw_whole(given, id, paints, holes) }
+        if w[0] < self.near and w[1] < self.near and w[2] < self.near and w[3] < self.near { return false }
+        // It's cut off where it comes too near, which leaves three to five corners.
+        var out: List<(f32x4, f32, f32)> = []
+        for i in 0usize..4 {
+            let k = (i + 1) & 3
+            let (u0, v0, u1, v1) = if let h = holes { (h.u[i], h.v[i], h.u[k], h.v[k]) } else { (0.0f32, 0.0f32, 0.0f32, 0.0f32) }
+            if w[i] >= self.near { out.push((given[i], u0, v0)) }
+            if (w[i] >= self.near) != (w[k] >= self.near) {
+                let t = (self.near - w[i]) / (w[k] - w[i])
+                out.push((blend(given[i], given[k], t), u0 + (u1 - u0) * t, v0 + (v1 - v0) * t))
+            }
+        }
+        var shows = false
+        for k in 1..out.len() - 1 {
+            if k % 2 == 0 { continue }
+            let four = [0usize, k, k + 1, (k + 2).min(out.len() - 1)]
+            var part = holes
+            if let h = mut part {
+                h.u = four.map(|n| out[n].1)
+                h.v = four.map(|n| out[n].2)
+            }
+            if self.draw_whole(four.map(|n| out[n].0), id, paints, part) { shows = true }
+        }
+        return shows
+    }
+
+    fn draw_whole(mut self, p: [f32x4; 4], id: u32, paints: Paintbox, holes: Holes?) -> bool {
+        let z = [1.0 / p[0][2], 1.0 / p[1][2], 1.0 / p[2][2], 1.0 / p[3][2]]
+        let x = [p[0][0] * z[0], p[1][0] * z[1], p[2][0] * z[2], p[3][0] * z[3]]
+        let y = [p[0][1] * z[0], p[1][1] * z[1], p[2][1] * z[2], p[3][1] * z[3]]
+        if let h = holes { return self.canvas.face_with_holes(x, y, z, id, paints, h) }
+        return self.canvas.face(x, y, z, id)
+    }
+}
+
+impl Painter {
+    pub fn new(paints: own Shared<Paintbox>) -> Painter {
+        var p = Painter { paints: paints, quads: [], kinds: [], known: Map(), biomes: Map(), pattern: Pattern.new(), walls: [0; 65536], calm: [[0; 12]; 3] }
+        for fluid in [1usize, 2] {
+            let layer = p.paints.value.still[fluid]
+            for i in 0usize..12 {
+                p.calm[fluid][i] = u32.wrap(p.quads.len())
+                p.quads.push(fluid_side(fluid == usize(LAVA), i % 6, u32.wrap(layer.max(0)), if i > 5 { 0.875 } else { 1.0 }))
+            }
+        }
+        return p
+    }
+
+    fn know(mut self, id: u16) -> u32 {
+        if let k = self.known.get(id) { return k }
+        let made = self.paints.value.know(id, mut self.quads)
+        let k = u32.wrap(self.kinds.len())
+        self.kinds.push(made)
+        self.known.insert(id, k)
+        return k
+    }
+
+    fn tints(mut self, name: String) -> Tints {
+        if let t = self.biomes.get(name) { return t }
+        let t = self.paints.value.biome(name)
+        self.biomes.insert(name.copy(), t)
+        return t
+    }
+
+    /// Draws a picture, as a JPEG. Nothing if there's nothing here at all to draw it from.
+    pub fn draw(mut self, given: own Scene) -> List<u8> {
+        var s = given
+        if s.sight.walks { self.free(mut s) }
+        // How far the land that's here goes without a gap. If more should have come, the haze hides where it ends.
+        let reach = reach_of(s)
+        let air = Air.new(s, reach)
+        var tiles = self.read_tiles(s)
+        let covered = cover(mut tiles)
+        var land = self.read_land(s, covered)
+        var work = Work.new(s.sight, air)
+        let sunny = s.light.has_sun and (s.light.sun[0] > 0.0 or s.light.sun[1] > 0.0)
+        if sunny { land.cast(s.light.to_sun) }
+        land.settle()
+        var near = Near { grids: [0; TILE * TILE * 3], has: [-1; 3] }
+        var shadow = if sunny and s.sight.far < 620.0 and not tiles.is_empty() { some(Shadow.new(s.sight, s.light.to_sun)) } else { none }
+        if let m = mut shadow {
+            for i in 0..tiles.len() { self.cast_tile(tiles[i], mut m, s.light.to_sun) }
+        }
+        let known = self.quads.len()
+        var out: List<u8> = []
+        out.reserve(WIDE * HIGH * 3)
+        for band in 0..BANDS {
+            work.canvas.move_to(band)
+            work.faces.clear()
+            work.clear.clear()
+            for i in 0..tiles.len() {
+                let half = 32.0 * f32.nearest(tiles[i].size)
+                let up = f32.nearest(u32.wrap(tiles[i].high)) * f32.nearest(tiles[i].size) * 0.5
+                if work.misses(tiles[i].ox + half, tiles[i].oy + up, tiles[i].oz + half, (half * half * 2.0 + up * up).sqrt() + 4.0) { continue }
+                near.has = [-1; 3]
+                if tiles[i].size > 1 { self.draw_coarse(tiles[i], i, mut work, land, air) } else { self.draw_tile(tiles[i], i, mut near, mut work, land, air) }
+            }
+            draw_land(land, covered, mut work, air, self.paints.value)
+            var pixels = Colors.new()
+            self.color(s, air, land, tiles, work, shadow, mut pixels)
+            if not work.clear.is_empty() { self.lay_clear(s, air, land, tiles, work, shadow, mut pixels) }
+            pixels.done()
+            for p in pixels.whole {
+                out.push(u8.wrap(p))
+                out.push(u8.wrap(p >> 8))
+                out.push(u8.wrap(p >> 16))
+            }
+            // Those of running water are only this band's.
+            self.quads.truncate(known)
+        }
+        return encode(WIDE, HIGH, 3, out, QUALITY, Sampling.S444, true)
+    }
+
+    // Puts someone whose eyes would be inside a block or in rock on top of the ground there, as the page does. Else they'd
+    // see the world from its hollow side.
+    fn free(mut self, s: mut Scene) {
+        let (x, y, z) = (i32.saturate(s.sight.eye[0].floor()), i32.saturate(s.sight.eye[1].floor()), i32.saturate(s.sight.eye[2].floor()))
+        let i = s.tiles.position(|t| t.0 == 0 and t.1 == x >> 6 and t.2 == z >> 6) else return
+        let bytes = match decompress(s.tiles[i].3.value.body, Format.Gzip, 1 << 26) {
+            ok(b) => b,
+            err(_) => return,
+        }
+        let t = self.read_tile(bytes, 0, x >> 6, z >> 6, s, Swamp.new()) else return
+        // Up from their eyes, the first solid block there is shows its underside if they're in the open.
+        var is_stuck = false
+        var top: i32? = none
+        for layer in 0..t.high {
+            for b in t.rows[layer]..t.rows[layer + 1] {
+                let at = usize(b)
+                if i32(u16_le(t.b, t.spots_at + at * 2)) != (z & 63) * 64 + (x & 63) or not self.kinds[kind_at(t, i64(b))].solid { continue }
+                let here = t.floor + i32.wrap(layer)
+                if here >= y and top == none { is_stuck = here == y or t.b[t.masks_at + at] & 1 == 0 }
+                if here >= y { top = some(here) }
+            }
+        }
+        if not is_stuck { return }
+        let up = f64((top ?? y) + 1) + 1.62 - s.sight.eye[1]
+        s.sight.eye[1] += up
+        s.sight.middle[1] += up
+    }
+
+    fn read_tiles(mut self, s: Scene) -> List<Blocks> {
+        var out: List<Blocks> = []
+        let swamp = Swamp.new()
+        for (level, x, z, a) in s.tiles {
+            if a.value.body.is_empty() { continue }
+            if let ok(bytes) = decompress(a.value.body, Format.Gzip, 1 << 26) {
+                if let t = self.read_tile(bytes, level, x, z, s, swamp) { out.push(t) }
+            }
+        }
+        return out
+    }
+
+    fn read_tile(mut self, b: own List<u8>, level: usize, x: i32, z: i32, s: Scene, swamp: Swamp) -> Blocks? {
+        if b.len() < 28 or u32_le(b, 0) != 0x314E5553 { return none }
+        let size = 1i32 << u32.wrap(level)
+        let high = usize(u32_le(b, 8))
+        let blocks = usize(u32_le(b, 12))
+        let palette = usize(u32_le(b, 24))
+        let palette_at = 28 + high * 4
+        let kinds_at = palette_at + palette * 2
+        let spots_at = kinds_at + blocks * 2
+        let masks_at = spots_at + blocks * 2
+        let lights_at = masks_at + blocks
+        let shades_at = lights_at + usize(u32_le(b, 20))
+        let biomes_at = shades_at + usize(u32_le(b, 16))
+        if biomes_at + 577 > b.len() { return none }
+        var kinds: List<u32> = []
+        for i in 0..palette { kinds.push(self.know(u16_le(b, palette_at + i * 2))) }
+        var rows: List<u32> = [0]
+        var lights: List<u32> = []
+        var shades: List<u32> = []
+        var (light, shade) = (0u32, 0u32)
+        for y in 0..high {
+            lights.push(light)
+            shades.push(shade)
+            let from = rows[y]
+            rows.push(from + u32_le(b, 28 + y * 4))
+            for i in from..rows[y + 1] {
+                if self.kinds[usize(kinds[usize(u16_le(b, kinds_at + usize(i) * 2))])].solid {
+                    let n = sides_in(b[masks_at + usize(i)])
+                    light += n
+                    shade += n
+                } else {
+                    light += 1
+                }
+            }
+        }
+        if usize(rows[high]) != blocks or usize(light) != usize(u32_le(b, 20)) { return none }
+        var tints: List<Tints> = []
+        for n in names_in(b, biomes_at + 576) { tints.push(self.tints(n)) }
+        var one: [f32x4; 5] = [splat(1.0); 5]
+        var same = [true; 5]
+        var grid: List<f32x4> = [splat(1.0); COLORS * COLORS * 5]
+        if not tints.is_empty() {
+            for k in 1usize..5 {
+                for i in 0..COLORS * COLORS {
+                    let (gx, gz) = (i % COLORS, i / COLORS)
+                    let n = usize(b[biomes_at + (gz + 3) * 24 + gx + 3])
+                    let t = tints[if n < tints.len() { n } else { 0 }]
+                    let c = if k == 1 and t.swamp { swamp.color((x * 64 + i32.wrap(gx) * 4 - 2) * size, (z * 64 + i32.wrap(gz) * 4 - 2) * size) } else { f32x4.load_array(t.of[k - 1]) }
+                    grid[k * COLORS * COLORS + i] = c
+                    if i == 0 { one[k] = c } else if c != one[k] { same[k] = false }
+                }
+            }
+        }
+        let floor = i32.wrap(u32_le(b, 4))
+        let eye = s.sight.eye
+        return some(Blocks {
+            x: x * 64 * size, z: z * 64 * size, size: size, floor: floor, high: high, b: b, rows: rows, lights: lights, shades: shades, kinds: kinds, kinds_at: kinds_at, spots_at: spots_at, masks_at: masks_at, lights_at: lights_at, shades_at: shades_at,
+            one: one, same: same, grid: grid, ox: near32(f64(x * 64 * size) - eye[0]), oy: near32(f64(floor) - eye[1]), oz: near32(f64(z * 64 * size) - eye[2]), edges: 0,
+        })
+    }
+
+    fn read_land(mut self, s: Scene, covered: Map<(i32, i32), i32>) -> Land {
+        var sheets: List<Sheet> = []
+        let roofed = s.realm.is_roofed()
+        for (x, z, a) in s.overviews {
+            if a.value.body.is_empty() { continue }
+            let bytes = match decompress(a.value.body, Format.Gzip, 1 << 24) {
+                ok(b) => b,
+                err(_) => continue,
+            }
+            let o = read_overview(bytes, self.paints.value) else { continue }
+            var fresh: List<u16> = []
+            o.each_top(|id| {
+                if self.walls[usize(id)] == 0 and not fresh.contains(id) { fresh.push(id) }
+            })
+            for id in fresh { self.walls[usize(id)] = if usize(id) >= self.paints.value.flags.len() { 1 } else if let c = self.paints.value.wall_color(id) { packed(f32x4.load_array(c), 255) } else { 1 } }
+            // Which of its tiles have no blocks here, and how near the nearest of them is.
+            var shown = [false; 64]
+            var nearest = 1.0e9
+            let across = s.sight.slope * f64.nearest(u64(WIDE)) / f64.nearest(u64(HIGH))
+            for t in 0usize..64 {
+                let (tx, tz) = (x * REGION + i32.wrap(t % 8) * 64, z * REGION + i32.wrap(t / 8) * 64)
+                let has_blocks = covered.contains((tx >> 6, tz >> 6))
+                let off = off_by(s.sight, f64(tx), f64(tz), 64.0)
+                if has_blocks {
+                    // Their shadows, and the colour of their water from far off, still come from here. Where the world is cut
+                    // open, what stands in each column does too.
+                    nearest = nearest.min(if roofed { off } else { off.max(FINE_TO) * 1.01 })
+                    shown[t] = true
+                } else if sees(s.sight, across, f64(tx), f64(tz), 64.0, 8.0) {
+                    nearest = nearest.min(off)
+                    shown[t] = true
+                }
+            }
+            let grain = if nearest < FINE_TO { 1 } else if nearest < FINE_TO * 2.0 { 2 } else if nearest < FINE_TO * 4.0 { 4 } else { 8 }
+            sheets.push(Sheet.new(o, self.paints.value, self.walls, x, z, grain, shown, s.realm.level(), roofed))
+        }
+        return Land.new(sheets, s.regions, s.realm.level(), roofed)
+    }
+
+    // Goes through a tile's blocks from the top down, as the highest hide the most, and draws every side that shows.
+    fn draw_tile(mut self, t: Blocks, number: usize, near: mut Near, work: mut Work, land: Land, air: Air) {
+        var y = t.high
+        while y > 0 {
+            y -= 1
+            if t.rows[y] == t.rows[y + 1] { continue }
+            let by = t.oy + f32.nearest(u32.wrap(y))
+            var light = usize(t.lights[y])
+            var shade = usize(t.shades[y])
+            for i in t.rows[y]..t.rows[y + 1] {
+                let at = usize(i)
+                let k = usize(t.kinds[usize(u16_le(t.b, t.kinds_at + at * 2))])
+                let mask = t.b[t.masks_at + at]
+                let spot = u32(u16_le(t.b, t.spots_at + at * 2))
+                let cell = spot | u32.wrap(y) << 12 | u32.wrap(number) << 24
+                let (x, z) = (i32.wrap(spot & 63), i32.wrap(spot >> 6))
+                let (bx, bz) = (t.ox + f32.nearest(x), t.oz + f32.nearest(z))
+                let solid = self.kinds[k].solid
+                if work.misses(bx + 0.5, by + 0.5, bz + 0.5, 1.1) {
+                    light += if solid { usize(sides_in(mask)) } else { 1 }
+                    if solid { shade += usize(sides_in(mask)) }
+                    continue
+                }
+                var lights: [u8; 6] = [0; 6]
+                var shades: [u8; 6] = [255; 6]
+                if solid {
+                    for d in 0usize..6 {
+                        if u32(mask) >> u32.wrap(d) & 1 == 0 { continue }
+                        lights[d] = t.b[t.lights_at + light]
+                        shades[d] = t.b[t.shades_at + shade]
+                        light += 1
+                        shade += 1
+                    }
+                } else {
+                    lights = [t.b[t.lights_at + light]; 6]
+                    light += 1
+                }
+                if air.is_cut and is_planed(land, t.x + x, t.z + z, t.floor + i32.wrap(y), self.kinds[k].glow > 0) { continue }
+                if self.kinds[k].fluid != NO_FLUID {
+                    self.draw_fluid(t, number, k, i64(i), x, i32.wrap(y), z, mask, lights[0], mut near, mut work)
+                    if self.kinds[k].plain { continue }
+                }
+                let looks = self.kinds[k].looks.len()
+                if looks == 0 { continue }
+                let (first, end) = self.kinds[k].looks[pick(t.x + x, t.floor + i32.wrap(y), t.z + z, looks)]
+                let glow = self.kinds[k].glow
+                if t.edges != 0 and solid and mask & 2 != 0 { self.hang(t, number, k, x, i32.wrap(y), z, mask, mut work, air) }
+                for n in first..end {
+                    let q = self.quads[usize(n)]
+                    if q.cull != NO_SIDE and u32(mask) >> u32(q.cull) & 1 == 0 { continue }
+                    // Only what faces the eye.
+                    let toward = q.out[0] * (bx + q.at[0][0]) + q.out[1] * (by + q.at[0][1]) + q.out[2] * (bz + q.at[0][2])
+                    if toward >= 0.0 { continue }
+                    if let w = q.wall {
+                        let go = STEP[usize(q.cull)]
+                        if self.is_behind(t, k, w.side, w.a0, w.a1, w.b0, w.b1, near.at(t, x + go[0], i32.wrap(y) + go[1], z + go[2])) { continue }
+                    }
+                    let side = if q.cull != NO_SIDE { usize(q.cull) } else { usize(q.dir) }
+                    var lit = lights[side]
+                    if q.glow { lit = lit | 15 } else if glow > 0 { lit = (lit & 240) | (lit & 15).max(glow) }
+                    var inner = false
+                    if self.kinds[k].leaves and q.cull != NO_SIDE {
+                        let go = STEP[usize(q.cull)]
+                        let b = near.at(t, x + go[0], i32.wrap(y) + go[1], z + go[2])
+                        inner = b >= 0 and self.kinds[kind_at(t, b)].leaves
+                        // Between two leaves there's only something to see through the holes of those close by.
+                        if inner and bx * bx + by * by + bz * bz > work.leaves * work.leaves { continue }
+                    }
+                    let face = Face { cell: cell, quad: n, light: lit, shade: if solid and q.cull != NO_SIDE { shades[side] } else { 255 }, more: 0 }
+                    self.draw_quad(q, face, bx, by, bz, t.x + x, t.z + z, mut work)
+                }
+            }
+        }
+    }
+
+    // A tile whose cells are several blocks wide holds nothing but whole cubes: `coarse` in web/src/mesh.ts.
+    fn draw_coarse(self, t: Blocks, number: usize, work: mut Work, land: Land, air: Air) {
+        let wide = f32.nearest(t.size)
+        var y = t.high
+        while y > 0 {
+            y -= 1
+            var light = usize(t.lights[y])
+            var shade = usize(t.shades[y])
+            for i in t.rows[y]..t.rows[y + 1] {
+                let at = usize(i)
+                let k = usize(t.kinds[usize(u16_le(t.b, t.kinds_at + at * 2))])
+                let mask = t.b[t.masks_at + at]
+                let spot = u32(u16_le(t.b, t.spots_at + at * 2))
+                let (x, z) = (i32.wrap(spot & 63), i32.wrap(spot >> 6))
+                let (solid, plain, glow) = (self.kinds[k].solid, self.kinds[k].plain, self.kinds[k].glow)
+                let mine: u8 = if solid { 0 } else { t.b[t.lights_at + light] }
+                if not solid { light += 1 }
+                let first_light = light
+                let first_shade = shade
+                if solid {
+                    light += usize(sides_in(mask))
+                    shade += usize(sides_in(mask))
+                }
+                if air.is_cut and is_planed(land, t.x + x * t.size + t.size / 2, t.z + z * t.size + t.size / 2, t.floor + i32.wrap(y) * t.size - t.size, glow > 0) { continue }
+                let (bx, bz) = (t.ox + f32.nearest(x) * wide, t.oz + f32.nearest(z) * wide)
+                // Its foot and its top, half a cell lower than they are so that it's level with the finer ones on average.
+                let from = f32.nearest(t.floor) + f32.nearest(u32.wrap(y)) * wide
+                let (low, high) = (lowered(from, wide, plain, air.sea) - near32(air.eye[1]), lowered(from + wide - (if plain and mask & 2 != 0 { 0.125 } else { 0.0 }), wide, plain, air.sea) - near32(air.eye[1]))
+                if work.misses(bx + wide * 0.5, (low + high) * 0.5, bz + wide * 0.5, wide * (if t.edges != 0 { 3.6 } else { 1.0 })) { continue }
+                if t.edges != 0 and not plain and mask & 2 != 0 { self.hang(t, number, k, x, i32.wrap(y), z, mask, mut work, air) }
+                var n = 0usize
+                for d in 0usize..6 {
+                    if u32(mask) >> u32.wrap(d) & 1 == 0 { continue }
+                    var lit = if solid { t.b[t.lights_at + first_light + n] } else { mine }
+                    let open = if solid { t.b[t.shades_at + first_shade + n] } else { 255 }
+                    n += 1
+                    if glow > 0 { lit = (lit & 240) | (lit & 15).max(glow) }
+                    let quad = if plain { self.calm[usize(self.kinds[k].fluid)][d] } else { self.kinds[k].far[d] }
+                    if quad == NO_LAYER { continue }
+                    // Only what faces the eye.
+                    let hidden = match d {
+                        0 => low <= 0.0,
+                        1 => high >= 0.0,
+                        2 => bz <= 0.0,
+                        3 => bz + wide >= 0.0,
+                        4 => bx <= 0.0,
+                        _ => bx + wide >= 0.0,
+                    }
+                    if hidden { continue }
+                    self.draw_side(self.quads[usize(quad)], Face { cell: cell_at(x, y, z, number), quad: quad, light: lit, shade: open, more: 0 }, bx, bz, wide, low, high, mut work)
+                }
+            }
+        }
+    }
+
+    // Draws a side of a cube that's `wide` across, from `low` to `high`.
+    fn draw_side(self, q: Quad, face: Face, x: f32, z: f32, wide: f32, low: f32, high: f32, work: mut Work) {
+        if q.pass == TRANSLUCENT {
+            work.lay(face, q)
+            return
+        }
+        let four = q.at.map(|c| work.put(x + c[0] * wide, if c[1] > 0.5 { high } else { low }, z + c[2] * wide))
+        let id = u32.wrap(work.faces.len() + 1)
+        if work.draw(four, id, self.paints.value, none) { work.faces.push(face) }
+    }
+
+    // Closes the gap at the edge of a tile where the next one is of another level, a little lower or higher: under the top of
+    // each block there whose side is covered hangs a curtain of the same colour.
+    fn hang(self, t: Blocks, number: usize, k: usize, x: i32, y: i32, z: i32, mask: u8, work: mut Work, air: Air) {
+        let last = TILE_BLOCKS - 1
+        let wide = f32.nearest(t.size)
+        for (d, on_edge) in [(2usize, z == 0), (3, z == last), (4, x == 0), (5, x == last)] {
+            if not on_edge or t.edges >> u32.wrap(d - 2) & 1 == 0 or u32(mask) >> u32.wrap(d) & 1 != 0 { continue }
+            let quad = self.kinds[k].far[d]
+            if quad == NO_LAYER { continue }
+            let (bx, bz) = (t.ox + f32.nearest(x) * wide, t.oz + f32.nearest(z) * wide)
+            if (d == 2 and bz <= 0.0) or (d == 3 and bz + wide >= 0.0) or (d == 4 and bx <= 0.0) or (d == 5 and bx + wide >= 0.0) { continue }
+            let top = f32.nearest(t.floor) + f32.nearest(y + 1) * wide
+            let high = (if t.size > 1 { lowered(top, wide, false, air.sea) } else { top }) - near32(air.eye[1])
+            let face = Face { cell: cell_at(x, usize.wrap(y), z, number), quad: quad, light: 240, shade: 255, more: 0 }
+            self.draw_side(self.quads[usize(quad)], face, bx, bz, wide, high - (if t.size > 1 { wide * 3.0 } else { 4.0 }), high, mut work)
+        }
+    }
+
+    fn draw_quad(self, q: Quad, face: Face, bx: f32, by: f32, bz: f32, wx: i32, wz: i32, work: mut Work) {
+        var (x, y, z) = (bx, by, bz)
+        if q.sway > 0.0 {
+            let m = moved(wx, wz, q.sway, q.sink)
+            x += m[0]
+            y += m[1]
+            z += m[2]
+        }
+        if q.pass == TRANSLUCENT {
+            work.lay(face, q)
+            return
+        }
+        let four = q.at.map(|c| work.put(x + c[0], y + c[1], z + c[2]))
+        let id = u32.wrap(work.faces.len() + 1)
+        var holes: Holes? = none
+        if q.pass == CUTOUT {
+            let far = (four[0][2] + four[2][2]) * 0.5
+            let size = f32.nearest(u32.wrap(self.paints.value.size))
+            // Leaves whose holes fill up the further off they are.
+            let full = if q.leafy { smooth(work.leaves * 0.6, work.leaves, far) } else { 0.0 }
+            if full < 0.45 {
+                var level: usize = 0
+                while level + 1 < self.paints.value.levels.len() and far * work.pixel * size > f32.nearest(3u32 << u32.wrap(level)) * 0.5 { level += 1 }
+                holes = some(Holes {
+                    layer: usize(q.layer), level: level.min(3), least: ((0.5 - full) / (1.0 - full)).max(0.02) * 255.0, u: q.at.map(|c| c[0] * q.u[0] + c[1] * q.u[1] + c[2] * q.u[2] + q.u[3]),
+                    v: q.at.map(|c| c[0] * q.v[0] + c[1] * q.v[1] + c[2] * q.v[2] + q.v[3]),
+                })
+            }
+        }
+        if work.draw(four, id, self.paints.value, holes) { work.faces.push(face) }
+    }
+
+    // Whether the block beside a side covers all of it: `isBehind` in web/src/mesh.ts.
+    fn is_behind(self, t: Blocks, k: usize, side: u8, a0: i32, a1: i32, b0: i32, b1: i32, beside: i64) -> bool {
+        if beside < 0 { return false }
+        let o = kind_at(t, beside)
+        if o == k { return self.kinds[o].alike.any(|w| w.side == side ^ 1 and w.a0 <= a0 and w.a1 >= a1 and w.b0 <= b0 and w.b1 >= b1) }
+        return self.kinds[o].walls.any(|w| w.side == side ^ 1 and w.a0 <= a0 and w.a1 >= a1 and w.b0 <= b0 and w.b1 >= b1)
+    }
+
+    // Fluids: `fluid` in web/src/mesh.ts, with the same names for the same things.
+
+    fn height(self, t: Blocks, b: i64, x: i32, y: i32, z: i32, near: mut Near) -> f32 {
+        let k = kind_at(t, b)
+        let mask = t.b[t.masks_at + usize.wrap(b)]
+        if mask & (if self.kinds[k].plain { 2u8 } else { 64u8 }) == 0 {
+            let over = near.at(t, x, y + 1, z)
+            if over < 0 or self.kinds[kind_at(t, over)].fluid == self.kinds[k].fluid { return 1.0 }
+        }
+        return f32(self.kinds[k].amount) / 9.0
+    }
+
+    // How high the fluid is beside one: 0 for a place it could run into, and -1 for one it couldn't.
+    fn beside(self, t: Blocks, fluid: u8, mine: f32, open: bool, x: i32, y: i32, z: i32, near: mut Near) -> f32 {
+        let b = near.at(t, x, y, z)
+        if b >= 0 {
+            let k = kind_at(t, b)
+            if self.kinds[k].fluid == fluid { return self.height(t, b, x, y, z, mut near) }
+            return if self.kinds[k].solid or self.kinds[k].blocks { -1.0 } else { 0.0 }
+        }
+        if open { return 0.0 }
+        // The server doesn't say what's past the tile's edge, so the fluid goes on as it is.
+        if x < 0 or z < 0 or x >= TILE_BLOCKS or z >= TILE_BLOCKS { return mine }
+        let over = near.at(t, x, y + 1, z)
+        return if over >= 0 and self.kinds[kind_at(t, over)].solid { 8.0 / 9.0 } else { 1.0 }
+    }
+
+    // The height of a corner, from the four places that meet there. Full ones count for ten.
+    fn average(self, t: Blocks, fluid: u8, mine: f32, a: f32, b: f32, x: i32, y: i32, z: i32, dx: i32, dz: i32, near: mut Near) -> f32 {
+        if a >= 1.0 or b >= 1.0 { return 1.0 }
+        var all = [mine, a, b, -1.0f32]
+        if a > 0.0 or b > 0.0 {
+            let (px, pz, bit) = if a > 0.0 { (x, z + dz, if dx < 0 { 16u8 } else { 32u8 }) } else { (x + dx, z, if dz < 0 { 4u8 } else { 8u8 }) }
+            let next = near.at(t, px, y, pz)
+            let open = next >= 0 and t.b[t.masks_at + usize.wrap(next)] & bit != 0
+            all[3] = self.beside(t, fluid, mine, open, x + dx, y, z + dz, mut near)
+            if all[3] >= 1.0 { return 1.0 }
+        }
+        var sum: f32 = 0.0
+        var count: f32 = 0.0
+        for h in all {
+            if h < 0.0 { continue }
+            let much: f32 = if h >= 0.8 { 10.0 } else { 1.0 }
+            sum += h * much
+            count += much
+        }
+        return sum / count
+    }
+
+    fn draw_fluid(mut self, t: Blocks, number: usize, k: usize, b: i64, x: i32, y: i32, z: i32, mask: u8, light: u8, near: mut Near, work: mut Work) {
+        let (fluid, plain, covers) = (self.kinds[k].fluid, self.kinds[k].plain, self.kinds[k].covers)
+        if self.paints.value.still[usize(fluid)] < 0 { return }
+        // The sides where it shows: not against its own kind, nor behind its own block's walls.
+        var shows = mask & 63
+        if not plain {
+            shows = if mask & 64 != 0 { 2 } else { 0 }
+            for d in 0usize..6 {
+                let bit = u8.wrap(1u32 << u32.wrap(d))
+                if d == 1 or mask & bit == 0 or covers & bit != 0 { continue }
+                let n = near.at(t, x + STEP[d][0], y + STEP[d][1], z + STEP[d][2])
+                if if n < 0 { mask & 64 != 0 } else { self.kinds[kind_at(t, n)].fluid != fluid } { shows |= bit }
+            }
+            if covers & 2 != 0 { shows = shows & 253 }
+        }
+        if shows == 0 { return }
+        let calm_top = plain and mask & 63 == 2 and self.kinds[k].amount == 8
+        let mine = if calm_top { 8.0f32 / 9.0 } else { self.height(t, b, x, y, z, mut near) }
+        if mine < 1.0 and shows & 2 == 0 and covers & 2 == 0 and shows & 60 != 0 { shows |= 2 }
+        var corners: [f32; 4] = [1.0; 4]
+        if calm_top { corners = [mine; 4] }
+        if mine < 1.0 and not calm_top {
+            let n = self.beside(t, fluid, mine, mask & 4 != 0, x, y, z - 1, mut near)
+            let s = self.beside(t, fluid, mine, mask & 8 != 0, x, y, z + 1, mut near)
+            let w = self.beside(t, fluid, mine, mask & 16 != 0, x - 1, y, z, mut near)
+            let e = self.beside(t, fluid, mine, mask & 32 != 0, x + 1, y, z, mut near)
+            let calm = mine > 0.88 and n == mine and s == mine and w == mine and e == mine
+            corners = if calm { [mine; 4] } else {
+                [
+                    self.average(t, fluid, mine, n, w, x, y, z, -1, -1, mut near), self.average(t, fluid, mine, n, e, x, y, z, 1, -1, mut near), self.average(t, fluid, mine, s, w, x, y, z, -1, 1, mut near),
+                    self.average(t, fluid, mine, s, e, x, y, z, 1, 1, mut near),
+                ]
+            }
+        }
+        let lava = fluid == LAVA
+        let lit = if lava { light | 15 } else { light }
+        let (bx, by, bz) = (t.ox + f32.nearest(x), t.oy + f32.nearest(y), t.oz + f32.nearest(z))
+        let cell = cell_at(x, usize.wrap(y), z, number)
+        let level = corners.all(|h| (h - corners[0]).abs() < 0.02)
+        for d in 0usize..6 {
+            if u32(shows) >> u32.wrap(d) & 1 == 0 { continue }
+            var quad: u32 = 0
+            if (d == 0) or (level and (mine >= 1.0 or mine > 0.88)) {
+                quad = self.calm[usize(fluid)][if mine >= 1.0 or d == 0 { d } else { d + 6 }]
+            } else {
+                quad = u32.wrap(self.quads.len())
+                self.quads.push(self.poured(lava, d, corners))
+            }
+            let q = self.quads[usize(quad)]
+            let toward = q.out[0] * (bx + q.at[0][0]) + q.out[1] * (by + q.at[0][1]) + q.out[2] * (bz + q.at[0][2])
+            if toward >= 0.0 { continue }
+            self.draw_quad(q, Face { cell: cell, quad: quad, light: lit, shade: 255, more: 0 }, bx, by, bz, 0, 0, mut work)
+        }
+    }
+
+    // A side of a fluid whose top isn't level. `h` is how high it is in the north-west, north-east, south-west and south-east.
+    fn poured(self, lava: bool, d: usize, given: [f32; 4]) -> Quad {
+        let h = given.map(|v| (v * 64.0).floor() / 64.0)
+        let fluid = if lava { 2usize } else { 1 }
+        let still = self.paints.value.still[fluid]
+        let run = self.paints.value.flows[fluid][0]
+        var q = match d {
+            1 => flat([[0.0, h[0], 0.0], [0.0, h[2], 1.0], [1.0, h[3], 1.0], [1.0, h[1], 0.0]], [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]),
+            2 => flat([[1.0, h[1], 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, h[0], 0.0]], [[0.0, 1.0 - h[1]], [0.0, 1.0], [1.0, 1.0], [1.0, 1.0 - h[0]]]),
+            3 => flat([[0.0, h[2], 1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, h[3], 1.0]], [[0.0, 1.0 - h[2]], [0.0, 1.0], [1.0, 1.0], [1.0, 1.0 - h[3]]]),
+            4 => flat([[0.0, h[0], 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, h[2], 1.0]], [[0.0, 1.0 - h[0]], [0.0, 1.0], [1.0, 1.0], [1.0, 1.0 - h[2]]]),
+            _ => flat([[1.0, h[3], 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, h[1], 0.0]], [[0.0, 1.0 - h[3]], [0.0, 1.0], [1.0, 1.0], [1.0, 1.0 - h[1]]]),
+        }
+        q.dir = u8.wrap(d)
+        q.layer = u32.wrap(if d == 1 or run < 0 { still } else { run })
+        q.glow = lava
+        q.water = not lava
+        q.pass = if lava { OPAQUE } else { TRANSLUCENT }
+        q.tint = if lava { PLAIN_TINT } else { WATER_TINT }
+        return q
+    }
+
+    // What the sun sees of a tile. Only the sides that face it are needed, as no light comes in from behind.
+    fn cast_tile(self, t: Blocks, m: mut Shadow, to_sun: [f32; 3]) {
+        let size = f32.nearest(u32.wrap(SHADOW))
+        // Left out if all of it is past the edge.
+        let wide = f32.nearest(t.size)
+        let (high, far) = (f32.nearest(u32.wrap(t.high)) * wide, 64.0 * wide)
+        var (low_u, high_u, low_v, high_v) = (1.0e9f32, -1.0e9f32, 1.0e9f32, -1.0e9f32)
+        for c in 0usize..8 {
+            let p = [t.ox + (if c & 1 != 0 { far } else { 0.0f32 }), t.oy + (if c & 2 != 0 { high } else { 0.0f32 }), t.oz + (if c & 4 != 0 { far } else { 0.0f32 })]
+            let (u, v) = (dot3(p, m.right) * m.scale + m.x, dot3(p, m.up) * m.scale + m.y)
+            low_u = low_u.min(u)
+            high_u = high_u.max(u)
+            low_v = low_v.min(v)
+            high_v = high_v.max(v)
+        }
+        if high_u < 0.0 or high_v < 0.0 or low_u > size or low_v > size { return }
+        var y = t.high
+        while y > 0 {
+            y -= 1
+            for i in t.rows[y]..t.rows[y + 1] {
+                let at = usize(i)
+                let k = usize(t.kinds[usize(u16_le(t.b, t.kinds_at + at * 2))])
+                if self.kinds[k].plain or self.kinds[k].looks.is_empty() { continue }
+                let mask = t.b[t.masks_at + at]
+                let spot = u32(u16_le(t.b, t.spots_at + at * 2))
+                let (x, z) = (i32.wrap(spot & 63), i32.wrap(spot >> 6))
+                let (first, end) = if t.size > 1 { (0u32, 6u32) } else { self.kinds[k].looks[pick(t.x + x, t.floor + i32.wrap(y), t.z + z, self.kinds[k].looks.len())] }
+                let down = (wide - 1.0) * 0.5
+                var base = [t.ox + f32.nearest(x) * wide, t.oy + f32.nearest(u32.wrap(y)) * wide - down, t.oz + f32.nearest(z) * wide]
+                let (cu, cv) = (dot3(base, m.right) * m.scale + m.x, dot3(base, m.up) * m.scale + m.y)
+                let edge = 2.0 * m.scale * wide + 2.0
+                let (du, dv) = (cu - size * 0.5, cv - size * 0.5)
+                if du * du + dv * dv > (0.97 / m.ratio + edge) * (0.97 / m.ratio + edge) { continue }
+                for i_quad in first..end {
+                    let n = if t.size > 1 { self.kinds[k].far[usize(i_quad)] } else { i_quad }
+                    if n == NO_LAYER { continue }
+                    let q = self.quads[usize(n)]
+                    if q.pass == TRANSLUCENT or (q.cull != NO_SIDE and u32(mask) >> u32(q.cull) & 1 == 0) or dot3(q.out, to_sun) <= 0.0 { continue }
+                    if q.sway > 0.0 {
+                        let o = moved(t.x + x, t.z + z, q.sway, q.sink)
+                        base = [t.ox + f32.nearest(x) + o[0], t.oy + f32.nearest(u32.wrap(y)) + o[1], t.oz + f32.nearest(z) + o[2]]
+                    }
+                    var (u, v, d) = ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4])
+                    for c in 0usize..4 {
+                        let p = [base[0] + q.at[c][0] * wide, base[1] + q.at[c][1] * wide, base[2] + q.at[c][2] * wide]
+                        u[c] = dot3(p, m.right) * m.scale + m.x
+                        v[c] = dot3(p, m.up) * m.scale + m.y
+                        d[c] = dot3(p, to_sun)
+                    }
+                    if q.pass == CUTOUT {
+                        let level: usize = if m.scale >= 12.0 { 0 } else if m.scale >= 6.0 { 1 } else { 2 }
+                        let h = Holes {
+                            layer: usize(q.layer), level: level, least: 127.0, u: q.at.map(|c| c[0] * q.u[0] + c[1] * q.u[1] + c[2] * q.u[2] + q.u[3]), v: q.at.map(|c| c[0] * q.v[0] + c[1] * q.v[1] + c[2] * q.v[2] + q.v[3]),
+                        }
+                        _ = m.canvas.face_with_holes(u, v, d, 0, self.paints.value, h)
+                    } else {
+                        _ = m.canvas.face(u, v, d, 0)
+                    }
+                }
+            }
+        }
+    }
+
+    // How much sun reaches a place: by what the sun sees near the middle of the picture, and by the land's shadow past it.
+    // Works out every pixel's colour from what's in it. One that's all of one face is done once, as most are.
+    fn color(self, s: Scene, air: Air, land: Land, tiles: List<Blocks>, work: Work, shadow: Shadow?, pixels: mut Colors) {
+        let across = near32(s.sight.slope * f64.nearest(u64(WIDE)) / f64.nearest(u64(HIGH)))
+        let down = near32(s.sight.slope)
+        let f = s.sight.forward.map(|v| near32(v))
+        let r = s.sight.right.map(|v| near32(v) * across)
+        let u = s.sight.up.map(|v| near32(v) * down)
+        let clear = not work.clear.is_empty()
+        let first = work.canvas.top / SAMPLES
+        for line in 0..BAND {
+            let y = first + line
+            for x in 0..WIDE {
+                var ids: [u32; 4] = [0; 4]
+                for k in 0usize..4 { ids[k] = work.canvas.what[(line * SAMPLES + k) * WIDE + x] }
+                var sum = f32x4.zero()
+                var parts: [u32; 4] = [0; 4]
+                var kinds: usize = 0
+                for k in 0usize..4 {
+                    var seen = false
+                    for i in 0..k {
+                        if ids[i] == ids[k] { seen = true }
+                    }
+                    if seen { continue }
+                    var many: f32 = 0.0
+                    for i in k..4 {
+                        if ids[i] == ids[k] { many += 1.0 }
+                    }
+                    // The way to the middle of the pixel if it's all this one's, or to one of the places where it is.
+                    let (px, py) = if many == 4.0 { (0.5f32, 0.5f32) } else { (ALONG[k], (f32.nearest(u32.wrap(k)) + 0.5) * 0.25) }
+                    let a = (f32.nearest(u32.wrap(x)) + px) / 600.0 - 1.0
+                    let b = 1.0 - (f32.nearest(u32.wrap(y)) + py) / 315.0
+                    let ray = [f[0] + r[0] * a + u[0] * b, f[1] + r[1] * a + u[1] * b, f[2] + r[2] * a + u[2] * b]
+                    let far = if many == 4.0 { 4.0 / (work.canvas.near[line * SAMPLES * WIDE + x] + work.canvas.near[(line * SAMPLES + 1) * WIDE + x] + work.canvas.near[(line * SAMPLES + 2) * WIDE + x] + work.canvas.near[(line * SAMPLES + 3) * WIDE + x]) } else { 1.0 / work.canvas.near[(line * SAMPLES + k) * WIDE + x] }
+                    let c = if ids[k] == 0 {
+                        self.behind_all(air, land, ray)
+                    } else if ids[k] >= LANDS {
+                        self.color_land(air, land, ids[k], ray, far)
+                    } else {
+                        self.color_face(air, land, tiles, work.faces[usize(ids[k]) - 1], shadow, ray, far).0
+                    }
+                    let bright = c.max(f32x4.zero()).min(splat(1.0))
+                    sum = sum + bright * splat(many * 0.25)
+                    kinds += 1
+                    for i in k..4 {
+                        if ids[i] == ids[k] { parts[i] = packed(bright, 255) }
+                    }
+                }
+                let at = line * WIDE + x
+                pixels.whole[at] = packed(sum, 255)
+                if kinds > 1 and clear {
+                    pixels.parts.push(parts)
+                    pixels.split[at] = u32.wrap(pixels.parts.len())
+                }
+            }
+        }
+    }
+
+    // What's there where nothing is drawn: mist over the unexplored, or the sky.
+    fn behind_all(self, air: Air, land: Land, ray: [f32; 3]) -> f32x4 {
+        let long = dot3(ray, ray).sqrt()
+        let look = [ray[0] / long, ray[1] / long, ray[2] / long]
+        if look[1] < -0.0005 {
+            let t = (air.level - near32(air.eye[1])) / look[1]
+            let (x, z) = (look[0] * t, look[2] * t)
+            let (dx, dz) = (x - air.middle[0], z - air.middle[1])
+            let far = (dx * dx + dz * dz).sqrt()
+            // It goes on a bit past where there's nothing but haze.
+            if t > 0.0 and far < air.haze.1 * 1.25 {
+                let (wx, wz) = (air.eye[0] + f64(x), air.eye[2] + f64(z))
+                let (ix, iz) = (i32.saturate(wx.floor()), i32.saturate(wz.floor()))
+                // What should be here and hasn't come is nothing to tell anyone of, so it's all haze.
+                if land.is_late(ix, iz) { return haze(air, look) }
+                let edge = land.explored(near32(wx), near32(wz))
+                if edge <= (if air.is_void { 3.9f32 } else { 0.8f32 }) {
+                    let y = air.level - near32(air.eye[1])
+                    let c = air.finish(self.pattern, f32x4.zero(), x, y, z, 0.0)
+                    if not air.is_void or edge <= 0.0 { return c }
+                    // Between islands there's no ground for it to lie on, so it thins out into the sky below.
+                    let (px, pz) = air.placed(x, z)
+                    let wide = t * air.pixel * 2.0
+                    let n = self.pattern.at(px / 311.0, pz / 311.0, wide / 311.0)[2] * 0.6 + self.pattern.at(pz / 97.0, px / 97.0, wide / 97.0)[2] * 0.4
+                    return blend(c, air.sky_at(look[0], look[1], look[2]), smooth(0.0, 1.0, power((edge / 3.9).min(1.0), 0.35 + 2.05 * n)))
+                }
+                // What's deep underground is never sent, so this is a hole that's too deep to see the end of.
+                if not air.is_void { return air.finish(self.pattern, if air.is_cut { f32x4.load_array([0.09, 0.0588, 0.0612, 1.0]) } else { f32x4.load_array([0.028, 0.03, 0.036, 1.0]) }, x, air.level - near32(air.eye[1]), z, 4.0) }
+            }
+        }
+        return sky_color(air, look)
+    }
+
+    // One pixel of a texture's layer at one of its sizes, eased between the four around a place.
+    fn texel(self, layer: u32, level: usize, u: f32, v: f32) -> f32x4 {
+        let size = self.paints.value.size >> level
+        let first = self.paints.value.levels[level] + usize(layer) * size * size * 4
+        let most = f32.nearest(u32.wrap(size))
+        let (x, y) = ((u * most - 0.5).max(0.0).min(most - 1.0), (v * most - 0.5).max(0.0).min(most - 1.0))
+        let (a, b) = (x.floor(), y.floor())
+        let (x0, y0) = (usize.wrap(i32.saturate(a)), usize.wrap(i32.saturate(b)))
+        let (x1, y1) = ((x0 + 1).min(size - 1), (y0 + 1).min(size - 1))
+        let top = blend(self.pixel(first + (y0 * size + x0) * 4), self.pixel(first + (y0 * size + x1) * 4), x - a)
+        let low = blend(self.pixel(first + (y1 * size + x0) * 4), self.pixel(first + (y1 * size + x1) * 4), x - a)
+        return blend(top, low, y - b)
+    }
+
+    fn pixel(self, at: usize) -> f32x4 {
+        assert(at + 4 <= self.paints.value.pixels.len())
+        return unpacked(unsafe { self.paints.value.pixels.as_ptr().add(at).cast<u32>().read() })
+    }
+
+    // A texture's colour at a place on it, for a pixel that's `wide` of it across and `long` the way it's seen from the side,
+    // which is `way` on the texture.
+    fn textured(self, layer: u32, u: f32, v: f32, wide: f32, long: f32, way: [f32; 2]) -> f32x4 {
+        let size = f32.nearest(u32.wrap(self.paints.value.size))
+        let last = self.paints.value.levels.len() - 1
+        if wide * size <= 1.0 and long * size <= 1.5 {
+            // Sharp pixels near.
+            let (x, y) = (i32.saturate((u * size).max(0.0).min(size - 1.0)), i32.saturate((v * size).max(0.0).min(size - 1.0)))
+            return self.pixel(self.paints.value.levels[0] + (usize(layer) * self.paints.value.size + usize.wrap(y)) * self.paints.value.size * 4 + usize.wrap(x) * 4)
+        }
+        // Looked at from the side it's the average of a few places along the way.
+        let taps = (long / wide).ceil().max(1.0).min(4.0)
+        let blur = (wide.max(long / taps) * size).max(1.0)
+        var level: usize = 0
+        var step: f32 = 1.0
+        while level < last and blur >= step * 2.0 {
+            step *= 2.0
+            level += 1
+        }
+        let part = if level < last { (blur / step - 1.0).min(1.0) } else { 0.0 }
+        var sum = f32x4.zero()
+        var n: f32 = 0.0
+        while n < taps {
+            let o = ((n + 0.5) / taps - 0.5) * long
+            let (a, b) = (u + way[0] * o, v + way[1] * o)
+            var c = self.texel(layer, level, a, b)
+            if part > 0.15 { c = blend(c, self.texel(layer, level + 1, a, b), part) }
+            sum = sum + c
+            n += 1.0
+        }
+        return sum * splat(1.0 / taps)
+    }
+
+    // The colour of a block's side at a place `far` along a ray, and how solid it is.
+    fn color_face(self, air: Air, land: Land, tiles: List<Blocks>, f: Face, shadow: Shadow?, ray: [f32; 3], far: f32) -> (f32x4, f32) {
+        let q = self.quads[usize(f.quad)]
+        let t = usize(f.cell >> 24)
+        var cx = f.cell & 63
+        let (cz, cy) = (f.cell >> 6 & 63, f.cell >> 12 & 4095)
+        let (x, y, z) = (ray[0] * far, ray[1] * far, ray[2] * far)
+        let cell = f32.nearest(tiles[t].size)
+        // Where on its block that is.
+        if f.more > 0 { cx = u32.wrap(i32.saturate((x - tiles[t].ox) / cell)).max(cx).min(cx + u32(f.more)) }
+        var p = [(x - tiles[t].ox) / cell - f32.nearest(cx), (y - tiles[t].oy) / cell - f32.nearest(cy), (z - tiles[t].oz) / cell - f32.nearest(cz)]
+        if tiles[t].size > 1 { p[1] += (cell - 1.0) * 0.5 / cell }
+        if q.sway > 0.0 {
+            let m = moved(tiles[t].x + i32.wrap(cx), tiles[t].z + i32.wrap(cz), q.sway, q.sink)
+            p = [p[0] - m[0], p[1] - m[1], p[2] - m[2]]
+        }
+        let (u, v) = (p[0] * q.u[0] + p[1] * q.u[1] + p[2] * q.u[2] + q.u[3], p[0] * q.v[0] + p[1] * q.v[1] + p[2] * q.v[2] + q.v[3])
+        // How much of the texture a pixel is, across and the way it's seen from the side.
+        let off = (x * x + y * y + z * z).sqrt()
+        let facing = (dot3(q.out, ray) * far / off).abs().max(0.08)
+        let wide = far * air.pixel
+        let flat_way = [x / off + q.out[0] * facing, y / off + q.out[1] * facing, z / off + q.out[2] * facing]
+        let long_way = dot3(flat_way, flat_way).sqrt().max(0.0001)
+        let way = [(flat_way[0] * q.u[0] + flat_way[1] * q.u[1] + flat_way[2] * q.u[2]) / long_way, (flat_way[0] * q.v[0] + flat_way[1] * q.v[1] + flat_way[2] * q.v[2]) / long_way]
+        // Each block in a coarse cell is a pixel or two, so it's drawn in its texture's average colour.
+        let even = q.even or tiles[t].size > 1
+        var texture = if even { f32x4.load_array(self.paints.value.average(q.layer)) } else { self.textured(q.layer, u, v, wide, wide / facing, way) }
+        let tint = if q.tint == PLAIN_TINT { splat(1.0) } else if q.tint == OWN_TINT { f32x4.load_array(q.color) } else { tint_at(tiles[t], usize(q.tint), cx, cz) * f32x4.load_array(q.color) }
+        var color = texture
+        if q.over != NO_LAYER {
+            let over = self.textured(q.over, u, v, wide, wide / facing, way)
+            color = blend(texture, over * tint, over[3])
+        } else {
+            if q.leafy {
+                let full = smooth(air.leaves * 0.6, air.leaves, far)
+                let whole = texture[3] + (1.0 - texture[3]) * full
+                let dark = f32x4.load_array(self.paints.value.average(q.layer)) * splat(LEAF_DARK)
+                texture = blend(dark, texture, (texture[3] / whole.max(0.001)).min(1.0))
+            }
+            color = texture * tint
+        }
+        let alpha = texture[3]
+        let d = usize(q.dir)
+        let n = NORMALS[d]
+        let toward = dot3(n, air.sun_way)
+        let sun = if toward > 0.0 and air.has_sun { sunlit(air, land, shadow, x, y, z, n, cell) } else { 0.0 }
+        let face = if q.shade { FACE[d] } else { 1.0 }
+        let (sky, glow) = (f32.nearest(u32(f.light) >> 4) / 15.0, f32(f.light & 15) / 15.0)
+        let edge = land.explored(near32(air.eye[0] + f64(x)), near32(air.eye[2] + f64(z)))
+        if q.water {
+            let mine = blend(f32x4.load_array(self.paints.value.average(q.layer)), texture, 0.6) * tint * splat(WATER_LIGHT)
+            return self.color_water(air, land, mine, x, y, z, d, toward, face, sky, glow, sun, edge, cell > 1.5)
+        }
+        let open: f32 = if f.shade == 255 or q.cull == NO_SIDE { 1.0 } else { open_at(f.shade, p[ACROSS[usize(q.cull)][0]], p[ACROSS[usize(q.cull)][1]]) }
+        var lit = air.lit(color, toward, face, sky, glow, open, sun)
+        if q.glow { lit = lit.max(color * splat(0.95)) }
+        return (air.finish(self.pattern, lit, x, y, z, edge), alpha)
+    }
+
+    fn color_water(self, air: Air, land: Land, mine: f32x4, x: f32, y: f32, z: f32, d: usize, toward: f32, face: f32, sky: f32, glow: f32, sun: f32, edge: f32, coarse: bool) -> (f32x4, f32) {
+        var color = air.lit(mine, toward, face, sky, glow, 1.0, sun)
+        var closed = smooth(air.closed * 0.45, air.closed, (x * x + y * y + z * z).sqrt())
+        var bright = sky
+        var solid: f32 = 0.62
+        if d == 1 {
+            // Far off and over deep places, water is the colour the land's picture has of it.
+            let (wx, wz) = (i32.saturate((air.eye[0] + f64(x)).floor()), i32.saturate((air.eye[2] + f64(z)).floor()))
+            let c = land_color(land, wx, wz)
+            let deep = f32.nearest(c >> 24) / 255.0
+            closed = if coarse { 1.0 } else { closed.max(smooth(0.62, 0.86, deep)) }
+            let wet = smooth(0.2, 0.45, deep)
+            if closed > 0.0 {
+                let whole = blend(mine * splat(0.66), unpacked(c), wet)
+                bright = sky + (1.0 - sky) * closed * wet
+                color = blend(color, air.lit(whole, toward, 1.0, bright, glow, 1.0, sun), closed)
+            }
+            let (made, much) = air.surface(self.pattern, color, x, y, z, sun, bright)
+            color = made
+            solid = 0.62 + 0.34 * much
+        }
+        return (air.finish(self.pattern, color, x, y, z, edge), solid.max(closed))
+    }
+
+    // The colour of the land: `LAND_FRAGMENT` in web/src/shaders.ts.
+    fn color_land(self, air: Air, land: Land, id: u32, ray: [f32; 3], far: f32) -> f32x4 {
+        let (x, y, z) = (ray[0] * far, ray[1] * far, ray[2] * far)
+        let s = usize(id >> 8 & 0x7FFFFF)
+        let side = usize(id & 7)
+        let g = f64(land.sheets[s].grain)
+        let n = NORMALS[side]
+        // The column it belongs to, and the one it looks into.
+        let (bx, bz) = (air.eye[0] + f64(x), air.eye[2] + f64(z))
+        let wall = side != 1
+        let into = if wall { g * 0.5 } else { 0.0 }
+        let at = cell_of(land.sheets[s], bx - f64(n[0]) * into, bz - f64(n[2]) * into)
+        let front = if wall { (i32.saturate((bx + f64(n[0]) * into).floor()), i32.saturate((bz + f64(n[2]) * into).floor())) } else { (0, 0) }
+        let rock = land.sheets[s].high[at] == ROCK
+        let own_y = y + near32(air.eye[1])
+        let off = (x * x + y * y + z * z).sqrt()
+        var c = unpacked(if land.sheets[s].color.is_empty() { 0 } else { land.sheets[s].color[at] })
+        let water: f32 = if air.is_void or air.is_cut or wall { 0.0 } else { smooth(0.1, 0.45, c[3]) }
+        // From far off a pixel is several cells long.
+        let wide = far * air.pixel
+        let long = wide / (-ray[1] * far / off).max(0.04)
+        if wall and not rock and not land.sheets[s].wall.is_empty() { c = unpacked(land.sheets[s].wall[at]) }
+        if not rock and not wall and long > near32(g) * 1.5 { c = along(land.sheets[s], bx, bz, ray, long, c) }
+        let slope = if land.sheets[s].slope.is_empty() { (0i8, 0i8) } else { land.sheets[s].slope[at] }
+        let (sx, sz) = (f32(slope.0) / 127.0, f32(slope.1) / 127.0)
+        let rough = [sx, (1.0 - sx * sx - sz * sz).max(0.05).sqrt(), sz]
+        var normal = rough
+        var face = 0.76 + 0.24 * rough[1]
+        if side < 6 {
+            // Mostly as cells of blocks look, with a little of how the land lies on the whole.
+            let melt = if side == 1 { smooth(900.0, 3000.0, off) * 0.6 } else { 0.0 }
+            let m = [n[0] + (rough[0] - n[0]) * melt, n[1] + (rough[1] - n[1]) * melt, n[2] + (rough[2] - n[2]) * melt]
+            let l = dot3(m, m).sqrt()
+            normal = [m[0] / l, m[1] / l, m[2] / l]
+            face = FACE[side] + (face - FACE[side]) * melt
+        }
+        // Hollows and the foot of tall things get less of the sky, and what stands out gets more.
+        let dip = around(land, i32.saturate(bx.floor()), i32.saturate(bz.floor()), i32.saturate(g.max(3.0)), own_y) - own_y
+        var open = 0.95 - (dip * 0.045).max(0.0).min(0.38) + (-dip * 0.012).max(0.0).min(0.08)
+        let high = if land.sheets[s].high[at] >= SPECIAL { own_y } else { f32(land.sheets[s].high[at]) / UNIT }
+        let drop = if wall { (high - own_y).max(0.0) } else { 0.0 }
+        if wall { open *= 1.0 - 0.28 * smooth(0.0, 7.0, drop) }
+        var sun: f32 = 1.0
+        if air.has_sun {
+            if wall {
+                sun = 1.0 - smooth(-0.1, 0.9, land_shade(land, front.0, front.1) - own_y)
+            } else {
+                sun = sun_on(land.sheets[s], at)
+            }
+        }
+        var color = air.lit(c, dot3(normal, air.sun_way), face, 1.0, 0.0, open + (1.0 - open) * water, sun)
+        if rock { color = color_rock(air, land, side, front, bx, bz, own_y, drop, face) }
+        if water > 0.0 { color = blend(color, air.surface(self.pattern, color, x, y, z, sun, 1.0).0, water) }
+        return air.finish(self.pattern, color, x, y, z, land.explored(near32(bx), near32(bz)))
+    }
+
+    // Cut through, rock is one quiet surface with a lighter rim along the rooms in it, shaded softly by how it lies.
+    // The average of a few cells along the way the land is looked at.
+    // Lays water, stained glass and ice over what's behind them, the furthest first.
+    fn lay_clear(self, s: Scene, air: Air, land: Land, tiles: List<Blocks>, work: Work, shadow: Shadow?, pixels: mut Colors) {
+        let across = near32(s.sight.slope * f64.nearest(u64(WIDE)) / f64.nearest(u64(HIGH)))
+        let down = near32(s.sight.slope)
+        let f = s.sight.forward.map(|v| near32(v))
+        let r = s.sight.right.map(|v| near32(v) * across)
+        let u = s.sight.up.map(|v| near32(v) * down)
+        // What's been put together of the surface in front in each pixel: its colour so far, with how solid it is in the last
+        // byte, and which of the pixel's places it's in.
+        let first = work.canvas.top / SAMPLES
+        var layer: List<u32> = [0; WIDE * BAND]
+        var places: List<u8> = [0; WIDE * BAND]
+        var i = work.clear.len()
+        while i > 0 {
+            i -= 1
+            let c = work.clear[i]
+            let q = self.quads[usize(c.quad)]
+            let t = usize(c.cell >> 24)
+            let wide = f32.nearest(tiles[t].size)
+            let base = [tiles[t].ox + f32.nearest(c.cell & 63) * wide, tiles[t].oy + f32.nearest(c.cell >> 12 & 4095) * wide, tiles[t].oz + f32.nearest(c.cell >> 6 & 63) * wide]
+            let (low, high) = if tiles[t].size > 1 {
+                let from = f32.nearest(tiles[t].floor) + f32.nearest(c.cell >> 12 & 4095) * wide
+                (lowered(from, wide, q.water, air.sea) - near32(air.eye[1]), lowered(from + wide - (if q.water { 0.125 } else { 0.0 }), wide, q.water, air.sea) - near32(air.eye[1]))
+            } else { (base[1], base[1] + 1.0) }
+            let long = wide * f32.nearest(u32(c.more) + 1)
+            let four = q.at.map(|k| work.put(base[0] + k[0] * long, low + (high - low) * k[1], base[2] + k[2] * wide))
+            // One that's cut off by the eye is left out: nobody looks at a picture from inside water's surface.
+            if four.any(|p| p[2] < work.near) { continue }
+            let z = four.map(|p| 1.0 / p[2])
+            let (sx, sy) = ([four[0][0] * z[0], four[1][0] * z[1], four[2][0] * z[2], four[3][0] * z[3]], [four[0][1] * z[0], four[1][1] * z[1], four[2][1] * z[2], four[3][1] * z[3]])
+            let span = work.canvas.span(sx, sy, z) else { continue }
+            for y in span.first / SAMPLES..(span.end + SAMPLES - 1) / SAMPLES {
+                let line = y - first
+                var from = [0usize; 4]
+                var to = [0usize; 4]
+                var start = [0.0f32; 4]
+                var (left, right) = (WIDE, 0usize)
+                for k in 0usize..4 {
+                    let row = y * SAMPLES + k
+                    if row < span.first or row >= span.end { continue }
+                    let (a, b, v) = span.row(row, ALONG[k], WIDE)
+                    from[k] = a
+                    to[k] = b
+                    start[k] = v
+                    if b > a {
+                        left = left.min(a)
+                        right = right.max(b)
+                    }
+                }
+                for x in left..right {
+                    var mask: u8 = 0
+                    var close: f32 = 0.0
+                    for k in 0usize..4 {
+                        if x < from[k] or x >= to[k] { continue }
+                        let v = start[k] + span.across * f32.nearest(u32.wrap(x - from[k]))
+                        // It lies a hair behind, or the walls of a slab that stands in it would flicker.
+                        if v * 0.99999 >= work.canvas.near[(line * SAMPLES + k) * WIDE + x] {
+                            mask |= u8.wrap(1u32 << u32.wrap(k))
+                            close = v
+                        }
+                    }
+                    if mask == 0 { continue }
+                    let a = (f32.nearest(u32.wrap(x)) + 0.5) / 600.0 - 1.0
+                    let b = 1.0 - (f32.nearest(u32.wrap(y)) + 0.5) / 315.0
+                    let ray = [f[0] + r[0] * a + u[0] * b, f[1] + r[1] * a + u[1] * b, f[2] + r[2] * a + u[2] * b]
+                    let (color, solid) = self.color_face(air, land, tiles, c, shadow, ray, 1.0 / close)
+                    if solid < 0.02 { continue }
+                    let at = line * WIDE + x
+                    // Two faces that share a pixel without covering each other are one surface, and only what's in front of
+                    // another is laid over it. Without that, what's behind would shine through along every seam.
+                    if places[at] & mask != 0 {
+                        pixels.lay(at, layer[at], places[at])
+                        layer[at] = 0
+                        places[at] = 0
+                    }
+                    let (had, more) = (places_in(places[at]), places_in(mask))
+                    let mixed = (unpacked(layer[at]) * splat(had) + color.max(f32x4.zero()).min(splat(1.0)) * splat(more)) * splat(1.0 / (had + more))
+                    layer[at] = packed(mixed, (layer[at] >> 24) + u32.wrap(i32.round(solid.min(1.0) * more * 0.25 * 255.0)).min(255 - (layer[at] >> 24)))
+                    places[at] = places[at] | mask
+                }
+            }
+        }
+        for at in 0..WIDE * BAND {
+            if places[at] != 0 { pixels.lay(at, layer[at], places[at]) }
+        }
+    }
+}
+
+fn kind_at(t: Blocks, b: i64) -> usize {
+    return usize(t.kinds[usize(u16_le(t.b, t.kinds_at + usize.wrap(b) * 2))])
+}
+
+fn haze(air: Air, look: [f32; 3]) -> f32x4 {
+    return air.horizon_at(look[0], look[2])
+}
+
+fn sky_color(air: Air, look: [f32; 3]) -> f32x4 {
+    var color = air.sky_at(look[0], look[1], look[2])
+    if air.stars > 0.0 and look[1] > 0.0 {
+        // Square stars, on the faces of a cube around the world.
+        let a = look.map(|v| v.abs())
+        let most = a[0].max(a[1]).max(a[2])
+        let cube = look.map(|v| v / most * 90.0)
+        let edge = a.map(|v| if v >= most { 1.0f32 } else { 0.0f32 })
+        let cell = [(cube[0] + 0.5 * edge[0]).floor(), (cube[1] + 0.5 * edge[1]).floor(), (cube[2] + 0.5 * edge[2]).floor()]
+        let h = scattered(cell[0] + 200.0, cell[1] + 200.0, cell[2] + 200.0)
+        if h >= 0.986 {
+            var off: f32 = 0.0
+            for k in 0usize..3 { off = off.max((cube[k] - cube[k].floor() - 0.5).abs() * (1.0 - edge[k])) }
+            let bright = h * 71.0 - (h * 71.0).floor()
+            if off <= 0.1 + 0.1 * bright { color = color + f32x4.load_array([0.8, 0.86, 1.0, 0.0]) * splat((h * 913.0 - (h * 913.0).floor()) * air.stars * smooth(0.02, 0.35, look[1])) }
+        }
+    }
+    if not air.has_sun { return color }
+    let near = dot3(look, air.sun_way).max(0.0)
+    if near > 0.5 {
+        color = color + air.sun * splat((power(near, 10.0) * 0.3 + power(near, 180.0) * 0.35) * (1.0 - air.night))
+        // The sun and the moon are square here.
+        let w = air.sun_way
+        let long = (w[0] * w[0] + w[1] * w[1]).sqrt()
+        let side = [w[1] / long, -w[0] / long, 0.0f32]
+        let over = [side[1] * w[2], -side[0] * w[2], side[0] * w[1] - side[1] * w[0]]
+        let (p, q) = (dot3(look, side).abs() / near, dot3(look, over).abs() / near)
+        if p.max(q) <= 0.055 - 0.015 * air.night { color = blend(f32x4.load_array([1.0, 0.95, 0.78, 1.0]), f32x4.load_array([0.86, 0.9, 1.0, 1.0]), air.night) }
+    }
+    return color
+}
+
+fn along(s: Sheet, x: f64, z: f64, ray: [f32; 3], long: f32, first: f32x4) -> f32x4 {
+    let flat_long = (ray[0] * ray[0] + ray[2] * ray[2]).sqrt()
+    if flat_long < 0.001 or s.color.is_empty() { return first }
+    let taps = (long / f32.nearest(s.grain)).ceil().min(6.0)
+    var sum = first
+    var many: f32 = 1.0
+    for k in 0usize..6 {
+        let n = f32.nearest(u32.wrap(k))
+        if n >= taps { break }
+        let o = f64(((n + 0.5) / taps - 0.5) * long / flat_long)
+        let (px, pz) = (x + f64(ray[0]) * o, z + f64(ray[2]) * o)
+        if i32.saturate((px / 512.0).floor()) != s.x or i32.saturate((pz / 512.0).floor()) != s.z { continue }
+        let c = s.color[cell_of(s, px, pz)]
+        if c == 0 { continue }
+        sum = sum + unpacked(c)
+        many += 1.0
+    }
+    return sum * splat(1.0 / many)
+}
+
+fn color_rock(air: Air, land: Land, side: usize, front: (i32, i32), bx: f64, bz: f64, y: f32, drop: f32, face: f32) -> f32x4 {
+    let rock = f32x4.load_array([0.15, 0.098, 0.102, 1.0])
+    let (x, z) = (near32(bx), near32(bz))
+    if side == 1 {
+        let (e, w) = (land.rock_at(x + 2.0, z), land.rock_at(x - 2.0, z))
+        let (a, b) = (land.rock_at(x, z + 2.0), land.rock_at(x, z - 2.0))
+        let lie = [(w - e) * 0.25, 1.0f32, (b - a) * 0.25]
+        let long = dot3(lie, lie).sqrt()
+        let light = 0.8 + 0.35 * (lie[0] * -0.485 + lie[1] * 0.728 - lie[2] * 0.437) / long
+        let open = 1.0 - rockiness(land, bx, bz)
+        return rock * splat(light + 0.7 * smooth(0.1, 0.7, open))
+    }
+    // Its sides are of what the ground beside them is, unless that glows.
+    let beside = unpacked(land_color(land, front.0, front.1))
+    let dull = 1.0 - smooth(0.55, 0.7, beside[0].max(beside[1]).max(beside[2]))
+    var color = blend(rock * splat(0.8), beside * splat(0.62), 0.75 * dull) * splat(face * (1.0 - 0.45 * smooth(0.0, 30.0, drop)))
+    // Walls no tile has any of get a grain from close up.
+    let off = near32(((bx - air.eye[0]) * (bx - air.eye[0]) + (bz - air.eye[2]) * (bz - air.eye[2])).sqrt())
+    if off < 90.0 {
+        let (a, b) = (((x + z) * 16.0 + 0.01).floor(), (y * 16.0 + 0.01).floor())
+        color = color * splat(1.0 + (speck(a, b) * 0.35 + speck((a / 4.0).floor() + 7.0, (b / 2.0).floor() + 7.0) * 0.5) * (1.0 - smooth(25.0, 90.0, off)))
+    }
+    return color
+}
+
+fn sunlit(air: Air, land: Land, shadow: Shadow?, x: f32, y: f32, z: f32, n: [f32; 3], wide: f32) -> f32 {
+    var (close, fade) = (1.0f32, 1.0f32)
+    if let m = shadow {
+        let (a, b) = m.at(x, y, z, n, air.sun_way)
+        close = a
+        fade = b
+    }
+    if fade > 0.0 {
+        let top = n[1] > 0.5
+        let much = if top { 0.0 } else { 0.5 * f64(wide) }
+        let (wx, wz) = (i32.saturate((air.eye[0] + f64(x) + f64(n[0]) * much).floor()), i32.saturate((air.eye[2] + f64(z) + f64(n[2]) * much).floor()))
+        // A coarse cell's top isn't quite where the land's is, so it takes the sun the land's top gets there.
+        let far = if top and wide > 1.5 {
+            top_sun(land, wx, wz)
+        } else {
+            1.0 - smooth(-0.1, 0.9 * wide, land_shade(land, wx, wz) - (y + near32(air.eye[1])) - (wide - 1.0) * 0.5)
+        }
+        close = close * (1.0 - fade) + far * fade
+    }
+    return close
+}
+
+// A side of a fluid that fills its cell, or nearly to its top.
+fn fluid_side(lava: bool, d: usize, layer: u32, high: f32) -> Quad {
+    var q = side_of(d, high)
+    q.cull = NO_SIDE
+    q.cube = false
+    q.layer = layer
+    q.glow = lava
+    q.water = not lava
+    q.pass = if lava { OPAQUE } else { TRANSLUCENT }
+    q.tint = if lava { PLAIN_TINT } else { WATER_TINT }
+    return q
+}
+
+fn sides_in(mask: u8) -> u32 {
+    let m = u32(mask)
+    return (m & 1) + (m >> 1 & 1) + (m >> 2 & 1) + (m >> 3 & 1) + (m >> 4 & 1) + (m >> 5 & 1)
+}
+
+fn places_in(mask: u8) -> f32 {
+    let m = u32(mask)
+    return f32.nearest((m & 1) + (m >> 1 & 1) + (m >> 2 & 1) + (m >> 3 & 1))
+}
+
+// A surface that light goes through over what's behind it.
+fn laid(behind: u32, over: u32, solid: f32) -> u32 {
+    return packed(blend(unpacked(behind), unpacked(over), solid), 255)
+}
+
+// How high a corner of a coarse cell is drawn. A cell reaches up to its highest block, so its tile lies half a cell lower,
+// with the shores kept over the water and the water at its own height: `place` in web/src/shaders.ts.
+fn lowered(y: f32, wide: f32, is_water: bool, sea: f32) -> f32 {
+    let lower = y - (wide - 1.0) * 0.5
+    if is_water { return if (y - sea).abs() < wide { sea } else { lower } }
+    return if y > sea { lower.max(sea + 0.111) } else { lower }
+}
+
+// Which squares of 64 blocks have a tile over them, and of what level, and tells each tile where one of another begins.
+fn cover(tiles: mut List<Blocks>) -> Map<(i32, i32), i32> {
+    var out = Map<(i32, i32), i32>()
+    for t in tiles {
+        for i in 0..t.size * t.size { out.insert(((t.x >> 6) + i % t.size, (t.z >> 6) + i / t.size), t.size) }
+    }
+    for k in 0..tiles.len() {
+        let (x, z, n) = (tiles[k].x >> 6, tiles[k].z >> 6, tiles[k].size)
+        for i in 0..n {
+            for (bit, at) in [(1u32, (x + i, z - 1)), (2, (x + i, z + n)), (4, (x - 1, z + i)), (8, (x + n, z + i))] {
+                if out.get(at) != some(n) { tiles[k].edges |= bit }
+            }
+        }
+    }
+    return out
+}
+
+// How open a place on a side is, from the shades of its corners, split along the brighter diagonal as a face is.
+fn open_at(shades: u8, a: f32, b: f32) -> f32 {
+    let s = u32(shades)
+    let (p, q, r, t) = (OPEN[usize(s & 3)], OPEN[usize(s >> 2 & 3)], OPEN[usize(s >> 4 & 3)], OPEN[usize(s >> 6)])
+    let (x, y) = (a.max(0.0).min(1.0), b.max(0.0).min(1.0))
+    if p + t >= q + r { return if x >= y { p + (q - p) * x + (t - q) * y } else { p + (r - p) * y + (t - r) * x } }
+    return if x + y <= 1.0 { p + (q - p) * x + (r - p) * y } else { t + (r - t) * (1.0 - x) + (q - t) * (1.0 - y) }
+}
+
+// A biome's colour in a column of a tile, eased from one square of 4 × 4 to the next.
+fn tint_at(t: Blocks, kind: usize, x: u32, z: u32) -> f32x4 {
+    if t.same[kind] { return t.one[kind] }
+    let (gx, gz) = (usize(x + 14) >> 2, usize(z + 14) >> 2)
+    let (wx, wz) = (f32.nearest((x + 14) & 3) * 0.25 + 0.125, f32.nearest((z + 14) & 3) * 0.25 + 0.125)
+    let from = kind * COLORS * COLORS + (gz - 3) * COLORS + gx - 3
+    return blend(blend(t.grid[from], t.grid[from + 1], wx), blend(t.grid[from + COLORS], t.grid[from + COLORS + 1], wx), wz)
+}
+
+fn scattered(x: f32, y: f32, z: f32) -> f32 {
+    var p = [x * 0.1031, y * 0.1130, z * 0.0973]
+    for k in 0usize..3 { p[k] -= p[k].floor() }
+    let d = p[0] * (p[1] + 33.33) + p[1] * (p[2] + 33.33) + p[2] * (p[0] + 33.33)
+    let v = (p[0] + p[1] + d * 2.0) * (p[2] + d)
+    return v - v.floor()
+}
+
+fn speck(x: f32, y: f32) -> f32 {
+    let v = f32.nearest(sin(f64(x) * 12.9898 + f64(y) * 78.233)) * 43758.547
+    return v - v.floor() - 0.5
+}
+
+// The number of the cell a place is in.
+fn cell_of(s: Sheet, x: f64, z: f64) -> usize {
+    let last = i32.wrap(s.side) - 1
+    let i = (i32.saturate((x - f64(s.x * REGION)).floor()) / s.grain).max(0).min(last)
+    let k = (i32.saturate((z - f64(s.z * REGION)).floor()) / s.grain).max(0).min(last)
+    return usize.wrap(k) * s.side + usize.wrap(i)
+}
+
+// How high the land's shadow stands at a place, or far below everything where that isn't known.
+fn land_shade(land: Land, x: i32, z: i32) -> f32 {
+    let i = land.sheet_at(x, z)
+    if i < 0 { return -4000.0 }
+    let s = usize.wrap(i)
+    let g = land.sheets[s].grain
+    return f32(land.sheets[s].shade[usize.wrap((z & 511) / g) * land.sheets[s].side + usize.wrap((x & 511) / g)]) / UNIT
+}
+
+// How much of what's around a place is rock, eased from one column to the next.
+fn rockiness(land: Land, x: f64, z: f64) -> f32 {
+    let (a, b) = ((x - 0.5).floor(), (z - 0.5).floor())
+    let (fx, fz) = (near32(x - 0.5 - a), near32(z - 0.5 - b))
+    var sum: f32 = 0.0
+    for k in -1..3 {
+        for i in -1..3 {
+            // Each counts less the further off it is, out to two and a half columns.
+            let (dx, dz) = ((f32.nearest(i) - fx).abs(), (f32.nearest(k) - fz).abs())
+            if land.high_at(i32.saturate(a) + i, i32.saturate(b) + k) == ROCK { sum += (2.0 - dx).max(0.0) * (2.0 - dz).max(0.0) }
+        }
+    }
+    return sum / 16.0
+}
+
+// How much sun the top of the land gets at a place.
+fn top_sun(land: Land, x: i32, z: i32) -> f32 {
+    let i = land.sheet_at(x, z)
+    if i < 0 { return 1.0 }
+    let s = usize.wrap(i)
+    let g = land.sheets[s].grain
+    return sun_on(land.sheets[s], usize.wrap((z & 511) / g) * land.sheets[s].side + usize.wrap((x & 511) / g))
+}
+
+fn sun_on(s: Sheet, at: usize) -> f32 {
+    if s.high[at] >= SPECIAL { return 1.0 }
+    return 1.0 - smooth(0.05, 0.6 + f32(s.off[at]) * 0.045, (f32(s.shade[at]) - f32(s.high[at])) / UNIT)
+}
+
+// The land's colour at a place, or nothing.
+fn land_color(land: Land, x: i32, z: i32) -> u32 {
+    let i = land.sheet_at(x, z)
+    if i < 0 { return 0 }
+    let s = usize.wrap(i)
+    if land.sheets[s].color.is_empty() { return 0 }
+    let g = land.sheets[s].grain
+    return land.sheets[s].color[usize.wrap((z & 511) / g) * land.sheets[s].side + usize.wrap((x & 511) / g)]
+}
+
+// How high the land around a place is on average.
+fn around(land: Land, x: i32, z: i32, far: i32, given: f32) -> f32 {
+    var sum: f32 = 0.0
+    for (dx, dz) in [(far, 0), (-far, 0), (0, far), (0, -far), (far, far), (-far, -far), (far, -far), (-far, far)] {
+        let h = land.high_at(x + dx, z + dz)
+        sum += if h < SPECIAL { f32(h) / UNIT } else if h == ROCK { given } else { land.level }
+    }
+    return sum * 0.125
+}
+
+// Whether a block is planed off where the world is cut open: `planed` in web/src/shaders.ts.
+fn is_planed(land: Land, x: i32, z: i32, y: i32, glows: bool) -> bool {
+    let h = land.high_at(x, z)
+    if h == GONE or h == EMPTY { return false }
+    let top = if h == ROCK { land.rock_at(f32.nearest(x) + 0.5, f32.nearest(z) + 0.5) } else { f32(h) / UNIT + OVER_FLOOR + (if glows { 14.0f32 } else { 0.0f32 }) }
+    return f32.nearest(y) + 0.5 > top
+}
+
+// How far the land goes that's here, without a region that should be and isn't.
+fn reach_of(s: Scene) -> f64 {
+    var nearest = 1.0e9
+    let across = s.sight.slope * f64.nearest(u64(WIDE)) / f64.nearest(u64(HIGH))
+    for (x, z) in s.regions {
+        if s.overviews.any(|o| o.0 == x and o.1 == z) or not sees(s.sight, across, f64(x) * 512.0, f64(z) * 512.0, 512.0, 0.0) { continue }
+        let (dx, dz) = ((f64(x) * 512.0 - s.sight.middle[0]).max(s.sight.middle[0] - f64(x) * 512.0 - 512.0).max(0.0), (f64(z) * 512.0 - s.sight.middle[2]).max(s.sight.middle[2] - f64(z) * 512.0 - 512.0).max(0.0))
+        let off = (dx * dx + dz * dz).sqrt()
+        if off > s.sight.haze.1 { continue }
+        nearest = nearest.min(off)
+    }
+    return nearest.max(300.0)
+}
+
+// Draws the land wherever there are no blocks: a flat top for each column and walls down to the ones beside it, and the
+// same for squares of them further off.
+fn draw_land(land: Land, covered: Map<(i32, i32), i32>, work: mut Work, air: Air, paints: Paintbox) {
+    let eye = air.eye
+    for (i, s) in land.sheets.enumerate() {
+        let across = s.side / 8
+        let g = s.grain
+        for t in 0usize..64 {
+            if not s.wanted[t] { continue }
+            let (tx, tz) = (s.x * REGION + i32.wrap(t % 8) * 64, s.z * REGION + i32.wrap(t / 8) * 64)
+            // Rock stays where there are blocks too, since no tile has any of it.
+            let has_blocks = covered.contains((tx >> 6, tz >> 6))
+            if has_blocks and not land.roofed { continue }
+            let (ox, oz) = (near32(f64(tx) - eye[0]), near32(f64(tz) - eye[2]))
+            let id = LANDS | u32.wrap(i) << 8
+            for cz in 0..i32.wrap(across) + 1 {
+                for cx in 0..i32.wrap(across) + 1 {
+                    let (wx, wz) = (tx + cx * g, tz + cz * g)
+                    let inner = cx < i32.wrap(across) and cz < i32.wrap(across)
+                    let mine = land.high_at(wx, wz)
+                    if has_blocks and mine != ROCK and land.high_at(wx - 1, wz) != ROCK and land.high_at(wx, wz - 1) != ROCK { continue }
+                    let h = level_at(land, mine, wx, wz)
+                    let (x, z, w) = (ox + f32.nearest(cx * g), oz + f32.nearest(cz * g), f32.nearest(g))
+                    let y = h - near32(eye[1])
+                    if inner and mine != GONE and mine != EMPTY and y < 0.0 and (not has_blocks or mine == ROCK) {
+                        // Rock is one surface, with no steps in it.
+                        let e = near32(eye[1])
+                        let c = if mine == ROCK and h < 9000.0 {
+                            [land.rock_at(f32.nearest(wx), f32.nearest(wz)) - e, land.rock_at(f32.nearest(wx), f32.nearest(wz + g)) - e, land.rock_at(f32.nearest(wx + g), f32.nearest(wz + g)) - e, land.rock_at(f32.nearest(wx + g), f32.nearest(wz)) - e]
+                        } else { [y; 4] }
+                        let top = [work.put(x, c[0], z), work.put(x, c[1], z + w), work.put(x + w, c[2], z + w), work.put(x + w, c[3], z)]
+                        _ = work.draw(top, id | 1, paints, none)
+                    }
+                    // The walls to the west and to the north, of whichever of the two is higher.
+                    for (side, other_x, other_z) in [(4u32, wx - 1, wz), (2, wx, wz - 1)] {
+                        if (side == 4 and cz == i32.wrap(across)) or (side == 2 and cx == i32.wrap(across)) { continue }
+                        let other = land.high_at(other_x, other_z)
+                        if has_blocks and mine != ROCK and other != ROCK { continue }
+                        let o = level_at(land, other, other_x, other_z)
+                        if (o - h).abs() < 0.03 or (mine == ROCK and other == ROCK) or (is_nothing(mine) and is_nothing(other)) { continue }
+                        // Only the side that faces the eye.
+                        let faces_back = h > o
+                        if faces_back != ((if side == 4 { x } else { z }) > 0.0) { continue }
+                        let (low, high) = (h.min(o) - near32(eye[1]), h.max(o) - near32(eye[1]))
+                        let look = if faces_back { side } else { side + 1 }
+                        let (x1, z1) = if side == 4 { (x, z + w) } else { (x + w, z) }
+                        let wall = [work.put(x, high, z), work.put(x, low, z), work.put(x1, low, z1), work.put(x1, high, z1)]
+                        _ = work.draw(wall, id | look, paints, none)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_nothing(h: i16) -> bool {
+    return h == GONE or h == EMPTY
+}
+
+// How high a column stands as it's drawn: one that isn't there, or has nothing in it, is level with the mist.
+fn level_at(land: Land, h: i16, x: i32, z: i32) -> f32 {
+    if h < SPECIAL { return f32(h) / UNIT }
+    if h == ROCK {
+        let r = land.rock_at(f32.nearest(x) + 0.5, f32.nearest(z) + 0.5)
+        return if r > 9000.0 { land.level } else { r }
+    }
+    return land.level
+}

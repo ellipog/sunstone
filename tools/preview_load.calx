@@ -1,0 +1,97 @@
+/// Measures what link previews cost everyone else: how long a visitor waits for tiles, and how much memory the server has,
+/// first with nobody asking for pictures and then while many addresses ask for as many as they can. It starts a server of
+/// its own and stops it at the end.
+///
+///     calx run --release tools/preview_load.calx -- SERVER CLIENT.jar WORLD PORT [SECONDS] [MEGABYTES]
+module tools.preview_load
+
+import std.env.{args}
+import std.http.{Header, Request, get}
+import std.process.{Child, Command, Stdio}
+import std.random.{Random}
+import std.thread
+import std.time.{Instant}
+
+fn ask(url: String, who: String, wait: u32 = 30000) -> Request {
+    return get(url, [Header { name: "X-Forwarded-For", value: who.copy() }], wait, 1 << 26)
+}
+
+fn memory(child: Child) -> u64 {
+    return unsafe { child.usage() }.memory >> 20
+}
+
+struct Seen {
+    waits: List<f64>
+    most: u64
+    pictures: usize
+    turned_away: usize
+    other: usize
+}
+
+// A visitor who looks at one new tile after another, and at some they've seen, while `greedy` addresses ask for pictures of
+// other places all the time.
+fn watch(base: String, child: Child, seconds: f64, greedy: usize, end: str, random: mut Random) -> Seen {
+    var s = Seen { waits: [], most: 0, pictures: 0, turned_away: 0, other: 0 }
+    var asked: List<Request> = []
+    let start = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(start) < seconds {
+        // Not more than some hundred a second, or the machine runs out of ports and everything on it stands still.
+        var more: usize = 0
+        while asked.len() < greedy * 4 and more < 6 {
+            more += 1
+            let who = "10.0.{random.range(0, i64.wrap(greedy.max(1)))}.7"
+            let place = "{random.range(-1900, 1900)}/64/{random.range(-1900, 1900)}/{random.range(20, 600)}/{random.range(0, 360)}/{random.range(10, 88)}/{random.range(6, 18)}"
+            asked.push(ask("{base}/preview/{place}{end}", who))
+        }
+        let (x, z) = (random.range(-30, 30), random.range(-30, 30))
+        let from = unsafe { Instant.now() }
+        var r = ask("{base}/tile/0/{x}/{z}", "192.0.2.1")
+        if let ok(_) = r.wait() { s.waits.push(unsafe { Instant.now() }.secs_since(from) * 1000.0) }
+        var i = asked.len()
+        while i > 0 {
+            i -= 1
+            if not asked[i].done() { continue }
+            var done = asked.swap_remove(i)
+            match done.wait() {
+                ok(res) => if res.status == 200 { s.pictures += 1 } else if res.status == 429 or res.status == 503 or res.status == 404 { s.turned_away += 1 } else { s.other += 1 },
+                err(_) => s.other += 1,
+            }
+        }
+        s.most = s.most.max(memory(child))
+        unsafe { thread.sleep(15000000) }
+    }
+    s.waits.sort_by(|a, b| a.total_cmp(b))
+    return s
+}
+
+fn say(what: str, s: Seen) {
+    let n = s.waits.len()
+    if n == 0 { return }
+    println("{what}: a tile took {s.waits[n / 2]:.1} ms in the middle and {s.waits[n * 95 / 100]:.1} ms for one in twenty, over {n} tiles. {s.pictures} pictures, {s.turned_away} turned away, {s.other} other. At most {s.most} MB")
+}
+
+fn main() ! Error {
+    let a = args()
+    let seconds = if a.len() > 4 { f64.parse(a[4]) ?? 15.0 } else { 15.0 }
+    var options: List<String> = [a[2].copy(), "--jar", a[1].copy(), "--port", a[3].copy(), "--behind-proxy", "--on-demand"]
+    if a.len() > 5 { options.extend(["--memory", a[5].copy()]) }
+    var child = try Command.new(a[0]).args(options).stdout(Stdio.Null).ends_with_this().spawn()
+    let base = "http://127.0.0.1:{a[3]}"
+    for _ in 0..500 {
+        var r = ask("{base}/world.json", "192.0.2.1", 1000)
+        if let ok(_) = r.wait() { break }
+        unsafe { thread.sleep(20000000) }
+    }
+    var random = Random.new(11)
+    let quiet = watch(base, child, seconds, 0, ".jpg", mut random)
+    say("quiet", quiet)
+    // As many requests for what isn't there, to tell what the pictures cost from what the requests do.
+    let nothing = watch(base, child, seconds, 50, ".none", mut random)
+    say("50 addresses asking for nothing", nothing)
+    let busy = watch(base, child, seconds, 50, ".jpg", mut random)
+    say("50 addresses asking for pictures", busy)
+    unsafe { thread.sleep(6000000000) }
+    println("6 seconds later: {memory(child)} MB")
+    child.kill()
+    _ = child.wait()
+}
