@@ -12,8 +12,8 @@ const BYTE: u8 = 1
 const INT: u8 = 3
 const BYTES: u8 = 7
 const STRING: u8 = 8
-const LIST: u8 = 9
-const COMPOUND: u8 = 10
+pub const LIST: u8 = 9
+pub const COMPOUND: u8 = 10
 const LONGS: u8 = 12
 
 /// How deep lists and compounds may be in each other, as in the game.
@@ -462,12 +462,12 @@ fn biome_id(b: List<u8>, said: Span, names: mut List<String>) -> u8 {
 
 // Reading NBT. Each of these moves `at` past what it read, and fails rather than read past the end.
 
-fn need(b: List<u8>, at: usize, n: usize) ! Trouble {
+pub fn need(b: List<u8>, at: usize, n: usize) ! Trouble {
     if at > b.len() or b.len() - at < n { fail Trouble.Broken("its NBT is cut short") }
 }
 
 // A name or a string: where its bytes are.
-fn name(b: List<u8>, at: mut usize) -> Span ! Trouble {
+pub fn name(b: List<u8>, at: mut usize) -> Span ! Trouble {
     try need(b, at, 2)
     let n = usize(u16_be(b, at))
     at += 2
@@ -476,7 +476,7 @@ fn name(b: List<u8>, at: mut usize) -> Span ! Trouble {
     return Span { from: at - n, len: n }
 }
 
-fn is(b: List<u8>, at: Span, word: str) -> bool {
+pub fn is(b: List<u8>, at: Span, word: str) -> bool {
     if at.len != word.len() { return false }
     for i in 0..at.len {
         if b[at.from + i] != word.byte_at(i) { return false }
@@ -497,7 +497,7 @@ fn length(b: List<u8>, at: mut usize) -> usize ! Trouble {
 }
 
 // The kind of a list's tags, and how many there are.
-fn list_head(b: List<u8>, at: mut usize) -> (u8, usize) ! Trouble {
+pub fn list_head(b: List<u8>, at: mut usize) -> (u8, usize) ! Trouble {
     try need(b, at, 1)
     let kind = b[at]
     at += 1
@@ -528,7 +528,7 @@ fn take_light(b: List<u8>, at: mut usize, light: mut List<u8>) -> Span ! Trouble
     return Span { from: from, len: n }
 }
 
-fn skip(b: List<u8>, at: mut usize, kind: u8, depth: usize) ! Trouble {
+pub fn skip(b: List<u8>, at: mut usize, kind: u8, depth: usize) ! Trouble {
     if depth > DEEPEST { fail Trouble.Broken("its NBT is too deep") }
     let size = size_of(kind)
     if size > 0 {

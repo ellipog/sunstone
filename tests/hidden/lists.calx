@@ -131,6 +131,10 @@ fn main() ! Error {
         var later: (List<f64>, List<f64>) = ([], [])
         var gaps: List<f64> = []
         var orders = 0
+        // How far from its place the tile of that round came, in rounds with a hidden change in it and with none. The first
+        // time it's asked for, and every time.
+        var moved: (List<f64>, List<f64>) = ([], [])
+        var moved_first: (List<f64>, List<f64>) = ([], [])
         var news = 0
         for round in 0usize..2 * ROUNDS {
             let is_changed = round % 2 == 0
@@ -160,6 +164,13 @@ fn main() ! Error {
                 }
                 // How much later the changed tile came than the one before it, the first time.
                 let i = usize.wrap(spot.1 * 8 + spot.0)
+                for (at, r) in records.enumerate() {
+                    if r.index != i { continue }
+                    let far_off = f64(i32.wrap(at) - i32.wrap(i))
+                    if is_changed { moved.0.push(far_off) } else { moved.1.push(far_off) }
+                    if n == 0 and is_changed { moved_first.0.push(far_off) }
+                    if n == 0 and not is_changed { moved_first.1.push(far_off) }
+                }
                 if is_changed and n == 0 and records.len() > i and i > 0 { gaps.push(records[i].at - records[i - 1].at) }
             }
             let one = after.0[0] - after.1[0]
@@ -180,8 +191,14 @@ fn main() ! Error {
             if there { bad += 1 }
             println("  {if there { "FAILS" } else { "ok   " }} a list of a region {what}, {when}: a hidden change adds {adds:.3} ms, and it tells which {share * 100.0:.0}% of the time")
         }
-        println("  {if orders == 0 { "ok   " } else { "FAILS" }} {orders} tiles came out of their order after a hidden change; the changed one came {middle(gaps):.3} ms after the one before it")
-        if orders > 0 { bad += 1 }
+        // Tiles overtake each other, as each waits for a time of its own. What mustn't be is that a hidden change moves the
+        // tile it's in.
+        for (when, m, most) in [("the first time", moved_first.copy(), 0.9), ("over and over", moved.copy(), 0.66)] {
+            let share = told(m.0, m.1).max(told(m.1, m.0))
+            if share >= most { bad += 1 }
+            println("  {if share >= most { "FAILS" } else { "ok   " }} a list of a region {what}, {when}: the tile with a hidden change came {average(m.0):.1} places late, and {average(m.1):.1} without one, over {m.0.len()} and {m.1.len()}; it tells which {share * 100.0:.0}% of the time")
+        }
+        println("  note  {orders} tiles in all came out of their order; the changed one came {middle(gaps):.3} ms after the one before it")
         if news > 0 {
             println("  FAILS {news} tiles were sent as new, and nothing that shows had changed")
             bad += 1

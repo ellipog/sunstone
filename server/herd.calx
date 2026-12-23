@@ -1,0 +1,143 @@
+/// Finds the mobs in an entity chunk's bytes without unpacking what's stored in them. A chest minecart or a donkey can
+/// hold more than all the rest of the chunk, and none of that is ever sent. Unpacked, it would take time that says
+/// how much there is.
+module server.herd
+
+import std.bytes.{f64_be}
+import std.nbt.{Tag, decode_any}
+import server.chunk.{COMPOUND, LIST, Trouble, is, list_head, name, need, skip}
+
+/// One that's somewhere: its bytes, from its first key to its end, how deep it rides on others, and where it is.
+pub struct Found {
+    pub from: usize
+    pub to: usize
+    pub depth: usize
+    pub place: [f64; 3]
+}
+
+/// How deep mobs may ride on each other.
+const DEEPEST: usize = 8
+const DOUBLE: u8 = 6
+
+// What's stored in a mob or in an item, and what a mob thinks. None of it changes how anything's drawn.
+const STORED: [str; 12] = [
+    "Items", "Inventory", "Offers", "Brain", "Gossips", "EnderItems", "bees", "Passengers", "minecraft:container", "minecraft:bundle_contents", "BlockEntityTag", "TileEntityData",
+]
+
+/// The mobs in a chunk of entities, each after the ones that ride on it, as they're drawn in that order.
+pub fn herd_in(b: List<u8>) -> List<Found> ! Trouble {
+    var out: List<Found> = []
+    var at: usize = 0
+    try need(b, at, 1)
+    if b[0] != COMPOUND { fail Trouble.Broken("it isn't a compound") }
+    at = 1
+    _ = try name(b, mut at)
+    loop {
+        try need(b, at, 1)
+        let kind = b[at]
+        at += 1
+        if kind == 0 { return out }
+        let key = try name(b, mut at)
+        if kind == LIST and is(b, key, "Entities") { try each_of(b, mut at, 0, mut out) } else { try skip(b, mut at, kind, 0) }
+    }
+}
+
+fn each_of(b: List<u8>, at: mut usize, depth: usize, out: mut List<Found>) ! Trouble {
+    let start = at
+    let (kind, n) = try list_head(b, mut at)
+    if kind != COMPOUND or depth > DEEPEST {
+        at = start
+        try skip(b, mut at, LIST, 0)
+        return
+    }
+    for _ in 0..n { try one(b, mut at, depth, mut out) }
+}
+
+fn one(b: List<u8>, at: mut usize, depth: usize, out: mut List<Found>) ! Trouble {
+    let from = at
+    var place: [f64; 3]? = none
+    loop {
+        try need(b, at, 1)
+        let kind = b[at]
+        at += 1
+        if kind == 0 { break }
+        let key = try name(b, mut at)
+        if kind != LIST {
+            try skip(b, mut at, kind, 0)
+        } else if is(b, key, "Passengers") {
+            try each_of(b, mut at, depth + 1, mut out)
+        } else if is(b, key, "Pos") {
+            let start = at
+            let (inner, n) = try list_head(b, mut at)
+            if inner == DOUBLE and n == 3 {
+                try need(b, at, 24)
+                place = some([f64_be(b, at), f64_be(b, at + 8), f64_be(b, at + 16)])
+            }
+            at = start
+            try skip(b, mut at, LIST, 0)
+        } else {
+            try skip(b, mut at, LIST, 0)
+        }
+    }
+    if let p = place { out.push(Found { from: from, to: at, depth: depth, place: p }) }
+}
+
+/// All of a mob but what's stored in it.
+pub fn unpack_mob(b: List<u8>, f: Found) -> Tag {
+    var kept: List<u8> = [COMPOUND]
+    var at = f.from
+    match copy_compound(b, mut at, 0, mut kept) {
+        ok => {},
+        err(_) => return Tag.End,
+    }
+    var start: usize = 0
+    return match decode_any(kept, mut start) {
+        ok(t) => t,
+        err(_) => Tag.End,
+    }
+}
+
+fn copy_compound(b: List<u8>, at: mut usize, depth: usize, out: mut List<u8>) ! Trouble {
+    loop {
+        let start = at
+        try need(b, at, 1)
+        let kind = b[at]
+        at += 1
+        if kind == 0 {
+            out.push(0)
+            return
+        }
+        let key = try name(b, mut at)
+        if STORED.any(|s| is(b, key, s)) {
+            try skip(b, mut at, kind, depth)
+            continue
+        }
+        copy_bytes(b, start, at, mut out)
+        try copy_tag(b, mut at, kind, depth + 1, mut out)
+    }
+}
+
+fn copy_tag(b: List<u8>, at: mut usize, kind: u8, depth: usize, out: mut List<u8>) ! Trouble {
+    if depth > 500 { fail Trouble.Broken("its NBT is too deep") }
+    if kind == COMPOUND {
+        try copy_compound(b, mut at, depth, mut out)
+        return
+    }
+    let start = at
+    if kind == LIST {
+        let (inner, n) = try list_head(b, mut at)
+        if inner == COMPOUND or inner == LIST {
+            copy_bytes(b, start, at, mut out)
+            for _ in 0..n { try copy_tag(b, mut at, inner, depth + 1, mut out) }
+            return
+        }
+        at = start
+    }
+    try skip(b, mut at, kind, depth)
+    copy_bytes(b, start, at, mut out)
+}
+
+fn copy_bytes(b: List<u8>, from: usize, to: usize, out: mut List<u8>) {
+    out.reserve(to - from)
+    for i in from..to { out.push(b[i]) }
+}

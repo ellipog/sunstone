@@ -5,7 +5,9 @@ module server.desk
 
 import std.fs.{is_file}
 import std.net.{Ip}
+import std.random.{Random}
 import std.time.{Instant}
+import server.beat.{Beat, COARSE, HERDS, NEAR_TILES, OVERVIEWS}
 import server.chunk.{Chunk}
 import server.dimensions.{Dimension, regions_in}
 import server.levels.{COARSEST, parts_across}
@@ -24,6 +26,8 @@ pub const MOBS: u64 = 7
 const PART: u64 = 8
 const PATCH_PART: u64 = PART + u64(PATCH)
 const CHUNK: u64 = 15
+// An answer that's known already and waits for its turn all the same, by a number of its own.
+const PASS: u64 = 14
 
 /// How many tiles and overviews are remembered as sent, to tell which have changed since.
 const REMEMBERED: usize = 200000
@@ -44,6 +48,8 @@ const NEAR: str = "near "
 // The same for tiles asked for in one list, which are wanted in its order. Whoever asked says so when they
 // aren't any more.
 const IN_ORDER: str = "near in order "
+// What both start with for all that isn't a near tile. That's made in a moment, and has places of its own.
+const LIGHT: str = "light "
 // The line of what's made ahead, before anyone asks.
 const AHEAD: str = "ahead"
 // The line of what someone has been sent an old version of, made again behind their back.
@@ -56,8 +62,11 @@ const ASIDE_AFTER: u64 = 3000000000
 const HELD_BACK: u64 = 3000000000
 /// How far around the spawn, and around where someone looks, coarse tiles and overviews are made ahead, in
 /// regions. The coarsest is drawn out to 6.
-pub const AHEAD_SPAWN: i32 = 6
+const AHEAD_SPAWN: i32 = 6
 const AHEAD_NEAR: i32 = 2
+/// How far around the spawn what's near is made ahead, in tiles of each sort's own level: near tiles, tiles of level 1
+/// and 2, and mobs. It's what a page asks for that opens there, as nearly all do.
+const AHEAD_OPENING: [(u64, u32, i32); 4] = [(TILE, 0, 6), (1, 1, 4), (2, 2, 3), (MOBS, 0, 5)]
 
 // How the room for the parts of coarser tiles and overviews is shared, in 24ths. Each kind has its own, so that the
 // big ones for level 1 don't push out the small ones that the far view is made of.
@@ -113,6 +122,45 @@ pub enum Reply {
     Failed
 }
 
+/// An answer whose turn has come and gone, for whoever asked.
+pub struct Due {
+    pub asker: u32
+    pub reply: Reply
+    /// When its turn came, by the desk's clock, and how long it took from then, or would have if it hadn't been kept. In
+    /// nanoseconds.
+    pub begun: u64
+    pub took: u64
+    /// Which answers it takes about as long as.
+    pub sort: usize
+}
+
+// An answer that's known already, in its place in line. What's kept is only looked up once its turn comes, so that what
+// waits here holds no memory. Whoever asks again while it waits joins it, as they'd join what's still to be made: a place
+// for each would tell which it is.
+struct Pass {
+    k: u64
+    askers: List<u32>
+    client: String
+    fixed: Reply?
+}
+
+// One of the places a client has for what's near: as many as there are readers for near tiles, and as many for the rest.
+// Whatever has one keeps it until its answer goes out, on a beat. Were it only until it's made, the next would begin sooner
+// or later by what's stored in it.
+struct Spot {
+    k: u64
+    begun: u64
+    until: u64
+    // Until when a reader is at it, or would be. Nothing beside it is begun before then if there's something else.
+    made_until: u64
+}
+
+// How many of its 36 chunks a tile has to read to count as one that stands alone.
+const ALONE: usize = 30
+
+// The end of something that isn't known yet.
+const UNTIL_DONE: u64 = u64.MAX
+
 /// The tiles and overviews of a dimension to fetch again.
 pub struct Changes {
     pub dimension: usize
@@ -144,6 +192,11 @@ struct Task {
     // The tasks that wait for this one's parts: which, where it goes in it, and which kind of part.
     part_of: List<(u64, usize, usize)>
     asked: Instant
+    // When its turn came, and when a reader was given it, which is later if it had to wait for its parts.
+    begun: u64?
+    handed: u64?
+    // Whose place it has, or nobody's.
+    place_of: String
 }
 
 struct Place {
@@ -194,7 +247,37 @@ pub struct Desk {
     // The tiles nearest to someone go before all else, so those have lines and turns of their own.
     lines: Map<String, List<u64>>
     near_turns: Deque<String>
+    has_turn: Set<String>
+    // What each client's places are taken by, and which of that waits for a reader.
+    spots: Map<String, List<Spot>>
+    called: Map<String, List<u64>>
+    // Those who may have a place free again, and when the next ones have, each with a number for whose it is.
+    stirred: Set<String>
+    freeing: PriorityQueue<(u64, u64)>
+    freed: Map<u64, String>
     turns: Deque<String>
+    passes: Map<u64, Pass>
+    // Which pass a client has for something.
+    pass_of: Map<(String, u64), u64>
+    next_pass: u64
+    calls: u32
+    /// The answers whose turn is over, for the server to send when it's time.
+    pub due: List<Due>
+    /// How long answers take, for those who wait for them.
+    pub beat: Beat
+    // How many bytes of answers have been asked for in all, and how many it was when each browser asked for each thing.
+    // While that isn't long ago it's their own ask that keeps it here, and having it at once tells them nothing.
+    asked_for: u64
+    seen_by: Marks
+    // What browsers wait for: what to remember once they have it.
+    asking: Map<u32, (u64, u64)>
+    // The regions around the spawn whose far view is made at the start, whoever comes, and all that's made for the view
+    // nearby. The first of those is the next to make.
+    public: Set<(usize, i32, i32)>
+    opening: Deque<u64>
+    public_near: Set<u64>
+    /// What the desk's clock counts from.
+    pub opened: Instant
     // The regions to make coarse tiles and overviews of when there's nothing else to do, and those that
     // have been in it.
     ahead: Deque<(usize, i32, i32)>
@@ -223,7 +306,7 @@ impl Desk {
         let making = (memory / 3).min(LEAST_FOR_MAKING)
         var desk = Desk {
             places: [], room: memory, making: making, lent: 0, readers: 4, asked_at: now, chunks: Store.new(making), parts: [], answers: Store.new(memory - making), old: Set(), failed: Set(), made_at: Map(),
-            sent: Marks.new(REMEMBERED), unchecked: Set(), asked_old: Set(), telling: Set(), tasks: Map(), running: Map(), next_id: 0, lines: Map(), near_turns: Deque(), turns: Deque(), ahead: Deque(), was_ahead: Set(), ready: Deque(),
+            sent: Marks.new(REMEMBERED), unchecked: Set(), asked_old: Set(), telling: Set(), tasks: Map(), running: Map(), next_id: 0, lines: Map(), near_turns: Deque(), turns: Deque(), passes: Map(), pass_of: Map(), next_pass: 0, calls: 0, has_turn: Set(), spots: Map(), called: Map(), stirred: Set(), freeing: PriorityQueue(), freed: Map(), due: [], beat: Beat.new(Random.system()), opened: now, asked_for: 0, seen_by: Marks.new(REMEMBERED), asking: Map(), public: Set(), opening: Deque(), public_near: Set(), ahead: Deque(), was_ahead: Set(), ready: Deque(),
             later: [], has_news: false, makes_ahead: false, listening: false, told_at: now, turn: 0, notes: [],
         }
         for _ in PART_SHARES { desk.parts.push(Store.new(making)) }
@@ -236,6 +319,8 @@ impl Desk {
     /// made of goes first, and then the answers that haven't been used for longest.
     pub fn lend(mut self, bytes: usize) {
         self.lent = bytes
+        // This pushes out things that nobody asked anything else for. So no browser's own ask explains any more what's kept.
+        if bytes > 0 { self.asked_for += u64(self.room) }
         let room = self.room - bytes.min(self.room)
         self.answers.set_limit(room - (room / 3).min(self.making))
         self.share_room()
@@ -288,6 +373,11 @@ impl Desk {
         return (self.chunks.weight(), parts, self.answers.weight())
     }
 
+    /// The desk's clock: how many nanoseconds it's been there.
+    pub fn clock(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.opened)
+    }
+
     // Asking.
 
     /// Asks for a tile of `level`, or an overview. Gives the answer if it's known, and otherwise `asker`
@@ -316,6 +406,223 @@ impl Desk {
         }
         self.tasks[k].askers.push(asker)
         return none
+    }
+
+    /// The same, but it isn't given at once that somebody else has asked for something. What's known goes in line with what
+    /// isn't, and comes to `due` when its turn is over, so that nobody can tell which it was. Only what `browser` has asked
+    /// for itself a while ago is given at once, or what's there for everybody. 0 is one that nobody knows.
+    pub fn ask_in_turn(mut self, d: usize, level: usize, overview: bool, x: i32, z: i32, asker: u32, client: String, browser: u64, in_order: bool = false) -> Reply? {
+        let k = key(if overview { OVERVIEW } else { u64(level) }, d, x, z)
+        let known = self.ask(d, level, overview, x, z, asker, client, in_order)
+        let theirs = self.is_theirs(browser, k)
+        // Not before they have it. Who asks twice at once, or asks and hangs up and asks again, would have the second at
+        // once only if somebody else had asked before.
+        if browser != 0 { self.asking.insert(asker, (mixed(browser, k), self.asked_for)) }
+        let there = known else return none
+        var fixed: Reply? = none
+        match there {
+            Kept(a) => {
+                self.asked_for += u64(weight_of(a.value))
+                if theirs or self.is_public(k) {
+                    self.has_had(asker)
+                    return some(there.copy())
+                }
+            },
+            _ => fixed = some(there.copy()),
+        }
+        if let waits = self.pass_of.get((client.copy(), k)) {
+            self.passes[waits].askers.push(asker)
+            return none
+        }
+        // Or it has its turn just now.
+        let now = self.clock()
+        var turn: (u64, u64)? = none
+        if let mine = self.spots.find(client) {
+            for s in mine { if s.k == k and s.made_until != UNTIL_DONE and s.made_until > now { turn = some((s.begun, s.made_until)) } }
+        }
+        if let (begun, until) = turn {
+            self.due.push(Due { asker: asker, reply: there.copy(), begun: begun, took: until - begun, sort: sort_of(k) })
+            return none
+        }
+        self.next_pass = (self.next_pass + 1) & 0xFFFFFFFFFFFFFF
+        let id = PASS << 56 | self.next_pass
+        self.passes.insert(id, Pass { k: k, askers: [asker], client: client.copy(), fixed: fixed })
+        self.pass_of.insert((client.copy(), k), id)
+        self.line_up(client, id, in_order)
+        return none
+    }
+
+    /// Someone's been answered. If they `got` what they asked for, their browser can have it again at once.
+    pub fn has_had(mut self, asker: u32, got: bool = true) {
+        let (mark, then) = self.asking.remove(asker) else { return }
+        if got { self.seen_by.set(mark, then) }
+    }
+
+    // Whether a browser's own ask is what keeps something here: if so little has been asked for since that nothing can have
+    // pushed it out. So it says nothing of anyone else that it's still there.
+    fn is_theirs(self, browser: u64, k: u64) -> bool {
+        if browser == 0 { return false }
+        let then = self.seen_by.get(mixed(browser, k)) else return false
+        return self.asked_for - then < u64(self.room - self.making) / 4 * 3
+    }
+
+    // Whether something is here for everybody: the view from the spawn.
+    fn is_public(self, k: u64) -> bool {
+        let (kind, d, x, z) = unkey(k)
+        return self.public_near.contains(k) or ((kind == u64(COARSEST) or kind == OVERVIEW) and self.public.contains((d, x, z)))
+    }
+
+    /// Has the view from a dimension's spawn made ahead, which is at a tile. That any of it is there is no secret then.
+    pub fn plan_spawn(mut self, d: usize, tx: i32, tz: i32, is_opening: bool) {
+        if is_opening {
+            // In rings, the nearest first.
+            for ring in 0..7 {
+                for (kind, shift, most) in AHEAD_OPENING {
+                    if ring > most { continue }
+                    for dz in -ring..ring + 1 {
+                        for dx in -ring..ring + 1 {
+                            if dx.abs().max(dz.abs()) != ring { continue }
+                            let k = key(kind, d, (tx >> shift) + dx, (tz >> shift) + dz)
+                            self.opening.push_last(k)
+                            self.public_near.insert(k)
+                        }
+                    }
+                }
+            }
+        }
+        let (rx, rz) = (tx >> 3, tz >> 3)
+        self.plan_ahead(d, rx, rz, AHEAD_SPAWN)
+        for z in -AHEAD_SPAWN..AHEAD_SPAWN + 1 {
+            for x in -AHEAD_SPAWN..AHEAD_SPAWN + 1 { self.public.insert((d, rx + x, rz + z)) }
+        }
+    }
+
+    /// Gives every client's next things a place, as far as it has any free, of as many as there are `readers`. Call it
+    /// before `next`. What's made for others doesn't matter here, so that the server is never held up by what it has.
+    pub fn advance(mut self, readers: usize) {
+        let now = self.clock()
+        while let (at, id) = self.freeing.peek() {
+            if at > now { break }
+            _ = self.freeing.pop()
+            if let c = self.freed.remove(id) { self.stirred.insert(c) }
+        }
+        if self.stirred.is_empty() { return }
+        var who: List<String> = []
+        for c in self.stirred { who.push(c.copy()) }
+        self.stirred.clear()
+        for c in who { for is_tile in [true, false] { while self.call(c, is_tile, readers, now) {} } }
+    }
+
+    // Gives a client's next near tile a place, or the next of the rest, if there's one free. Gives `false` once there's no
+    // more to do.
+    fn call(mut self, client: String, is_tile: bool, readers: usize, now: u64) -> bool {
+        // Near tiles take a good part of a beat each. A reader that's quick just now gets through more of them in one.
+        let places = if is_tile { readers.min(1 << 20) * self.beat.fits(NEAR_TILES) } else { readers }
+        if self.taken(client, is_tile, now) >= places { return false }
+        // By turns from what they asked for in lists and one by one, if there's both.
+        let sort = if is_tile { "" } else { LIGHT }
+        let (listed, single) = ("{sort}{IN_ORDER}{client}", "{sort}{NEAR}{client}")
+        self.calls = self.calls.wrapping_add(1)
+        let first = if self.calls % 2 == 0 { listed.copy() } else { single.copy() }
+        let by = if self.lines.contains(first) { first } else if self.lines.contains(listed) { listed } else { single }
+        if not self.lines.contains(by) { return false }
+        var (k, _) = self.take_from(by)
+        if k >> 56 == PASS {
+            let made_after_all = self.pass(k, now) else return true
+            k = made_after_all
+        }
+        let one = self.make_ready(k) else return true
+        // It may have been asked for in two lines.
+        if not self.tasks[one].place_of.is_empty() { return true }
+        self.tasks[one].place_of = client.copy()
+        self.take_spot(client, Spot { k: one, begun: now, until: UNTIL_DONE, made_until: UNTIL_DONE })
+        if let list = mut self.called.find(client) {
+            // What takes a moment goes before the near tiles, which would only hold it up.
+            let at = if is_tile { list.len() } else { list.count(|c| sort_of(c) != NEAR_TILES) }
+            list.insert(at, one)
+        } else {
+            self.called.insert(client.copy(), [one])
+        }
+        self.give_turn(client)
+        return true
+    }
+
+    // Has a kept answer take its turn: it's due once it would have been made, and has a place until then. If it's been let
+    // go of while it waited, it's made after all, and this gives what to make.
+    fn pass(mut self, id: u64, now: u64) -> u64? {
+        let p = self.passes.remove(id) else return none
+        _ = self.pass_of.remove((p.client.copy(), p.k))
+        var reply = Reply.Later
+        if let r = p.fixed {
+            reply = r.copy()
+        } else if let a = self.answers.peek(p.k) {
+            reply = Reply.Kept(a)
+        } else {
+            if not self.tasks.contains(p.k) { self.insert_task(p.k, p.client) }
+            self.tasks[p.k].askers.extend(p.askers)
+            return some(p.k)
+        }
+        let took = self.beat.guess(sort_of(p.k))
+        let until = now + self.beat.hold(sort_of(p.k), took)
+        self.take_spot(p.client, Spot { k: p.k, begun: now, until: until, made_until: now + took })
+        self.free_at(until, p.client)
+        for a in p.askers { self.due.push(Due { asker: a, reply: reply.copy(), begun: now, took: took, sort: sort_of(p.k) }) }
+        return none
+    }
+
+    // Has the server look again at a client's places at some moment.
+    fn free_at(mut self, at: u64, client: String) {
+        self.next_pass += 1
+        self.freeing.push((at, self.next_pass))
+        self.freed.insert(self.next_pass, client.copy())
+    }
+
+    fn take_spot(mut self, client: String, s: own Spot) {
+        if let mine = mut self.spots.find(client) { mine.push(s) } else { self.spots.insert(client.copy(), [s]) }
+    }
+
+    // How many of its places for near tiles a client has taken, or of those for the rest.
+    fn taken(mut self, client: String, is_tile: bool, now: u64) -> usize {
+        var n: usize = 0
+        var is_empty = true
+        if let mine = mut self.spots.find(client) {
+            mine.retain(|s| s.until > now)
+            n = mine.count(|s| (sort_of(s.k) == NEAR_TILES) == is_tile)
+            is_empty = mine.is_empty()
+        }
+        if is_empty { _ = self.spots.remove(client) }
+        return n
+    }
+
+    // Has something give back its place at once, as nobody wants it any more.
+    fn leave_place(mut self, k: u64, client: String) {
+        if client.is_empty() { return }
+        if let mine = mut self.spots.find(client) { mine.retain(|s| s.k != k or s.until != UNTIL_DONE) }
+        var is_empty = false
+        if let list = mut self.called.find(client) {
+            list.retain(|c| c != k)
+            is_empty = list.is_empty()
+        }
+        if is_empty { _ = self.called.remove(client) }
+        self.stirred.insert(client.copy())
+    }
+
+    // Whether something of a client's has a place and waits for a reader.
+    fn has_called(self, client: String) -> bool {
+        if let list = self.called.find(client) { return not list.is_empty() }
+        return false
+    }
+
+    fn give_turn(mut self, client: String) {
+        if self.has_turn.contains(client) { return }
+        self.has_turn.insert(client.copy())
+        self.near_turns.push_last(client.copy())
+    }
+
+    /// When a place is free again, by the desk's clock, or never if none is taken by a kept answer.
+    pub fn wakes_at(self) -> u64 {
+        let (at, _) = self.freeing.peek() else return u64.MAX
+        return at
     }
 
     // Makes something again that someone was sent an old version of. A coarser tile is only made again once something
@@ -408,6 +715,12 @@ impl Desk {
     fn next_ahead(mut self) -> bool {
         while not self.lines.contains(AHEAD) {
             if self.answers.is_filling() { return false }
+            if let k = self.opening.pop_first() {
+                let (kind, d, x, z) = unkey(k)
+                let shift = if kind == MOBS { 3u32 } else { 3 - u32.wrap(kind) }
+                if self.places[d].regions.contains((x >> shift, z >> shift)) and not self.answers.contains(k) and not self.tasks.contains(k) { self.add_task(k, AHEAD) }
+                continue
+            }
             let (d, x, z) = self.ahead.pop_first() else return false
             for k in [key(u64(COARSEST), d, x, z), key(OVERVIEW, d, x, z)] {
                 if not self.answers.contains(k) and not self.tasks.contains(k) { self.add_task(k, AHEAD) }
@@ -420,6 +733,17 @@ impl Desk {
     /// started, and nor is what it's made of.
     pub fn forget(mut self, d: usize, level: usize, overview: bool, x: i32, z: i32, asker: u32) {
         let k = key(if overview { OVERVIEW } else { u64(level) }, d, x, z)
+        _ = self.asking.remove(asker)
+        var pass: u64? = none
+        for (id, p) in self.passes {
+            if p.k == k and p.askers.contains(asker) { pass = some(id) }
+        }
+        if let id = pass {
+            self.passes[id].askers.retain(|a| a != asker)
+            if self.passes[id].askers.is_empty() {
+                if let p = self.passes.remove(id) { _ = self.pass_of.remove((p.client.copy(), k)) }
+            }
+        }
         if let t = mut self.tasks.find(k) { t.askers.retain(|a| a != asker) } else { return }
         self.drop_unwanted(k)
     }
@@ -432,9 +756,12 @@ impl Desk {
         } else {
             return
         }
+        let place_of = self.tasks[k].place_of.copy()
+        self.leave_place(k, place_of)
         if self.tasks[k].checks or (self.old.contains(k) and self.sent.get(k) != none) {
             // It was to be looked at anyway, to see whether it's changed.
             self.tasks[k].by = String()
+            self.tasks[k].place_of = String()
             self.line_up(String(), k)
             return
         }
@@ -488,33 +815,54 @@ impl Desk {
         let (kind, d, x, z) = unkey(k)
         self.tasks.insert(k, Task {
             kind: kind, d: d, x: x, z: z, by: by.copy(), askers: [], started: false, again: false, dated: false, torn: false, missing: 0, parts: [], made_of: [], checks: false, part_of: [],
-            asked: unsafe { Instant.now() },
+            asked: unsafe { Instant.now() }, begun: none, handed: none, place_of: String(),
         })
     }
 
     fn line_up(mut self, client: String, k: u64, in_order: bool = false) {
-        let (kind, _, _, _) = unkey(k)
-        let near = kind == TILE and not is_nobody(client) and client != ASIDE
-        let by = if near and in_order { "{IN_ORDER}{client}" } else if near { "{NEAR}{client}" } else { client.copy() }
+        // Mobs are only asked for nearby. A coarser tile or an overview is as quick as a near tile if all it's made of is
+        // known, and goes with those then. A kept one does too, so that they wait for the same.
+        let near = not is_nobody(client) and client != ASIDE and (k >> 56 == TILE or k >> 56 == MOBS or k >> 56 == PASS or self.has_parts(k))
+        var what = k
+        if let p = self.passes.find(k) { what = p.k }
+        let sort = if sort_of(what) == NEAR_TILES { "" } else { LIGHT }
+        let by = if near and in_order { "{sort}{IN_ORDER}{client}" } else if near { "{sort}{NEAR}{client}" } else { client.copy() }
+        if near {
+            self.stirred.insert(client.copy())
+            self.give_turn(client)
+        }
         if let line = mut self.lines.find(by) {
             line.push(k)
             return
         }
         self.lines.insert(by.copy(), [k])
         // What's made ahead has no turn. It's only looked at when nobody else has one.
-        if near { self.near_turns.push_last(by) } else if by != AHEAD { self.turns.push_last(by) }
+        if not near and by != AHEAD { self.turns.push_last(by) }
     }
 
-    // Whose turn it is.
+    // Whether everything a coarser tile or an overview is made of is known.
+    fn has_parts(self, k: u64) -> bool {
+        let (kind, d, x, z) = unkey(k)
+        if not is_made_of_parts(kind) { return false }
+        let which = if kind == OVERVIEW { PATCH } else { usize.wrap(kind) }
+        let across = if kind == OVERVIEW { 8 } else { i32.wrap(parts_across(usize.wrap(kind))) }
+        let (left, top) = if kind == OVERVIEW { (x * 8, z * 8) } else { (x * (across - 2) - 1, z * (across - 2) - 1) }
+        for pz in top..top + across {
+            for px in left..left + across {
+                if self.places[d].regions.contains((px >> 3, pz >> 3)) and not self.parts[which - 1].contains(key(PART + u64(which), d, px, pz)) { return false }
+            }
+        }
+        return true
+    }
+
+    // Whose turn it is for what isn't near.
     fn next_turn(mut self) -> String? {
-        if let by = self.near_turns.pop_first() { return some(by) }
         let waits = self.is_aside_full()
         for _ in 0..self.turns.len() {
             let by = self.turns.pop_first() else break
             if not waits or by != ASIDE { return some(by) }
             self.turns.push_last(by)
         }
-        if self.running.is_empty() and self.next_ahead() { return some(String(AHEAD)) }
         return none
     }
 
@@ -533,23 +881,58 @@ impl Desk {
     // Making.
 
     /// The next thing for a reader to make, if there's anything.
-    pub fn next(mut self) -> Job? {
-        while self.near_turns.is_empty() {
-            let k = self.ready.pop_first() else break
+    /// Each client has no more than `readers` near tiles under way, and as many of the rest.
+    pub fn next(mut self, readers: usize = 1000000) -> Job? {
+        let now = self.clock()
+        while let c = self.near_turns.pop_first() {
+            self.has_turn.remove(c)
+            while not self.has_called(c) and (self.call(c, true, readers, now) or self.call(c, false, readers, now)) {}
+            var k: u64? = none
+            var has_more = ["", LIGHT].any(|s| self.lines.contains("{s}{IN_ORDER}{c}") or self.lines.contains("{s}{NEAR}{c}"))
+            if let list = mut self.called.find(c) {
+                if not list.is_empty() { k = some(list.remove(0)) }
+                has_more = has_more or not list.is_empty()
+            }
+            let one = k else continue
+            if has_more { self.give_turn(c) } else { _ = self.called.remove(c) }
+            if self.tasks.contains(one) and not self.tasks[one].started { return some(self.start(one)) }
+        }
+        while let k = self.ready.pop_first() {
             if self.tasks.contains(k) and not self.tasks[k].started { return some(self.start(k)) }
         }
         while let by = self.next_turn() {
-            let k = self.pick(by)
-            if self.lines[by].is_empty() { _ = self.lines.remove(by) } else if by.starts_with(NEAR) { self.near_turns.push_last(by) } else if by != AHEAD { self.turns.push_last(by) }
-            if not self.tasks.contains(k) or self.tasks[k].started { continue }
-            if is_made_of_parts(self.tasks[k].kind) {
-                if self.tasks[k].missing > 0 { continue }
-                self.gather(k)
-                if self.tasks[k].missing > 0 { continue }
+            let (k, has_more) = self.take_from(by)
+            if has_more { self.turns.push_last(by) }
+            if let one = self.make_ready(k) { return some(self.start(one)) }
+        }
+        if self.running.is_empty() and self.next_ahead() {
+            while self.lines.contains(AHEAD) {
+                let (k, _) = self.take_from(String(AHEAD))
+                if let one = self.make_ready(k) { return some(self.start(one)) }
             }
-            return some(self.start(k))
         }
         return none
+    }
+
+    // Takes the next thing in a line, and says whether there's more in it.
+    fn take_from(mut self, by: String) -> (u64, bool) {
+        let k = self.pick(by)
+        let has_more = not self.lines[by].is_empty()
+        if not has_more { _ = self.lines.remove(by) }
+        return (k, has_more)
+    }
+
+    // Gives something whose turn it is, if it's still to be made and what it's made of is there.
+    fn make_ready(mut self, k: u64) -> u64? {
+        let now = self.clock()
+        if not self.tasks.contains(k) or self.tasks[k].started { return none }
+        if self.tasks[k].begun == none { self.tasks[k].begun = some(now) }
+        if is_made_of_parts(self.tasks[k].kind) {
+            if self.tasks[k].missing > 0 { return none }
+            self.gather(k)
+            if self.tasks[k].missing > 0 { return none }
+        }
+        return some(k)
     }
 
     // Takes a client's next request: the first that isn't beside a tile being made, or else the first. Of
@@ -557,11 +940,13 @@ impl Desk {
     // something else, and nothing here can tell that it has, so what's oldest is what's least wanted.
     fn pick(mut self, by: String) -> u64 {
         let n = self.lines[by].len()
-        let newest = by.starts_with(NEAR) and not by.starts_with(IN_ORDER)
+        let near = by.trim_prefix(LIGHT)
+        let newest = near.starts_with(NEAR) and not near.starts_with(IN_ORDER)
+        let now = self.clock()
         var at = if newest { n - 1 } else { 0 }
         for i in 0..n.min(LOOK_THROUGH) {
             let k = if newest { n - 1 - i } else { i }
-            if not self.is_beside_running(self.lines[by][k]) {
+            if not self.is_beside_running(self.lines[by][k], client_of(by), now) {
                 at = k
                 break
             }
@@ -570,9 +955,17 @@ impl Desk {
         return 0
     }
 
-    fn is_beside_running(self, k: u64) -> bool {
+    fn is_beside_running(self, one: u64, client: String, now: u64) -> bool {
+        var k = one
+        if let p = self.passes.find(one) { k = p.k }
         let (kind, d, x, z) = unkey(k)
-        if is_made_of_parts(kind) { return false }
+        if is_made_of_parts(kind) or kind == PASS { return false }
+        if let mine = self.spots.find(client) {
+            for s in mine {
+                let (other, sd, sx, sz) = unkey(s.k)
+                if s.made_until > now and not is_made_of_parts(other) and sd == d and (sx - x).abs() <= 1 and (sz - z).abs() <= 1 { return true }
+            }
+        }
         for (_, r) in self.running {
             let (other, rd, rx, rz) = unkey(r)
             if not is_made_of_parts(other) and rd == d and (rx - x).abs() <= 1 and (rz - z).abs() <= 1 { return true }
@@ -648,12 +1041,15 @@ impl Desk {
         let id = self.next_id
         self.next_id = self.next_id.wrapping_add(1)
         self.running.insert(id, k)
+        let now = self.clock()
         var parts: List<Shared<List<u8>>?> = []
         var patch = false
         var asked = unsafe { Instant.now() }
         if let t = mut self.tasks.find(k) {
             patch = t.part_of.any(|p| p.2 == PATCH)
             t.started = true
+            t.handed = some(now)
+            if t.begun == none { t.begun = some(now) }
             // What its parts were made of has been looked after already.
             parts = t.parts.copy()
             t.parts.clear()
@@ -681,6 +1077,30 @@ impl Desk {
         return Job { patch: patch, id: id, want: want, dimension: self.places[d].dimension.copy(), x: x, z: z, chunks: held, parts: parts, asked: asked }
     }
 
+    /// Takes in what a reader made. What to tell those who asked for it comes to `due`.
+    pub fn done_in_turn(mut self, made: own Done) {
+        let now = self.clock()
+        var begun = now
+        var sort = NEAR_TILES
+        if let k = self.running.get(made.id) {
+            sort = sort_of(k)
+            var took: u64 = 0
+            var is_near = false
+            if let t = self.tasks.find(k) {
+                begun = t.begun ?? now
+                is_near = not t.place_of.is_empty()
+                if not t.askers.is_empty() and not made.torn { took = now - (t.handed ?? now) }
+            }
+            // Only what somebody waited for counts. What's made again behind their backs would tell of the saves.
+            if took > 0 {
+                self.beat.note(sort, took, now, sort == NEAR_TILES and made.chunks.len() >= ALONE)
+                if is_near { self.beat.note_wait(sort, now - begun) }
+                self.asked_for += u64(made.body.len() + self.tasks[k].made_of.len() * 8 + 300)
+            }
+        }
+        for (asker, reply) in self.done(made) { self.due.push(Due { asker: asker, reply: reply.copy(), begun: begun, took: now - begun, sort: sort }) }
+    }
+
     /// Takes in what a reader made, and gives what to tell each who asked for it.
     pub fn done(mut self, made: own Done) -> List<(u32, Reply)> {
         var out: List<(u32, Reply)> = []
@@ -699,6 +1119,20 @@ impl Desk {
             }
         }
         let t = self.tasks.remove(k) else { return out }
+        if not t.place_of.is_empty() {
+            let begun = t.begun ?? 0
+            let now = self.clock()
+            let until = begun + self.beat.hold(sort_of(k), now - begun)
+            if let mine = mut self.spots.find(t.place_of) {
+                for s in mut mine {
+                    if s.k == k and s.until == UNTIL_DONE {
+                        s.until = until
+                        s.made_until = now
+                    }
+                }
+            }
+            self.free_at(until, t.place_of)
+        }
         let torn = made.torn or t.torn
         let stale = torn or made.late or t.again
         if torn or (stale and kind != MOBS and not is_coarse(kind)) { self.make_again(k, AGAIN) }
@@ -761,7 +1195,7 @@ impl Desk {
         // One nobody has isn't remembered, so that a client can't fill the memory with what isn't there.
         if kind != MOBS and (not t.askers.is_empty() or self.sent.get(k) != none) { self.compare(k, mark, d, x, z) }
         let answer = Shared(Answer { body: made.body.copy(), raw: made.raw, mark: mark, timing: made.timing, made_of: t.made_of.copy() })
-        let weight = answer.value.body.len() + t.made_of.len() * 8 + 300
+        let weight = weight_of(answer.value)
         // What's made ahead, or again, never pushes out what someone has asked for since.
         if quiet { self.answers.renew(k, answer.copy(), weight) } else if t.askers.is_empty() { self.answers.insert_unasked(k, answer.copy(), weight) } else { self.answers.insert(k, answer.copy(), weight) }
         self.share_room()
@@ -982,6 +1416,7 @@ impl Desk {
     /// Does what was put off until now. Call it about once a second.
     pub fn tick(mut self) {
         let now = unsafe { Instant.now() }
+        self.beat.tick(now.nanos_since(self.opened))
         var asked: List<u64> = []
         for k in self.asked_old { asked.push(k) }
         self.asked_old.clear()
@@ -1052,6 +1487,11 @@ impl Desk {
     }
 }
 
+// How much memory an answer takes.
+fn weight_of(a: Answer) -> usize {
+    return a.body.len() + a.made_of.len() * 8 + 300
+}
+
 /// Whom an address counts as. A whole IPv6 network of the smallest kind is one visitor's, and they can have
 /// as many addresses in it as they like.
 pub fn network_of(address: String) -> String {
@@ -1061,6 +1501,24 @@ pub fn network_of(address: String) -> String {
         return "network {b[..8].map(|x| "{x}").join(".")}"
     }
     return address.copy()
+}
+
+// Whose line it is.
+fn client_of(by: String) -> String {
+    return by.trim_prefix(LIGHT).trim_prefix(IN_ORDER).trim_prefix(NEAR).copy()
+}
+
+// A browser and a thing as one number.
+fn mixed(browser: u64, k: u64) -> u64 {
+    var h = (browser ^ k).wrapping_mul(0x9E3779B97F4A7C15)
+    h = (h ^ (h >> 32) ^ browser).wrapping_mul(0xD6E8FEB86659FD93)
+    return h ^ (h >> 32)
+}
+
+// Which answers take about as long to make.
+fn sort_of(k: u64) -> usize {
+    let kind = k >> 56
+    return if kind == TILE { NEAR_TILES } else if kind == OVERVIEW { OVERVIEWS } else if kind == MOBS { HERDS } else { COARSE }
 }
 
 // Whether a line is of what's made without anyone waiting for it.

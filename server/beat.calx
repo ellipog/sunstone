@@ -1,0 +1,216 @@
+/// How long answers seem to take. How long one really took says whether somebody else has asked for it lately, and how
+/// much is stored in what it's made of. So every answer goes out on a beat, counted from when its turn came. Kept
+/// or new, it has its turn until then, and only then does the next one's begin.
+///
+/// The beat follows the machine: it's long enough for nearly any tile, however much is stored under it. It never goes
+/// over `LONGEST` though, and a kept answer never waits for more than `PATIENT` beats. So on a server that's so busy that a
+/// new tile takes longer than that from its turn, a kept one can be told from it.
+///
+/// Anything else whose time would tell can go on it too. `goes_at` says when to send an answer, and takes in how long a new
+/// one took. For one that the server sends, put the asker in its `waiting`, and then push a `Due` on `desk.due`, with when
+/// it was begun, by `desk.clock()`, and how long it took, or `guess` if it was kept. What takes about as long as one of
+/// the sorts here can go with that, and anything else needs a sort of its own.
+module server.beat
+
+import std.net.{Waker}
+import std.random.{Random}
+import std.thread.{Task}
+import std.time.{Instant}
+
+/// The shortest beat of each sort of answers, and the steps they grow by, in nanoseconds. A coarser tile is made of its
+/// parts in no time, and what's stored under it isn't in them.
+/// Drawing a picture takes a second or so, and a chat waits up to ten for one.
+const SHORTEST: [u64; 5] = [10000000, 5000000, 10000000, 10000000, 2000000000]
+const STEP: u64 = 1000000
+/// The longest, for a server that can hardly keep up.
+const LONGEST: [u64; 5] = [100000000, 100000000, 100000000, 100000000, 2000000000]
+/// How long the beat is for how long a near tile takes, in the middle of the slowest stretch, in tenths. On land as it is,
+/// one in a hundred takes twice as long as the one in the middle of them all, and the slowest stretch is slower than that.
+/// A store of 60 chests adds less than half as much.
+const ROOM: u64 = 15
+/// How many times as long as one takes just now it's surely done in.
+const SURELY: u64 = 2
+/// How many tiles make a stretch, whose middle counts, and for how long a slow stretch does, in nanoseconds. A processor
+/// that saves power takes twice as long for a tile by itself as for one of many. So a beat that went by the last few
+/// would be too short for one that somebody asks for after a pause.
+const STRETCH: usize = 32
+const COUNTS_FOR: u64 = 600000000000
+/// How many of the last times a kept answer's is taken from, and what they're taken to be before there are any.
+const RECENT: usize = 128
+const AT_FIRST: [u64; 5] = [4000000, 2000000, 4000000, 4000000, 1000000000]
+/// A kept answer never takes longer than so many beats, as one in a while does when the machine has other things to do.
+const PATIENT: u64 = 4
+
+/// The sorts of answers that take about as long as each other.
+pub const NEAR_TILES: usize = 0
+pub const COARSE: usize = 1
+pub const OVERVIEWS: usize = 2
+pub const HERDS: usize = 3
+pub const PICTURES: usize = 4
+
+// How long one sort of answers takes lately.
+struct Pace {
+    // The stretch that's under way.
+    stretch: List<u64>
+    // When past stretches ended and their middles. One that's followed by a slower one doesn't matter any more, so the first
+    // is the slowest.
+    past: List<(u64, u64)>
+}
+
+impl Pace {
+    fn slowest(self) -> u64 {
+        return if self.past.is_empty() { 0 } else { self.past[0].1 }
+    }
+}
+
+pub struct Beat {
+    // Near tiles that stand alone have a pace of their own, after those of the sorts. The ones beside others that somebody
+    // has just had take less, and with many of them the beat would get too short for one that doesn't.
+    paces: List<Pace>
+    // The middle of each sort's last stretch.
+    last: [u64; 5]
+    // The last times of each sort from something's turn until it was done, which is longer when the readers are busy. And
+    // where the next goes.
+    waits: List<List<u64>>
+    next_wait: [usize; 5]
+    /// Each sort's beat now, in nanoseconds.
+    pub length: [u64; 5]
+    random: Random
+}
+
+impl Beat {
+    pub fn new(random: own Random) -> Beat {
+        var waits: List<List<u64>> = []
+        var paces: List<Pace> = []
+        for t in AT_FIRST {
+            waits.push([t; 8])
+            paces.push(Pace { stretch: [], past: [] })
+        }
+        paces.push(Pace { stretch: [], past: [] })
+        return Beat { paces: paces, last: AT_FIRST, waits: waits, next_wait: [0; 5], length: SHORTEST, random: random }
+    }
+
+    /// Takes in how long a reader took for an answer that somebody waited for, `now` by the desk's clock.
+    pub fn note(mut self, sort: usize, took: u64, now: u64, stands_alone: bool = false) {
+        let i = if stands_alone { SHORTEST.len() } else { sort }
+        self.paces[i].stretch.push(took)
+        if self.paces[i].stretch.len() < STRETCH { return }
+        self.paces[i].stretch.sort()
+        let middle = self.paces[i].stretch[STRETCH / 2]
+        self.paces[i].stretch.clear()
+        self.last[sort] = middle
+        while not self.paces[i].past.is_empty() and self.paces[i].past[self.paces[i].past.len() - 1].1 <= middle { _ = self.paces[i].past.pop() }
+        self.paces[i].past.push((now, middle))
+        self.tick(now)
+    }
+
+    /// Lets go of what's too long ago to count. Call it now and then.
+    pub fn tick(mut self, now: u64) {
+        for i in 0..self.paces.len() {
+            while self.paces[i].past.len() > 1 and self.paces[i].past[0].0 + COUNTS_FOR < now { _ = self.paces[i].past.remove(0) }
+        }
+        for sort in 0..SHORTEST.len() {
+            var slowest = self.paces[sort].slowest()
+            if sort == NEAR_TILES { slowest = slowest.max(self.paces[SHORTEST.len()].slowest()) }
+            self.length[sort] = ((slowest * ROOM / 10 + STEP - 1) / STEP * STEP).max(SHORTEST[sort]).min(LONGEST[sort])
+        }
+    }
+
+    /// How many of a sort a reader can make within a beat, as they go just now, and surely be done.
+    pub fn fits(self, sort: usize) -> usize {
+        return usize.wrap((self.length[sort] / (self.last[sort] * SURELY).max(1)).max(1).min(4))
+    }
+
+    /// Takes in how long one took in all, from its turn.
+    pub fn note_wait(mut self, sort: usize, took: u64) {
+        let i = self.next_wait[sort]
+        if i < self.waits[sort].len() { self.waits[sort][i] = took } else { self.waits[sort].push(took) }
+        self.next_wait[sort] = (i + 1) % RECENT
+    }
+
+    /// How long a kept answer would have taken from its turn, going by those that were made lately.
+    pub fn guess(mut self, sort: usize) -> u64 {
+        let i = self.random.index(self.waits[sort].len())
+        return self.waits[sort][i].max(1).min(PATIENT * self.length[sort] - 1)
+    }
+
+    /// When to send an answer that was asked for at `asked`, by whichever clock, and is there `now`.
+    pub fn goes_at(mut self, sort: usize, asked: u64, now: u64, is_kept: bool) -> u64 {
+        if is_kept { return asked + self.hold(sort, self.guess(sort)) }
+        self.note(sort, now - asked, now)
+        self.note_wait(sort, now - asked)
+        return asked + self.hold(sort, now - asked)
+    }
+
+    /// How long after its turn came an answer goes out that took so long.
+    pub fn hold(self, sort: usize, took: u64) -> u64 {
+        return (took / self.length[sort] + 1) * self.length[sort]
+    }
+}
+
+/// The least and the most that the alarm looks at the clock for before a beat, in nanoseconds, and the share of the time
+/// that it may do so, as one in so many.
+const LEAST_WATCHED: u64 = 100000
+const MOST_WATCHED: u64 = 3000000
+const SHARE_WATCHED: u64 = 5
+/// What counts as a short wait.
+const SHORT: u64 = 3000000
+
+/// Wakes the server when an answer's beat comes. Waiting for a request can only end on a whole millisecond, counted from
+/// when the waiting began, and that's another moment for an answer that was kept than for one that's just been made.
+pub struct Alarm {
+    /// When to wake it, by the desk's clock. Each goes over the one before it.
+    pub times: Receiver<u64>
+    pub waker: Waker
+    /// What the clock counts from.
+    pub opened: Instant
+}
+
+impl Task for Alarm {
+    fn run(own self) {
+        var at = u64.MAX
+        // A system that saves power ends a long wait late by up to its whole length, and a short one by up to two
+        // milliseconds and a half. A kept answer waits for longer than one that has just been made, so it would show. So
+        // this leaves out as much as the last short ones were late, waits for half of what's left then, and again. In the
+        // end it watches the clock.
+        var late = LEAST_WATCHED
+        // How long it may still watch, so that it never takes much of a processor however many beats there are.
+        var may_watch = 20 * MOST_WATCHED
+        var filled_at: u64 = 0
+        loop {
+            let now = unsafe { Instant.now() }.nanos_since(self.opened)
+            if at == u64.MAX {
+                let next = self.times.wait() else return
+                at = next
+                continue
+            }
+            may_watch = (may_watch + (now - filled_at) / SHARE_WATCHED).min(20 * MOST_WATCHED)
+            filled_at = now
+            if now >= at {
+                self.waker.wake()
+                at = u64.MAX
+                continue
+            }
+            let left = at - now
+            let watch = if may_watch >= late { late } else { 0 }
+            if left <= watch.max(LEAST_WATCHED) {
+                // The last of it. Whatever comes in meanwhile is seen at once.
+                var then = now
+                while then < at {
+                    if let s = self.times.next() { at = s }
+                    then = unsafe { Instant.now() }.nanos_since(self.opened)
+                }
+                may_watch -= (then - now).min(may_watch)
+                continue
+            }
+            let wait = ((left - watch) / 2).max(LEAST_WATCHED / 2)
+            if let s = unsafe { self.times.wait_for(wait) } {
+                at = s
+                continue
+            }
+            if wait > SHORT { continue }
+            let over = (unsafe { Instant.now() }.nanos_since(self.opened) - now).max(wait) - wait
+            late = (over + over / 8).max(late - late / 32).max(LEAST_WATCHED).min(MOST_WATCHED)
+        }
+    }
+}

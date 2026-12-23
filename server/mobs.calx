@@ -15,6 +15,7 @@ import std.random.{Random}
 import std.thread.{Task, sleep}
 import std.time.{Instant}
 import server.chunk.{Chunk}
+import server.herd.{Found, herd_in, unpack_mob}
 import server.states.{FLUID, SOLID, States}
 import server.tile.{LAYER, MARGIN, TILE, Volume, WIDE}
 import server.world.{Reader}
@@ -23,8 +24,6 @@ import server.world.{Reader}
 const TRIES: usize = 3
 /// The most mobs one tile gives. A farm can hold more than anyone could see apart.
 const MOST: usize = 3000
-/// How deep mobs may ride on each other.
-const DEEPEST: usize = 8
 
 // What's never seen in the game: there to mark a place, or to be clicked.
 const UNSEEN: [str; 6] = ["minecraft:marker", "minecraft:interaction", "minecraft:area_effect_cloud", "minecraft:lightning_bolt", "minecraft:fishing_bobber", "minecraft:ominous_item_spawner"]
@@ -43,43 +42,65 @@ pub fn entities_beside(regions: String) -> String {
 /// The JSON for a tile's mobs, from the entity files beside `regions`, the folder of the dimension's
 /// region files, and whether all of them could be read. `volume` must hold the tile, seen.
 pub fn mobs_in(volume: Volume, regions: String, tx: i32, tz: i32) -> (List<u8>, bool) {
-    let folder = entities_beside(regions)
-    var is_whole = true
+    let (chunks, is_whole) = read_chunks(entities_beside(regions), tx, tz)
     var out: List<String> = []
-    for cz in tz * 4..tz * 4 + 4 {
-        for cx in tx * 4..tx * 4 + 4 {
-            let chunk = read_chunk(folder, cx, cz) else {
-                is_whole = false
-                continue
-            }
-            if let Compound(root) = chunk {
-                if let Tag.List(all) = root.find("Entities") {
-                    for e in all { add(volume, e, tx, tz, 0, mut out) }
-                }
-            }
+    for c in chunks {
+        for f in c.herd {
+            // One that isn't in the open is left at that, whatever it has with it.
+            if spot_of(volume, tx, tz, f.place) != Spot.Unseen { add(volume, unpack_mob(c.bytes, f), tx, tz, f.depth, mut out) }
         }
     }
     return ("[{out.join(",")}]".to_bytes(), is_whole)
 }
 
-// A chunk's mobs, which is nothing if it has none, or `none` if it can't be read just now.
-fn read_chunk(folder: String, x: i32, z: i32) -> Tag? {
-    let file = "{folder}/r.{x >> 5}.{z >> 5}.mca"
+// A chunk's entities as they're saved, and where each mob is among them.
+struct Saved {
+    bytes: List<u8>
+    herd: List<Found>
+}
+
+// The entities in a tile's 16 chunks, those that have any, and whether all of them could be read just now.
+fn read_chunks(folder: String, tx: i32, tz: i32) -> (List<Saved>, bool) {
+    let file = "{folder}/r.{tx >> 3}.{tz >> 3}.mca"
+    var got: List<Saved?> = []
+    for _ in 0..16 { got.push(none) }
+    var missing: List<i32> = []
+    for i in 0..16 { missing.push(i) }
     for _ in 0..TRIES {
+        // A tile's chunks are all in one region, so the file's opened once for them.
         var region = match RegionFile.open_read(file) {
             ok(r) => r,
-            err(_) => return some(Tag.End),
+            // Without one nobody's been there.
+            err(_) => {
+                missing.clear()
+                break
+            },
         }
-        let there = region.has(x, z)
-        var got: Tag? = none
-        if let ok(some(root)) = region.read(x, z) { got = some(root.copy()) }
+        var again: List<i32> = []
+        for i in missing {
+            let (x, z) = (tx * 4 + i % 4, tz * 4 + i / 4)
+            if not region.has(x, z) { continue }
+            if let s = saved_in(region, x, z) { got[usize.wrap(i)] = some(s) } else { again.push(i) }
+        }
         // Nothing closes a file that's only let go of, and each left open is one fewer for the whole server.
         match region.close() {
             ok => {},
             err(_) => {},
         }
-        if not there { return some(Tag.End) }
-        if let root = got { return some(root) }
+        missing = again
+        if missing.is_empty() { break }
+    }
+    var out: List<Saved> = []
+    while let g = got.pop() {
+        if let s = g { out.push(s) }
+    }
+    out.reverse()
+    return (out, missing.is_empty())
+}
+
+fn saved_in(region: RegionFile, x: i32, z: i32) -> Saved? {
+    if let ok(some(bytes)) = region.read_bytes(x, z) {
+        if let ok(herd) = herd_in(bytes) { return some(Saved { bytes: bytes, herd: herd }) }
     }
     return none
 }
@@ -114,11 +135,8 @@ pub fn spot_of(volume: Volume, tx: i32, tz: i32, at: [f64; 3]) -> Spot {
 }
 
 fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, out: mut List<String>) {
-    if out.len() >= MOST or depth > DEEPEST { return }
+    if out.len() >= MOST { return }
     let Compound(parts) = e else { return }
-    if let Tag.List(riders) = parts.find("Passengers") {
-        for r in riders { add(volume, r, tx, tz, depth + 1, mut out) }
-    }
     let id = text(parts, "id")
     let at = numbers(parts, "Pos")
     if id.is_empty() or UNSEEN.any(|u| id == u) or at.len() != 3 { return }

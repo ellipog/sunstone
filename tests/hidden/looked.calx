@@ -1,0 +1,470 @@
+// Asks whether anyone can tell that somebody else has looked at a place lately. What's been made for one is kept for
+// all, and is there at once for the next, so without care the time of a first ask says who's been where. Here someone
+// tries it in every way there is: one place alone, behind sixty others, in a list, many places at once, with the tag of
+// a version they have, for the mobs there, while another client keeps the server busy, and with what a browser is given to
+// be known by: asking twice at once, hanging up and asking again, and asking for one place sixty times.
+//
+//     calx run --release tests/hidden/looked.calx -- SERVER CLIENT.jar BIG_WORLD NEW_FOLDER PORT [CASE]...
+//
+// It makes a link to BIG_WORLD, which is only read, and takes about four minutes. Everyone has an address of their own,
+// as behind a proxy. CASE is one of alone, mobs, list, behind, tag, many, coarse, busy,
+// tricks and known, and it's all of them without one. The last says how well what's left open tells, and is no problem.
+import std.bytes.{u32_le}
+import std.env.{args}
+import std.fs.{absolute, copy, exists, make_dir_all, make_link}
+import std.http.{Header, Request, fetch, get, stream_post}
+import std.process.{Child, exit}
+import std.random.{Random}
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+import clock.{average, middle, since, told}
+import scene.{serve}
+
+/// How often one ask may tell the two sorts apart. With this many asks, guessing the best line afterwards alone comes to
+/// 60% or so.
+const MOST: f64 = 0.66
+/// The tiles that are asked about lie so far from each other that they share no chunks, from -28 to 28.
+const APART: i32 = 4
+const EDGE: i32 = 28
+/// Who's who: the one who has looked, the one who wants to know, and one who keeps the server busy.
+const OTHER: str = "10.0.0.1"
+const CURIOUS: str = "10.0.0.2"
+const BUSY: str = "10.0.0.3"
+
+struct Setup {
+    server: String
+    jar: String
+    world: String
+    port: String
+    url: String
+}
+
+fn from(who: str) -> List<Header> {
+    return [Header { name: "X-Forwarded-For", value: String(who) }]
+}
+
+fn begin(url: String, path: String, who: str) -> Request {
+    return get("{url}/{path}", from(who), 60000, 1 << 26)
+}
+
+fn whole(url: String, path: String, who: str) -> String ! Error {
+    var r = begin(url, path, who)
+    let res = try r.wait()
+    if res.status != 200 and res.status != 204 and res.status != 304 { fail "{path} gives {res.status}" }
+    return res.header("etag") ?? String()
+}
+
+fn timed(url: String, path: String, who: str) -> f64 ! Error {
+    let start = unsafe { Instant.now() }
+    _ = try whole(url, path, who)
+    return since(start)
+}
+
+// Asks for a list of tiles, and gives when each came, in milliseconds, by their places in it.
+fn list(url: String, tiles: List<(i32, i32)>, who: str) -> List<f64> ! Error {
+    var headers = from(who)
+    headers.push(Header { name: "Content-Type", value: "application/json" })
+    let body = "[{tiles.map(|t| "[0,0,{t.0},{t.1}]").join(",")}]"
+    var out: List<f64> = [0.0; tiles.len()]
+    let start = unsafe { Instant.now() }
+    var s = stream_post("{url}/tiles", headers, body.to_bytes())
+    if (try s.head()).status != 200 { fail "a list wasn't answered" }
+    var got: List<u8> = []
+    var at: usize = 0
+    while let more = try s.read() {
+        let now = since(start)
+        got.extend(more)
+        while got.len() >= at + 20 {
+            let n = usize(u32_le(got, at + 8))
+            if got.len() < at + 20 + n { break }
+            out[usize(u32_le(got, at))] = now
+            at += 20 + n
+        }
+    }
+    return out
+}
+
+fn pause(ms: u64) {
+    unsafe { thread.sleep(ms * 1000000) }
+}
+
+// The places to ask about, in no order, half of them to be looked at by somebody first.
+fn places(r: mut Random) -> List<(i32, i32)> {
+    var all: List<(i32, i32)> = []
+    for i in 0..225 { all.push((i % 15 * APART - EDGE, i / 15 * APART - EDGE)) }
+    r.shuffle(mut all)
+    return all
+}
+
+// Tiles that share nothing with those, for as many as are wanted.
+fn others(r: mut Random) -> List<(i32, i32)> {
+    var all: List<(i32, i32)> = []
+    for z in -EDGE..EDGE { for x in -EDGE..EDGE { if x & 3 == 2 or z & 3 == 2 { all.push((x, z)) } } }
+    r.shuffle(mut all)
+    return all
+}
+
+struct Two {
+    seen: List<f64>
+    new: List<f64>
+}
+
+impl Two {
+    fn add(mut self, is_seen: bool, ms: f64) {
+        if is_seen { self.seen.push(ms) } else { self.new.push(ms) }
+    }
+
+    // Says how well one time tells the two sorts apart, where that's known.
+    fn note(self, what: String) {
+        let sure = told(self.seen, self.new).max(told(self.new, self.seen))
+        println("  note  {what}: {middle(self.seen):.1} ms where somebody else has looked and {middle(self.new):.1} where nobody has, over {self.seen.len()} and {self.new.len()}; one tells which {sure * 100.0:.0}% of the time")
+    }
+
+    // Says whether one time tells the two sorts apart, whichever is the quicker.
+    fn judge(self, what: String) -> i32 {
+        let sure = told(self.seen, self.new).max(told(self.new, self.seen))
+        let tells = sure > MOST and (average(self.seen) - average(self.new)).abs() > 0.03
+        println("  {if tells { "FAILS" } else { "ok   " }} {what}: {middle(self.seen):.2} ms where somebody else has looked and {middle(self.new):.2} where nobody has, {average(self.seen):.2} and {average(self.new):.2} on average, over {self.seen.len()} and {self.new.len()}; one tells which {sure * 100.0:.0}% of the time")
+        return if tells { 1 } else { 0 }
+    }
+}
+
+fn up(s: Setup, more: List<String> = []) -> Child ! Error {
+    var options: List<String> = ["--on-demand", "--behind-proxy"]
+    options.extend(more)
+    let child = try serve(s.server, s.jar, s.world, s.port, options)
+    // What mobs are drawn with is still being made for a moment.
+    pause(2500)
+    return child
+}
+
+// One place at a time, by itself.
+fn alone(s: Setup, kind: str) -> i32 ! Error {
+    var two = Two { seen: [], new: [] }
+    var r = Random.new(1)
+    var child = try up(s)
+    let all = places(mut r)
+    for (i, t) in all.enumerate() { if i % 2 == 0 { _ = try whole(s.url, "{kind}/0/{t.0}/{t.1}", OTHER) } }
+    pause(300)
+    // In another order than they were looked at in.
+    var order: List<usize> = []
+    for i in 0..all.len() { order.push(i) }
+    r.shuffle(mut order)
+    for i in order {
+        two.add(i % 2 == 0, try timed(s.url, "{kind}/0/{all[i].0}/{all[i].1}", CURIOUS))
+        pause(3)
+    }
+    child.kill()
+    _ = child.wait()
+    return two.judge(if kind == "tile" { "a tile" } else { "the mobs in a tile" })
+}
+
+// One place behind sixty new ones, which keep the server busy just then. In a list it's asked for last, and by itself
+// first, as the newest goes first there.
+fn behind(s: Setup, in_list: bool) -> i32 ! Error {
+    var two = Two { seen: [], new: [] }
+    var after = Two { seen: [], new: [] }
+    for round in 0u64..2 {
+        var r = Random.new(10 + round)
+        var child = try up(s)
+        let all = places(mut r)
+        let rest = others(mut r)
+        for i in 0usize..rest.len() / 60 {
+            let t = all[i]
+            if i % 2 == 0 { _ = try whole(s.url, "tile/0/{t.0}/{t.1}", OTHER) }
+            pause(30)
+            var asked = rest[i * 60..i * 60 + 60]
+            if in_list {
+                asked.push(t)
+                let came = try list(s.url, asked, CURIOUS)
+                two.add(i % 2 == 0, came[60])
+                // How long after the one before it, which is what the wait in line doesn't change.
+                after.add(i % 2 == 0, came[60] - (came[..60].max() ?? 0.0))
+            } else {
+                let start = unsafe { Instant.now() }
+                var it = begin(s.url, "tile/0/{t.0}/{t.1}", CURIOUS)
+                var flying: List<Request> = []
+                for o in asked { flying.push(begin(s.url, "tile/0/{o.0}/{o.1}", CURIOUS)) }
+                _ = try it.wait()
+                two.add(i % 2 == 0, since(start))
+                for f in mut flying { _ = try f.wait() }
+            }
+            pause(30)
+        }
+        child.kill()
+        _ = child.wait()
+    }
+    if in_list { return two.judge("a tile at the end of a list, behind 60 new ones") + after.judge("the same, from the one before it") }
+    return two.judge("a tile asked for with 60 new ones")
+}
+
+// One place in a list of its own, and a whole view of them in one list, by when all of it has come.
+fn lists(s: Setup, many: usize) -> i32 ! Error {
+    var two = Two { seen: [], new: [] }
+    let rounds: u64 = if many == 1 { 1 } else { 4 }
+    for round in 0..rounds {
+        var r = Random.new(20 + round)
+        var child = try up(s)
+        let all = if many == 1 { places(mut r) } else { others(mut r) }
+        for i in 0..all.len() / many {
+            if i % 2 == 0 { _ = try list(s.url, all[i * many..i * many + many], OTHER) }
+        }
+        pause(300)
+        var order: List<usize> = []
+        for i in 0..all.len() / many { order.push(i) }
+        r.shuffle(mut order)
+        for i in order {
+            let came = try list(s.url, all[i * many..i * many + many], CURIOUS)
+            two.add(i % 2 == 0, came.max() ?? 0.0)
+            pause(5)
+        }
+        child.kill()
+        _ = child.wait()
+    }
+    return two.judge(if many == 1 { String("a list of one tile") } else { "all of a list of {many}" })
+}
+
+// Someone who has a tile, and shows it, asks whether it's still the same. It was pushed out of memory since, and is only
+// back if somebody else has asked for it.
+fn tagged(s: Setup) -> i32 ! Error {
+    var two = Two { seen: [], new: [] }
+    var r = Random.new(30)
+    var child = try up(s, ["--memory", "96"])
+    let all = places(mut r)[..60].copy()
+    let rest = others(mut r)
+    var next: usize = 0
+    for round in 0usize..4 {
+        var tags: List<String> = []
+        for t in all { tags.push(try whole(s.url, "tile/0/{t.0}/{t.1}", CURIOUS)) }
+        for _ in 0..12 {
+            var some_more: List<(i32, i32)> = []
+            for _ in 0..60 {
+                some_more.push(rest[next % rest.len()])
+                next += 1
+            }
+            _ = try list(s.url, some_more, CURIOUS)
+        }
+        for (i, t) in all.enumerate() { if i % 2 == round % 2 { _ = try whole(s.url, "tile/0/{t.0}/{t.1}", OTHER) } }
+        pause(100)
+        for (i, t) in all.enumerate() {
+            var headers = from(CURIOUS)
+            headers.push(Header { name: "If-None-Match", value: tags[i].copy() })
+            let start = unsafe { Instant.now() }
+            var q = get("{s.url}/tile/0/{t.0}/{t.1}", headers, 60000, 1 << 26)
+            let res = try q.wait()
+            two.add(i % 2 == round % 2, since(start))
+            if res.status != 304 { fail "a tile that's the same gives {res.status}" }
+            pause(3)
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    return two.judge("a tile they have the tag of, pushed out since")
+}
+
+// A browser may have at once what it's had before. So here one tries to be given something it hasn't had, that somebody
+// else has, in ways that only work if the server takes asking for having. And it counts how many turns a place takes.
+fn tricks(s: Setup) -> i32 ! Error {
+    var bad = 0
+    for trick in ["asked for twice at once", "asked for again after hanging up", "asked for sixty times in a list"] {
+        var two = Two { seen: [], new: [] }
+        var r = Random.new(70)
+        var child = try up(s)
+        var headers = from(CURIOUS)
+        // The old servers give no name, and then it has none to show.
+        if let c = (try fetch("{s.url}/world.json")).header("set-cookie") { headers.push(Header { name: "Cookie", value: c.split(";")[0].copy() }) }
+        let all = places(mut r)
+        for (i, t) in all.enumerate() { if i % 2 == 0 { _ = try whole(s.url, "tile/0/{t.0}/{t.1}", OTHER) } }
+        pause(300)
+        var order: List<usize> = []
+        for i in 0..all.len() { order.push(i) }
+        r.shuffle(mut order)
+        for i in order {
+            let t = all[i]
+            let url = "{s.url}/tile/0/{t.0}/{t.1}"
+            if trick.ends_with("list") {
+                two.add(i % 2 == 0, (try list(s.url, [t; 60], CURIOUS)).max() ?? 0.0)
+                pause(3)
+                continue
+            }
+            if trick.ends_with("up") {
+                var asks = headers.copy()
+                asks.push(Header { name: "Content-Type", value: "application/json" })
+                let gone = stream_post("{s.url}/tiles", asks, "[[0,0,{t.0},{t.1}]]".to_bytes())
+                pause(2)
+                gone.close()
+                pause(20)
+            }
+            var first = get(url, headers, 60000, 1 << 26)
+            let start = unsafe { Instant.now() }
+            if trick.ends_with("once") {
+                var second = get(url, headers, 60000, 1 << 26)
+                _ = try second.wait()
+                two.add(i % 2 == 0, since(start))
+                _ = try first.wait()
+            } else {
+                _ = try first.wait()
+                two.add(i % 2 == 0, since(start))
+            }
+            pause(3)
+        }
+        child.kill()
+        _ = child.wait()
+        bad += two.judge("a tile {trick}")
+    }
+    return bad
+}
+
+// Asks for new tiles all the while, a few at once.
+struct Crowd {
+    url: String
+    tiles: List<(i32, i32)>
+    stop: Receiver<bool>
+}
+
+impl Task for Crowd {
+    fn run(own self) {
+        var flying: List<Request> = []
+        var i: usize = 0
+        while self.stop.next() == none {
+            while flying.len() < 12 {
+                let t = self.tiles[i % self.tiles.len()]
+                flying.push(begin(self.url, "tile/0/{t.0}/{t.1}", BUSY))
+                i += 1
+            }
+            var one = flying.remove(0)
+            match one.wait() {
+                ok(_) => {},
+                err(_) => return,
+            }
+        }
+    }
+}
+
+fn busy(s: Setup) -> i32 ! Error {
+    var one = Two { seen: [], new: [] }
+    var many = Two { seen: [], new: [] }
+    for round in 0u64..2 {
+        var r = Random.new(40 + round)
+        // So little memory that what the busy one asks for is new each time round.
+        var child = try up(s, ["--memory", "128"])
+        let all = places(mut r)
+        let stop = Receiver<bool>()
+        var ends = stop.sender()
+        let crowd = unsafe { Thread.spawn(Crowd { url: s.url.copy(), tiles: others(mut r), stop: stop }) }
+        pause(500)
+        for i in 0usize..70 {
+            if i % 2 == 0 { _ = try whole(s.url, "tile/0/{all[i].0}/{all[i].1}", OTHER) }
+            pause(20)
+            one.add(i % 2 == 0, try timed(s.url, "tile/0/{all[i].0}/{all[i].1}", CURIOUS))
+            pause(5)
+        }
+        for i in 0usize..14 {
+            let some_there = all[70 + i * 11..81 + i * 11].copy()
+            if i % 2 == 0 { _ = try list(s.url, some_there, OTHER) }
+            pause(20)
+            many.add(i % 2 == 0, (try list(s.url, some_there, CURIOUS)).max() ?? 0.0)
+        }
+        ends.send(true)
+        crowd.join()
+        child.kill()
+        _ = child.wait()
+    }
+    // With few of them, chance alone tells a good deal.
+    _ = many.judge("eleven tiles in a list, on a busy server (few, so only to look at)")
+    return one.judge("a tile, on a server that somebody else keeps busy")
+}
+
+// Somebody has looked at a region from far off, which reads all of it. Whether they've had a coarse tile there too, or one
+// that's made of the same, mustn't show.
+fn coarse(s: Setup) -> i32 ! Error {
+    var two = Two { seen: [], new: [] }
+    var r = Random.new(50)
+    var child = try up(s)
+    for z in -3..3 {
+        for x in -3..3 {
+            _ = try whole(s.url, "tile/0/3/{x}/{z}", OTHER)
+            var all: List<(i32, i32)> = []
+            for i in 0..16 { all.push((x * 4 + i % 4, z * 4 + i / 4)) }
+            r.shuffle(mut all)
+            for (i, t) in all.enumerate() { if i % 2 == 0 { _ = try whole(s.url, "tile/0/1/{t.0}/{t.1}", OTHER) } }
+            pause(20)
+            for i in [3usize, 0, 5, 2] {
+                two.add(i % 2 == 0, try timed(s.url, "tile/0/1/{all[i].0}/{all[i].1}", CURIOUS))
+                pause(3)
+            }
+        }
+    }
+    child.kill()
+    _ = child.wait()
+    return two.judge("a tile of level 1, where somebody has seen the region from afar")
+}
+
+// What's known to tell, and how well. Closing it would cost more than it's worth, so none of it counts as a problem.
+fn known(s: Setup) ! Error {
+    println("known to tell:")
+    // Overviews and the coarsest tiles are made of hundreds of chunks. Holding every kept one for as long as that takes
+    // would slow every visit down.
+    for (kind, what) in [("overview/0", "an overview"), ("tile/0/3", "a tile of level 3")] {
+        var two = Two { seen: [], new: [] }
+        var child = try up(s)
+        for i in 0..36 { if i % 2 == 0 { _ = try whole(s.url, "{kind}/{i % 6 - 3}/{i / 6 - 3}", OTHER) } }
+        pause(300)
+        for i in 0..36 { two.add(i % 2 == 0, try timed(s.url, "{kind}/{i % 6 - 3}/{i / 6 - 3}", CURIOUS)) }
+        child.kill()
+        _ = child.wait()
+        two.note("{what} of a region")
+    }
+    // Someone with two addresses asks for thirty places with one, and sees with the other how busy that makes the server.
+    var two = Two { seen: [], new: [] }
+    for round in 0u64..2 {
+        var r = Random.new(60 + round)
+        var child = try up(s)
+        let rest = others(mut r)
+        for i in 0usize..rest.len() / 38 {
+            let some_there = rest[i * 38..i * 38 + 30].copy()
+            if i % 2 == 0 { _ = try list(s.url, some_there, OTHER) }
+            pause(30)
+            var flying: List<Request> = []
+            for t in some_there { flying.push(begin(s.url, "tile/0/{t.0}/{t.1}", CURIOUS)) }
+            two.add(i % 2 == 0, (try list(s.url, rest[i * 38 + 30..i * 38 + 38], BUSY)).max() ?? 0.0)
+            for f in mut flying { _ = try f.wait() }
+        }
+        child.kill()
+        _ = child.wait()
+    }
+    two.note("eight new tiles for one address, while another asks for thirty places")
+}
+
+fn main() ! Error {
+    let a = args()
+    let world = a[3].copy()
+    if exists(world) { fail "{world} is there already; name a new folder, as this never overwrites one" }
+    let folder = "{world}/dimensions/minecraft/overworld"
+    try make_dir_all(folder)
+    for f in ["region", "entities"] { try make_link(try absolute("{a[2]}/dimensions/minecraft/overworld/{f}"), "{folder}/{f}") }
+    try copy("{a[2]}/level.dat", "{world}/level.dat")
+    let s = Setup { server: a[0].copy(), jar: a[1].copy(), world: world, port: a[4].copy(), url: "http://127.0.0.1:{a[4]}" }
+    var bad = 0
+    for name in ["alone", "mobs", "list", "behind", "tag", "many", "coarse", "busy", "tricks", "known"] {
+        if a.len() > 5 and not a[5..].contains(name) { continue }
+        bad += match name {
+            "alone" => try alone(s, "tile"),
+            "mobs" => try alone(s, "entities"),
+            "list" => try lists(s, 1),
+            "behind" => (try behind(s, true)) + try behind(s, false),
+            "tag" => try tagged(s),
+            "many" => try lists(s, 24),
+            "coarse" => try coarse(s),
+            "tricks" => try tricks(s),
+            "known" => {
+                try known(s)
+                0
+            },
+            _ => try busy(s),
+        }
+    }
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}

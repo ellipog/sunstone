@@ -17,6 +17,7 @@ import std.panic.{isolate, isolate_owned}
 import std.thread.{Task}
 import std.time.{Instant}
 import std.zlib.{Format, compress, decompress}
+import server.beat.{PICTURES}
 import server.desk.{ASIDE, Answer, Desk, Reply}
 import server.ground.{Around, Overview, names_in, read_overview}
 import server.paintbox.{Paintbox}
@@ -92,7 +93,8 @@ struct Job {
     d: usize
     client: String
     stage: Stage
-    waits: List<(Request, String)>
+    // Who waits for it, and since when by the desk's clock.
+    waits: List<(Request, String, u64)>
     since: Instant
     // What's still to be asked for, the last first, and what has been, by the numbers the desk knows it by.
     asks: List<Want>
@@ -132,6 +134,15 @@ enum Made {
     Plan(u64, Sight, List<(usize, i32, i32)>, List<(i32, i32)>)
     Picture(u64, List<u8>)
     Failed(u64, String)
+}
+
+// A picture that waits for its beat. How long one takes says whether somebody else has asked for it lately, so one that's
+// kept goes out no sooner than if it had to be drawn.
+struct Late {
+    at: u64
+    req: Request
+    client: String
+    picture: Shared<Picture>
 }
 
 /// An answer that's ready to be sent.
@@ -177,6 +188,7 @@ pub struct Previews {
     served: Map<String, u64>
     count: u64
     ready: List<Sending>
+    held: List<Late>
     /// What the person running the server should know.
     pub notes: List<String>
 }
@@ -193,7 +205,7 @@ impl Previews {
         let now = unsafe { Instant.now() }
         return Previews {
             on: on, fits: room >= DRAWING + LEAST_LEFT, to_clerk: to_clerk, to_artist: to_artist, made: made, kept: Store.new((room / 6).min(MOST_KEPT)), until: Map(), jobs: [], draws: false, visits: Map(),
-            purses: Map(), purse: Purse { left: ALL_BURST, at: now }, served: Map(), count: 0, ready: [], notes: [],
+            purses: Map(), purse: Purse { left: ALL_BURST, at: now }, served: Map(), count: 0, ready: [], held: [], notes: [],
         }
     }
 
@@ -217,6 +229,28 @@ impl Previews {
         return if self.jobs.is_empty() and self.visits.is_empty() { 1000 } else { 100 }
     }
 
+    /// When the next picture that's held goes out, by the desk's clock, or never if none is.
+    pub fn wakes_at(self) -> u64 {
+        var at = u64.MAX
+        for h in self.held { at = at.min(h.at) }
+        return at
+    }
+
+    // Sends the pictures whose beat has come.
+    fn let_go(mut self, now: u64) {
+        var i: usize = 0
+        while i < self.held.len() {
+            // Once they're turned off nobody gets one any more.
+            if self.held[i].at > now and self.draws_any() {
+                i += 1
+                continue
+            }
+            let h = self.held.remove(i)
+            let res = if self.draws_any() { answer(h.req, h.picture.value) } else { Response.error(404) }
+            self.send(h.req, h.client, res)
+        }
+    }
+
     fn send(mut self, req: own Request, client: own String, res: own Response) {
         self.ready.push(Sending { req: req, client: client, res: res })
     }
@@ -224,7 +258,7 @@ impl Previews {
     // Pictures.
 
     /// Takes a request for a picture. `parts` are those of its address.
-    pub fn picture(mut self, req: own Request, client: String, parts: List<String>, desk: Desk) {
+    pub fn picture(mut self, req: own Request, client: String, parts: List<String>, desk: mut Desk) {
         // Whatever there's no picture of, and why, gets the same answer.
         if not self.draws_any() or not req.path.ends_with(".jpg") {
             self.send(req, client.copy(), Response.error(404))
@@ -243,24 +277,11 @@ impl Previews {
         let place = found.rounded()
         let key = mark_of(place.path().to_bytes())
         let now = unsafe { Instant.now() }
-        if let p = self.kept.find(key) {
-            let is_good = if let (at, long) = self.until.get(key) { now.secs_since(at) < long } else { false }
-            if is_good {
-                let res = answer(req, p.value)
-                self.send(req, client.copy(), res)
-                return
-            }
-        }
-        if self.jobs.count(|j| j.waits.any(|w| w.1 == client)) >= EACH_WAITS or self.waiting() >= ALL_WAIT {
+        let asked = desk.clock()
+        // The limits are the same for a picture that's kept, or being drawn for somebody. If only new ones counted, whoever
+        // had used theirs up would see which is which.
+        if self.jobs.count(|j| j.waits.any(|w| w.1 == client)) + self.held.count(|h| h.client == client) >= EACH_WAITS or self.waiting() >= ALL_WAIT {
             self.send(req, client.copy(), later(429))
-            return
-        }
-        if let i = self.jobs.position(|j| j.key == key) {
-            self.jobs[i].waits.push((req, client.copy()))
-            return
-        }
-        if self.jobs.len() >= LINE {
-            self.send(req, client.copy(), later(503))
             return
         }
         if self.purses.len() >= COUNTED { self.purses.clear() }
@@ -271,17 +292,28 @@ impl Previews {
             self.send(req, client.copy(), later(429))
             return
         }
-        if not self.purse.take(ALL_BURST, ALL_AFTER, now) {
+        if not self.purse.take(ALL_BURST, ALL_AFTER, now) or self.jobs.len() >= LINE {
             self.send(req, client.copy(), later(503))
             return
         }
+        if let p = self.kept.find(key) {
+            let is_good = if let (at, long) = self.until.get(key) { now.secs_since(at) < long } else { false }
+            if is_good {
+                self.held.push(Late { at: desk.beat.goes_at(PICTURES, asked, asked, true), req: req, client: client.copy(), picture: p })
+                return
+            }
+        }
+        if let i = self.jobs.position(|j| j.key == key) {
+            self.jobs[i].waits.push((req, client.copy(), asked))
+            return
+        }
         self.jobs.push(Job {
-            key: key, place: place, d: d, client: client.copy(), stage: Stage.New, waits: [(req, client.copy())], since: now, asks: [], out: Map(), tiles: [], overviews: [], sight: none, partly: false,
+            key: key, place: place, d: d, client: client.copy(), stage: Stage.New, waits: [(req, client.copy(), asked)], since: now, asks: [], out: Map(), tiles: [], overviews: [], sight: none, partly: false,
         })
     }
 
     fn waiting(self) -> usize {
-        var n: usize = 0
+        var n = self.held.len()
         for j in self.jobs { n += j.waits.len() }
         return n
     }
@@ -289,6 +321,7 @@ impl Previews {
     /// Goes on with everything as far as it can now. Call it each time round.
     pub fn step(mut self, desk: mut Desk, next_id: mut u32) {
         while let m = self.made.next() { self.take_made(m, mut desk) }
+        self.let_go(desk.clock())
         if self.jobs.is_empty() and self.visits.is_empty() { return }
         let now = unsafe { Instant.now() }
         if not self.draws_any() { self.stop_all(mut desk) }
@@ -481,10 +514,8 @@ impl Previews {
                 if self.until.len() >= COUNTED { self.until.clear() }
                 self.until.insert(key, (unsafe { Instant.now() }, lasts))
                 let job = self.jobs.remove(i)
-                for (req, client) in job.waits {
-                    let res = if self.draws_any() { answer(req, p.value) } else { Response.error(404) }
-                    self.send(req.copy(), client.copy(), res)
-                }
+                let now = desk.clock()
+                for (req, client, asked) in job.waits { self.held.push(Late { at: desk.beat.goes_at(PICTURES, asked, now, false), req: req.copy(), client: client.copy(), picture: p.copy() }) }
             },
             Failed(key, why) => {
                 self.notes.push(why)
@@ -501,7 +532,7 @@ impl Previews {
     // Ends a picture's job with the same answer for all who wait for it.
     fn finish(mut self, i: usize, res: Response) {
         let job = self.jobs.remove(i)
-        for (req, client) in job.waits { self.send(req.copy(), client.copy(), res.copy()) }
+        for (req, client, _) in job.waits { self.send(req.copy(), client.copy(), res.copy()) }
     }
 
     // Once pictures are turned off, whoever waits for one is told there's none. One that's being drawn is let go of when
@@ -514,7 +545,7 @@ impl Previews {
             self.give_up(i, mut desk)
             let waits = self.jobs[i].waits.len()
             for _ in 0..waits {
-                if let (req, client) = self.jobs[i].waits.pop() { self.send(req, client, Response.error(404)) }
+                if let (req, client, _) = self.jobs[i].waits.pop() { self.send(req, client, Response.error(404)) }
             }
             if self.jobs[i].stage != Stage.Drawn { _ = self.jobs.remove(i) }
         }
@@ -546,7 +577,8 @@ impl Previews {
         let id = next_id
         next_id = next_id.wrapping_add(1)
         self.visits.insert(id, v)
-        if let reply = desk.ask(d, 0, false, tile_of(p.x), tile_of(p.z), id, ASIDE) { self.hear(id, reply) }
+        // In the visitor's own line and on the beat, like any near tile, or how soon the page comes would tell who's been there.
+        if let reply = desk.ask_in_turn(d, 0, false, tile_of(p.x), tile_of(p.z), id, client, 0) { self.hear(id, reply) }
     }
 }
 

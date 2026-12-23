@@ -16,7 +16,7 @@ import server.people.{is_picture}
 const HOME: str = "https://textures.minecraft.net/texture/"
 /// The most bytes a skin may have. One is 64 × 64 pixels, so it's a few thousand at most.
 const LARGEST: usize = 65536
-/// How long a skin may take to come, in milliseconds, how many are fetched at once, and how many may wait.
+/// How long a skin may take to come, in milliseconds, how many are fetched at once for each crowd, and how many may wait.
 const WAIT: u32 = 10000
 const AT_ONCE: usize = 4
 const LINE: usize = 1000
@@ -36,7 +36,7 @@ pub struct Skins {
     anyone: Map<String, List<u8>>
     trusted: Map<String, List<u8>>
     failed: Map<(String, bool), i64>
-    line: Deque<(String, bool)>
+    line: List<(String, bool)>
     coming: List<Coming>
     // Where they come from, which only a test changes.
     home: String
@@ -53,7 +53,7 @@ pub enum Skin {
 
 impl Skins {
     pub fn new(folder: String, home: String = HOME) -> Skins {
-        return Skins { folder: folder.copy(), anyone: Map(), trusted: Map(), failed: Map(), line: Deque(), coming: [], home: home.copy() }
+        return Skins { folder: folder.copy(), anyone: Map(), trusted: Map(), failed: Map(), line: [], coming: [], home: home.copy() }
     }
 
     pub fn ask(mut self, picture: String, trusted: bool, now: i64) -> Skin {
@@ -82,8 +82,8 @@ impl Skins {
         for (p, t) in self.line {
             if p == picture and t == trusted { return Skin.Coming }
         }
-        if self.line.len() >= LINE { return Skin.Missing }
-        self.line.push_last((picture.copy(), trusted))
+        if self.line.count(|l| l.1 == trusted) >= LINE { return Skin.Missing }
+        self.line.push((picture.copy(), trusted))
         return Skin.Coming
     }
 
@@ -121,13 +121,16 @@ impl Skins {
             }
             out.push((c.picture.copy(), c.trusted, bytes))
         }
-        while self.coming.len() < AT_ONCE {
-            let (picture, trusted) = self.line.pop_first() else break
+        // Each crowd has fetches of its own. If they shared them, one that takes longer would say that somebody is told of
+        // more players.
+        for trusted in [false, true] { while self.coming.count(|c| c.trusted == trusted) < AT_ONCE {
+            let next = self.line.position(|l| l.1 == trusted) else break
+            let (picture, _) = self.line.remove(next)
             // Made of what's been checked to be plain hex, and never followed anywhere else.
             let fetch = get("{self.home}{picture}", [], WAIT, LARGEST, redirects: 0)
             fetch.wake_on(waker)
             self.coming.push(Coming { picture: picture, trusted: trusted, fetch: fetch })
-        }
+        } }
         return out
     }
 

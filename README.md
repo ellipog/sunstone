@@ -101,7 +101,7 @@ Ray traced sends rays through the blocks within about 94 blocks of the middle of
 | `--memory N` | About how many megabytes to use, not counting the 30 to 50 it needs for itself. Each reading thread takes about 16 of them, and the rest keeps finished tiles and what they're made of | 192 |
 | `--behind-proxy` | Tells visitors apart by the last address in `X-Forwarded-For` | By the address that connects |
 | `--show-nether` | Shows the Nether and any other dimension with a roof | They're left out |
-| `--on-demand` | Makes nothing before someone asks | The far view near the spawn is made ahead |
+| `--on-demand` | Makes nothing before someone asks | The view from the spawn is made ahead, near and far |
 | `--no-previews` | Draws no pictures for links to a place | A link to a place shows a picture of it in a chat |
 | `--timings` | Says with each tile how long it took to make | Left out |
 | `--pretend N` | Makes up N players who walk about near the spawn | None |
@@ -114,7 +114,8 @@ A link such as `/at/160/71/800/190/324/36/9.4` opens the map at that place, and 
 
 - **The server draws the picture itself**, with no browser and no graphics card, from the same tiles any visitor is sent. Mobs and players are never in one.
 - **It takes 0.1 to 0.5 seconds of one core** on an M4, and what it needs has to be read first. A place nobody had looked at yet took 0.2 to 1.7 seconds in all, and up to 6 on a very busy machine. After 5 seconds of reading it's drawn with what there is.
-- **One is drawn at a time.** What it needs goes after what visitors look at, and an address that asks for more than 10 in a row gets one every 6 seconds.
+- **One is drawn at a time.** What it needs goes after what visitors look at, and an address that asks for more than 10 in a row gets one every 6 seconds, new or not.
+- **It comes 2 seconds after it's asked for, or 4 if it took longer than that.** One that's been drawn before comes no sooner, so nobody can tell that somebody else has looked there.
 - **It needs room.** With 4 threads that's `--memory 160` or more, and with 2 it's 128. With less there are no pictures, and the server says so when it starts.
 - **Behind a web server**, send on the `Host` that was asked for, or `X-Forwarded-Host`, and `X-Forwarded-Proto` for HTTPS. The picture's full address is made of those.
 
@@ -124,7 +125,8 @@ Sunstone only listens on the machine it runs on. To let others in, put a web ser
 
 What follows is worked out from what the server lacks, and hasn't been tried behind either of them yet. In the web server in front:
 
-- Send everything on to `http://127.0.0.1:8123`, and start Sunstone with `--behind-proxy`. Without that, all visitors count as one and share one visitor's limits.
+- Send everything on to `http://127.0.0.1:8123`, and start Sunstone with `--behind-proxy`. Without that, all visitors count as one and share one visitor's limits and place in line.
+- Don't cache what it sends. A cache would tell how lately somebody else has asked for a place, and Sunstone takes care not to.
 - Have it add the visitor's address to `X-Forwarded-For`. Only the last address in it is trusted.
 - Don't buffer `/events` or `/tiles`. Both send a little at a time.
 - Limit how long a request's head may take and how large it may be. 10 seconds and 8 KB are plenty.
@@ -141,7 +143,7 @@ On the machine:
   | `--memory 32 --threads 1` | 100 MB, as it starts | 50 MB | 7 MB, less than one view |
 
   With less, the map works the same, but coming back to a place takes as long as the first time.
-- **Many visitors:** 500 at once, all moving, used about three cores here and saw near tiles in about a millisecond. Far land nobody has looked at before can take seconds while many explore new places at the same moment.
+- **Many visitors:** 500 at once, all moving, used about four cores here and saw near tiles in about 11 milliseconds, and in 45 for one in twenty. Far land nobody has looked at before can take seconds while many explore new places at the same moment.
 - **Processor:** `--threads 1` or `2` leaves more for the game if both share a small machine. New tiles come more slowly then.
 - **Files:** it only reads the world, so it can run as a user who can't write there.
 
@@ -149,7 +151,10 @@ On the machine:
 
 - Blocks near open sky, and the mobs that stand there. Ores, caves and rooms deeper in never leave the server.
 - A dimension with a roof has no open sky, so no rule can tell a hall someone built from a cavern. **With `--show-nether`, closed halls there may show.**
-- `--timings` says a little about how much is stored in a tile. Leave it off on a map others can reach.
+- `--timings` says a little about how much is stored in a tile, and whether somebody has asked for it before. Leave it off on a map others can reach.
+- How fast an answer comes says nothing about what's hidden, nor whether somebody has looked at a place, with one exception: **anyone who tries can find out that somebody has looked at a region of 512 × 512 blocks, or one beside it, since the server started or let go of it.** Not where in it, nor who.
+- Somebody who can change a block in the game can find out a little more: whether anyone has looked at that very spot from near. They may be sent the tile as it was before, or told of a change that only shows from near, and both only happen if somebody has had that tile.
+- The map gives each browser a cookie with a random name, which lasts until the browser is closed. All it's for is that coming back to a place is quick.
 
 `tests/hidden/` tries to find what's hidden from what the map sends. Its `all.calx` runs everything and says how.
 

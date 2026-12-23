@@ -4,13 +4,16 @@
 //
 //     calx run --release tests/hidden/again.calx -- SERVER CLIENT.jar BLOCKS.json BIG_WORLD NEW_FOLDER PORT
 //
-// The pieces of land look the same, with nothing under them or a sealed room of 60 chests. It takes about a minute.
+// The pieces of land look the same, with nothing under them or a sealed room of 60 chests. It takes about two minutes.
+// Then all of a kind are asked for in one list, where what each takes longer would add up.
 import std.env.{args}
 import std.fs.{copy, exists}
+import std.http.{Header, post}
 import std.process.{exit}
 import std.thread
+import std.time.{Instant}
 import area.{read_table}
-import clock.{average, time, told}
+import clock.{average, since, time, told}
 import scene.{Scene, flat, serve, write_world}
 import tiles.{ask}
 
@@ -31,6 +34,17 @@ fn storage(kind: usize, n: usize) -> Scene {
     return s
 }
 
+// How long a list of all the tiles of one kind takes, until the last has come. What each takes longer would add up in it.
+fn time_list(url: String, kind: i32) -> f64 ! Error {
+    var items: List<String> = []
+    for n in 0..i32.wrap(EACH) { items.push("[0,0,{2 + n * 4},{2 + kind * 4}]") }
+    let start = unsafe { Instant.now() }
+    var r = post("{url}/tiles", [Header { name: "Content-Type", value: "application/json" }], "[{items.join(",")}]".to_bytes(), 60000, 1 << 26)
+    let res = try r.wait()
+    if res.status != 200 { fail "a list gives {res.status}" }
+    return since(start)
+}
+
 fn main() ! Error {
     let a = args()
     let table = try read_table(a[2])
@@ -47,8 +61,10 @@ fn main() ! Error {
     var child = try serve(a[0], a[1], world, a[5], ["--on-demand", "--memory", "96"])
     var times: List<List<f64>> = []
     for _ in 0usize..4 * EACH { times.push([]) }
+    var listed: List<List<f64>> = [[], [], [], []]
     var next = 0
-    for _ in 0usize..ROUNDS {
+    // Every other round asks for lists.
+    for round in 0usize..2 * ROUNDS {
         var got: usize = 0
         while got < 12000000 {
             let (rx, rz) = rest[usize.wrap(next / 64 % 5)]
@@ -57,13 +73,21 @@ fn main() ! Error {
         }
         unsafe { thread.sleep(100000000) }
         _ = try time("{url}/world.json")
+        if round % 2 == 1 {
+            for i in 0usize..4 {
+                let kind = (i + round / 2) % 4
+                listed[kind].push(try time_list(url, i32.wrap(kind)))
+                unsafe { thread.sleep(20000000) }
+            }
+            continue
+        }
         for n in 0usize..EACH {
             for kind in 0usize..4 { times[kind * EACH + n].push((try time("{url}/tile/{2 + n * 4}/{2 + kind * 4}")).ms) }
         }
     }
     child.kill()
     _ = child.wait()
-    println("{next} tiles were asked for to push the others out {ROUNDS} times, so {next / i32.wrap(ROUNDS)} each time")
+    println("{next} tiles were asked for to push the others out {2 * ROUNDS} times, so {next / i32.wrap(2 * ROUNDS)} each time")
     var bad = 0
     var bare: List<f64> = []
     for n in 0usize..EACH { bare.push(average(times[n])) }
@@ -80,6 +104,12 @@ fn main() ! Error {
         let sure = told(over, bare)
         if sure > MOST { bad += 1 }
         println("  {if sure > MOST { "FAILS" } else { "ok   " }} {KINDS[kind]}: {average(over):.3} ms; one ask tells it from nothing {told(once, none_once) * 100.0:.0}% of the time, and {ROUNDS} asks {sure * 100.0:.0}%")
+    }
+    println("  a list of {EACH} with nothing: {average(listed[0]):.3} ms")
+    for kind in 1usize..4 {
+        let sure = told(listed[kind], listed[0])
+        if sure > MOST { bad += 1 }
+        println("  {if sure > MOST { "FAILS" } else { "ok   " }} a list of {EACH} with {KINDS[kind]}: {average(listed[kind]):.3} ms; one list tells it from nothing {sure * 100.0:.0}% of the time")
     }
     println("{bad} problems")
     if bad > 0 { exit(1) }

@@ -15,12 +15,14 @@ import std.nbt.{NbtFile, Tag}
 import std.net.{Waker}
 import std.panic.{Panic, isolate}
 import std.path
+import std.random.{Random}
 import std.process.{exit}
 import std.thread.{Task, sleep}
 import std.time.{Instant, Timestamp}
 import std.zlib.{Format, compress}
 import server.assets.{gather}
-import server.desk.{AHEAD_SPAWN, Changes, Desk, MEMORY, MOBS, Reply, network_of, to_keep}
+import server.beat.{Alarm}
+import server.desk.{Changes, Desk, MEMORY, MOBS, Reply, network_of, to_keep}
 import server.dimensions.{Dimension, find_dimensions, open_packs, regions_in}
 import server.front.{Front}
 import server.jar.{Jar}
@@ -56,9 +58,11 @@ const EACH_LISTS: usize = 4
 const ALL_LISTS: usize = 500
 /// After how many seconds without reading anything a client that asked for a list is let go.
 const STUCK: f64 = 60.0
-/// The beat that a list of mobs goes out on when it's made for the first time, in nanoseconds. What's hidden is
-/// read along with the rest, and without this a slow answer would tell of a farm in someone's cellar.
-const BEAT: u64 = 50000000
+/// The most answers that wait for their beat, in bytes. Most of them are kept anyway, but one that's let go of meanwhile
+/// is only here.
+const MOST_HELD: usize = 16 << 20
+/// What a browser's name begins with, in its cookie.
+const VISIT: str = "visit="
 /// How often something is sent on a quiet stream, in seconds, so that nothing in between closes it.
 const QUIET: f64 = 20.0
 /// How much a client is sent before the connection it came by is closed, in bytes. Someone may ask for a lot
@@ -124,22 +128,16 @@ struct Fixed {
     tag: String
 }
 
-// Who waits for something that's being made: a request of its own, or a list that it's part of.
+// Who waits for an answer: a request of its own, or a list that it's part of.
 enum Waiting {
     Alone(Request, String)
-    /// One that's answered on the beat, and when it was asked for. The beat is counted from when it was begun: were it
-    /// from when it was asked for, someone could have it wait in line until just before one.
-    OnBeat(Request, String, Instant)
     Listed(u64, usize)
 }
 
-// An answer that's ready and waits for the beat, `after` nanoseconds from when it was asked for.
-struct Held {
-    res: Response
-    req: Request
-    client: String
-    asked: Instant
-    after: u64
+struct Asker {
+    who: Waiting
+    // When it was asked for, by the desk's clock.
+    asked: u64
 }
 
 // A tile or an overview in a list, and the tag of the version the client has.
@@ -155,6 +153,7 @@ struct Item {
 struct Peek {
     stream: BodyStream
     client: String
+    browser: u64
     next: usize
     count: usize
     making: usize
@@ -166,6 +165,7 @@ struct Peek {
 struct Batch {
     stream: BodyStream
     client: String
+    browser: u64
     items: List<Item>
     // The next to ask for, and those that are being made: whom the desk answers, and which it is.
     next: usize
@@ -196,14 +196,23 @@ struct Site {
     pretends: bool
     // Where the page's folder really is, with every link followed.
     web_at: String
-    waiting: Map<u32, Waiting>
-    held: List<Held>
+    waiting: Map<u32, Asker>
+    // The answers that wait for the beat, by who asked, when each goes out, and how many bytes they come to. Every
+    // answer goes out on one, kept or not: server/beat.calx says why.
+    held: Map<u32, Reply>
+    going: PriorityQueue<(u64, u32)>
+    held_bytes: usize
+    // What wakes the server for that, and when it does so next.
+    alarm: Sender<u64>
+    rings_at: u64
     batches: Map<u64, Batch>
     batch_count: u64
     // How many answers each client waits for, and how much each has been sent since a connection was closed.
     waits: Map<String, usize>
     sent: Map<String, usize>
     next_id: u32
+    // Where browsers' names come from.
+    names: Random
     listeners: List<Listener>
     // The last events, by their numbers, and what tells this run's from another's.
     events: Deque<(u64, String)>
@@ -420,13 +429,15 @@ fn main() ! Error {
         ok(at) => at,
         err(_) => web.copy(),
     }
+    let times = Receiver<u64>()
     var site = Site {
         server: server, desk: Desk.new(dimensions, finished, room), web: web, name: name, spawn: spawn,
         about: fixed("application/json", []), front: front, previews: previews,
-        behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: [], batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, listeners: [], events: Deque(), event_count: 0,
+        behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: Map(), going: PriorityQueue(), held_bytes: 0, alarm: times.sender(), rings_at: 0, batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, names: Random.system(), listeners: [], events: Deque(), event_count: 0,
         run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link,
     }
     site.desk.readers = threads
+    _ = unsafe { Thread.spawn(Alarm { times: times, waker: try site.server.waker(), opened: site.desk.opened }) }
     site.retell()
     println("Sunstone: {site.server.url()}  ({args.world})")
     if not is_file(path.join(site.web, "index.html")) { println("There's no page in {site.web}, so visitors see nothing yet. Build it with `bun run build` in web/, or give its folder with --web.") }
@@ -440,11 +451,14 @@ fn main() ! Error {
     var worked = true
     var is_dressed = false
     loop {
+        // Kept answers have their turn here too, which is why it waits for the ones held to go out if they come to a lot.
+        if site.held_bytes < MOST_HELD { site.desk.advance(threads) }
         // One more than there are threads, so that none waits for its next.
-        while site.desk.busy() <= threads {
-            let job = site.desk.next() else break
+        while site.desk.busy() <= threads and site.held_bytes < MOST_HELD {
+            let job = site.desk.next(threads) else break
             to_readers.send(job)
         }
+        site.hold()
         let patience = site.patience()
         match site.server.next_event(patience) {
             some(Request(req)) => site.take(req),
@@ -453,10 +467,10 @@ fn main() ! Error {
         }
         while let d = results.next() {
             worked = true
-            let took = d.took
-            for (asker, reply) in site.desk.done(d) { site.reply(asker, reply, took) }
+            site.desk.done_in_turn(d)
         }
-        if not site.held.is_empty() { site.let_go() }
+        site.hold()
+        site.let_go()
         while let o = outfits.next() {
             site.front.dress(o.shapes, o.skins)
             is_dressed = true
@@ -486,9 +500,9 @@ fn main() ! Error {
         if not args.on_demand and not site.desk.makes_ahead and (is_dressed or at.secs_since(now) > DRESSED_BY) {
             site.desk.makes_ahead = true
             for d in 0..site.desk.dimensions() {
-                // Eight blocks to one in the Nether, and nobody's anywhere yet in the others.
-                let share = if site.desk.dimension(d).value.shape.sky { 9u32 } else { 12 }
-                site.desk.plan_ahead(d, i32.wrap(spawn.0) >> share, i32.wrap(spawn.2) >> share, AHEAD_SPAWN)
+                // Eight blocks to one in the Nether, and nobody's anywhere yet in the others. The page opens in the first.
+                let share = if site.desk.dimension(d).value.shape.sky { 6u32 } else { 9 }
+                site.desk.plan_spawn(d, i32.wrap(spawn.0) >> share, i32.wrap(spawn.2) >> share, d == 0)
             }
         }
         for note in site.desk.notes {
@@ -571,7 +585,8 @@ impl Site {
         let client = self.client_safely(req)
         let parts = req.path.split("/")
         if req.path == "/world.json" {
-            let res = answer_fixed(req, self.about)
+            let about = answer_fixed(req, self.about)
+            let res = self.known(req, about)
             self.give(req, client, res)
         } else if let res = self.front.find(req) {
             self.give(req, client, res)
@@ -588,14 +603,15 @@ impl Site {
                 err(p) => (mistake(p, req), none),
             }
             if let one = packed_now { self.front.keep(one) }
-            self.give(req, client, res)
+            let named = if req.path == "/" or req.path.ends_with(".html") { self.known(req, res) } else { res }
+            self.give(req, client, named)
         }
     }
 
     // /at/... is the page, with what a chat needs to show a preview of that place, and /preview/... is its picture.
     fn preview(mut self, req: own Request, client: String, parts: List<String>) {
         if parts[1] == "preview" {
-            self.previews.picture(req, client, parts, self.desk)
+            self.previews.picture(req, client, parts, mut self.desk)
             return
         }
         // The page as it is anywhere else, whatever's asked about the one here.
@@ -665,13 +681,10 @@ impl Site {
         }
         let id = self.next_id
         self.next_id = self.next_id.wrapping_add(1)
-        if let reply = self.desk.ask(usize.wrap(d), if mobs { usize.wrap(MOBS) } else { usize.wrap(level) }, overview, i32.wrap(x), i32.wrap(z), id, client) {
-            let res = answer_safely(req, reply, self.timings)
-            self.give(req, client, res)
-            return
-        }
         self.waits.insert(client.copy(), waits + 1)
-        self.waiting.insert(id, if mobs { Waiting.OnBeat(req, client.copy(), unsafe { Instant.now() }) } else { Waiting.Alone(req, client.copy()) })
+        self.waiting.insert(id, Asker { who: Waiting.Alone(req, client.copy()), asked: self.desk.clock() })
+        let browser = browser_of(self.waiting[id].who)
+        if let r = self.desk.ask_in_turn(usize.wrap(d), if mobs { usize.wrap(MOBS) } else { usize.wrap(level) }, overview, i32.wrap(x), i32.wrap(z), id, client, browser) { self.reply(id, r) }
     }
 
     // The Overworld's number, or -1 if there isn't one.
@@ -695,22 +708,25 @@ impl Site {
         self.server.respond(req, res.with_header(String("Connection"), String("close")))
     }
 
-    fn reply(mut self, asker: u32, reply: Reply, took: u64) {
-        let w = self.waiting.remove(asker) else {
+    // Gives a browser that hasn't got one a name of its own along with an answer, a random one. All it's for is to tell
+    // what that browser has asked for itself, which it can have again at once.
+    fn known(mut self, req: Request, res: own Response) -> Response {
+        if visit_of(req) != 0 { return res }
+        return res.with_header(String("Set-Cookie"), "{VISIT}{self.names.next_u64():016x}{self.names.next_u64():016x}; Path=/; HttpOnly; SameSite=Strict")
+    }
+
+    // Sends what someone's waited for.
+    fn reply(mut self, asker: u32, reply: Reply) {
+        let a = self.waiting.remove(asker) else {
             // What nobody waits for here was asked for by the previews.
             self.previews.hear(asker, reply)
             return
         }
-        match w {
+        match a.who {
             Alone(req, client) => {
                 self.waits_less(client)
                 let res = answer_safely(req, reply, self.timings)
                 self.give(req, client, res)
-            },
-            OnBeat(req, client, asked) => {
-                let gone = unsafe { Instant.now() }.nanos_since(asked)
-                let res = answer_safely(req, reply, self.timings)
-                self.held.push(Held { res: res, req: req, client: client.copy(), asked: asked, after: gone.max(took) - took + (took / BEAT + 1) * BEAT })
             },
             Listed(number, i) => {
                 var client = String()
@@ -722,30 +738,52 @@ impl Site {
         }
     }
 
-    // How many milliseconds to wait for a request before looking at the rest.
-    fn patience(self) -> i64 {
+    // Puts what's had its turn by until its beat.
+    fn hold(mut self) {
+        while let d = self.desk.due.pop() {
+            // What nobody waits for any more is dropped once its beat comes.
+            var asked: u64 = 0
+            if let a = self.waiting.find(d.asker) { asked = a.asked }
+            // Someone who asked while it was being made for another waits for a beat of their own.
+            let from = d.begun.max(asked)
+            let took = (d.begun + d.took).max(from) - from
+            self.going.push((from + self.desk.beat.hold(d.sort, took), d.asker))
+            self.held_bytes += size_of(d.reply)
+            self.held.insert(d.asker, d.reply)
+        }
+    }
+
+    // How many milliseconds to wait for a request before looking at the rest. If there's something to do before that, the
+    // alarm goes off for it.
+    fn patience(mut self) -> i64 {
+        var at = self.desk.wakes_at().min(self.previews.wakes_at())
+        if let (first, _) = self.going.peek() { at = at.min(first) }
+        let now = self.desk.clock()
+        if at <= now { return 0 }
+        if at != u64.MAX and (at < self.rings_at or self.rings_at <= now) {
+            self.rings_at = at
+            self.alarm.send(at)
+        }
         var most: i64 = (if self.listeners.is_empty() { 1000i64 } else { 250 }).min(self.previews.patience())
         if let l = self.link { if let ms = l.news_in() { most = most.min(ms) } }
-        let now = unsafe { Instant.now() }
-        for h in self.held {
-            let gone = now.nanos_since(h.asked)
-            most = most.min(if gone >= h.after { 0 } else { i64.wrap((h.after - gone) / 1000000) + 1 })
-        }
         return most
     }
 
     // Sends the answers whose beat has come.
     fn let_go(mut self) {
-        let now = unsafe { Instant.now() }
-        var i: usize = 0
-        while i < self.held.len() {
-            if now.nanos_since(self.held[i].asked) < self.held[i].after {
-                i += 1
-                continue
+        let now = self.desk.clock()
+        while let (at, asker) = self.going.peek() {
+            if at > now { return }
+            _ = self.going.pop()
+            let reply = self.held.remove(asker) else continue
+            self.held_bytes -= size_of(reply)
+            let got = match reply {
+                Later => false,
+                Failed => false,
+                _ => true,
             }
-            let h = self.held.remove(i)
-            self.waits_less(h.client)
-            self.give(h.req, h.client, h.res)
+            self.desk.has_had(asker, got)
+            self.reply(asker, reply)
         }
     }
 
@@ -784,17 +822,18 @@ impl Site {
             return
         }
         let res = Response.new(200, String("application/octet-stream"), []).with_header(String("Cache-Control"), String("no-store")).with_header(String("X-Accel-Buffering"), String("no")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+        let browser = visit_of(req)
         let stream = self.server.respond_stream(req, res)
         if not self.server.body_open(stream) { return }
         self.batch_count += 1
-        self.batches.insert(self.batch_count, Batch { stream: stream, client: client, items: items, next: 0, out: [], moved_at: unsafe { Instant.now() } })
+        self.batches.insert(self.batch_count, Batch { stream: stream, client: client, browser: browser, items: items, next: 0, out: [], moved_at: unsafe { Instant.now() } })
     }
 
     // How far a list has come.
     fn peek(self, number: u64) -> Peek? {
         let b = self.batches.find(number) else { return none }
         let item = if b.next < b.items.len() { b.items[b.next].copy() } else { Item { d: 0, level: 0, x: 0, z: 0, tag: String() } }
-        return some(Peek { stream: b.stream, client: b.client.copy(), next: b.next, count: b.items.len(), making: b.out.len(), item: item, moved_at: b.moved_at })
+        return some(Peek { stream: b.stream, client: b.client.copy(), browser: b.browser, next: b.next, count: b.items.len(), making: b.out.len(), item: item, moved_at: b.moved_at })
     }
 
     // Goes on with every list, as far as its client reads and its limit allows.
@@ -836,13 +875,10 @@ impl Site {
             let id = self.next_id
             self.next_id = self.next_id.wrapping_add(1)
             let (level, overview) = kind_of(item)
-            if let reply = self.desk.ask(usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), id, client, true) {
-                self.send_item(number, next, reply)
-                continue
-            }
-            self.waits.insert(client, waits + 1)
-            self.waiting.insert(id, Waiting.Listed(number, next))
+            self.waiting.insert(id, Asker { who: Waiting.Listed(number, next), asked: self.desk.clock() })
+            self.waits.insert(client.copy(), waits + 1)
             if let mine = mut self.batches.find(number) { mine.out.push((id, next)) }
+            if let r = self.desk.ask_in_turn(usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), id, client, p.browser, true) { self.reply(id, r) }
         }
     }
 
@@ -1059,6 +1095,32 @@ impl Site {
             self.server.end_body(s)
             self.leave(s)
         }
+    }
+}
+
+fn browser_of(who: Waiting) -> u64 {
+    return match who {
+        Alone(req, _) => visit_of(req),
+        _ => 0,
+    }
+}
+
+// The name a browser was given, as a number, or 0 if it has none.
+fn visit_of(req: Request) -> u64 {
+    let all = req.header("Cookie") else return 0
+    for c in all.split(";") {
+        let one = c.trim()
+        if one.starts_with(VISIT) and one.len() == VISIT.len() + 32 { return mark_of(one.to_bytes()).max(1) }
+    }
+    return 0
+}
+
+// How many bytes of answers are held along with a reply.
+fn size_of(reply: Reply) -> usize {
+    return match reply {
+        Ready(a) => a.value.body.len(),
+        Kept(a) => a.value.body.len(),
+        _ => 0,
     }
 }
 

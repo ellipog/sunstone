@@ -186,7 +186,7 @@ impl Little {
         if let req = self.server.next(1) {
             let client = req.header("X-Client") ?? String("someone")
             let parts = req.path.split("/")
-            if parts[1] == "preview" { self.previews.picture(req, client, parts, self.desk) } else {
+            if parts[1] == "preview" { self.previews.picture(req, client, parts, mut self.desk) } else {
                 self.previews.visit(req, client, parts, Response.html(PAGE), self.name, true, mut self.desk, mut self.next_id)
             }
         }
@@ -197,6 +197,7 @@ impl Little {
             made.torn = made.torn or self.torn
             for (asker, r) in self.desk.done(made) { self.previews.hear(asker, r) }
         }
+        while let d = self.desk.due.pop() { self.previews.hear(d.asker, d.reply) }
         while let s = self.previews.next_ready() { self.server.respond(s.req, s.res) }
     }
 
@@ -399,8 +400,11 @@ fn the_same_picture_is_drawn_once() {
     var b = l.ask("/preview/24/66/24/41/330.6/50.4/12.05.jpg")
     let (one, two) = (l.finish(mut a), l.finish(mut b))
     assert(one.0 == 200 and one.1 == two.1)
+    // A kept one comes on the same beat as one that's drawn, so nobody can tell that somebody else has had it.
     let start = unsafe { Instant.now() }
-    assert(l.picture(PLACE) == one.1 and unsafe { Instant.now() }.secs_since(start) < 0.1)
+    assert(l.picture(PLACE) == one.1)
+    let took = unsafe { Instant.now() }.secs_since(start)
+    assert(took >= 1.99, "a kept one came after {took} s")
     // A chat that has it needn't have it sent again.
     var tag = String()
     for h in one.2 {

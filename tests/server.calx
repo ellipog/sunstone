@@ -11,8 +11,9 @@ import std.thread
 import std.thread.{Task}
 import std.time.{Instant}
 import std.zip.{Writer}
+import server.beat.{Beat, COARSE, NEAR_TILES, PICTURES}
 import server.chunk.{Chunk, Memo}
-import server.desk.{Changes, Desk, MEMORY, MOBS, Reply, network_of, to_keep}
+import server.desk.{Changes, Desk, Due, MEMORY, MOBS, Reply, network_of, to_keep}
 import server.dimensions.{Dimension, find_dimensions, name_of, open_packs, region_at}
 import server.jar.{Jar}
 import server.levels.{COARSEST, summaries}
@@ -1504,6 +1505,350 @@ fn is_refused(path: String) -> bool {
         ok(_) => false,
         err(_) => true,
     }
+}
+
+// How fast answers come.
+
+// A desk where the tiles at 0 to 7, 0 have been made already.
+fn desk_with_a_row(world: String, room: usize = 1 << 26) -> Desk {
+    var desk = desk_of_numbers(world, room)
+    for x in 0..8 { _ = desk.ask(0, 0, false, x, 0, 0, "somebody") }
+    while let j = desk.next() { _ = desk.done(pretend(j)) }
+    return desk
+}
+
+@test
+fn a_kept_tile_goes_out_when_its_turn_comes_and_not_before() {
+    let world = temp_dir()!
+    var desk = desk_with_a_row(world)
+    // Three new ones first, and then one that's kept, with one reader for all of them.
+    for x in 0..3 { assert(desk.ask_in_turn(0, 0, false, x * 2, 5, u32.wrap(x), "one", 0, true) == none) }
+    assert(desk.ask_in_turn(0, 0, false, 0, 0, 9, "one", 0, true) == none)
+    for x in 0..3 {
+        assert(desk.due.count(|d| d.asker == 9) == 0, "it went before its turn")
+        let j = next_in_time(mut desk, 1) else panic("there's nothing to make")
+        assert(j.want == Want.Tile and j.x == x * 2 and j.z == 5)
+        // The next has to wait for the reader.
+        desk.done_in_turn(pretend(j))
+    }
+    assert(next_in_time(mut desk, 1) == none and desk.due.count(|d| d.asker == 9) == 1)
+    // Both sorts say when their turn came and how long they took.
+    for d in desk.due { assert(d.took > 0 and d.begun <= desk.clock() and is_kept(d.reply) == (d.asker == 9)) }
+    remove_dir_all(world)!
+}
+
+// The next thing to make, once its client has a place for it again.
+fn next_in_time(desk: mut Desk, readers: usize) -> Job? {
+    let start = desk.clock()
+    while desk.clock() - start < 1000000000 {
+        if let j = desk.next(readers) { return some(j) }
+        if desk.wakes_at() == u64.MAX { return none }
+        unsafe { thread.sleep(500000) }
+        desk.advance(readers)
+    }
+    return none
+}
+
+fn is_kept(r: Reply) -> bool {
+    return match r {
+        Kept(_) => true,
+        _ => false,
+    }
+}
+
+@test
+fn kept_tiles_take_up_places_like_new_ones() {
+    let world = temp_dir()!
+    var desk = desk_with_a_row(world)
+    for x in 0..8 { assert(desk.ask_in_turn(0, 0, false, x, 0, u32.wrap(x), "one", 0) == none) }
+    // With two readers no more than two go at once, though no reader has anything to do.
+    desk.advance(2)
+    assert(desk.next(2) == none and desk.busy() == 0 and desk.due.len() == 2, "{desk.due.len()} went at once")
+    assert(desk.next(2) == none and desk.due.len() == 2)
+    let wakes = desk.wakes_at() - desk.clock()
+    assert(wakes < 20000000, "it wakes in {wakes} ns")
+    let start = desk.clock()
+    while desk.due.len() < 8 and desk.clock() - start < 1000000000 {
+        unsafe { thread.sleep(1000000) }
+        desk.advance(2)
+        assert(desk.next(2) == none)
+    }
+    // Eight on a beat of 10 ms, two at a time.
+    let took = (desk.clock() - start) / 1000000
+    assert(desk.due.len() == 8 and took >= 29, "all went in {took} ms")
+    remove_dir_all(world)!
+}
+
+@test
+fn how_long_a_tile_took_never_shows_in_the_next() {
+    let world = temp_dir()!
+    var desk = desk_with_a_row(world)
+    for x in 0..3 { assert(desk.ask_in_turn(0, 0, false, x * 2, 5, u32.wrap(x), "one", 0, true) == none) }
+    var begun: List<u64> = []
+    for _ in 0..3 {
+        // Made in no time at all, and still the next has to wait until this one goes out.
+        let j = next_in_time(mut desk, 1) else panic("there's nothing to make")
+        desk.done_in_turn(pretend(j))
+        while let d = desk.due.pop() { begun.push(d.begun) }
+    }
+    assert(begun.len() == 3 and begun[1] >= begun[0] + 10000000 and begun[2] >= begun[1] + 10000000, "they began at {begun}")
+    remove_dir_all(world)!
+}
+
+@test
+fn small_things_never_wait_for_near_tiles() {
+    let world = temp_dir()!
+    var desk = desk_with_a_row(world)
+    for x in 0..4 { _ = desk.ask_in_turn(0, 0, false, x * 2, 5, u32.wrap(x), "one", 0) }
+    for x in 0..4 { _ = desk.ask_in_turn(0, usize.wrap(MOBS), false, x * 2, 5, u32.wrap(x) + 10, "one", 0) }
+    // Two of each have a place, and the small ones go first.
+    desk.advance(2)
+    var wants: List<bool> = []
+    while let j = desk.next(2) { wants.push(j.want == Want.Mobs) }
+    assert(wants == [true, true, false, false], "it made {wants}")
+    remove_dir_all(world)!
+}
+
+@test
+fn asking_many_times_for_one_takes_one_place() {
+    // A kept one, and one that's new.
+    for z in [0, 5] {
+        let world = temp_dir()!
+        var desk = desk_with_a_row(world)
+        for i in 0u32..20 { assert(desk.ask_in_turn(0, 0, false, 0, z, i, "one", 0, true) == none) }
+        assert(desk.ask_in_turn(0, 0, false, 4, 5, 30, "one", 0, true) == none)
+        // With two readers the other's turn comes at once.
+        desk.advance(2)
+        if z == 5 {
+            let first = desk.next(2) else panic("there's nothing to make")
+            assert(first.x == 0 and first.z == 5)
+        }
+        let other = desk.next(2) else panic("the other waits")
+        assert(other.x == 4 and other.z == 5)
+        // More of them while it has its turn come along with the first.
+        assert(desk.ask_in_turn(0, 0, false, 0, z, 40, "one", 0, true) == none)
+        if z == 0 {
+            assert(desk.due.len() == 21, "{desk.due.len()} came")
+            for d in desk.due { assert(d.begun == desk.due[0].begun and d.took == desk.due[0].took) }
+        }
+        // Whoever hangs up is all that's let go of.
+        desk.forget(0, 0, false, 4, 5, 30)
+        remove_dir_all(world)!
+    }
+}
+
+@test
+fn one_of_many_who_hangs_up_leaves_the_others() {
+    let world = temp_dir()!
+    var desk = desk_with_a_row(world)
+    for i in 0u32..3 { _ = desk.ask_in_turn(0, 0, false, 0, 0, i, "one", 0) }
+    desk.forget(0, 0, false, 0, 0, 1)
+    assert(desk.next(2) == none and desk.due.len() == 2 and desk.due.count(|d| d.asker == 1) == 0)
+    // Once all have, it takes no turn, and the next to ask waits for one again.
+    for i in 0u32..3 { _ = desk.ask_in_turn(0, 0, false, 1, 0, i + 10, "one", 0) }
+    for i in 0u32..3 { desk.forget(0, 0, false, 1, 0, i + 10) }
+    assert(desk.ask_in_turn(0, 0, false, 1, 0, 20, "one", 0) == none)
+    desk.advance(2)
+    assert(desk.next(2) == none and desk.due.len() == 3 and desk.due.count(|d| d.asker == 20) == 1)
+    remove_dir_all(world)!
+}
+
+@test
+fn nobody_else_waits_for_somebodys_kept_tiles() {
+    let world = temp_dir()!
+    var desk = desk_with_a_row(world)
+    for x in 0..8 { _ = desk.ask_in_turn(0, 0, false, x, 0, u32.wrap(x), "one", 0) }
+    for x in 0..4 { _ = desk.ask_in_turn(0, 0, false, x * 2, 5, u32.wrap(x) + 20, "two", 0) }
+    // Both readers have something to make for the other one.
+    assert(desk.next(2) != none and desk.next(2) != none and desk.busy() == 2)
+    assert(desk.due.len() >= 1 and desk.due.len() <= 2, "{desk.due.len()} of the first one's went")
+    remove_dir_all(world)!
+}
+
+@test
+fn a_browser_has_its_own_at_once_and_nobody_elses() {
+    let world = temp_dir()!
+    // Room for 40 of the tiles that `pretend` makes, or so.
+    var desk = desk_with_a_row(world, 2000000)
+    let (mine, yours) = (111u64, 222u64)
+    assert(desk.ask_in_turn(0, 0, false, 0, 0, 1, "one", mine) == none, "somebody else's was given at once")
+    // Not before they have it, or asking twice at once would tell. Nor if they hang up.
+    assert(desk.ask_in_turn(0, 0, false, 0, 0, 20, "one", mine) == none, "their second was given while their first waits")
+    desk.forget(0, 0, false, 0, 0, 1)
+    desk.forget(0, 0, false, 0, 0, 20)
+    assert(desk.ask_in_turn(0, 0, false, 0, 0, 1, "one", mine) == none, "it was given to one who'd hung up")
+    // Nor if all they were told is to come back later.
+    desk.has_had(1, false)
+    assert(desk.ask_in_turn(0, 0, false, 0, 0, 1, "one", mine) == none, "it was given to one who never had it")
+    desk.has_had(1)
+    assert(desk.ask_in_turn(0, 0, false, 0, 0, 2, "one", mine) != none, "their own wasn't")
+    assert(desk.ask_in_turn(0, 0, false, 0, 0, 3, "one", yours) == none)
+    assert(desk.ask_in_turn(0, 0, false, 0, 0, 4, "one", 0) == none and desk.ask_in_turn(0, 0, false, 0, 0, 5, "one", 0) == none, "one without a name was known")
+    // Once so much else has been asked for that it would have been pushed out, only somebody else can have kept it here.
+    for i in 0..60 {
+        _ = desk.ask_in_turn(0, 0, false, i % 8, 2 + i / 8 % 6, 100 + u32.wrap(i), "one", mine)
+        desk.has_had(100 + u32.wrap(i))
+        if i % 4 == 0 { _ = desk.ask(0, 0, false, 0, 0, 11, "somebody") }
+        while let j = desk.next() { desk.done_in_turn(pretend(j)) }
+    }
+    assert(desk.ask(0, 0, false, 0, 0, 12, "somebody") != none, "it isn't kept, so this shows nothing")
+    assert(desk.ask_in_turn(0, 0, false, 0, 0, 13, "one", mine) == none, "that somebody else asked for it can be told")
+    remove_dir_all(world)!
+}
+
+@test
+fn everyone_is_answered_once_and_nobody_twice() {
+    for seed in 0u64..6 {
+        var r = Random.new(seed + 77)
+        let world = temp_dir()!
+        // Half of them have so little room that what's kept is let go of all the time.
+        var desk = desk_of_numbers(world, if seed % 2 == 0 { 1 << 26 } else { 700000 })
+        let readers: usize = 3
+        var wanted = Set<u32>()
+        var where_at: List<(u32, usize, bool, i32, i32)> = []
+        var answered = Map<u32, usize>()
+        var held: List<Job> = []
+        var next: u32 = 0
+        for step in 0..12000 {
+            // At the end nobody asks for more, and all that's under way is finished.
+            let is_over = step >= 9000
+            match r.below(10) {
+                0 | 1 | 2 => {
+                    if is_over or wanted.len() > 60 { continue }
+                    let (level, overview, x, z) = anything(mut r)
+                    next += 1
+                    let what = if r.below(6) == 0 and not overview { usize.wrap(MOBS) } else { level }
+                    wanted.insert(next)
+                    where_at.push((next, what, overview, x, z))
+                    if desk.ask_in_turn(0, what, overview, x, z, next, "{r.below(3)}", r.below(3), r.coin()) != none { desk.due.push(Due { asker: next, reply: Reply.Later, begun: 0, took: 0, sort: 0 }) }
+                },
+                3 => {
+                    if is_over or where_at.is_empty() { continue }
+                    let (id, level, overview, x, z) = where_at.remove(r.index(where_at.len()))
+                    if not wanted.contains(id) { continue }
+                    wanted.remove(id)
+                    desk.forget(0, level, overview, x, z, id)
+                },
+                4 => {
+                    if is_over { continue }
+                    let (x, z) = (i32.wrap(r.range(-8, 8)), i32.wrap(r.range(-8, 8)))
+                    desk.hear(News.Saved { dimension: 0, x: x >> 3, z: z >> 3, chunks: [u16.wrap((z & 7) * 4 * 32 + 33 + (x & 7) * 4)], fresh: false, gone: false })
+                },
+                5 => desk.tick(),
+                6 | 7 => {
+                    desk.advance(readers)
+                    while desk.busy() <= readers {
+                        let j = desk.next(readers) else break
+                        held.push(j)
+                    }
+                },
+                _ => { if not held.is_empty() { desk.done_in_turn(pretend(held.remove(r.index(held.len())))) } },
+            }
+            while let d = desk.due.pop() {
+                if wanted.contains(d.asker) { answered.insert(d.asker, (answered.get(d.asker) ?? 0) + 1) }
+                wanted.remove(d.asker)
+            }
+            // Places are only free again a while later.
+            if step % (if is_over { 10 } else { 40 }) == 0 { unsafe { thread.sleep(1000000) } }
+        }
+        assert(wanted.is_empty() and desk.busy() == 0, "storm {seed}: {wanted.len()} of {next} were never answered")
+        assert(answered.len() > 500, "only {answered.len()} were answered")
+        for (id, n) in answered { assert(n == 1, "storm {seed}: {id} was answered {n} times") }
+        remove_dir_all(world)!
+    }
+}
+
+@test
+fn kept_tiles_never_wait_for_what_others_have_made() {
+    let world = temp_dir()!
+    var desk = desk_with_a_row(world)
+    // Both readers are busy with somebody else's.
+    for x in 0..4 { _ = desk.ask_in_turn(0, 0, false, x * 2, 5, u32.wrap(x), "two", 0) }
+    desk.advance(2)
+    assert(desk.next(2) != none and desk.next(2) != none and desk.next(2) == none)
+    _ = desk.ask_in_turn(0, 0, false, 0, 0, 9, "one", 0)
+    desk.advance(2)
+    assert(desk.due.len() == 1 and desk.due[0].asker == 9)
+    remove_dir_all(world)!
+}
+
+@test
+fn one_let_go_of_while_it_waits_is_made_after_all() {
+    let world = temp_dir()!
+    // A third is for what they're made of, so there's room for about ten.
+    var desk = desk_with_a_row(world, 600000)
+    assert(desk.ask(0, 0, false, 7, 0, 0, "somebody") != none)
+    // It waits behind sixteen others, which push it out.
+    for x in 0..16 { _ = desk.ask_in_turn(0, 0, false, x % 8, 3 + x / 8, 20 + u32.wrap(x), "one", 0, true) }
+    assert(desk.ask_in_turn(0, 0, false, 7, 0, 5, "one", 0, true) == none)
+    for _ in 0..16 {
+        let other = next_in_time(mut desk, 1) else panic("there's nothing to make")
+        desk.done_in_turn(pretend(other))
+    }
+    assert(desk.due.count(|d| d.asker == 5) == 0)
+    let j = next_in_time(mut desk, 1) else panic("it's neither here nor made")
+    assert(j.want == Want.Tile and j.x == 7 and j.z == 0)
+    desk.done_in_turn(pretend(j))
+    assert(desk.due.count(|d| d.asker == 5 and not is_kept(d.reply)) == 1)
+    remove_dir_all(world)!
+}
+
+@test
+fn a_kept_one_nobody_wants_any_more_takes_no_turn() {
+    let world = temp_dir()!
+    var desk = desk_with_a_row(world)
+    for x in 0..3 { _ = desk.ask_in_turn(0, 0, false, x, 0, u32.wrap(x), "one", 0, true) }
+    desk.forget(0, 0, false, 0, 0, 0)
+    desk.forget(0, 0, false, 1, 0, 1)
+    assert(desk.next(4) == none and desk.due.len() == 1 and desk.due[0].asker == 2)
+    remove_dir_all(world)!
+}
+
+@test
+fn the_beat_follows_the_machine() {
+    var b = Beat.new(Random.new(3))
+    let ms: u64 = 1000000
+    assert(b.length[NEAR_TILES] == 10 * ms and b.hold(NEAR_TILES, 1) == 10 * ms and b.hold(NEAR_TILES, 9 * ms) == 10 * ms and b.hold(NEAR_TILES, 11 * ms) == 20 * ms)
+    // One that takes long now and then changes nothing, and a slower machine does.
+    for i in 0u64..256 { b.note(NEAR_TILES, if i % 10 == 0 { 90 * ms } else { 4 * ms }, 0) }
+    assert(b.length[NEAR_TILES] == 10 * ms)
+    for _ in 0..200 { assert(b.hold(NEAR_TILES, b.guess(NEAR_TILES)) <= 40 * ms) }
+    for _ in 0..256 { b.note(NEAR_TILES, 11 * ms, 0) }
+    assert(b.length[NEAR_TILES] == 17 * ms and b.fits(NEAR_TILES) == 1)
+    // A slow stretch counts for ten minutes, as it may be as slow again. Until then more fit in a beat.
+    let minute = 60000 * ms
+    for _ in 0..256 { b.note(NEAR_TILES, 4 * ms, minute) }
+    assert(b.length[NEAR_TILES] == 17 * ms and b.fits(NEAR_TILES) == 2)
+    b.tick(11 * minute)
+    assert(b.length[NEAR_TILES] == 10 * ms and b.fits(NEAR_TILES) == 1)
+    // So do tiles that stand alone, however many quicker ones there are, and the last of them for good.
+    for _ in 0..32 { b.note(NEAR_TILES, 7 * ms, 12 * minute, true) }
+    for _ in 0..9000 { b.note(NEAR_TILES, 3 * ms, 50 * minute) }
+    assert(b.length[NEAR_TILES] == 11 * ms)
+    // What a kept one seems to take goes by what the others waited for as well.
+    for _ in 0..256 { b.note_wait(NEAR_TILES, 13 * ms) }
+    assert(b.guess(NEAR_TILES) == 13 * ms)
+    // The other sorts have their own.
+    assert(b.length[COARSE] == 5 * ms)
+    // However long tiles take, neither the beat nor the wait for a kept one grows past its limit.
+    for _ in 0..256 {
+        b.note(NEAR_TILES, 9000 * ms, 50 * minute)
+        b.note_wait(NEAR_TILES, 9000 * ms)
+    }
+    assert(b.length[NEAR_TILES] == 100 * ms and b.hold(NEAR_TILES, b.guess(NEAR_TILES)) == 400 * ms)
+}
+
+@test
+fn pictures_have_a_beat_of_seconds() {
+    var b = Beat.new(Random.new(4))
+    let ms: u64 = 1000000
+    // Asked for at 500 ms, and there at once or a second and a half later.
+    assert(b.goes_at(PICTURES, 500 * ms, 501 * ms, true) == 2500 * ms and b.goes_at(PICTURES, 500 * ms, 2000 * ms, false) == 2500 * ms)
+    assert(b.goes_at(PICTURES, 500 * ms, 2600 * ms, false) == 4500 * ms)
+    // If new ones take longer than a beat for a while, so do some of those that are kept.
+    for _ in 0..256 { _ = b.goes_at(PICTURES, 0, 2100 * ms, false) }
+    assert(b.goes_at(PICTURES, 500 * ms, 501 * ms, true) == 4500 * ms and b.length[PICTURES] == 2000 * ms)
+    assert(b.length[NEAR_TILES] == 10 * ms)
 }
 
 @test

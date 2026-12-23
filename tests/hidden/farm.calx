@@ -1,6 +1,6 @@
 // Asks how many mobs in solid rock it takes before anyone can tell they're there. None of them is ever sent,
 // but the server reads them along with the rest. A list of mobs nobody has asked for before goes out on a beat
-// of 50 ms, so that how long it took doesn't show, unless it takes longer than one.
+// (server/beat.calx), so that how long it took doesn't show, unless it takes longer than one.
 //
 //     calx run --release tests/hidden/farm.calx -- SERVER CLIENT.jar BLOCKS.json WORLD BIG_WORLD NEW_FOLDER PORT
 //

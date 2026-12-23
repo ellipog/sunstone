@@ -1,5 +1,5 @@
-// Builds and runs every check here against a built server, and says which found something. It takes about twenty
-// minutes, most of it for the ones that time answers, which come last. Those need a quiet machine: at most two things run
+// Builds and runs every check here against a built server, and says which found something. It takes about half
+// an hour, most of it for the ones that time answers, which come last. Those need a quiet machine: at most two things run
 // at once here, and only one while they do.
 //
 //     calx run --release tests/hidden/all.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [BIG_WORLD ZOO.txt]
@@ -13,7 +13,7 @@ import std.process.{Command, Output, Stdio, exit, output_all}
 import std.thread
 import tiles.{ask}
 
-const PARTS: [str; 24] = ["farm", "kept", "again", "drawn", "sides", "traps", "heights", "pockets", "halls", "nether", "events", "entities", "scramble", "live", "world", "levels", "paths", "ready", "timing", "ahead", "lists", "waits", "drift", "players"]
+const PARTS: [str; 25] = ["farm", "kept", "again", "looked", "drawn", "sides", "traps", "heights", "pockets", "halls", "nether", "events", "entities", "scramble", "live", "world", "levels", "paths", "ready", "timing", "ahead", "lists", "waits", "drift", "players"]
 // The four regions around 0, 0.
 const CORNERS: [(i32, i32); 4] = [(0, 0), (-32, -32), (0, -32), (-32, 0)]
 
@@ -54,7 +54,8 @@ fn main() ! Error {
         try t.note("farm", try Command.new("{bin}/farm").args([server.copy(), jar.copy(), blocks.copy(), world.copy(), a[5].copy(), "{out}/farm", port.copy()]).output())
         try t.note("kept", try Command.new("{bin}/kept").args([server.copy(), jar.copy(), blocks.copy(), a[5].copy(), "{out}/kept", port.copy()]).output())
         try t.note("again", try Command.new("{bin}/again").args([server.copy(), jar.copy(), blocks.copy(), a[5].copy(), "{out}/again", port.copy()]).output())
-    } else { t.waiting.push("entities, farm, kept and again, for BIG_WORLD and ZOO.txt") }
+        try t.note("looked", try Command.new("{bin}/looked").args([server.copy(), jar.copy(), a[5].copy(), "{out}/looked", port.copy()]).output())
+    } else { t.waiting.push("entities, farm, kept, again and looked, for BIG_WORLD and ZOO.txt") }
 
     try t.note("scramble", try Command.new("{bin}/scramble").args([server.copy(), jar.copy(), blocks.copy(), world.copy(), "{out}/scramble", port.copy(), "0", "0", "32"]).output())
     // With as few open files as macOS gives a program it starts itself.

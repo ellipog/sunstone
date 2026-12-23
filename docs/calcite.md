@@ -81,7 +81,7 @@ Someone who comes out of hiding shows up where they are then, and never with a t
 
 - **In `/events`** a session with `hidden` gets those players too, each with its `hidden` list. Nobody else gets the field or the player. The signed-in player has `"you": true`. No one is sent a `uuid`.
 - **An `id` tells nothing.** It's picked at random and is a new one each time someone comes out of hiding, so ids that are skipped or come back don't say that anyone was there.
-- **Skins** come from the map's own server, at `/skin/HASH.png`. It gets them from `textures.minecraft.net` and nowhere else, takes only a PNG of a skin's size, and keeps them in `cache`. A session is only given the skin of a player it has been told of. For any other hash the answer is the same 404, whether or not that player is on. With `download-textures = false` everyone has one of the jar's own.
+- **Skins** come from the map's own server, at `/skin/HASH.png`. It gets them from `textures.minecraft.net` and nowhere else, takes only a PNG of a skin's size, and keeps them in `cache`. What's fetched for those who may see hidden players is kept apart and fetched apart, so it says nothing to others. A session is only given the skin of a player it has been told of. For any other hash the answer is the same 404, whether or not that player is on. With `download-textures = false` everyone has one of the jar's own.
 
 ## Signing in
 

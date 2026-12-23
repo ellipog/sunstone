@@ -1,6 +1,6 @@
 # Many tiles in one request
 
-A browser gives a server six connections over HTTP/1.1, so tiles asked for one by one wait for each other even when the server has them all in memory. `POST /tiles` asks for up to 1,024 at once and gets each one as soon as it's ready.
+A browser gives a server six connections over HTTP/1.1, so tiles asked for one by one wait for each other. Each takes 10 ms at least, even when the server has it in memory, so that nobody can tell whether it had. `POST /tiles` asks for up to 1,024 at once and gets each one as soon as it's ready.
 
 ## Asking
 
@@ -14,7 +14,7 @@ They're the dimension, the level, `x` and `z`, as in `/tile/D/L/X/Z`. Level 0 is
 
 A fifth part may be the tag of the version you have already, as a string. If the tile is still that version, no bytes are sent for it.
 
-Put the tiles in the order you want them. The server makes them in that order, though one it already has can overtake one that's still being made.
+Put the tiles in the order you want them. The server takes them in that order, near tiles and all others side by side, but one can overtake another that takes longer to make. One it already has takes its turn like any other, unless the same browser has had it a while ago, and then it comes at once.
 
 ## The answer
 
