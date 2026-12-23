@@ -18,6 +18,7 @@ import {
   BLOCK_VERTEX, blockFragment, CURTAIN_FRAGMENT, CURTAIN_VERTEX, link, MIST_FRAGMENT, MIST_VERTEX, type Program, SCENE_SIZE, SHADOW_VERTEX, shadowFragment, SKY_FRAGMENT, SKY_VERTEX, UNITS,
   VEIL_FRAGMENT, WHOLE_VERTEX,
 } from "./shaders";
+import { BlockShapes, type Outline, seenIn, type Seen } from "./outline";
 import { animate, noise, type Pattern, play, sharpen, sizeOf, type Textures, upload } from "./textures";
 import { blockAt, readTile, REGION, type Tile, TILE } from "./tile";
 import type { FromWorker } from "./worker";
@@ -67,6 +68,8 @@ export interface Found {
   biome: string;
   /** Which player it is, if it's one. */
   player?: number;
+  /** Where it is and its shape, asked for anew for each picture since a mob moves, or `null` once it's gone. */
+  outline?: () => Outline | null;
 }
 
 export interface Tally {
@@ -124,7 +127,7 @@ export interface MapLayer {
   /** Draws what casts a shadow, with the shadow map's own view in `frame.view`. */
   cast?(frame: LayerFrame): void;
   /** What's under a pixel, nearest first, for a click. */
-  find?(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3; player?: number } | null;
+  find?(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3; player?: number; outline?: () => Outline | null } | null;
   /** The context was lost and made again: everything on the graphics card is gone. */
   restore?(gl: WebGL2RenderingContext): void;
 }
@@ -571,6 +574,8 @@ export class SunMap {
     // A copy each, which takes a worker less time than working through anything would.
     for (let i = 0; i < this.workers.size; i++) this.workers.post(i, { tables });
     this.blocks = new Blocks(tables);
+    this.shaped = null;
+    this.seen.clear();
     this.land.equip(this.blocks);
     this.nextLand?.equip(this.blocks);
   }
@@ -1191,7 +1196,7 @@ export class SunMap {
       if (!f || f.distance >= nearest) continue;
       nearest = f.distance;
       const [x, y, z] = f.at.map(Math.floor);
-      found = { x, y, z, name: f.name, biome: this.biome(x, z), player: f.player };
+      found = { x, y, z, name: f.name, biome: this.biome(x, z), player: f.player, outline: f.outline };
     }
     this.wake();
     return found;
@@ -1206,6 +1211,35 @@ export class SunMap {
       high = Math.max(high, node.top);
     }
     return low <= high ? [low - 1, high + 2] : [-64, 320];
+  }
+
+  // What there is to see of a block's texture, read back from the graphics card the first time someone clicks on one.
+  private readonly seen = new Map<number, Seen | null>();
+  private seenOf(layer: number): Seen | null {
+    const had = this.seen.get(layer);
+    if (had !== undefined) return had;
+    const { gl, textures } = this;
+    if (!textures) return { part: [0, 0, 1, 1], whole: true };
+    const { size } = textures;
+    const from = gl.createFramebuffer();
+    const was = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from);
+    gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, textures.texture, 0, layer);
+    const data = new Uint8Array(size * size * 4);
+    gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, was);
+    gl.deleteFramebuffer(from);
+    const out = seenIn(data, size, size);
+    this.seen.set(layer, out);
+    return out;
+  }
+
+  /** What there is to see of a block's texture, for a layer that draws blocks too. */
+  readonly seenOn = (layer: number) => this.seenOf(layer);
+
+  private shaped: BlockShapes | null = null;
+  private blockShapes(): BlockShapes {
+    return (this.shaped ??= new BlockShapes(this.blocks!, this.seenOn));
   }
 
   // The first block along a ray, stepping from block to block.
@@ -1242,7 +1276,17 @@ export class SunMap {
           const id = blockAt(tile, Math.floor((x - node.x * wide) / cell), tile.floor + layer, Math.floor((z - node.z * wide) / cell));
           // A coarse cell stands for many blocks, and the land knows which one is on top.
           if (id && cell > 1 && h !== null && Math.abs(h - y) <= cell * 1.5) return { distance, found: top() };
-          if (id) return { distance, found: { x, y, z, name: plainName(this.blocks!.get(id).name), biome: this.biome(x, z) } };
+          const found = (): Found => ({ x, y, z, name: plainName(this.blocks!.get(id).name), biome: this.biome(x, z) });
+          if (id && cell > 1) return { distance, found: found() };
+          if (id) {
+            // It may go past a slab, or between a fence and the next.
+            const shapes = this.blockShapes();
+            const off = shapes.hit(id, x, y, z, this.eye, r, 0.01 + distance * 0.002);
+            if (off < Infinity) {
+              const sides = shapes.sides(id, x, y, z);
+              return { distance: off, found: { ...found(), outline: () => ({ at: [x, y, z], sides }) } };
+            }
+          }
           // Nobody's told what's in rock, and it can't be seen through.
           if (h !== null && y <= h && this.land.topAt(x, z) === 0) return null;
         } else if (h !== null && y <= h) return this.land.topAt(x, z) === 0 ? null : { distance, found: top() };

@@ -75,8 +75,8 @@ type Wall = [number, number, number, number];
 
 // The blocks the game moves off the middle of their place, by up to a quarter of a block sideways,
 // and those it also lowers. The shaders work out how far from where they are.
-const SWAY = /^minecraft:(mangrove_propagule|short_grass|fern|short_dry_grass|tall_dry_grass|tall_seagrass|dandelion|golden_dandelion|torchflower|poppy|blue_orchid|allium|azure_bluet|(red|orange|white|pink)_tulip|oxeye_daisy|cornflower|wither_rose|lily_of_the_valley|sunflower|lilac|rose_bush|peony|tall_grass|large_fern|pitcher_plant|bamboo_sapling|bamboo|warped_roots|nether_sprouts|crimson_roots|pointed_dripstone|sulfur_spike|small_dripleaf|hanging_roots|(open|closed)_eyeblossom)$/;
-const SINKS = /^minecraft:(short_grass|fern|short_dry_grass|tall_dry_grass|small_dripleaf)$/;
+export const SWAY = /^minecraft:(mangrove_propagule|short_grass|fern|short_dry_grass|tall_dry_grass|tall_seagrass|dandelion|golden_dandelion|torchflower|poppy|blue_orchid|allium|azure_bluet|(red|orange|white|pink)_tulip|oxeye_daisy|cornflower|wither_rose|lily_of_the_valley|sunflower|lilac|rose_bush|peony|tall_grass|large_fern|pitcher_plant|bamboo_sapling|bamboo|warped_roots|nether_sprouts|crimson_roots|pointed_dripstone|sulfur_spike|small_dripleaf|hanging_roots|(open|closed)_eyeblossom)$/;
+export const SINKS = /^minecraft:(short_grass|fern|short_dry_grass|tall_dry_grass|small_dripleaf)$/;
 
 const STEP = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]];
 

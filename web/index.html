@@ -53,7 +53,7 @@
 <body class="loading">
 <canvas id="map" tabindex="0" role="application" data-name="map"></canvas>
 <div id="names" aria-hidden="true"></div>
-<svg id="mark" aria-hidden="true"><path id="mark-line"/></svg>
+<svg id="mark" aria-hidden="true"><mask id="mark-out" maskUnits="userSpaceOnUse"><rect id="mark-all" fill="#fff"/><path id="mark-hole"/></mask><path id="mark-fill"/><g><path id="mark-line" mask="url(#mark-out)"/></g></svg>
 <div id="glass" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 
 <div id="top">

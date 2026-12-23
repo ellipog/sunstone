@@ -5,6 +5,7 @@ import { type Json, plainName, readLook } from "../look";
 import { Models } from "../models";
 import type { LayerFrame, MapLayer, SunMap, World } from "../map";
 import { clamp, multiply, type Vec3 } from "../math";
+import { cutTo, enters, type Outline, type Part, seenIn, type Seen, type Side } from "../outline";
 import { TILE } from "../tile";
 import { dress, type How, type Outfit, type Piece } from "./dress";
 import { type Player, Players } from "./players";
@@ -1065,30 +1066,114 @@ export class MobLayer implements MapLayer {
 
   // Finding what's clicked.
 
-  find(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3; player?: number } | null {
-    let best: { distance: number; name: string; at: Vec3; player?: number } | null = null;
+  find(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3; player?: number; outline: () => Outline | null } | null {
+    let best: Stood | null = null;
+    let distance = Infinity;
     for (const s of this.models) {
+      if (!s.seen) continue;
       const d = s.dressed!;
-      const p = [0, 1, 2].map((k) => from[k] - s.at[k]);
-      // Into the mob's own space, where its box is square.
-      const a = (d.outfit.turn ?? s.turn) * (Math.PI / 180);
-      const [c, n] = [Math.cos(a), Math.sin(a)];
+      // Into the mob's own space, where its parts are.
+      const p = [from[0] - s.at[0], from[1] - s.at[1] - s.lift, from[2] - s.at[2]];
+      const [c, n] = [Math.cos(s.faced), Math.sin(s.faced)];
       const o = [p[0] * c + p[2] * n, p[1], -p[0] * n + p[2] * c];
       const r = [ray[0] * c + ray[2] * n, ray[1], -ray[0] * n + ray[2] * c];
-      let near = 0;
-      let far = Infinity;
       // A little bigger than it is, so a thin or a far one can still be hit.
-      const slack = 0.05 + s.off * 0.003;
-      for (let k = 0; k < 3; k++) {
-        const t0 = (d.low[k] - slack - o[k]) / (r[k] || 1e-9);
-        const t1 = (d.high[k] + slack - o[k]) / (r[k] || 1e-9);
-        near = Math.max(near, Math.min(t0, t1));
-        far = Math.min(far, Math.max(t0, t1));
+      const slack = 0.02 + s.off * 0.002;
+      // One that moves reaches out of the box it has when it stands still.
+      if (enters(d.low, d.high, o, r, slack + 0.5) >= distance) continue;
+      const near = this.meets(s, d, o, r, slack);
+      if (near >= distance) continue;
+      best = s;
+      distance = near;
+    }
+    if (!best) return null;
+    const { mob } = best;
+    return { distance, name: nameOf(mob), at: best.at, player: mob.type === "player" ? mob.id : undefined, outline: () => this.outline(mob) };
+  }
+
+  // How far along a ray it meets one of a mob's parts, each in a box of its own that turns with it.
+  private meets(s: Stood, d: Dressed, from: number[], ray: number[], slack: number): number {
+    let best = Infinity;
+    const b = this.boneData;
+    for (const p of d.pieces) {
+      if (!p.batch) continue;
+      const box = p.solid.bounds;
+      for (let i = 0; i < p.solid.parts; i++) {
+        if (!(box[i * 6] <= box[i * 6 + 3])) continue;
+        const m = (s.bones + (p.bone + i) * 3) * 4;
+        // The way back from its matrix, by its rows.
+        const [a0, a1, a2, b0, b1, b2, c0, c1, c2] = [b[m], b[m + 1], b[m + 2], b[m + 4], b[m + 5], b[m + 6], b[m + 8], b[m + 9], b[m + 10]];
+        const det = a0 * (b1 * c2 - b2 * c1) - a1 * (b0 * c2 - b2 * c0) + a2 * (b0 * c1 - b1 * c0);
+        if (Math.abs(det) < 1e-9) continue;
+        const back = [b1 * c2 - b2 * c1, a2 * c1 - a1 * c2, a1 * b2 - a2 * b1, b2 * c0 - b0 * c2, a0 * c2 - a2 * c0, a2 * b0 - a0 * b2, b0 * c1 - b1 * c0, a1 * c0 - a0 * c1, a0 * b1 - a1 * b0].map((v) => v / det);
+        const into = (v: number[]) => [0, 3, 6].map((k) => back[k] * v[0] + back[k + 1] * v[1] + back[k + 2] * v[2]);
+        const o = into([from[0] - b[m + 3], from[1] - b[m + 7], from[2] - b[m + 11]]);
+        best = Math.min(best, enters(box.subarray(i * 6, i * 6 + 3), box.subarray(i * 6 + 3, i * 6 + 6), o, into(ray), slack / Math.cbrt(Math.abs(det))));
       }
-      if (near > far || (best && near >= best.distance)) continue;
-      best = { distance: near, name: nameOf(s.mob), at: s.at, player: s.mob.type === "player" ? s.mob.id : undefined };
     }
     return best;
+  }
+
+  // The sides of an outfit, less what's see-through at their edges, each with its matrix. They're only wanted of what's
+  // clicked, and shared as the outfit is.
+  private readonly sided = new WeakMap<Dressed, { bone: number; at: Side }[]>();
+  private sides(d: Dressed): { bone: number; at: Side }[] {
+    let out = this.sided.get(d);
+    if (out) return out;
+    out = [];
+    for (const p of d.pieces) {
+      // What glows or swirls lies on something that's there already.
+      if (!p.batch || !p.casts) continue;
+      const { corners } = p.solid;
+      const picture = p.piece.texture ? this.sheet.picture(p.piece.texture) : null;
+      for (let i = 0; i < corners.length; i += CORNER * 4) {
+        const at: number[] = [];
+        const uv: number[] = [];
+        for (let k = i; k < i + CORNER * 4; k += CORNER) {
+          at.push(corners[k], corners[k + 1], corners[k + 2]);
+          uv.push(corners[k + 6], corners[k + 7]);
+        }
+        const bone = p.bone + corners[i + 8];
+        const layer = corners[i + 9];
+        const on: Part = [Math.min(uv[0], uv[2], uv[4], uv[6]), Math.min(uv[1], uv[3], uv[5], uv[7]), Math.max(uv[0], uv[2], uv[4], uv[6]), Math.max(uv[1], uv[3], uv[5], uv[7])];
+        let see: Seen | null = { part: on, whole: true };
+        if (layer >= 0) {
+          const all = this.map!.seenOn(layer);
+          see = all && { part: [Math.max(on[0], all.part[0]), Math.max(on[1], all.part[1]), Math.min(on[2], all.part[2]), Math.min(on[3], all.part[3])], whole: all.whole };
+        } else if (picture) see = seenIn(picture.data, picture.wide, picture.high, on);
+        if (!see || see.part[0] >= see.part[2] || see.part[1] >= see.part[3]) continue;
+        out.push({ bone, at: see.whole ? at : cutTo(at, uv, see.part) });
+      }
+    }
+    this.sided.set(d, out);
+    return out;
+  }
+
+  // A mob where it is and as it stands in this picture, or nothing if it has gone. The list of mobs may be another by now.
+  private outline(mob: Mob): Outline | null {
+    if (!this.shown) return null;
+    const same = (o: Stood) => o.mob.id === mob.id && o.mob.type === mob.type;
+    let s = this.players.all.find(same);
+    for (const slot of this.slots.values()) s ??= slot.mobs.find(same);
+    if (!s) return null;
+    const sides: Side[] = [];
+    const d = s.dressed;
+    if (d && s.seen && s.size >= MODEL && s.bones >= 0) {
+      const b = this.boneData;
+      const [c, n] = [Math.cos(s.faced), Math.sin(s.faced)];
+      for (const { bone, at } of this.sides(d)) {
+        const m = (s.bones + bone * 3) * 4;
+        // One that's hidden has no size.
+        if (!b[m] && !b[m + 1] && !b[m + 2]) continue;
+        const out: number[] = [];
+        for (let i = 0; i < 12; i += 3) {
+          const [x, y, z] = [0, 4, 8].map((r) => b[m + r] * at[i] + b[m + r + 1] * at[i + 1] + b[m + r + 2] * at[i + 2] + b[m + r + 3]);
+          out.push(x * c - z * n + s.at[0], y + s.at[1] + s.lift, x * n + z * c + s.at[2]);
+        }
+        sides.push(out);
+      }
+    }
+    return { at: s.at, sides };
   }
 }
 

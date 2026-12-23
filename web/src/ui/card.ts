@@ -2,6 +2,7 @@
 // card stays beside its block, clear of the other slabs and of the screen's edges.
 import type { Found } from "../map";
 import { clamp } from "../math";
+import { boxOf } from "../outline";
 import { writeLink } from "./address";
 import { $, copyText, dimensionNow, type TheMap } from "./page";
 import { words } from "./words";
@@ -13,12 +14,14 @@ interface Box {
   bottom: number;
 }
 
+/** The most sides there's a line round each of. */
+const MOST = 700;
 const GAP = 12;
 const EDGE = 8;
 
 export class Card {
   private readonly box = $("pick");
-  private readonly mark = $<SVGPathElement>("mark-line");
+  private readonly mark = ["mark-line", "mark-fill", "mark-hole"].map((id) => $<SVGPathElement>(id));
   private readonly slabs = ["place", "notice", "told", "people", "buttons", "more", "looks", "hint", "dial", "past"].map((id) => $(id));
   private taken: Box[] = [];
   private size = [0, 0];
@@ -51,7 +54,7 @@ export class Card {
   }
 
   show(found: Found | null, byKey = false) {
-    const same = found && this.found && found.x === this.found.x && found.y === this.found.y && found.z === this.found.z;
+    const same = found && this.found && found.name === this.found.name && found.x === this.found.x && found.y === this.found.y && found.z === this.found.z;
     // Pressing the same block again closes its card.
     if (!found || (same && !byKey)) return this.close();
     this.found = found;
@@ -75,7 +78,7 @@ export class Card {
     const inside = this.box.contains(document.activeElement);
     this.found = null;
     this.box.hidden = true;
-    this.mark.setAttribute("d", "");
+    this.line([]);
     $("said").textContent = "";
     if (inside || this.byKey) $("map").focus({ preventScroll: true });
   }
@@ -85,29 +88,69 @@ export class Card {
     this.size = [this.box.offsetWidth, this.box.offsetHeight];
   }
 
-  /** Keeps the outline and the card at the block, on every frame. */
+  // Draws the line round some shapes on the page, which may lie over each other: one line round them all.
+  private line(shapes: [number, number][][], around?: Box) {
+    const d = shapes.map((ps) => {
+      // All go the same way round, or two that overlap would leave a hole.
+      let turn = 0;
+      ps.forEach(([x, y], i) => {
+        const [u, v] = ps[(i + 1) % ps.length];
+        turn += x * v - u * y;
+      });
+      return `M${(turn < 0 ? [...ps].reverse() : ps).map((p) => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join("L")}Z`;
+    }).join("");
+    for (const path of this.mark) path.setAttribute("d", d);
+    if (!around) return;
+    const room = { x: around.left - 8, y: around.top - 8, width: around.right - around.left + 16, height: around.bottom - around.top + 16 };
+    for (const id of ["mark-out", "mark-all"]) for (const [k, v] of Object.entries(room)) document.getElementById(id)!.setAttribute(k, v.toFixed(1));
+  }
+
+  /** Keeps the outline and the card at what was pressed, on every frame. */
   follow() {
     const f = this.found;
     if (!f) return;
-    const corners: [number, number][] = [];
-    for (let i = 0; i < 8; i++) {
-      const p = this.map.onPage(f.x + (i & 1), f.y + ((i >> 1) & 1), f.z + (i >> 2));
-      if (p) corners.push(p);
+    const now = f.outline?.();
+    // A mob that has gone, or isn't shown any more.
+    if (now === null) return this.close();
+    if (now) {
+      const [x, y, z] = now.at.map(Math.floor);
+      if (x !== f.x || y !== f.y || z !== f.z) {
+        Object.assign(f, { x, y, z });
+        $("pick-at").textContent = `${x} ${y} ${z}`;
+      }
     }
-    const xs = corners.map((p) => p[0]);
-    const ys = corners.map((p) => p[1]);
-    const x = (Math.min(...xs) + Math.max(...xs)) / 2;
-    const y = (Math.min(...ys) + Math.max(...ys)) / 2;
-    const seen = corners.length === 8 && x > 0 && y > 0 && x < innerWidth && y < innerHeight;
+    // Without a shape it's a block, or a mob too far off to have one.
+    const mob = now && !now.sides.length;
+    const sides = now?.sides.length ? now.sides : mob ? [[...now.at, ...now.at, ...now.at, ...now.at]] : boxOf([f.x, f.y, f.z], [f.x + 1, f.y + 1, f.z + 1]);
+    let shapes: [number, number][][] = [];
+    for (const s of sides) {
+      const ps: [number, number][] = [];
+      for (let i = 0; i < 12; i += 3) {
+        const p = this.map.onPage(s[i], s[i + 1], s[i + 2]);
+        if (p) ps.push(p);
+      }
+      if (ps.length === 4) shapes.push(ps);
+    }
+    const box: Box = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
+    for (const ps of shapes) {
+      for (const [px, py] of ps) {
+        box.left = Math.min(box.left, px);
+        box.right = Math.max(box.right, px);
+        box.top = Math.min(box.top, py);
+        box.bottom = Math.max(box.bottom, py);
+      }
+    }
+    const x = (box.left + box.right) / 2;
+    const y = (box.top + box.bottom) / 2;
+    const seen = shapes.length > 0 && x > 0 && y > 0 && x < innerWidth && y < innerHeight;
     this.box.style.visibility = seen ? "" : "hidden";
-    if (!seen) {
-      this.mark.setAttribute("d", "");
-      return;
-    }
-    // From far off a block is smaller than its outline, so the outline keeps a size that shows.
-    const half = [Math.max(6, (Math.max(...xs) - Math.min(...xs)) / 2), Math.max(6, (Math.max(...ys) - Math.min(...ys)) / 2)];
-    const outline = half[0] > 6 && half[1] > 6 ? hull(corners) : ([[x, y - 7], [x + 7, y], [x, y + 7], [x - 7, y]] as [number, number][]);
-    this.mark.setAttribute("d", `M${outline.map((p) => p.map((v) => v.toFixed(1)).join(" ")).join("L")}Z`);
+    if (!seen) return this.line([]);
+    // From far off it's smaller than its outline, so the outline keeps a size that shows.
+    const half = [Math.max(6, (box.right - box.left) / 2), Math.max(6, (box.bottom - box.top) / 2)];
+    if (Math.max(box.right - box.left, box.bottom - box.top) <= 12) shapes = [[[x, y - 7], [x + 7, y], [x, y + 7], [x - 7, y]]];
+    // An item made of its picture's pixels has a great many sides, and one line round all of them is near enough.
+    else if (shapes.length > MOST) shapes = [hull(shapes.flat())];
+    this.line(shapes, { left: Math.min(box.left, x - 7), top: Math.min(box.top, y - 7), right: Math.max(box.right, x + 7), bottom: Math.max(box.bottom, y + 7) });
 
     const [w, h] = this.size;
     const places: [number, number][] = [
