@@ -35,7 +35,7 @@ Calcite's plugin API gets a feature `web` and a capability `web`. Any plugin may
 
 1. As it loads, the plugin looks in `plugins/sunstone/run.json` for a server that's still there. After a reload or a hot restart there is one, and it goes on.
 2. Otherwise it starts `plugins/sunstone/sunstone` with the world's folder and `--linked plugins/sunstone`. The plugin writes `link.key` there first, 32 random bytes in hex that only this user may read.
-3. The server listens on a free port of `127.0.0.1` and writes `run.json`: `{"port": 51234, "pid": 812, "version": "…"}`.
+3. The server listens on a free port of `127.0.0.1` and writes `run.json`: `{"port": 51234, "pid": 812, "version": "…", "folder": "…"}`. The plugin keeps `start.json` with `{"pid", "folder"}` of the one it started last.
 4. The plugin says hello, and calls `web_route("/", "127.0.0.1:51234")`.
 
 **When it ends.** Calcite stops calling plugins while nobody has been on for a minute (`pause-when-empty-seconds`), so silence alone doesn't mean that the game is gone. `hello` has the game's process ID, and `started`, the time in milliseconds when it loaded the world. That one stays the same when the plugin is loaded again, and tells a change that isn't saved yet from one that a crash or a backup undid. After 60 quiet seconds the map's server ends if that process is gone, or if players were on at the last word. Otherwise it stays, and the map is there on an empty server too.
@@ -56,7 +56,11 @@ The plugin sends `POST` requests to the map's server at paths under `/link/`, wi
 | `/link/signin` | `{"token", "uuid", "name", "may": ["hidden", "caves"]}` | When someone uses `/map` |
 | `/link/signout` | `{"uuid"}` | On `/map signout`, and when a player loses a permission |
 
-An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lines for the console.
+An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lines for the console. That of `/link/signin` has `uuid`, `token` and `may`, and that of `/link/signout` has `uuid`.
+
+- `/link/players` has `"at"`, the time in milliseconds. A list that's older than the last one is dropped.
+- **Nobody is shown after 10 seconds without a list**, since nobody knows any more who's hiding.
+- When changes were lost, nobody is shown in that dimension for 10 minutes: a new roof may have been among them.
 
 A `PLAYER` is what `/events` sends for one, but with the name of its dimension and no `id`, and with `uuid` and `hidden` added: a list of why they shouldn't show, from `sneaking`, `invisible`, `spectator`, `vanished` and `asked`.
 
@@ -93,6 +97,8 @@ Someone who comes out of hiding shows up where they are then, and never with a t
 - A session knows a player and what they may see. `hidden` is the permission `sunstone.see.hidden`: players who are left out for others. `caves` is `sunstone.see.caves`: what's under ground.
 - What's sent to a session that may see more is never kept where another's answer comes from, and has `Cache-Control: no-store`.
 - **They count for 24 hours** after the player was last on, since a permission can only be checked for someone who's on. After that the session sees what anyone does, until they're on again and still have it.
+- A new link ends that player's older sessions and unused links that could see more.
+- A permission may be missing for up to 10 seconds after someone joins, as a permissions plugin can take a moment. That only counts for a player who hasn't been seen with it since they joined.
 - `sunstone.map` is the permission to use `/map`. Everyone has it unless the owner says otherwise.
 - Both permissions to see more are for operators unless the owner says otherwise. Without HTTPS anyone on the same network can read a cookie, and the README says so.
 
