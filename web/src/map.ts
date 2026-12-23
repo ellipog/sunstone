@@ -2578,6 +2578,8 @@ export class SunMap {
     gl.enable(gl.SAMPLE_ALPHA_TO_COVERAGE);
     gl.enable(gl.POLYGON_OFFSET_FILL);
     gl.polygonOffset(0, -2);
+    gl.useProgram(p.cut.program);
+    gl.uniform1f(p.cut.at.uDark, this.isUnder() && !this.roofed() ? 1 : 0);
     this.drawPass(p.cut, seen, 1);
     gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);

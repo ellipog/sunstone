@@ -99,6 +99,8 @@ vec3 moved(ivec3 at, uint look) {
   return floor(m * 64.0 + 0.5) / 64.0;
 }
 
+// 1 for someone under ground, who'd see the feet of plants that the game sinks into what they stand on.
+uniform float uDark;
 void readCorner(vec3 sun) {
   ivec4 at = THIS.at;
   ivec4 world = THIS.world;
@@ -179,6 +181,7 @@ void readCorner(vec3 sun) {
   }
   uvec2 corner = texel(from + k);
   fAt = vec3(cell) + stepsOf(corner.x) + move;
+  if (uDark > 0.5 && move.y < 0.0) fAt.y = max(fAt.y, float(cell.y));
   // It goes a hair over its edges too, as joined faces do, so nothing shows between it and the next one.
   fOut = sign(stepsOf(corner.x) - stepsOf(texel(from + ((k + 2) & 3)).x));
   fUv = vec2(float(corner.y & 255u), float((corner.y >> 8) & 255u)) / 128.0;
