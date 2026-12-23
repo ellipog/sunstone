@@ -60,7 +60,7 @@ afterEach(() => {
 
 const soon = () => new Promise((r) => setTimeout(r, 5));
 
-function make(places: Place[]) {
+function make(places: Place[], land: Place[] = [], painted: string[] = []) {
   const turns: [number, (string | undefined)[], (string | null | undefined)[]][] = [];
   const scrapped: string[] = [];
   const asked: number[] = [];
@@ -71,12 +71,15 @@ function make(places: Place[]) {
       asked.push(coarser);
       return places.map((p) => ({ ...p }));
     },
-    land: () => [],
+    land: () => land.map((p) => ({ ...p })),
     unpack: (id, at) => queueMicrotask(() => reel.hear(id, { failed: undefined, ...at })),
     make: (at) => `tile ${at.x}`,
     scrap: (made) => scrapped.push(made),
     turn: (moment, parts: Part<string>[]) => turns.push([moment, parts.map((p) => p.tag), parts.map((p) => p.made)]),
-    paint: () => {},
+    paint: (x, _z, _buffer, tag) => {
+      painted.push(`${x} ${tag}`);
+      land.find((p) => p.x === x)!.tag = tag;
+    },
     wake: () => {},
   };
   reel = new Reel(stage);
@@ -175,4 +178,31 @@ test("a moment kept back until a time shows then, and not before", async () => {
   await new Promise((r) => setTimeout(r, 70));
   frame();
   expect(turns.length).toBe(1);
+});
+
+test("land further off that's turned away or breaks off is asked for again, until all of it is there", async () => {
+  const warn = console.warn;
+  console.warn = () => {};
+  const painted: string[] = [];
+  const { reel, frame } = make([{ level: 0, x: 1, z: 1, tag: "1" }], [{ level: 4, x: 8, z: 0 }, { level: 4, x: 9, z: 0 }], painted);
+  reel.go(60000);
+  asks[0].answer(record(0, 304, 1n));
+  await soon();
+  frame();
+  await soon();
+  expect(asks.length).toBe(2);
+  asks[1].fail();
+  await new Promise((r) => setTimeout(r, 1400));
+  expect(asks.length).toBe(3);
+  // Only one of the two comes, as the server is just saving the other.
+  asks[2].answer(record(0, 204, 0n), record(1, 503, 0n));
+  await new Promise((r) => setTimeout(r, 2400));
+  expect(asks.length).toBe(4);
+  asks[3].answer(record(0, 304, 0n), record(1, 204, 0n));
+  await new Promise((r) => setTimeout(r, 100));
+  console.warn = warn;
+  expect(painted).toEqual(["8 0", "9 0"]);
+  // And then no more.
+  await new Promise((r) => setTimeout(r, 1000));
+  expect(asks.length).toBe(4);
 });

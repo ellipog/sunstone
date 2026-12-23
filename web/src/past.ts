@@ -6,7 +6,7 @@
 // shows, and the next is for wherever the hand is by then. So a quick line shows every step and a slow
 // one skips some, and neither falls behind. On a slow one the tiles are coarser until the hand rests.
 
-import { pauseBefore } from "./again";
+import { passes, pauseBefore } from "./again";
 import { LISTED, NOTHING_THERE, type Place, tilesOf, unpacked } from "./lists";
 
 /** What the map does for this. `Made` is a tile that's ready to be drawn, or `null` for one with nothing in it. */
@@ -74,6 +74,8 @@ export class Reel<Made> {
   private glimpse = 0;
   private landAt = 0;
   private landing: AbortController | null = null;
+  private landTries = 0;
+  private landTimer = 0;
   private counted = 0;
   private readonly flying = new Map<number, { frame: Frame<Made>; part: Part<Made> }>();
   private tries = 0;
@@ -235,8 +237,10 @@ export class Reel<Made> {
     this.next();
   }
 
-  // Once the tiles are there, the land further off is brought to the same moment. Nobody waits for it.
+  // Once the tiles are there, the land further off is brought to the same moment. Nobody waits for it, but it's asked
+  // for until all of it is there, or the hills behind a town would be from another day than the town.
   private async follow() {
+    clearTimeout(this.landTimer);
     if (this.landAt === this.shown) return;
     const moment = this.shown;
     const places = this.stage.land().slice(0, LISTED);
@@ -244,17 +248,27 @@ export class Reel<Made> {
     this.landing?.abort();
     this.landing = abort;
     if (!places.length) return;
+    let left = places.length;
     try {
       for await (const r of tilesOf(this.stage.dimension(), places, moment, abort.signal)) {
         const at = places[r.index];
+        if (at && !passes(r.status)) left--;
         if (!at || (r.status !== 200 && r.status !== 204)) continue;
         const buffer = r.status === 200 ? await unpacked(r.body) : null;
         if (abort.signal.aborted) return;
         this.stage.paint(at.x, at.z, buffer, r.tag);
       }
-      this.landAt = moment;
+      if (left <= 0) {
+        this.landAt = moment;
+        this.landTries = 0;
+        return;
+      }
     } catch (e) {
       if (!abort.signal.aborted) console.warn(`The land of the past: ${e instanceof Error ? e.message : String(e)}`);
     }
+    if (abort.signal.aborted) return;
+    this.landTimer = window.setTimeout(() => {
+      if (this.shown === moment && !this.goal && !this.frame) void this.follow();
+    }, pauseBefore(++this.landTries));
   }
 }
