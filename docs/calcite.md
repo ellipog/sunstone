@@ -133,15 +133,15 @@ Calcite keeps every change of a block, with what was there before, for plugins t
 
 A body of `/link/changes` is little-endian: `u8` 1, the `u8` length and name of the dimension, the `i64` time in milliseconds, the `u32` count, then for each the `i32` x, y and z and the `u32` block states before and after. Numbers of states are the server's own, and `hello` says which version's they are. The address has the game's own numbers for them, `/link/changes?from=N&to=M&run=STARTED&log=L`, so that those sent twice, as when the plugin is loaded again halfway, are only taken once. `log` is the game's log they're counted in: a dimension that's loaded again has a new one, which starts over.
 
-Calcite keeps so many changes for a plugin and drops the oldest past that. A body that starts with `u8` 2 says so: the `u8` length and name of the dimension, the `i64` time in milliseconds and the `u64` count that was lost. With `to=N` and `log=L` in its address, those before N only went without an answer, as in a crash, and they aren't lost if the map's server has them. A loss doesn't end the history. Each change has the block before and after, so where they don't fit together, or don't fit what's there now, that block alone is shown as it is now.
+Calcite keeps so many changes for a plugin and drops the oldest past that. A body that starts with `u8` 2 says so: the `u8` length and name of the dimension, the `i64` time in milliseconds and the `u64` count that was lost. With `to=N` and `log=L` in its address, those before N only went without an answer, as in a crash, and they aren't lost if the map's server has them. A loss doesn't end the history. What the game saves is held against what the map was told, so where something is missing is found chunk by chunk, whatever the reason. That chunk and all within 15 columns of it are shown as they are now at every time before that, unless the few blocks that differ can be worked out.
 
 | Path | Gives |
 | --- | --- |
-| `/history.json` | `{"from": ms, "to": ms}`, 503 for up to five seconds after the start while the history opens, or 404 without one. Never how much changed when or where: that would tell of digging |
+| `/history.json` | `{"from": ms, "to": ms}`, 503 for up to five seconds after the start while the history opens, or 404 without one. The first ten minutes after the plugin first ran are recorded and never offered, so until then it's 404 too. It goes by the clock alone, and not by what changes. Never how much changed when or where: that would tell of digging |
 | `/tile/D/L/X/Z?at=MS`, `/overview/D/X/Z?at=MS` | As it was then. `MS` is rounded down to whole minutes |
 | `POST /tiles?at=MS` | Many of them in one request, as [tiles.md](tiles.md) has it. With the tags the page has already, only what looks different is sent |
 
-A tag comes from what's in the answer and nothing else, so a tile that looks the same at two times has the same tag. These answers are held for an even moment like all others: how long the past takes to work out would tell how much was changed under ground.
+A tag comes from what's in the answer and nothing else, so a tile that looks the same at two times has the same tag. When each goes out is reckoned from what was asked and from what anybody can see, never from how long it took: that would tell how much was changed under ground. Visitors have equal shares. Tiles asked for one by one get 429 once a visitor waits for 64 of them or for 15 seconds' worth of work. What's in a list waits for its turn instead.
 
 **The past mustn't tell what the present hides.** Someone may have built a room in the open and covered it. So:
 
@@ -152,7 +152,7 @@ A tag comes from what's in the answer and nothing else, so a tile that looks the
   - Above ground level it's shown as it was, so that houses rise as they were built, but only until the first time it was opened. From then on it's as it is now, or a hidden door would show for the minute it stood open.
 - **So the past depends only on what's sent today, and on the past of those same places.** Tests check that byte for byte.
 - In a dimension with a roof, such as the Nether, the past is the present.
-- Before a time when changes were lost, everything at or under ground level is shown as it is now, since nothing says any more what covered what.
+- Before a time when changes went missing in a chunk, everything in it and around it is shown as it is now, since nothing says any more what covered what.
 - Mobs and players of the past aren't kept.
 
 What it costs: earth that was moved, such as a valley filled in, looks as it does now all along.
