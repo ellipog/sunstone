@@ -7,19 +7,7 @@
 // one skips some, and neither falls behind. On a slow one the tiles are coarser until the hand rests.
 
 import { pauseBefore } from "./again";
-
-/** A tile, or a region's overview at level 4, and the tag of the version the page has of it. */
-export interface Place {
-  level: number;
-  x: number;
-  z: number;
-  tag?: string;
-}
-
-/** The level that stands for a region's overview in a list of tiles. */
-export const OVERVIEW = 4;
-/** The tag of a place with nothing in it. */
-export const NOTHING_THERE = "0";
+import { LISTED, NOTHING_THERE, type Place, tilesOf, unpacked } from "./lists";
 
 /** What the map does for this. `Made` is a tile that's ready to be drawn, or `null` for one with nothing in it. */
 export interface Stage<Made> {
@@ -44,60 +32,6 @@ export interface Part<Made> {
   tag?: string;
   /** The tile, if it's another version than the page had. */
   made?: Made | null;
-}
-
-/** One tile's part of an answer. docs/tiles.md has its layout. */
-export interface Record {
-  index: number;
-  status: number;
-  tag: string;
-  body: Uint8Array<ArrayBuffer>;
-}
-
-/** Puts records together from the pieces a stream comes in. */
-export class Records {
-  private readonly pieces: Uint8Array[] = [];
-  private size = 0;
-  private readonly head = new Uint8Array(20);
-
-  *add(piece: Uint8Array): Generator<Record> {
-    this.pieces.push(piece);
-    this.size += piece.length;
-    while (this.size >= 20) {
-      this.copy(this.head, 20);
-      const v = new DataView(this.head.buffer);
-      const length = v.getUint32(8, true);
-      if (this.size < 20 + length) return;
-      this.skip(20);
-      const body = new Uint8Array(length);
-      this.copy(body, length);
-      this.skip(length);
-      yield { index: v.getUint32(0, true), status: v.getUint32(4, true), tag: String(v.getBigUint64(12, true)), body };
-    }
-  }
-
-  private copy(to: Uint8Array, count: number) {
-    let done = 0;
-    for (const p of this.pieces) {
-      if (done >= count) return;
-      const part = p.subarray(0, count - done);
-      to.set(part, done);
-      done += part.length;
-    }
-  }
-
-  private skip(count: number) {
-    this.size -= count;
-    while (count > 0) {
-      const p = this.pieces[0];
-      if (p.length > count) {
-        this.pieces[0] = p.subarray(count);
-        return;
-      }
-      count -= p.length;
-      this.pieces.shift();
-    }
-  }
 }
 
 interface Goal {
@@ -127,8 +61,6 @@ const SLOW = 600;
 const QUICK = 220;
 const TOO_LONG = 2500;
 const COARSEST = 2;
-/** The most tiles in one list, as the server has it. */
-const LISTED = 1024;
 
 export class Reel<Made> {
   /** The moment that's shown, in milliseconds since 1970, or 0 for now. */
@@ -223,7 +155,7 @@ export class Reel<Made> {
     this.stage.wake();
     if (!parts.length) return;
     try {
-      for await (const r of this.list(goal.moment, parts.map((p) => p.at), f.abort.signal)) {
+      for await (const r of tilesOf(this.stage.dimension(), parts.map((p) => p.at), goal.moment, f.abort.signal)) {
         const part = parts[r.index];
         if (!part) continue;
         if (r.status === 304) part.tag = part.at.tag;
@@ -248,20 +180,6 @@ export class Reel<Made> {
       this.stop();
       this.timer = window.setTimeout(() => this.next(), pauseBefore(++this.tries));
       if (this.tries === 1) console.warn(`The past: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-
-  private async *list(moment: number, places: Place[], signal: AbortSignal): AsyncGenerator<Record> {
-    const d = this.stage.dimension();
-    const body = JSON.stringify(places.map((p) => (p.tag && p.tag !== NOTHING_THERE ? [d, p.level, p.x, p.z, p.tag] : [d, p.level, p.x, p.z])));
-    const res = await fetch(`/tiles${moment ? `?at=${moment}` : ""}`, { method: "POST", body, headers: { "Content-Type": "application/json" }, signal });
-    if (!res.ok || !res.body) throw new Error(`the server answered ${res.status}`);
-    const records = new Records();
-    const reader = res.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      yield* records.add(value);
     }
   }
 
@@ -327,7 +245,7 @@ export class Reel<Made> {
     this.landing = abort;
     if (!places.length) return;
     try {
-      for await (const r of this.list(moment, places, abort.signal)) {
+      for await (const r of tilesOf(this.stage.dimension(), places, moment, abort.signal)) {
         const at = places[r.index];
         if (!at || (r.status !== 200 && r.status !== 204)) continue;
         const buffer = r.status === 200 ? await unpacked(r.body) : null;
@@ -339,8 +257,4 @@ export class Reel<Made> {
       if (!abort.signal.aborted) console.warn(`The land of the past: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
-}
-
-export function unpacked(bytes: Uint8Array<ArrayBuffer>): Promise<ArrayBuffer> {
-  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
 }

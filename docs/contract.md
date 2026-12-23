@@ -49,7 +49,7 @@ Sunstone is a 3D map of a Minecraft world in the browser. A small Calx server re
 | `/overview/X/Z` | A region's overview in the Overworld, 204 if none of it is there |
 | `/tile/D/X/Z`, `/overview/D/X/Z` | The same in dimension number `D`, by its place in `dimensions` |
 | `/tile/D/L/X/Z` | A coarser tile: level `L`, 1 to 3, in dimension `D`, 204 if none of it is there. See "Levels" |
-| `POST /tiles` | Many tiles in one request, as a stream. See docs/tiles.md. The page doesn't use it yet, though somebody new to a place would have it all in less than half the time with it: single tiles wait for each other over a browser's few connections |
+| `POST /tiles` | Many tiles in one request, as a stream. See docs/tiles.md. The page asks for its tiles this way, and for single ones where a list doesn't come through |
 | `/entities/D/X/Z` | The mobs and things standing in a level 0 tile. See "Mobs and players" |
 | `/events` | Server-sent events, below |
 | `/at/X/Y/Z/DISTANCE/TURN/TILT/HOUR[/DIMENSION]` | The page, with `og:` tags for that place. See "Links with a picture" |

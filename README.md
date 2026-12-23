@@ -156,7 +156,7 @@ On the machine:
 - `--timings` says a little about how much is stored in a tile, and whether somebody has asked for it before. Leave it off on a map others can reach.
 - How fast an answer comes says nothing about what's hidden, nor whether somebody has looked at a place, with one exception: **anyone who tries can find out that somebody has looked at a region of 512 × 512 blocks, or one beside it, since the server started or let go of it.** Not where in it, nor who.
 - Somebody who can change a block in the game can find out a little more: whether anyone has looked at that very spot from near. They may be sent the tile as it was before, or told of a change that only shows from near, and both only happen if somebody has had that tile.
-- The map gives each browser a cookie with a random name, which lasts until the browser is closed. All it's for is that coming back to a place is quick.
+- The map gives each browser a cookie with a random name, which lasts until the browser is closed. All it's for is that coming back to a place is quick. For the same reason the page keeps up to 128 MB of what it was sent in the browser's own storage. It never leaves the browser.
 
 `tests/hidden/` tries to find what's hidden from what the map sends. Its `all.calx` runs everything and says how.
 

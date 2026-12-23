@@ -1,6 +1,7 @@
 // The page around the map. Each part is in ui/, and this puts them together: load, arrive, and then
 // keep every part up to date with the map.
 import { waitFor } from "./again";
+import { Keep } from "./keep";
 import { SunMap } from "./map";
 import { MobLayer } from "./mobs";
 import { askWho, seesLess, signIn, type SignedIn, signOut, takeKey, type Who } from "./ui/account";
@@ -25,6 +26,9 @@ import { say, words } from "./ui/words";
 // index.html looks for this, to tell a script that ran from one that came broken.
 (window as unknown as { began: boolean }).began = true;
 
+// It takes a while to open, so that's done while the page waits for the server.
+const keep = new Keep();
+
 async function begin() {
   say();
   const start = readAddress();
@@ -44,7 +48,7 @@ async function begin() {
   known.catch(() => {});
   const signed = await signing;
   await styled;
-  const map: TheMap = await SunMap.open($<HTMLCanvasElement>("map"), known);
+  const map: TheMap = await SunMap.open($<HTMLCanvasElement>("map"), known, keep);
   (window as unknown as { sunstone: SunMap }).sunstone = map;
   const mobs = new MobLayer(map as SunMap);
   map.layers.push(mobs);

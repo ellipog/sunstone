@@ -1,7 +1,8 @@
 // Going through the days, with a made-up server and map: what's asked for, when it shows, and what happens
 // when the hand moves on before an answer has come.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { type Part, type Place, Records, Reel, type Stage } from "../src/past";
+import { type Place, Records } from "../src/lists";
+import { type Part, Reel, type Stage } from "../src/past";
 
 const record = (index: number, status: number, tag: bigint, body: number[] = []) => {
   const out = new Uint8Array(20 + body.length);

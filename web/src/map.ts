@@ -1,5 +1,5 @@
 // The map: what's loaded, what's drawn, and where it's looked at from.
-import { bytes, insist, json, pauseBefore, Refused } from "./again";
+import { bytes, insist, json, pauseBefore, Refused, spread } from "./again";
 import { Blocked } from "./walk";
 import { Crew } from "./crew";
 import { FLUID, plainName, SOLID } from "./look";
@@ -10,7 +10,9 @@ import { HIGH } from "./rays/grid";
 import { AROUND, Tracer } from "./rays/tracer";
 import { type Look, lookOf, USUAL } from "./looks";
 import { FaceStore, type Kept } from "./faces/store";
-import { NOTHING_THERE, type Part, type Place, Reel } from "./past";
+import { Keep, keepName } from "./keep";
+import { Lists, NOTHING_THERE, type Place, type Record as TileRecord, tilesOf } from "./lists";
+import { type Part, Reel } from "./past";
 import { Blocks, tablesOf } from "./ready";
 import {
   BLOCK_VERTEX, blockFragment, CURTAIN_FRAGMENT, CURTAIN_VERTEX, link, MIST_FRAGMENT, MIST_VERTEX, type Program, SCENE_SIZE, SHADOW_VERTEX, shadowFragment, SKY_FRAGMENT, SKY_VERTEX, UNITS,
@@ -212,6 +214,9 @@ interface Node {
   worker: number;
   tries: number;
   again: number;
+  /** When it was asked for, if that was in a list, and whether it's to be asked for alone, since a list didn't bring it. */
+  asked: number;
+  alone: boolean;
   /** Whether it's near enough to be drawn finer. */
   split: boolean;
   /** How far it has faded in over what's under it, 0 to 1. */
@@ -291,6 +296,18 @@ const AT_ONCE = 4;
 const PATIENCE = 400;
 /** The most tiles under way at once. The workers have some to go on with then, and no more than that. */
 const MOST = 48;
+/** The most tiles in one list, so that little is on its way for nothing when the view goes elsewhere. */
+const LIST = 32;
+/** A list more is only asked for once so large a share of those that may be under way is free. */
+const ENOUGH_FREE = 0.4;
+/**
+ * Until so many regions' overviews are in, or all there are, no more than so many tiles are under way. The land is
+ * what's seen first, and a server that has none of it yet makes both with the same few threads.
+ */
+const LAND_FIRST = 6;
+const MEANWHILE = 3;
+/** And for no longer than this, since an overview may never come, in milliseconds. */
+const LAND_BY = 6000;
 /** When all the tiles wanted would be in within this many milliseconds, coarser ones aren't asked for first. */
 const SOON = 400;
 
@@ -367,6 +384,7 @@ export class SunMap {
   private at = 0;
   private leaving: { view: View; from: number; to: number } | null = null;
   private arriving = -1e9;
+  private readonly opened = performance.now();
   private unsettled = false;
   private readonly remembered = new Map<number, View>();
   private there = new Set<number>();
@@ -395,6 +413,27 @@ export class SunMap {
   private readonly lately: number[][] = [[], [], [], []];
   private nextId = 1;
   private pass = 0;
+  /** The lists of tiles that are under way. */
+  private readonly lists = new Lists<Node>((places, signal, onbytes) => tilesOf(this.at, places, 0, signal, onbytes), {
+    came: (n, r) => this.came(n, r),
+    left: (n, wait) => {
+      this.unsend(n);
+      n.alone = true;
+      n.again = performance.now() + wait;
+      this.wake();
+    },
+    shed: ({ level, x, z }, r) => {
+      if (r.status !== 200) return;
+      const name = keepName(this.at, level, x, z);
+      this.workers.post(this.idlest(), { name, tag: r.tag, spare: r.body.buffer }, [r.body.buffer]);
+    },
+    failed: (n, failed) => this.hear({ id: n.id, failed }),
+    back: (n) => {
+      this.unsend(n);
+      this.wake();
+    },
+    free: () => this.send(),
+  });
 
   // Everything on the graphics card, made anew when its context is lost.
   private land!: Land;
@@ -457,6 +496,8 @@ export class SunMap {
     readonly gl: WebGL2RenderingContext,
     readonly world: World,
     private readonly workers: Crew,
+    /** What the browser has from before of the tiles that come in lists. */
+    private readonly keep: Keep,
   ) {
     this.numbered = world.dimensions !== undefined && world.dimensions.length > 0;
     this.dimensions = this.numbered ? world.dimensions! : [{ id: "minecraft:overworld", name: "Overworld", sky: true, regions: world.regions }];
@@ -473,6 +514,7 @@ export class SunMap {
     this.landed = new Promise((done) => (this.showed = done));
 
     workers.onmessage = (m) => this.hear(m);
+    this.keep.onsettled = () => this.send();
     canvas.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
       this.lost = true;
@@ -484,8 +526,8 @@ export class SunMap {
     new ResizeObserver(() => this.wake()).observe(canvas);
   }
 
-  /** Opens the map. `known` is world.json, for a page that has asked for it already. */
-  static async open(canvas: HTMLCanvasElement, known?: Promise<World>): Promise<SunMap> {
+  /** Opens the map. `known` is world.json, for a page that has asked for it already, and `keep` what's here from before. */
+  static async open(canvas: HTMLCanvasElement, known?: Promise<World>, keep = new Keep()): Promise<SunMap> {
     // Workers take a while to start, and so does the server's answer, so neither waits for the other.
     const count = clamp((navigator.hardwareConcurrency || 4) - 2, 1, 4);
     const workers = new Crew(count, `/worker.js${VERSION}`);
@@ -495,7 +537,7 @@ export class SunMap {
     const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" });
     if (!gl) throw new Error("This browser can't draw the map, because WebGL 2 is off or missing.");
     for (const name of ["KHR_parallel_shader_compile", "EXT_texture_filter_anisotropic", "EXT_color_buffer_float", "EXT_color_buffer_half_float", "EXT_disjoint_timer_query_webgl2", "WEBGL_multi_draw"]) gl.getExtension(name);
-    return new SunMap(canvas, gl, await world, workers);
+    return new SunMap(canvas, gl, await world, workers, keep);
   }
 
   /** What's known of blocks, once `known` has settled. Land and tiles are asked for before then. */
@@ -801,8 +843,12 @@ export class SunMap {
   // The tag of what the page has of a tile, on the screen or kept, or nothing if it has none.
   private versionAt(level: number, x: number, z: number): string | undefined {
     const n = this.findNode(level, x, z);
-    if (!n?.tag) return undefined;
-    return n.held || n.tag === NOTHING_THERE || this.shelf.has(shelfKey(level, x, z, n.tag)) ? n.tag : undefined;
+    return n && this.versionOf(n);
+  }
+
+  private versionOf({ level, x, z, tag, held }: Node): string | undefined {
+    if (!tag) return undefined;
+    return held || tag === NOTHING_THERE || this.shelf.has(shelfKey(level, x, z, tag)) ? tag : undefined;
   }
 
   private findNode(level: number, x: number, z: number, make = false): Node | undefined {
@@ -931,6 +977,9 @@ export class SunMap {
   jump(v: Partial<View>) {
     this.view = this.sound({ ...this.view, ...v }, this.view);
     this.goal = { ...this.view };
+    // It's there at once, so it isn't on its way to anywhere further on.
+    Object.assign(this.last, this.goal);
+    this.speed.fill(0);
     this.least = this.roofed() ? this.overRock(this.view) : 0;
     if (v.y !== undefined) this.unsettled = false;
     this.wake();
@@ -1350,7 +1399,7 @@ export class SunMap {
   private node(level: number, x: number, z: number): Node {
     const cell = 1 << level;
     return {
-      level, x, z, cell, wide: TILE * cell, kids: null, held: null, tile: null, low: 0, top: 0, got: false, stale: false, tag: "", id: 0, worker: 0, tries: 0, again: 0,
+      level, x, z, cell, wide: TILE * cell, kids: null, held: null, tile: null, low: 0, top: 0, got: false, stale: false, tag: "", id: 0, worker: 0, tries: 0, again: 0, asked: 0, alone: false,
       split: false, into: 0, cover: new Float32Array(Math.max(4, cell * cell)), pieces: null, off: 0, across: 0, down: 0, sight: false,
       wanted: 0, aimed: 0, seen: 0, worth: 0, gain: 0, target: 0, leaf: false, root: null, among: 0, used: 0,
     };
@@ -1373,7 +1422,12 @@ export class SunMap {
   }
 
   private stop(n: Node) {
-    this.workers.post(n.worker, { stop: n.id });
+    if (this.lists.has(n)) {
+      this.unsend(n);
+      this.lists.drop(n);
+      return;
+    }
+    if (n.worker >= 0) this.workers.post(n.worker, { stop: n.id });
     this.byId.delete(n.id);
     // One whose answer is already here is no longer under way.
     if (!this.arrived.some((m) => m.id === n.id)) {
@@ -1530,7 +1584,7 @@ export class SunMap {
           n.target = clamp(Math.ceil(Math.log2(as / limits[0])), 0, LEVELS);
           n.gain = this.gainOf(n);
           if (n.leaf && !n.got) slow += this.slowness(n.level) / AT_ONCE;
-          if (n.leaf || n.got || n.gain > 0.3) found.push(n);
+          if (n.leaf || n.got || n.gain > 0.3 || this.lists.has(n)) found.push(n);
         }
         if (!split) return;
         n.aimed = this.pass;
@@ -1539,8 +1593,9 @@ export class SunMap {
       visit(root);
     });
     for (const n of found) {
-      // Coarse tiles first don't pay when all the right ones are here in a moment anyway.
-      if (!n.leaf && !n.got && slow < SOON) continue;
+      // Coarse tiles first don't pay when all the right ones are here in a moment anyway. One of a list is on its
+      // way by now though, and stopping it saves nothing.
+      if (!n.leaf && !n.got && slow < SOON && !this.lists.has(n)) continue;
       const worth = (this.worth(n, s) * Math.max(n.gain, 0.03) * share) / this.slowness(n.level);
       if (n.wanted === this.pass) n.worth = Math.max(n.worth, worth);
       else {
@@ -1723,13 +1778,30 @@ export class SunMap {
     if (!this.tally.ready && !this.tally.waiting && !this.arrived.length && this.land.regions.size) this.tally.ready = performance.now();
   }
 
+  // Takes back that a tile in a list was asked for.
+  private unsend(n: Node) {
+    this.byId.delete(n.id);
+    n.id = 0;
+    n.stale = n.got;
+    this.under = Math.max(0, this.under - 1);
+  }
+
   // Sends for as many tiles as should be under way: few when each takes long, so what's asked for next
-  // goes by what's in view by then, and many when they come at once.
+  // goes by what's in view by then, and many when they come at once. They're asked for in lists, the most
+  // important first, and one by one where a list doesn't come through or the browser keeps nothing of it.
   private send() {
+    if (!this.keep.settled) return;
     const now = performance.now();
+    const first = this.land.waiting > 0 && this.land.regions.size < LAND_FIRST && now - Math.max(this.opened, this.arriving) < LAND_BY;
+    const most = first ? Math.min(this.most, MEANWHILE) : this.most;
+    const listed = this.numbered && !this.moment && this.keep.works && !this.lists.closed(now);
+    const later = this.lists.full || (this.lists.count > 0 && this.under > most * (1 - ENOUGH_FREE));
+    const list: { one: Node; place: Place }[] = [];
     for (const n of this.wants) {
-      if (this.under >= this.most) return;
+      if (this.under >= most || list.length >= LIST) break;
       if (n.id || now < n.again || (n.got && !n.stale)) continue;
+      const alone = !listed || n.alone;
+      if (!alone && later) continue;
       // One asked for a moment ago may already do most of what this one would.
       if (this.gainOf(n) < n.gain * 0.6) continue;
       const { coming } = this.piecesOf(n.root!);
@@ -1737,35 +1809,102 @@ export class SunMap {
       if (!this.under) this.heard = now;
       n.among = ++this.under;
       n.id = this.nextId++;
-      n.worker = this.busy.indexOf(Math.min(...this.busy));
-      this.busy[n.worker]++;
       n.stale = false;
+      n.asked = alone ? 0 : now;
       this.byId.set(n.id, n);
+      if (!alone) {
+        n.worker = -1;
+        const { level, x, z } = n;
+        list.push({ one: n, place: { level, x, z, tag: this.versionOf(n) ?? this.keep.tag(keepName(this.at, level, x, z)) } });
+        continue;
+      }
+      this.hire(n);
       const path = !this.numbered ? undefined : `/tile/${this.at}/${n.level === 0 ? "" : `${n.level}/`}${n.x}/${n.z}${this.whenShown}`;
       // The browser keeps today's by itself, and knows what it has. Another moment has another address.
       const tag = this.moment ? this.versionAt(n.level, n.x, n.z) : undefined;
       this.workers.post(n.worker, { id: n.id, x: n.x, z: n.z, path, level: n.level, tag });
     }
+    if (list.length) this.lists.ask(list);
+  }
+
+  // The worker with the least to do.
+  private idlest(): number {
+    return this.busy.indexOf(Math.min(...this.busy));
+  }
+
+  // Gives a tile to it.
+  private hire(n: Node) {
+    n.worker = this.idlest();
+    this.busy[n.worker]++;
+  }
+
+  // One tile of a list is here.
+  private came(n: Node, r: TileRecord) {
+    const { id, level, x, z } = n;
+    this.heard = performance.now();
+    if (r.status >= 500) {
+      // The game is halfway through saving it. By itself, it's asked for until it's done.
+      this.unsend(n);
+      n.alone = true;
+      n.again = performance.now() + spread(1000);
+      this.wake();
+      return;
+    }
+    if (r.status !== 200 && r.status !== 204 && r.status !== 304) {
+      this.hear({ id, failed: `the server answered ${r.status}` });
+      return;
+    }
+    this.timed(n, this.heard - n.asked);
+    if (r.status === 204) {
+      this.hear({ id });
+      return;
+    }
+    if (r.status === 304 && this.versionOf(n) === r.tag) {
+      this.hear({ id, same: true, tag: n.tag });
+      return;
+    }
+    const name = keepName(this.at, level, x, z);
+    this.hire(n);
+    if (r.status === 304) {
+      this.keep.touch(name);
+      this.workers.post(n.worker, { id, x, z, level, name, tag: r.tag });
+    } else this.workers.post(n.worker, { id, x, z, level, packed: r.body.buffer, name, tag: r.tag }, [r.body.buffer]);
   }
 
   // An answer from a worker. The next one is sent for at once, and this one waits for a frame.
   private hear(m: FromWorker) {
     if (this.past.hear(m.id, m)) return;
+    if (m.put) {
+      this.keep.put(m.put);
+      return;
+    }
     const n = this.byId.get(m.id);
     if (n) {
       this.under = Math.max(0, this.under - 1);
-      this.busy[n.worker] = Math.max(0, this.busy[n.worker] - 1);
-      if (!m.failed) {
-        // By the worker's own clock, since frames may be far apart.
-        const took = m.took ? m.took.fetch : performance.now() - this.heard;
-        this.pace(n.level, took);
-        this.cost[n.level] = mix(this.cost[n.level], clamp((took * AT_ONCE) / Math.max(AT_ONCE, n.among), 1, 5000), 0.2);
-      }
+      if (n.worker >= 0) this.busy[n.worker] = Math.max(0, this.busy[n.worker] - 1);
+      // By the worker's own clock, since frames may be far apart. One of a list has been timed as it came.
+      if (!m.failed && !n.asked) this.timed(n, m.took ? m.took.fetch : performance.now() - this.heard);
       this.heard = performance.now();
+      if (m.gone) {
+        // The browser has thrown it away since. The next time it's asked for as new.
+        this.keep.forget(keepName(this.at, n.level, n.x, n.z));
+        this.byId.delete(n.id);
+        n.id = 0;
+        n.stale = n.got;
+        this.send();
+        this.wake();
+        return;
+      }
     }
     this.arrived.push(m);
     this.send();
     this.wake();
+  }
+
+  // Learns from how long a tile took to come.
+  private timed(n: Node, took: number) {
+    this.pace(n.level, took);
+    this.cost[n.level] = mix(this.cost[n.level], clamp((took * AT_ONCE) / Math.max(AT_ONCE, n.among), 1, 5000), 0.2);
   }
 
   // Finds how many tiles to have under way, whatever the server and the way to it are like. While more
@@ -1839,6 +1978,7 @@ export class SunMap {
     }
     if (n.tries) this.tally.failed--;
     n.tries = 0;
+    n.alone = false;
     if (this.tally.away) {
       // The server is back, so what failed meanwhile needn't wait its turn.
       this.tally.away = false;
@@ -1876,7 +2016,7 @@ export class SunMap {
     this.hang(n, held);
     if (m.took) {
       const share = this.tally.server === 0 ? 1 : 0.06;
-      this.tally.server = mix(this.tally.server, m.took.server, share);
+      if (m.took.server) this.tally.server = mix(this.tally.server, m.took.server, share);
       this.tally.mesh = mix(this.tally.mesh, m.took.mesh, share);
       this.tally.sent += m.took.sent;
     }

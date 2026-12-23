@@ -2,18 +2,23 @@
 // blocks look like, so tiles are on their way by the time it's told.
 import { Mesher, readTile } from "./mesh";
 import { passes, spread } from "./again";
-import { unpacked } from "./past";
+import { openKept, type Put, readKept, writeKept } from "./keep";
+import { unpacked } from "./lists";
 import { Blocks } from "./ready";
 
 /**
  * What blocks look like, as `tablesOf` gives it, or a tile to fetch: `path` is where from, or level 0
  * of the Overworld when it isn't given, `level` how coarse it is, and `tag` the version the page has.
- * One that's already here, packed as the server sends it, is given as `packed`.
+ * One that's already here, packed as the server sends it, is given as `packed`, and put by under `name` if
+ * it has one. One that was put by before, in the version `tag`, has only its `name`. One that's `spare` isn't
+ * wanted now, and is only put by.
  */
 export type ToWorker =
   | { tables: ArrayBuffer }
   | { id: number; x: number; z: number; path?: string; level?: number; tag?: string }
-  | { id: number; x: number; z: number; level: number; packed: ArrayBuffer }
+  | { id: number; x: number; z: number; level: number; packed: ArrayBuffer; name?: string; tag?: string }
+  | { id: number; x: number; z: number; level: number; name: string; tag: string }
+  | { name: string; tag: string; spare: ArrayBuffer }
   | { stop: number };
 
 /** What a tile took: milliseconds on the server, waiting for its bytes, and turning into faces. */
@@ -38,6 +43,10 @@ export interface FromWorker {
   /** The tag of the version it is, and whether that's the one the page had, which isn't sent again. */
   tag?: string;
   same?: boolean;
+  /** It was to be here from before, and isn't. */
+  gone?: boolean;
+  /** Tiles that have been put by for the next visit. */
+  put?: Put[];
   /** The first message of each: it's there, and takes what it's sent. */
   up?: boolean;
 }
@@ -46,6 +55,22 @@ const scope = self as unknown as { postMessage(m: FromWorker, move?: Transferabl
 let told: (m: Mesher) => void;
 const ready = new Promise<Mesher>((done) => (told = done));
 const flying = new Map<number, AbortController>();
+
+/** What's to be put by once there's nothing better to do. */
+const later = new Map<string, { name: string; tag: string; bytes: Uint8Array<ArrayBuffer> }>();
+let timer: ReturnType<typeof setTimeout> | undefined;
+const QUIET = 500;
+
+function putBy(name: string, tag: string, bytes: Uint8Array<ArrayBuffer>) {
+  later.set(name, { name, tag, bytes });
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const all = [...later.values()];
+    later.clear();
+    const put = await writeKept(all);
+    if (put.length) scope.postMessage({ id: 0, put });
+  }, QUIET);
+}
 
 function pause(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((done, stop) => {
@@ -66,17 +91,35 @@ scope.onmessage = async ({ data }) => {
     flying.get(data.stop)?.abort();
     return;
   }
-  if ("packed" in data) {
-    const { id, x, z, level, packed } = data;
+  if ("spare" in data) {
+    putBy(data.name, data.tag, new Uint8Array(data.spare));
+    return;
+  }
+  if ("packed" in data || "name" in data) {
+    const { id, x, z, level, name, tag } = data;
+    const abort = new AbortController();
+    flying.set(id, abort);
     try {
-      const buffer = await unpacked(new Uint8Array(packed));
+      const fresh = "packed" in data;
+      const packed = fresh ? new Uint8Array(data.packed) : (later.get(name!)?.tag === tag ? later.get(name!)!.bytes : await readKept(name!, tag!));
+      if (!packed) {
+        scope.postMessage({ id, gone: true });
+        return;
+      }
+      // It's here now, so it's worth keeping, whether or not it's still wanted.
+      if (fresh && name && tag) putBy(name, tag, packed);
+      if (abort.signal.aborted) return;
+      const buffer = await unpacked(packed);
       const mesher = await ready;
+      if (abort.signal.aborted) return;
       const begun = performance.now();
       const made = mesher.mesh(readTile(buffer), x, z, level);
-      const took: Took = { server: 0, fetch: 0, mesh: performance.now() - begun, sent: packed.byteLength };
-      scope.postMessage({ id, tile: buffer, ...made, took }, [buffer, made.faces, made.starts.buffer as ArrayBuffer]);
+      const took: Took = { server: 0, fetch: 0, mesh: performance.now() - begun, sent: fresh ? packed.length : 0 };
+      scope.postMessage({ id, tile: buffer, ...made, took, tag }, [buffer, made.faces, made.starts.buffer as ArrayBuffer]);
     } catch (e) {
-      scope.postMessage({ id, failed: e instanceof Error ? e.message : String(e) });
+      if (!abort.signal.aborted) scope.postMessage({ id, failed: e instanceof Error ? e.message : String(e) });
+    } finally {
+      flying.delete(id);
     }
     return;
   }
@@ -121,5 +164,6 @@ scope.onmessage = async ({ data }) => {
   }
 };
 
+openKept();
 // Whoever started this knows by it that the script came.
 scope.postMessage({ id: 0, up: true });

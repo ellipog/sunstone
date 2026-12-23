@@ -3,7 +3,7 @@
 import { passes, pauseBefore, spread } from "./again";
 import { inView, type Mat4, type Vec3 } from "./math";
 import { type Around, Brush, CELLS, type Ground, NOWHERE, type Pictures, ROCKY } from "./paint";
-import { OVERVIEW } from "./past";
+import { OVERVIEW } from "./lists";
 import type { Blocks } from "./ready";
 import { FIRST_FAR, HALVE_FRAGMENT, landVertex, LAND_FRAGMENT, link, OVER, type Program, SHADE_FRAGMENT, UNITS, WHOLE_VERTEX } from "./shaders";
 import { REGION, readOverview, TILE } from "./tile";

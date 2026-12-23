@@ -53,4 +53,12 @@ If you stop reading, the server stops sending after about 1 MB, and lets the con
 - Each client may have 4 lists open at once. A fifth gives `429` with `Retry-After`.
 - 16 tiles of a list are made at a time. They count towards the 64 that a client may wait for in all, along with those asked for one by one.
 
-`GET /tile/...` works as before, and is still the one to use for a single tile, since the browser keeps its answers.
+## What the page does
+
+- It asks for up to 32 tiles in a list, the most important first, and has two lists open at the most. So little is on its way for nothing when the view goes elsewhere, and a list is stopped once most of what's to come of it isn't wanted any more.
+- **The land comes first.** Until six overviews are in, or for six seconds, it asks for only three tiles at a time. A server that has nothing of a place yet makes both with the same few threads, and the overviews are what's seen first. They're asked for one by one.
+- **A browser keeps nothing of a list by itself.** The page puts the tiles by in IndexedDB, packed as they came, and sends their tags along the next time. That's up to 128 MB or 10,000 tiles, and what hasn't been of use for the longest goes first. It may, since everyone gets the same tiles. Should a session ever get tiles that others don't, they mustn't be put by.
+- What a list leaves out, a 500 or 503 in it, and the rest of one that breaks off are asked for with `GET /tile/...`. So is everything for a moment after a 429 or a list that broke off, for a minute after three of those in a row or after 5 seconds in which nothing came of a list, and for ten minutes where something in between doesn't let lists through.
+- Where a browser has no IndexedDB, as when someone has switched it off, it asks for single tiles only, since it keeps those itself.
+
+`GET /tile/...` is still the one to use for a single tile.
