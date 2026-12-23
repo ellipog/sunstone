@@ -66,8 +66,9 @@ impl Game {
         return Game { server: server.copy(), jar: jar.copy(), world: world.copy(), folder: folder.copy(), url: String(), child: none }
     }
 
-    /// Starts the map, and says hello once it's there, as a game that has only just loaded the world.
-    pub fn start(mut self) ! Error {
+    /// Starts the map, and says hello once it's there, as a game that has only just loaded the world. With `since` it's one that
+    /// loaded it then and has run on since, and `far` is the number of the change after the last that a map has said it has.
+    pub fn start(mut self, since: i64? = none, far: i64 = 0) ! Error {
         // Whatever it says is of the last one.
         if let err(_) = remove_file("{self.folder}/run.json") {}
         let all: List<String> = [self.world.copy(), "--linked", self.folder.copy(), "--jar", self.jar.copy(), "--data", "data", "--web", self.folder.copy(), "--on-demand"]
@@ -79,7 +80,7 @@ impl Game {
             self.url = "http://127.0.0.1:{(j.get("port") ?? Json.Null).as_i64() ?? 0}"
             let ok(status) = self.status("/world.json") else continue
             if status != 200 { continue }
-            let said = try self.link("hello", "\{\"version\":\"{VERSION}\",\"server\":\{\"started\":{now()}\}\}".to_bytes())
+            let said = try self.link("hello", "\{\"version\":\"{VERSION}\",\"server\":\{\"started\":{since ?? now()}\},\"changes\":\{\"minecraft:overworld\":\{\"log\":3,\"to\":{far}\}\}\}".to_bytes())
             if said != 200 { fail "the map takes no hello: {said}" }
             return
         }

@@ -50,8 +50,8 @@ The plugin sends `POST` requests to the map's server at paths under `/link/`, wi
 
 | Path | Body | When |
 | --- | --- | --- |
-| `/link/hello` | `{"version", "server", "settings"}` | At the start, and when settings change |
-| `/link/players` | `{"players": [PLAYER…]}` | Four times a second while anyone's on or was a moment ago, and every 20 seconds otherwise |
+| `/link/hello` | `{"version", "server", "started", "changes", "settings"}` | At the start, and when settings change |
+| `/link/players` | `{"players": [PLAYER…]}` | Four times a second while anyone's on or was a moment ago, and every 20 seconds otherwise. Not before all the changes that were waiting have been passed on |
 | `/link/changes` | Blocks that changed, in bytes. See "History" | As they come, a few times a second at most |
 | `/link/signin` | `{"token", "uuid", "name", "may": ["hidden", "caves"]}` | When someone uses `/map` |
 | `/link/signout` | `{"uuid"}` | On `/map signout`, and when a player loses a permission |
@@ -61,6 +61,17 @@ An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lin
 - `/link/players` has `"at"`, the time in milliseconds. A list that's older than the last one is dropped.
 - **Nobody is shown after 10 seconds without a list**, since nobody knows any more who's hiding.
 - When changes were lost, nobody is shown in that dimension for 10 minutes: a new roof may have been among them.
+
+**What isn't saved yet.** The game passes each change on once, so the map's server keeps those that the game may not have saved, in `plugins/sunstone/unsaved`. One that starts while the game runs on, after a crash or for a new setting, reads them first, and until then it shows nobody.
+
+- **A body is written down before it's answered.** Without an answer the plugin sends it again. It isn't synced to the disk: if the machine goes down, so does the game.
+- **`changes` in `hello`** says how far the plugin has had an answer: `{"minecraft:overworld": {"log": L, "to": N}}`, with the same numbers as in the address of `/link/changes`. If what was kept doesn't reach that far, because it's gone, broken or couldn't be written, those changes count as lost. A dimension that isn't in there has had no changes.
+- **A change is let go of once the chunk on the disk has it**: the same block is there, and the chunk was written after the change came. The time alone wouldn't do, since a chunk may have been copied before the change and written after it. How often the game saves doesn't matter, nor whether saving is turned off.
+- **It stays small.** When the newest file has 4 MB, or is 10 minutes old, everything that still isn't saved is written to a new one, and the older ones go.
+- **Another `started` is another run.** By the time the plugin says it, the world on the disk is the one that the game goes on from, after a stop, a hot restart and a crash alike. So what the last run hadn't saved is forgotten. Changes with another `run` than the last `hello` get 409 with `{"again": true}`, and the plugin says hello again.
+- **The version is looked at again on each hello.** The game can be updated while the map runs on, and then the same numbers are other blocks. Until both are of one version, a block that changes counts as one that nobody sees past, and its players are left out.
+- **The record of the past gets none of this.** It's given what the plugin sends to this server, each change once. A body that the last server hadn't answered comes again, and is given to the record with a word that it may be there already. The record leaves out what it has.
+- It's as private as the world, so only this user may read it. It goes when the game has stopped.
 
 A `PLAYER` is what `/events` sends for one, but with the name of its dimension and no `id`, and with `uuid` and `hidden` added: a list of why they shouldn't show, from `sneaking`, `invisible`, `spectator`, `vanished` and `asked`.
 
@@ -120,9 +131,9 @@ Calcite keeps every change of a block, with what was there before, for plugins t
 - **Small:** a few bytes for each change. Changes of one block within a minute are one. `history-days` says how long it's kept, and `history-megabytes` how much, the oldest going first.
 - **Never torn:** a crash loses at most the last few seconds, and what's written is found whole.
 
-A body of `/link/changes` is little-endian: `u8` 1, the `u8` length and name of the dimension, the `i64` time in milliseconds, the `u32` count, then for each the `i32` x, y and z and the `u32` block states before and after. Numbers of states are the server's own, and `hello` says which version's they are. The address has the game's own numbers for them, `/link/changes?from=N&to=M&run=STARTED`, so that those sent twice, as when the plugin is loaded again halfway, are only taken once.
+A body of `/link/changes` is little-endian: `u8` 1, the `u8` length and name of the dimension, the `i64` time in milliseconds, the `u32` count, then for each the `i32` x, y and z and the `u32` block states before and after. Numbers of states are the server's own, and `hello` says which version's they are. The address has the game's own numbers for them, `/link/changes?from=N&to=M&run=STARTED&log=L`, so that those sent twice, as when the plugin is loaded again halfway, are only taken once. `log` is the game's log they're counted in: a dimension that's loaded again has a new one, which starts over.
 
-Calcite keeps so many changes for a plugin and drops the oldest past that. A body that starts with `u8` 2 says so: the `u8` length and name of the dimension, the `i64` time in milliseconds and the `u64` count that was lost. That doesn't end the history. Each change has the block before and after, so where they don't fit together, or don't fit what's there now, that block alone is shown as it is now.
+Calcite keeps so many changes for a plugin and drops the oldest past that. A body that starts with `u8` 2 says so: the `u8` length and name of the dimension, the `i64` time in milliseconds and the `u64` count that was lost. With `to=N` and `log=L` in its address, those before N only went without an answer, as in a crash, and they aren't lost if the map's server has them. A loss doesn't end the history. Each change has the block before and after, so where they don't fit together, or don't fit what's there now, that block alone is shown as it is now.
 
 | Path | Gives |
 | --- | --- |

@@ -16,8 +16,9 @@ import std.path
 import std.process.{Process, attach, current_exe}
 import std.time.{Instant, Timestamp}
 import server.dimensions.{Dimension}
+import server.journal.{Begun, Journal, clear}
 import server.people.{People, Rules, is_picture, read_people}
-import server.places.{Ask, Body, Places, Scout, Word, read_body, without_first}
+import server.places.{Ask, Heard, Numbers, Places, Scout, Start, Word, read_body}
 import server.sessions.{May, Player, Session, Sessions, write_private}
 import server.settings.{Settings, settings_text}
 import server.skins.{Skins}
@@ -38,6 +39,8 @@ const BEAT: u64 = 5000
 /// How many lines wait for the game's console, and how many requests wait for skins.
 const LINES: usize = 50
 const WAITING: usize = 500
+/// The folder in the plugin's where changes are kept that the game may not have saved yet.
+const UNSAVED: str = "unsaved"
 
 /// How far it's come since it was started.
 pub enum Stage {
@@ -91,15 +94,29 @@ pub struct Link {
     // The version the table of blocks was made for, and the one the world says it's of, once they're known.
     table_version: String
     world_version: String
+    // The world's folder.
+    world: String
     // Lines for the game's console, and those that have been said.
     lines: List<String>
     said: Set<String>
     // Sessions that have ended or changed, whose streams have to be closed.
     closing: List<String>
-    // For each dimension, which run of the game its last changes were from, and the number of the one after them.
-    heard: Map<String, (i64, i64)>
-    /// The bodies of `/link/changes` that have come since this was last emptied, for whoever writes down the past.
-    pub changes: List<List<u8>>
+    // For each dimension, which of the game's logs the last changes that came were from, and the number of the one after them.
+    heard: Heard
+    // The same for what `places` has, which is also what the servers before this one had written down. The record of the past
+    // goes by `heard`: the last server may have ended before it wrote down what it hadn't answered yet.
+    laid: Heard
+    // The same as the plugin says it: how far it has had an answer. And whether it has said hello.
+    sent: Map<String, (i64, i64)>
+    is_greeted: bool
+    // The run of the game that `places` goes by, and whether its numbers for block states are the table's. How many times
+    // `places` has been told to start over, and what's written down of the run, once that has been read.
+    follows: (i64, bool)?
+    begins: u32
+    journal: Journal?
+    /// The bodies of `/link/changes` that have come since this was last emptied, for whoever writes down the past, each with
+    /// whether some of it may be written down already.
+    pub changes: List<(List<u8>, bool)>
     // Whether there's something new to tell of who's on.
     has_news: bool
     // Whether this program should end, so that the plugin starts it anew.
@@ -152,7 +169,7 @@ impl Link {
         var link = Link {
             folder: folder.copy(), key: sha256(key.to_bytes()), settings: settings, text: text, sessions: Sessions.open(path.join(folder, "sessions.json"), now_ms()),
             people: People.new(), places: none, words: Receiver(), numbers: Map(), skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
-            heard_at: unsafe { Instant.now() }, game: none, had_people: false, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), lines: [], said: Set(), closing: [], heard: Map(), changes: [], has_news: false, is_over: false,
+            heard_at: unsafe { Instant.now() }, game: none, had_people: false, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), world: String(), lines: [], said: Set(), closing: [], heard: Heard.new(), laid: Heard.new(), sent: Map(), is_greeted: false, follows: none, begins: 0, journal: none, changes: [], has_news: false, is_over: false,
         }
         for w in wrong { link.tell(w) }
         return link
@@ -184,15 +201,50 @@ impl Link {
         for d in dimensions { self.numbers.insert(d.value.id.copy(), self.numbers.len()) }
         let asks = Receiver<Ask>()
         self.places = some(Places.new(asks.sender()))
-        let ours = version_in(table)
-        self.table_version = ours.copy()
+        self.table_version = version_in(table)
+        self.world = world.copy()
         self.world_version = version_of(world) ?? String()
-        let knows = self.knows_states()
-        let theirs = self.runs()
-        let runs = if theirs.is_empty() { String("a version it doesn't say") } else { theirs }
-        if not knows { self.tell("The map was made for Minecraft {ours}, and the game runs {runs}. Players near blocks that have just changed are left out until the next save.") }
-        _ = unsafe { Thread.spawn(Scout { asks: asks, out: self.words.sender(), waker: self.waker, states: states.copy(), dimensions: dimensions.copy(), knows: knows }) }
+        _ = unsafe { Thread.spawn(Scout { asks: asks, out: self.words.sender(), waker: self.waker, states: states.copy(), dimensions: dimensions.copy() }) }
         self.stage = Stage.Ready
+        self.follow_game()
+    }
+
+    // Goes by what the last hello said. If the game is another run than the one the changes are from, it starts over with them:
+    // the world on the disk is what that one goes on from. It may be of another version too, as an update can come while the map
+    // runs on, and then the same numbers are other blocks. Nobody is shown until what the game hasn't saved since is known.
+    fn follow_game(mut self) {
+        if not self.is_greeted or self.places == none { return }
+        let is_new = if let f = self.follows { f.0 != self.started } else { true }
+        if is_new { self.world_version = version_of(self.world) ?? String() }
+        let now = (self.started, self.knows_states())
+        if self.follows == some(now) { return }
+        if not now.1 {
+            let theirs = self.runs()
+            let runs = if theirs.is_empty() { String("a version it doesn't say") } else { theirs }
+            let ours = self.table_version.copy()
+            self.tell("The map was made for Minecraft {ours}, and the game runs {runs}. Players near blocks that have changed are left out for ten minutes or more after that.")
+        }
+        self.follows = some(now)
+        self.begins += 1
+        // Every run counts its changes from the start.
+        if is_new { self.heard = Heard.new() }
+        self.laid = Heard.new()
+        if let j = mut self.journal { j.shut() }
+        self.journal = none
+        let s = Start { id: self.begins, folder: path.join(self.folder, UNSAVED), run: self.started, sent: self.sent.copy(), knows: now.1 }
+        if let p = mut self.places { p.begin(s) }
+    }
+
+    // What's written down of the game's run has been read.
+    fn go_on(mut self, begun: Begun, missing: bool, why: String, now: i64) {
+        self.laid = Heard.of(begun.heard)
+        self.journal = some(Journal.go_on(path.join(self.folder, UNSAVED), begun, now))
+        if missing { self.tell("The map doesn't know all that has changed since the game last saved, so it shows no players for ten minutes. By then the game has saved it.") }
+        if not why.is_empty() { self.tell_unwritten(why) }
+    }
+
+    fn tell_unwritten(mut self, why: String) {
+        self.tell("The map can't write down what the game hasn't saved yet: {why}. If the map's server starts again before it can, it shows no players for ten minutes.")
     }
 
     // The version of the game, or nothing if nobody says. If the game hasn't, the world has.
@@ -271,12 +323,22 @@ impl Link {
         let now = now_ms()
         if req.path == "/link/changes" {
             let body = read_body(req.body) else return Response.error(400)
+            let n = numbers_in(req.query)
+            // From another run of the game than the last one that said hello, as when a hot restart goes wrong and the old one runs
+            // on. It has to say hello again.
+            if let run = n.run { if self.is_greeted and run != self.started { return Response.new(409, String("application/json"), "\{\"again\":true\}".to_bytes()) } }
             // Whatever hasn't been taken in is kept by the game, and comes again.
-            if self.places == none { return Response.error(503) }
-            if body.lost > 0 { println("The game had no room for {body.lost} changes to {body.dimension}, so they're missing.") }
-            let new = self.not_heard_yet(req, body)
-            if let p = mut self.places { p.changed(new.copy()) }
-            self.changes.push(new)
+            if self.journal == none { return Response.error(503) }
+            // A server before this one took some of it, and may have put it in the record of the past, or not have got to that.
+            let may_be_known = self.laid.has_some(body, n)
+            let for_places = self.laid.new_in(req.body, body, n)
+            if not for_places.is_empty() {
+                if body.lost > 0 { println("{body.lost} changes to {body.dimension} are missing, as the game had no room for them or they never arrived.") }
+                // It's written down before the answer says that it's here, since the game doesn't send it again after that.
+                if let j = mut self.journal { if let p = mut self.places { p.changed(j.add(n.log, if body.lost > 0 { 0 } else { n.to ?? 0 }, for_places, now)) } }
+            }
+            let for_the_past = self.heard.new_in(req.body, body, n)
+            if not for_the_past.is_empty() { self.changes.push((for_the_past, may_be_known)) }
             return self.answer(viewers, String())
         }
         let ok(root) = parse(req.text() ?? String()) else return Response.error(400)
@@ -306,20 +368,6 @@ impl Link {
         return self.answer(viewers, String())
     }
 
-    // A body without the changes that came before. The game numbers them, and says from which to which it sends. One
-    // whose answer got lost comes twice, and a change that's taken back twice would spoil the past.
-    fn not_heard_yet(mut self, req: Request, body: Body) -> List<u8> {
-        var numbers = Map<String, i64>()
-        for part in req.query.split("&") { if let (name, value) = part.split_once("=") { if let n = i64.parse(value) { numbers.insert(name, n) } } }
-        let from = numbers.get("from") else return req.body.copy()
-        let to = numbers.get("to") else return req.body.copy()
-        let run = numbers.get("run") ?? 0
-        let (last_run, last) = self.heard.get(body.dimension) ?? (0i64, 0i64)
-        self.heard.insert(body.dimension.copy(), (run, if run == last_run { to.max(last) } else { to }))
-        if run != last_run or from >= last { return req.body.copy() }
-        return without_first(req.body, body, usize.wrap(last - from))
-    }
-
     fn answer(mut self, viewers: usize, more: String) -> Response {
         let say = if self.lines.is_empty() { String() } else { ",\"say\":[{self.lines.map(|l| quoted(l)).join(",")}]" }
         self.lines.clear()
@@ -330,6 +378,14 @@ impl Link {
         self.version = word(root, "version")
         let server = root.get("server") ?? Json.Null
         self.started = (server.get("started") ?? root.get("started") ?? Json.Null).as_i64() ?? 0
+        self.sent.clear()
+        let far = root.get("changes") ?? Json.Null
+        for name in far.keys() {
+            let one = far.get(name) ?? Json.Null
+            self.sent.insert(name.copy(), ((one.get("log") ?? Json.Null).as_i64() ?? 0, (one.get("to") ?? Json.Null).as_i64() ?? 0))
+        }
+        self.is_greeted = true
+        self.follow_game()
         // Held by its start time too, so another program that gets its number later isn't taken for it.
         if let pid = (server.get("pid") ?? Json.Null).as_i64() {
             if pid > 0 and pid <= i64(u32.MAX) { self.game = attach(u32.wrap(pid)) }
@@ -496,6 +552,18 @@ impl Link {
     pub fn listen(mut self, server: mut Server) {
         let now = now_ms()
         while let w = self.words.next() {
+            match w {
+                Begun(b, missing, why) => {
+                    // The game may have become another run again meanwhile.
+                    if b.id != self.begins { continue }
+                    self.go_on(b, missing, why, now)
+                },
+                Made(number, size, why) => {
+                    if let j = mut self.journal { j.made(number, size, now) }
+                    if not why.is_empty() { self.tell_unwritten(why) }
+                },
+                _ => {},
+            }
             if let p = mut self.places { p.hear(w, now) }
         }
         for (name, trusted, bytes) in self.skins.take(self.waker, now) {
@@ -516,6 +584,12 @@ impl Link {
         let now = now_ms()
         for mark in self.sessions.changed(now) { self.closing.push(mark.copy()) }
         self.save(now)
+        var trouble: String? = none
+        if let j = mut self.journal {
+            trouble = j.trouble()
+            if let number = j.turn(now) { if let p = mut self.places { p.keep(number) } }
+        }
+        if let why = trouble { self.tell_unwritten(why) }
         // The game hangs, or it's gone. Nobody knows where anyone is any more.
         if not self.people.is_empty() and unsafe { Instant.now() }.secs_since(self.listed_at) > SILENT {
             let rules = self.rules()
@@ -536,6 +610,9 @@ impl Link {
     /// Leaves nothing behind that says it's still here.
     pub fn close(mut self, port: u16) {
         self.save(now_ms())
+        if let j = mut self.journal { j.shut() }
+        // Without the game there's nothing left that it could still save. As long as it runs, the next server needs this.
+        if self.is_greeted and not (if let g = self.game { g.running() } else { false }) { clear(path.join(self.folder, UNSAVED)) }
         let file = path.join(self.folder, "run.json")
         // Another may have taken its place already.
         let ok(some(text)) = read_text(file) else return
@@ -544,6 +621,23 @@ impl Link {
             if let err(_) = remove_file(file) {}
         }
     }
+}
+
+// The numbers in the address of a `/link/changes`.
+fn numbers_in(query: String) -> Numbers {
+    var out = Numbers {}
+    for part in query.split("&") {
+        let (name, value) = part.split_once("=") else continue
+        let n = i64.parse(value) else continue
+        match name {
+            "from" => out.from = some(n),
+            "to" => out.to = some(n),
+            "run" => out.run = some(n),
+            "log" => out.log = n,
+            _ => {},
+        }
+    }
+    return out
 }
 
 // What a page that isn't there gets, whatever it is.

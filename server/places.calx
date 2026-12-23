@@ -7,19 +7,21 @@
 /// out for someone who's hidden holds up nobody's answer.
 module server.places
 
-import std.bytes.{i32_le, i64_le, put_u32_le, u32_le}
+import std.bytes.{i32_le, i64_le, put_i32_le, put_i64_le, put_u32_le, put_u64_le, u32_le}
 import std.memory.{trim}
 import std.net.{Waker}
 import std.panic.{isolate_owned}
 import std.thread.{Task}
-import std.time.{Timestamp}
+import std.time.{Instant, Timestamp}
 import server.chunk.{Chunk, Span, bits_for, longs_for}
 import server.dimensions.{Dimension}
+import server.journal.{Begun, Note, highest, read_back, write_whole}
+
 import server.mobs.{Spot, spot_of}
 import server.states.{States, UNKNOWN}
 import server.tile.{LAYER, MARGIN, TILE, Volume, WIDE, any_inside}
 import server.work.{chunks_of}
-import server.world.{Reader}
+import server.world.{Reader, written}
 
 /// How far from a tile's edge a player is when the tile beyond it is looked at ahead, in blocks.
 const AHEAD: f64 = 20.0
@@ -30,21 +32,45 @@ const LOOK_AGAIN: i64 = 5000
 const GOOD_FOR: i64 = 5000
 /// How long nobody's shown in a dimension after changes to it were lost, in milliseconds. By then the game has
 /// saved it, and the save has them.
-const LOST_FOR: i64 = 600000
+pub const LOST_FOR: i64 = 600000
 /// How old a change is before it's let go of because the save has it too, in milliseconds. A save that was
 /// begun before the change may still be on its way to the disk.
 const SETTLED: i64 = 30000
+/// How long after a change a save surely has it, whatever it says of the place, in milliseconds.
+const LATE: i64 = 600000
 /// How many changes are kept in all.
 const MOST: usize = 400000
+/// For how long the saves are gone through at a time to let go of changes, in nanoseconds, and how many chunks are read at
+/// once for that. Whatever isn't reached stays until the next time.
+const SETTLING: u64 = 500000000
+const AT_ONCE: usize = 32
 
 /// What to do, for the thread.
 pub enum Ask {
     /// These tiles are wanted from now on, and no others: the dimension's number, and where each is.
     Near(List<(usize, i32, i32)>)
     /// The body of a `/link/changes`.
-    Changed(List<u8>)
+    Changed(Note)
     /// There's one more dimension, which goes last.
     More(Shared<Dimension>)
+    /// The game is another run than before, or it's just been heard of.
+    Begin(Start)
+    /// The whole file with this number is due, of all there is so far.
+    Keep(u64)
+}
+
+/// A run of the game, and how far the plugin has had an answer for its changes.
+pub struct Start {
+    /// How many times it has been told to start over. What it says of an earlier time doesn't count.
+    pub id: u32
+    /// Where what may not be saved yet is written down.
+    pub folder: String
+    /// When it loaded the world.
+    pub run: i64
+    /// For each dimension, which of the game's logs they're from, and the number of the one after the last.
+    pub sent: Map<String, (i64, i64)>
+    /// Whether the game's numbers for block states are the ones the map has.
+    pub knows: bool
 }
 
 /// What it says.
@@ -55,6 +81,11 @@ pub enum Word {
     Changed(List<(usize, i32, i32)>)
     /// Changes to a dimension were lost, and nothing's known of it until this time.
     Lost(usize, i64)
+    /// What was written down of this run has been read, and everything that's said from here on goes by it. And whether some of
+    /// what the plugin has sent wasn't there, and why there's no whole file, if there isn't.
+    Begun(Begun, bool, String)
+    /// The whole file with this number is made, and so long, or it couldn't be, and why.
+    Made(u64, u64?, String)
 }
 
 /// Which places of a tile are open, a bit for each.
@@ -123,7 +154,7 @@ struct Patch {
     cells: Map<u32, (u16, i64)>
 }
 
-/// The changes since the last save.
+/// The changes since the last save, for each dimension by a number of its own.
 pub struct Unsaved {
     chunks: Map<(usize, i32, i32), Patch>
     count: usize
@@ -160,6 +191,15 @@ pub fn read_body(b: List<u8>) -> Body? {
     return some(Body { dimension: name, time: time, lost: 0, from: at + 12, count: count })
 }
 
+// The head of a body of changes, and how many there are.
+fn head_of(kind: u8, dimension: String, time: i64) -> List<u8> {
+    let name = dimension.to_bytes()
+    var b: List<u8> = [kind, u8.wrap(name.len())]
+    b.extend(name)
+    put_i64_le(mut b, time)
+    return b
+}
+
 /// A body without its first `n` changes, or with none if it has no more than that.
 pub fn without_first(b: List<u8>, body: Body, n: usize) -> List<u8> {
     if body.count == 0 { return b.copy() }
@@ -168,6 +208,55 @@ pub fn without_first(b: List<u8>, body: Body, n: usize) -> List<u8> {
     put_u32_le(mut out, u32.wrap(body.count - gone))
     out.extend(b[body.from + gone * CHANGE..])
     return out
+}
+
+/// The numbers in the address of a body: from which change to which it is, in which of the game's logs, and of which run.
+pub struct Numbers {
+    pub from: i64? = none
+    pub to: i64? = none
+    pub log: i64 = 0
+    pub run: i64? = none
+}
+
+/// How far the changes to each dimension have come: which of the game's logs the last were from, and the number of the one
+/// after them.
+pub struct Heard {
+    all: Map<String, (i64, i64)>
+}
+
+impl Heard {
+    pub fn new() -> Heard {
+        return Heard { all: Map() }
+    }
+
+    pub fn of(all: Map<String, (i64, i64)>) -> Heard {
+        return Heard { all: all.copy() }
+    }
+
+    /// Whether some of a body has come before.
+    pub fn has_some(self, body: Body, n: Numbers) -> bool {
+        let (log, last) = self.all.get(body.dimension) ?? (0i64, 0i64)
+        let from = n.from else return false
+        return log == n.log and from < last
+    }
+
+    /// What's new in a body, as a body, or nothing if none of it is. One whose answer got lost comes twice.
+    pub fn new_in(mut self, b: List<u8>, body: Body, n: Numbers) -> List<u8> {
+        // A dimension that's loaded again has a log of its own, which counts from the start.
+        let (last_log, had) = self.all.get(body.dimension) ?? (n.log, 0i64)
+        let last = if last_log == n.log { had } else { 0 }
+        let to = n.to else return b.copy()
+        // Some went without an answer. They came all the same if what's here goes on from after them.
+        if body.lost > 0 { return if last >= to { [] } else { b.copy() } }
+        let from = n.from else return b.copy()
+        self.all.insert(body.dimension.copy(), (n.log, to.max(last)))
+        if from >= last { return b.copy() }
+        if last >= to { return [] }
+        // Other plugins may have the game number more than blocks, such as what's in a chest. Then nobody knows how many of these
+        // came before, and one that's taken in twice does less harm than one that's left out.
+        if to - from != i64.wrap(body.count) { return b.copy() }
+        return without_first(b, body, usize.wrap(last - from))
+    }
 }
 
 impl Unsaved {
@@ -224,26 +313,77 @@ impl Unsaved {
     /// The chunk as it is now, or `none` if it's as it was saved. What the save has too is let go of, once it's
     /// been so for a while.
     pub fn over(mut self, d: usize, x: i32, z: i32, c: Chunk, now: i64) -> Chunk? {
-        if not c.there { return none }
-        var news: List<(u32, u16)> = []
-        var same: List<u32> = []
-        if let p = self.chunks.find((d, x, z)) {
-            for (cell, (state, at)) in p.cells {
-                if state_in(c, cell) != state { news.push((cell, state)) } else if now - at > SETTLED { same.push(cell) }
-            }
-        } else {
-            return none
-        }
-        var is_empty = false
-        if let p = mut self.chunks.find((d, x, z)) {
-            for cell in same { _ = p.cells.remove(cell) }
-            is_empty = p.cells.is_empty()
-        }
-        self.count -= same.len()
-        if is_empty { _ = self.chunks.remove((d, x, z)) }
+        var news = self.settle(d, x, z, c, now)
         if news.is_empty() { return none }
         news.sort()
         return some(laid_over(c, news))
+    }
+
+    /// Lets go of what a chunk's save has, and gives each place it hasn't, and its block.
+    ///
+    /// The file says when a chunk was written, and not when it was copied for that. So a chunk that was written after a
+    /// change may still be from before it. It has the change once the block is there too. What was written long after a
+    /// change goes by the save even if the block is another one. Then the game changed it without a word, or the map doesn't
+    /// know its number.
+    pub fn settle(mut self, d: usize, x: i32, z: i32, c: Chunk, now: i64) -> List<(u32, u16)> {
+        var news: List<(u32, u16)> = []
+        if not c.there { return news }
+        let saved = i64(c.saved) * 1000
+        var done: List<u32> = []
+        if let p = self.chunks.find((d, x, z)) {
+            for (cell, (state, at)) in p.cells {
+                if state_in(c, cell) == state {
+                    if now - at > SETTLED and (saved > at or now - at > LATE) { done.push(cell) }
+                } else if saved > at + LATE { done.push(cell) } else { news.push((cell, state)) }
+            }
+        } else {
+            return news
+        }
+        var is_empty = false
+        if let p = mut self.chunks.find((d, x, z)) {
+            for cell in done { _ = p.cells.remove(cell) }
+            is_empty = p.cells.is_empty()
+        }
+        self.count -= done.len()
+        if is_empty { _ = self.chunks.remove((d, x, z)) }
+        return news
+    }
+
+    /// The chunks that have changed, and when the first change to each that's still kept came, the oldest first.
+    pub fn changed(self) -> List<(i64, usize, i32, i32)> {
+        var out: List<(i64, usize, i32, i32)> = []
+        for (at, p) in self.chunks {
+            var first = i64.MAX
+            for (_, (_, came)) in p.cells { first = first.min(came) }
+            out.push((first, at.0, at.1, at.2))
+        }
+        out.sort()
+        return out
+    }
+
+    /// All of it as bodies of changes, each with when it came. `names` has the dimensions by their numbers.
+    pub fn notes(self, names: List<String>) -> List<Note> {
+        var bodies = Map<(usize, i64), List<u8>>()
+        for ((d, x, z), p) in self.chunks {
+            for (cell, (state, at)) in p.cells {
+                if not bodies.contains((d, at)) { bodies.insert((d, at), []) }
+                if let b = mut bodies.find((d, at)) {
+                    put_i32_le(mut b, x * 16 + i32.wrap(cell & 15))
+                    put_i32_le(mut b, i32.wrap(cell >> 8) - 2048)
+                    put_i32_le(mut b, z * 16 + i32.wrap((cell >> 4) & 15))
+                    put_u32_le(mut b, 0)
+                    put_u32_le(mut b, u32(state))
+                }
+            }
+        }
+        var out: List<Note> = []
+        for ((d, at), changes) in bodies {
+            var b = head_of(1, names[d], at)
+            put_u32_le(mut b, u32.wrap(changes.len() / CHANGE))
+            b.extend(changes)
+            out.push(Note { number: 0, at: at, log: 0, to: 0, body: b })
+        }
+        return out
     }
 }
 
@@ -303,12 +443,20 @@ pub struct Places {
     known: Map<(usize, i32, i32), (Shared<Seen>, i64)>
     lost: Map<usize, i64>
     near: List<(usize, i32, i32)>
+    // Whether what may not be saved yet is known. Until then nobody is anywhere that's open.
+    is_ready: bool
     out: Sender<Ask>
 }
 
 impl Places {
     pub fn new(out: own Sender<Ask>) -> Places {
-        return Places { known: Map(), lost: Map(), near: [], out: out }
+        return Places { known: Map(), lost: Map(), near: [], is_ready: false, out: out }
+    }
+
+    /// Has what was written down of a run of the game read. What's known goes by another run, or by none.
+    pub fn begin(mut self, s: own Start) {
+        self.is_ready = false
+        self.out.send(Ask.Begin(s))
     }
 
     /// Says where everyone is, hidden or not: the number of their dimension, and their place.
@@ -332,8 +480,12 @@ impl Places {
         self.out.send(Ask.Near(near))
     }
 
-    pub fn changed(mut self, body: own List<u8>) {
-        self.out.send(Ask.Changed(body))
+    pub fn changed(mut self, note: own Note) {
+        self.out.send(Ask.Changed(note))
+    }
+
+    pub fn keep(mut self, number: u64) {
+        self.out.send(Ask.Keep(number))
     }
 
     pub fn more(mut self, d: Shared<Dimension>) {
@@ -353,13 +505,19 @@ impl Places {
                 }
             },
             Lost(d, until) => self.lost.insert(d, until),
+            Begun(_, _, _) => {
+                self.known.clear()
+                self.lost.clear()
+                self.is_ready = true
+            },
+            Made(_, _, _) => {},
         }
     }
 
     /// Whether someone who stands there may be told of, or `none` if that isn't known for sure just now. They're left out
     /// then, and it's asked again with the next word of where everyone is.
     pub fn open_now(self, d: usize, at: [f64; 3], now: i64) -> bool? {
-        if now < (self.lost.get(d) ?? 0) { return none }
+        if not self.is_ready or now < (self.lost.get(d) ?? 0) { return none }
         let k = self.known.find((d, i32.saturate(at[0].floor()) >> 6, i32.saturate(at[2].floor()) >> 6)) else return none
         if k.1 != 0 and now - k.1 > GOOD_FOR { return none }
         return some(k.0.value.is_open(at))
@@ -383,26 +541,48 @@ pub struct Scout {
     pub waker: Waker
     pub states: Shared<States>
     pub dimensions: List<Shared<Dimension>>
-    /// Whether the game's numbers for block states are the ones `states` has.
-    pub knows: bool
 }
 
 struct Desk {
     states: Shared<States>
     dimensions: List<Shared<Dimension>>
-    knows: bool
     reader: Reader
     volume: Volume
     unsaved: Unsaved
     wanted: Map<(usize, i32, i32), Wanted>
     chunks: Map<(usize, i32, i32), Shared<Chunk>>
     words: List<Word>
+    // The dimensions that changes have been told of, whose places here are their numbers in `unsaved`. One may change before it's
+    // on the map.
+    names: List<String>
+    // Until when nothing's known of one of those.
+    lost: Map<usize, i64>
+    far: Far
+    // When the saves were last gone through for all that has changed.
+    settled_at: i64
+}
+
+// This run of the game, and how far its changes have come.
+struct Far {
+    start: Start
+    heard: Map<String, (i64, i64)>
+    last: u64
+}
+
+impl Far {
+    fn note(mut self, n: Note) {
+        self.last = n.number
+        if n.to == 0 { return }
+        let body = read_body(n.body) else return
+        let (log, to) = self.heard.get(body.dimension) ?? (0i64, 0i64)
+        self.heard.insert(body.dimension, (n.log, if log == n.log { n.to.max(to) } else { n.to }))
+    }
 }
 
 impl Task for Scout {
     fn run(own self) {
         var out = self.out
-        var desk = Desk.new(self.states, self.dimensions, self.knows)
+        var desk = Desk.new(self.states, self.dimensions)
         loop {
             var asks: List<Ask> = []
             let pause = desk.pause(now_ms())
@@ -413,14 +593,31 @@ impl Task for Scout {
                 asks.push(a)
                 next = self.asks.next()
             }
-            let dimensions = desk.dimensions.copy()
+            // What's left if it goes wrong: how far it has come, but not what has changed.
+            let (dimensions, names) = (desk.dimensions.copy(), desk.names.copy())
+            var far = desk.far.copy()
+            var begins = false
+            for a in asks {
+                match a {
+                    Begin(s) => {
+                        begins = true
+                        far = Far { start: s.copy(), heard: s.sent.copy(), last: 0 }
+                    },
+                    Changed(n) => far.note(n),
+                    _ => {},
+                }
+            }
             match isolate_owned((desk, asks), work) {
                 ok(back) => desk = back,
                 err(p) => {
                     eprintln("A mistake in the server stopped a look at where players are, at {p.location}: {p.message}. Nobody is shown for ten minutes.")
-                    desk = Desk.new(self.states, dimensions, self.knows)
-                    // The changes went with it.
-                    for d in 0..dimensions.len() { desk.words.push(Word.Lost(d, now_ms() + LOST_FOR)) }
+                    desk = Desk.new(self.states, dimensions)
+                    desk.names = names
+                    desk.far = far
+                    // A whole file is asked for soon after, and says that all of this is lost.
+                    if begins { desk.words.push(Word.Begun(Begun { id: desk.far.start.id, run: desk.far.start.run, heard: desk.far.heard.copy(), last: desk.far.last, number: highest(desk.far.start.folder) + 1, size: none }, true, String())) }
+                    for d in dimensions { _ = desk.number_of(d.value.id) }
+                    for w in 0..desk.names.len() { desk.lose(w, now_ms()) }
                 },
             }
             var told = false
@@ -446,8 +643,23 @@ fn now_ms() -> i64 {
 }
 
 impl Desk {
-    fn new(states: Shared<States>, dimensions: List<Shared<Dimension>>, knows: bool) -> Desk {
-        return Desk { states: states.copy(), dimensions: dimensions.copy(), knows: knows, reader: Reader.new(states), volume: Volume.new(), unsaved: Unsaved.new(), wanted: Map(), chunks: Map(), words: [] }
+    fn new(states: Shared<States>, dimensions: List<Shared<Dimension>>) -> Desk {
+        return Desk {
+            states: states.copy(), dimensions: dimensions.copy(), reader: Reader.new(states), volume: Volume.new(), unsaved: Unsaved.new(), wanted: Map(), chunks: Map(), words: [],
+            names: [], lost: Map(), far: Far { start: Start { id: 0, folder: String(), run: 0, sent: Map(), knows: false }, heard: Map(), last: 0 }, settled_at: 0,
+        }
+    }
+
+    // The number of a dimension in `unsaved`, and of one there on the map, if it's on it.
+    fn number_of(mut self, name: String) -> usize {
+        if let w = self.names.position(|n| n == name) { return w }
+        self.names.push(name.copy())
+        return self.names.len() - 1
+    }
+
+    fn on_the_map(self, w: usize) -> usize? {
+        let name = self.names[w].copy()
+        return self.dimensions.position(|d| d.value.id == name)
     }
 
     // The tile that's up next, and when it is.
@@ -471,7 +683,11 @@ impl Desk {
 
     fn take(mut self, ask: Ask, now: i64) {
         match ask {
-            More(d) => self.dimensions.push(d.copy()),
+            More(d) => {
+                self.dimensions.push(d.copy())
+                let until = self.lost.get(self.number_of(d.value.id)) ?? 0
+                if until > now { self.words.push(Word.Lost(self.dimensions.len() - 1, until)) }
+            },
             Near(tiles) => {
                 var next = Map<(usize, i32, i32), Wanted>()
                 for t in tiles {
@@ -486,29 +702,150 @@ impl Desk {
                     trim()
                 }
             },
-            Changed(b) => {
-                let body = read_body(b) else return
-                let d = self.dimensions.position(|d| d.value.id == body.dimension) else return
-                if body.lost > 0 {
-                    self.lose(d, now)
-                    return
+            Changed(n) => {
+                self.far.note(n)
+                self.lay(n, now)
+            },
+            Begin(s) => self.begin(s, now),
+            Keep(number) => {
+                match self.keep(number, now) {
+                    ok(size) => self.words.push(Word.Made(number, some(size), String())),
+                    err(e) => self.words.push(Word.Made(number, none, e)),
                 }
-                let tiles = self.unsaved.take(d, b, body, self.knows, now)
-                for t in tiles {
-                    if let w = mut self.wanted.find(t) {
-                        if w.changed == 0 { w.changed = now }
-                    }
-                }
-                self.words.push(Word.Changed(tiles))
-                if self.unsaved.is_full() { self.lose(d, now) }
             },
         }
     }
 
-    // Nothing's known of a dimension until the game has saved it.
-    fn lose(mut self, d: usize, now: i64) {
-        self.unsaved.let_go(d)
-        self.words.push(Word.Lost(d, now + LOST_FOR))
+    // Lays a body of changes over what's saved.
+    fn lay(mut self, n: Note, now: i64) {
+        let body = read_body(n.body) else return
+        let w = self.number_of(body.dimension)
+        if body.lost > 0 {
+            self.lose(w, n.at)
+            return
+        }
+        let tiles = self.unsaved.take(w, n.body, body, self.far.start.knows, n.at)
+        if let d = self.on_the_map(w) {
+            var here: List<(usize, i32, i32)> = []
+            for t in tiles { here.push((d, t.1, t.2)) }
+            for t in here {
+                if let k = mut self.wanted.find(t) {
+                    if k.changed == 0 { k.changed = now }
+                }
+            }
+            self.words.push(Word.Changed(here))
+        }
+        if not self.unsaved.is_full() { return }
+        // Going through the saves takes a while, and they don't come that often.
+        if now - self.settled_at > LOOK_AGAIN { self.settle(now) }
+        if self.unsaved.is_full() { self.lose(w, now) }
+    }
+
+    // Nothing's known of a dimension until the game has saved it. The changes were lost `at` some time.
+    fn lose(mut self, w: usize, at: i64) {
+        self.unsaved.let_go(w)
+        let until = (at + LOST_FOR).max(self.lost.get(w) ?? 0)
+        self.lost.insert(w, until)
+        if let d = self.on_the_map(w) { self.words.push(Word.Lost(d, until)) }
+    }
+
+    // Starts over with a run of the game. By the time it's heard of, the world on the disk is the one it goes on from, also after
+    // a crash or a hot restart. So only what has come since then is laid over it.
+    fn begin(mut self, s: Start, now: i64) {
+        self.unsaved = Unsaved.new()
+        self.lost.clear()
+        self.far = Far { start: s.copy(), heard: Map(), last: 0 }
+        self.words.clear()
+        for k in mut self.wanted.values() {
+            k.made = 0
+            k.changed = 0
+        }
+        let found = read_back(s.folder, s.run)
+        for n in found.notes {
+            self.far.note(n)
+            self.lay(n, now)
+        }
+        self.far.last = found.last
+        var missing = false
+        for (name, (log, to)) in s.sent {
+            let (had, upto) = self.far.heard.get(name) ?? (0i64, 0i64)
+            if to == 0 or (had == log and upto >= to) { continue }
+            missing = true
+            self.far.heard.insert(name.copy(), (log, to))
+            let w = self.number_of(name)
+            self.lose(w, now)
+        }
+        let number = found.highest + 1
+        var size: u64? = none
+        var why = String()
+        match self.keep(number, now) {
+            ok(n) => size = some(n),
+            err(e) => why = e,
+        }
+        // It goes first, as it makes a clean start.
+        self.words.insert(0, Word.Begun(Begun { id: s.id, run: s.run, heard: self.far.heard.copy(), last: self.far.last, number: number, size: size }, missing, why))
+        trim()
+    }
+
+    // Makes the whole file with a number, and gives how long it is.
+    fn keep(mut self, number: u64, now: i64) -> u64 ! String {
+        self.settle(now)
+        var notes: List<Note> = []
+        // What was lost goes first, as whatever's known from before that goes with it.
+        for (w, until) in self.lost {
+            if until <= now { continue }
+            var b = head_of(2, self.names[w], until - LOST_FOR)
+            put_u64_le(mut b, 1)
+            notes.push(Note { number: 0, at: until - LOST_FOR, log: 0, to: 0, body: b })
+        }
+        notes.extend(self.unsaved.notes(self.names))
+        for (name, (log, to)) in self.far.heard {
+            var b = head_of(1, name, now)
+            put_u32_le(mut b, 0)
+            notes.push(Note { number: 0, at: now, log: log, to: to, body: b })
+        }
+        return try write_whole(self.far.start.folder, number, self.far.start.run, self.far.last, notes)
+    }
+
+    // Lets go of what the game has saved, near players or not.
+    fn settle(mut self, now: i64) {
+        self.settled_at = now
+        let begun = unsafe { Instant.now() }
+        let changed = self.unsaved.changed()
+        var due: List<(usize, usize, i32, i32)> = []
+        // Those that haven't been written since are only worth a look if there's time.
+        var last: List<(usize, usize, i32, i32)> = []
+        for w in 0..self.names.len() {
+            let d = self.on_the_map(w) else continue
+            var wanted: List<(i32, i32)> = []
+            var first: List<i64> = []
+            for (at, whose, x, z) in changed {
+                if whose != w { continue }
+                wanted.push((x, z))
+                first.push(at)
+            }
+            // The heads of the files say which chunks aren't worth reading.
+            for (i, saved) in written(self.dimensions[d].value.folder, wanted).enumerate() {
+                if saved == 0 or now - first[i] <= SETTLED { continue }
+                let one = (d, w, wanted[i].0, wanted[i].1)
+                if i64(saved) * 1000 > first[i] { due.push(one) } else if now - first[i] > LATE { last.push(one) }
+            }
+        }
+        due.extend(last)
+        var i: usize = 0
+        while i < due.len() and unsafe { Instant.now() }.nanos_since(begun) < SETTLING {
+            let (d, w, _, _) = due[i]
+            var some_of_them: List<(i32, i32)> = []
+            while i < due.len() and due[i].0 == d and some_of_them.len() < AT_ONCE {
+                some_of_them.push((due[i].2, due[i].3))
+                i += 1
+            }
+            var none_held: List<Shared<Chunk>?> = []
+            for _ in some_of_them { none_held.push(none) }
+            let got = self.reader.chunks(self.dimensions[d].value.folder, some_of_them, none_held)
+            _ = self.reader.take_notes()
+            for (k, c) in got.chunks.enumerate() { _ = self.unsaved.settle(w, some_of_them[k].0, some_of_them[k].1, c.value, now) }
+        }
     }
 
     // Lets go of the chunks no tile that's wanted is made of.
@@ -546,8 +883,9 @@ impl Desk {
             w.marks = marks
         }
         var chunks: List<Shared<Chunk>> = []
+        let number = self.number_of(dimension.value.id)
         for (i, c) in got.chunks.enumerate() {
-            chunks.push(if let new = self.unsaved.over(d, wanted[i].0, wanted[i].1, c.value, now) { Shared(new) } else { c.copy() })
+            chunks.push(if let new = self.unsaved.over(number, wanted[i].0, wanted[i].1, c.value, now) { Shared(new) } else { c.copy() })
         }
         let shape = dimension.value.shape
         let roof: i32? = if shape.sky { none } else { some(shape.roof) }

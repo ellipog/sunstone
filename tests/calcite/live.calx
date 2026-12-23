@@ -7,6 +7,8 @@
 //     restarts  loading the plugin again, a hot restart, the map's server killed, and then the game
 //     pause     an empty server that has paused: the map stays, and ends once the game is gone
 //     map       /map, /map signout, and a permission that's taken away
+//     roofs     someone under a roof the game hasn't saved, with saving turned off, while the map's server is killed, starts for
+//               a new setting and is killed in the middle of a burst, and while the game crashes and starts again
 //     empty     a folder with nothing in it but the plugin: the world is made and the jar fetched
 //     hello     what the plugin says of the game, after a reload and after a hot restart. It takes RECORDER too
 //     page      the page in two browsers: signing in, following someone who hides, a hot restart, and losing a permission. It
@@ -142,7 +144,7 @@ impl Game {
     }
 
     // The map's server outlives the game by a minute, so it's ended here as well.
-    fn end(own self, tally: own Check) {
+    fn end(own self, tally: own Check, has_crashed: bool = false) {
         var g = self
         var c = tally
         let (map_server, _) = g.run_json()
@@ -152,8 +154,8 @@ impl Game {
         _ = g.server.wait()
         _ = g.bots.wait()
         if map_server > 1 { if let left = attach(u32.wrap(map_server)) { if let err(_) = left.kill() {} } }
-        let faults = log_of(path.join(g.folder, "run.log")).lines().filter(|l| (l.contains("fault") and not l.contains("Default")) or l.contains("disabled") or l.contains("panic"))
-        c.is("the plugin had no faults", faults.is_empty() and not exists(path.join(g.folder, "crash-reports")), faults.join(" | "))
+        let faults = log_of(path.join(g.folder, "run.log")).lines().filter(|l| (l.contains("fault") and not l.contains("Default")) or (l.contains("disabled") and not l.contains("saving is now disabled")) or l.contains("panic"))
+        c.is("the plugin had no faults", faults.is_empty() and (has_crashed or not exists(path.join(g.folder, "crash-reports"))), faults.join(" | "))
         let own_log = log_of(path.join(g.folder, "plugins/sunstone/log.txt"))
         c.is("the map had no errors", not own_log.contains("error:") and not own_log.contains("mistake"), own_log)
         println("{c.good} checks held, {c.bad} didn't")
@@ -224,6 +226,7 @@ fn main() ! Error {
         "restarts" => try restarts(a),
         "pause" => try pause(a),
         "map" => try map(a),
+        "roofs" => try roofs(a),
         "show" => try show(a),
         "burst" => try burst(a),
         "history" => try history(a),
@@ -510,6 +513,7 @@ fn restarts(a: List<String>) ! Error {
     c.is("the map's server ends once the game is gone", waits_for(|| if let left = attach(u32.wrap(pid)) { not left.running() } else { true }, 75000))
     println("        after {unsafe { Instant.now() }.secs_since(killed):.0} s")
     c.is("and leaves no word that it's there", g.run_json() == (0, 0))
+    c.is("nor what wasn't saved", not exists(path.join(g.folder, "plugins/sunstone/unsaved")))
     g.end(c)
 }
 
@@ -1029,6 +1033,93 @@ fn shows_boards(page: mut Tab, file: String, purple: bool, red: bool) -> bool {
 
 fn has_ended(g: Game, cookie: String) -> bool {
     return if let ok(r) = ask("GET", "{g.url()}/signin", [("Cookie", cookie.copy())]) { r.status == 204 } else { false }
+}
+
+// Waits for another map's server than the one with this process ID, and until it's ready.
+fn another(g: Game, pid: i64) -> bool {
+    return waits_for(|| g.run_json().0 != pid and g.run_json().0 != 0, 30000) and g.up()
+}
+
+fn roofs(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up", g.up())
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    // Nothing is saved from here on, so what the map knows of the roof it knows from the plugin alone.
+    try g.console("save-off")
+    try g.console("gamerule max_block_modifications 1000000")
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (x, z) = (f64.parse(where[0])!, f64.parse(where[2])!)
+    let (bx, bz) = (i32.saturate(x.floor()), i32.saturate(z.floor()))
+    let house = "fill {bx - 6} 149 {bz - 6} {bx + 6} 153 {bz + 6}"
+    let roof = "fill {bx - 6} 153 {bz - 6} {bx + 6} 153 {bz + 6}"
+    try g.console("{house} minecraft:stone hollow")
+    try g.console("{roof} minecraft:air")
+    try g.console("tp Ann {x} 150 {z}")
+    var visitor = Watch.on(try g.listen())
+    c.is("visitors see her in a house without a roof", visitor.until("Ann", true, 10000) != none)
+    // Staff see her under the roof too. Without that nobody could tell someone who's hidden from someone who isn't on.
+    try g.console("op Ann")
+    wait(1500)
+    let cookie = try g.sign_in("Ann")
+
+    let settings = path.join(g.folder, "plugins/sunstone/sunstone.toml")
+    for how in ["killed", "started for a new setting", "killed in the middle of a burst", "there while the game crashes", "there through a hot restart"] {
+        try g.console("{roof} minecraft:stone")
+        c.is("under a roof that isn't saved she's gone", visitor.until("Ann", false, 8000) != none)
+        let (pid, _) = g.run_json()
+        let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+        match how {
+            "started for a new setting" => try write_text(settings, log_of(settings).replace("threads = 2", "threads = 1")),
+            "there while the game crashes" => {
+                // The one the supervisor runs, and not the supervisor.
+                let o = try Command.new("pgrep").args(["-P", "{g.server.id()}"]).output()
+                let game = u32.parse(((String.from_utf8(o.stdout.copy()) ?? String()).lines()[0]).trim())!
+                try attach(game)!.kill()
+                c.is("the game is started again", g.until("run.log", "Done (", 60000, starts))
+                try g.console("save-off")
+                // A bot doesn't know how to wait for that, as a player's game does, so it joins again.
+                let ins = log_of(path.join(g.folder, "bots.log")).split("Ann is in").len()
+                try g.bot("join Ann")
+                c.is("Ann is back, where she was", g.until("bots.log", "Ann is in", 20000, ins))
+            },
+            "there through a hot restart" => {
+                try g.console("restart")
+                c.is("the game goes on in another process", g.until("run.log", "Done (", 60000, starts))
+                try g.console("save-off")
+            },
+            _ => {
+                if how.contains("burst") {
+                    // Three times 60,000 blocks and more, some way off.
+                    for kind in ["granite", "diorite", "granite"] { try g.console("fill {bx + 20} 160 {bz - 32} {bx + 83} 175 {bz + 31} minecraft:{kind}") }
+                    wait(120)
+                }
+                try attach(u32.wrap(pid))!.kill()
+            },
+        }
+        if how.starts_with("there") { c.is("the map is there", g.up(30000)) } else { c.is("another one is started once it's {how}", another(g, pid)) }
+        visitor = Watch.on(try g.listen())
+        var trusted = Watch.on(try g.listen(cookie))
+        c.is("  staff see that she's there", trusted.until("Ann", true, 15000) != none)
+        // As long as she isn't told of, there's nothing to wait for but time.
+        c.is("  and she's never shown, with the map's server {how}", visitor.until("Ann", true, 8000) == none and not visitor.all.any(|t| t.contains("Ann")), visitor.all.join(" | "))
+        try g.console("{roof} minecraft:air")
+        let took = visitor.until("Ann", true, 10000)
+        c.is("  until the roof is gone", took != none)
+        c.is("  and she was there for staff all along", trusted.find("Ann") != none and not trusted.all.any(|t| not t.contains("Ann") and t != trusted.all[0]))
+        println("        after {took ?? 0} ms")
+    }
+    let its_log = log_of(path.join(g.folder, "plugins/sunstone/log.txt"))
+    c.is("nothing was missing", not its_log.contains("doesn't know all") and not its_log.contains("had no room") and not its_log.contains("can't write down"), its_log)
+    let kept = path.join(g.folder, "plugins/sunstone/unsaved")
+    c.is("what isn't saved yet is written down", exists(kept) and not (try list(kept)).is_empty())
+    let (pid, _) = g.run_json()
+    try g.console("save-on")
+    try g.console("stop")
+    c.is("the map's server ends once the game has stopped", waits_for(|| if let left = attach(u32.wrap(pid)) { not left.running() } else { true }, 90000))
+    c.is("and takes that away", not exists(kept))
+    g.end(c, has_crashed: true)
 }
 
 fn may_see(g: Game, cookie: String) -> bool {

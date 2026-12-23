@@ -29,6 +29,8 @@ The past is what's there now with the changes since taken back. For each place:
 
 So it doesn't matter when the game saved a chunk. A change that isn't saved yet is in the record, and one that's saved is in both.
 
+**What comes twice is written once.** If the map's server ends before the plugin has its answer, the next one gets the same changes again, and the record may have them or not. So it's told that they may be there, and at each place it leaves out those up to the one that left what the record says is there. Without that, a change wouldn't follow from itself, and its place would have no past.
+
 **What doesn't fit is shown as it is now.** A place's changes must follow from each other, and the last must have left what's in the file, once the game has saved the chunk since or loaded it anew. If not, something is missing: changes were lost, the game crashed, the world was edited, or a backup was put back. Then that one block is as it is now at every time, and nothing that's only seen past it is shown as it was.
 
 **A world from a backup** is noticed ten seconds after the start. Up to 160 tiles are held against the world, first those that changed last. If more than one block in 25 isn't what the record left, the console says so, with the time of the earliest.

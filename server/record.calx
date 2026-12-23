@@ -11,7 +11,7 @@ import std.json.{Json, parse}
 import std.path
 import server.ledger.{Book, Change, Draft, Entry, HIGHEST, LOWEST, Loss, Namer, Spot, bind, frame, journal_head, open_book, place_in, read_journal, state_named, tidy, tile_key, tile_of}
 import server.past.{Kin}
-import server.places.{CHANGE, read_body}
+import server.places.{Body, CHANGE, read_body}
 import server.states.{States, UNKNOWN}
 
 /// How many changes are bound into a book at once, and how long a journal gets, in bytes. A day of them is bound too,
@@ -48,6 +48,13 @@ pub fn loss_of(dimension: String, time: i64) -> List<u8> {
     put_i64_le(mut b, time)
     put_i64_le(mut b, 1)
     return b
+}
+
+// The change with a number in a body: where it is, and the states before and after.
+fn change_in(b: List<u8>, body: Body, k: usize) -> (i32, i32, i32, u16, u16) {
+    let at = body.from + k * CHANGE
+    let (before, after) = (u32_le(b, at + 12), u32_le(b, at + 16))
+    return (i32_le(b, at), i32_le(b, at + 4), i32_le(b, at + 8), if before < 65535 { u16.wrap(before) } else { UNKNOWN }, if after < 65535 { u16.wrap(after) } else { UNKNOWN })
 }
 
 /// What's to be bound into a book, for the thread that does it.
@@ -324,8 +331,9 @@ impl Record {
     }
 
     /// Takes in a body, and gives the tiles that changed. `now` is this machine's time, and `running` for how many
-    /// milliseconds the program has run, which no clock that's set can change.
-    pub fn take(mut self, b: List<u8>, running: i64) -> List<u64> {
+    /// milliseconds the program has run, which no clock that's set can change. If some of it `may_be_known`, what's here already
+    /// is left out: a change that's there twice doesn't follow from itself, and its place would have no past any more.
+    pub fn take(mut self, b: List<u8>, running: i64, may_be_known: bool = false) -> List<u64> {
         let body = read_body(b) else return []
         self.follow_clock(minute_of(body.time), running)
         let d = self.number_of(body.dimension)
@@ -334,12 +342,14 @@ impl Record {
             if is_loss or body.count > 0 { self.lose(d) }
             return []
         }
+        let known = if may_be_known { self.known_of(d, b, body) } else { Map<(u64, u32), usize>() }
         var out: List<u64> = []
         for k in 0..body.count {
-            let at = body.from + k * CHANGE
-            let (x, y, z) = (i32_le(b, at), i32_le(b, at + 4), i32_le(b, at + 8))
-            let (before, after) = (u32_le(b, at + 12), u32_le(b, at + 16))
-            let key = self.add(d, x, y, z, if before < 65535 { u16.wrap(before) } else { UNKNOWN }, if after < 65535 { u16.wrap(after) } else { UNKNOWN }) else continue
+            let (x, y, z, before, after) = change_in(b, body, k)
+            if may_be_known {
+                if let last = known.get((tile_key(d, x >> 6, z >> 6), place_in(x, y, z))) { if k <= last { continue } }
+            }
+            let key = self.add(d, x, y, z, before, after) else continue
             if out.is_empty() or out[out.len() - 1] != key { out.push(key) }
         }
         if self.count > MOST { self.give_up() }
@@ -402,6 +412,30 @@ impl Record {
         if minute == self.last { return }
         self.last = self.last.max(minute)
         self.fresh.clear()
+    }
+
+    // For each place in a body that the record has some changes of already, which is the last of them. That's the one that left
+    // what the record says is there, unless the first in the body goes on from that. What's written last isn't in a book yet.
+    fn known_of(self, d: usize, b: List<u8>, body: Body) -> Map<(u64, u32), usize> {
+        var last = Map<u64, Map<u32, u16>>()
+        var met = Map<(u64, u32), bool>()
+        var out = Map<(u64, u32), usize>()
+        for k in 0..body.count {
+            let (x, y, z, was, is) = change_in(b, body, k)
+            let (before, after) = (self.kin.look(was), self.kin.look(is))
+            if before == after or y < LOWEST or y > HIGHEST { continue }
+            let (key, place) = (tile_key(d, x >> 6, z >> 6), place_in(x, y, z))
+            if not last.contains(key) {
+                var left = Map<u32, u16>()
+                for c in self.recent(key) { left.insert(c.place, c.after) }
+                last.insert(key, left)
+            }
+            let left = last[key].get(place) else continue
+            let goes_on = met.get((key, place)) ?? (before == left)
+            met.insert((key, place), goes_on)
+            if not goes_on and after == left { out.insert((key, place), k) }
+        }
+        return out
     }
 
     fn touch(mut self, key: u64, minute: u32) {

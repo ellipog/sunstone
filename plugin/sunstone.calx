@@ -4,7 +4,7 @@
 /// A plugin remembers nothing from one call to the next and has 10 ms a tick for all it does. So what has to be
 /// remembered is in records the game keeps, and whatever could take long happens in the map's server.
 import calcite.abi
-import calcite.{AbiError, AsyncOp, CALL_KIND_ASYNC, CAP_ACTION_AUDIT, CAP_NET_HTTP, CAP_WEB, FEATURE_WEB, GAME_MODE_SPECTATOR, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Player, RegionCtx, STATUS_CONFLICT, STATUS_NOT_FOUND, Uuid, World}
+import calcite.{AbiError, AsyncOp, CALL_KIND_ASYNC, CAP_ACTION_AUDIT, CAP_NET_HTTP, CAP_WEB, FEATURE_WEB, GAME_MODE_SPECTATOR, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Player, RegionCtx, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Uuid, World}
 import calcite.attrs.{Access, Owner, every, export_fn, export_service, io, nbt, on, permission, plugin, save, service_fn, session}
 import calcite.kit.{CommandInput, Event, IoResult, Part, PartTargets, Text, TickCtx, command_spec, from_bytes, is_command, log, reply, result, tell, to_bytes, u64_le}
 import care.{PAUSES, STEADY, Stopwatch, end, has_world, is_alive, key, last_words, let_go, now_ms, own_pid, running, settings, start, starting, world_folder}
@@ -115,6 +115,15 @@ pub struct Watched {
     /// Whether the last body arrived, and how many changes this machine reads at a time without hurrying.
     pub sure: bool = false
     pub page: i32 = 16384
+    /// The number of the change after the last that the map's server has said it has, which a new one is told of. And whether
+    /// this one has had all there was to tell since it said hello.
+    pub heard: i64 = 0
+    pub fresh: bool = false
+    /// How many went without an answer and can't be read again, and the number of the change after them. The map's server may
+    /// have them all the same, so it's asked. And whether that's what is on its way.
+    pub unsure: i64 = 0
+    pub unsure_to: i64 = 0
+    pub asks: bool = false
 }
 
 @session(per: Owner.Global)
@@ -266,7 +275,8 @@ pub fn beat(ctx: GlobalCtx) ! AbiError {
     if s.port != 0 {
         if let err(e) = hear(ctx, mut s, mut mail) { tell_once(ctx, mut s, "The map's server can't be heard: {e.name()}.") }
         if s.greeted {
-            if b.n % TELL == 2 { if let err(e) = tell_players(ctx, mut s, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the players: {e.name()}.") } }
+            // Someone may have built a roof while there was no map, so those changes go first.
+            if b.n % TELL == 2 and s.worlds.all(|w| w.fresh) { if let err(e) = tell_players(ctx, mut s, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the players: {e.name()}.") } }
             if let err(e) = pass_on(ctx, mut s, mut mail, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the blocks that change: {e.name()}.") }
         }
     }
@@ -390,6 +400,7 @@ fn hear(ctx: GlobalCtx, s: mut State, mail: mut Mail) ! AbiError {
             s.hello = 0
             s.greeted = arrived
             s.refused = if arrived { 0 } else { s.refused + 1 }
+            for w in mut s.worlds { w.fresh = false }
             say(ctx, said)
             if arrived { try open_door(ctx, mut s) }
         }
@@ -513,9 +524,12 @@ fn look_after(ctx: GlobalCtx, s: mut State, now: i64) ! AbiError {
         s.greeted = false
     }
     if not s.greeted and s.hello == 0 {
-        // The game doesn't say its version to plugins yet. The world does, and the map's server reads that.
+        // Some builds of Calcite don't say the game's version to plugins. The world does, and the map's server reads that.
         let version = if let ok(v) = ctx.server_game_version() { v } else { String() }
-        let body = "\{\"version\":{quoted(version)},\"server\":\{\"pid\":{s.game}\},\"started\":{s.started},\"settings\":{quoted(s.settings)}\}"
+        // How far the changes have come, so that a new one notices if any of them are missing in what the last one kept.
+        var far: List<String> = []
+        for w in s.worlds { if w.heard > 0 { far.push("{quoted(w.name)}:\{\"log\":{w.world},\"to\":{w.heard}\}") } }
+        let body = "\{\"version\":{quoted(version)},\"server\":\{\"pid\":{s.game}\},\"started\":{s.started},\"changes\":\{{far.join(",")}\},\"settings\":{quoted(s.settings)}\}"
         s.hello = i64.wrap((try post_json(ctx, s.port, "hello", body, DELIVERED)).raw)
     }
     try watch_worlds(ctx, mut s)
@@ -679,9 +693,13 @@ fn fell_short(w: mut Watched) {
     w.op = 0
     w.from = w.kept
     w.sure = false
-    w.lost += w.gone
+    if w.gone > 0 {
+        w.unsure += w.gone
+        w.unsure_to = w.kept
+    }
     w.gone = 0
     w.telling = 0
+    w.asks = false
 }
 
 fn pass_on(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64, now: i64) ! AbiError {
@@ -697,17 +715,28 @@ fn pass_on(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64, now: i64) ! Abi
                     // Only while there's more of the same burst. The next one starts with a single page again.
                     w.sure = w.more
                     w.gone = 0
+                    if w.asks { w.unsure = 0 } else if w.telling == 0 { w.heard = w.then }
+                    w.asks = false
                     w.lost -= w.telling
                     w.telling = 0
+                    if not w.more and w.lost == 0 and w.unsure == 0 { w.fresh = true }
                 } else {
                     fell_short(mut w)
-                    w.wait = now + 1000
+                    w.wait = now + 500
+                    // It goes by another run of the game, so it has to hear which one this is.
+                    if (said.get("again") ?? Json.Null).as_bool() == some(true) { s.greeted = false }
                 }
             }
         }
         // A few times a second is often enough, unless many are waiting.
-        if w.op == 0 and now >= w.wait and (w.more or w.lost > 0 or n % TELL == 3) and begun.gone() < READING {
+        if w.op == 0 and now >= w.wait and (w.more or w.lost > 0 or w.unsure > 0 or not w.fresh or n % TELL == 3) and begun.gone() < READING {
             if let err(e) = send_changes(ctx, s.port, s.started, mut w, now, begun) {
+                // A dimension that isn't loaded any more is watched anew if it comes back.
+                if e.code == STATUS_NOT_FOUND or e.code == STATUS_STALE_HANDLE {
+                    w.world = 0
+                    s.worlds[i] = w
+                    continue
+                }
                 w.wait = now + 5000
                 s.worlds[i] = w
                 fail e
@@ -715,18 +744,23 @@ fn pass_on(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64, now: i64) ! Abi
         }
         s.worlds[i] = w
     }
+    s.worlds.retain(|w| w.world != 0)
 }
 
 fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, now: i64, begun: Stopwatch) ! AbiError {
     let name = w.name.to_bytes()
     let kind = "application/octet-stream"
-    if w.lost > 0 {
+    if w.unsure > 0 or w.lost > 0 {
+        // Those that may have arrived go before anything newer does, or that would seem to say that they did.
+        let asks = w.unsure > 0
         var body: List<u8> = [2, u8.wrap(name.len())]
         body.extend(name)
         put_u64_le(mut body, u64.wrap(now))
-        put_u64_le(mut body, u64.wrap(w.lost))
-        w.op = i64.wrap((try post(ctx, port, "changes", kind, body, DELIVERED)).raw)
-        w.telling = w.lost
+        put_u64_le(mut body, u64.wrap(if asks { w.unsure } else { w.lost }))
+        let upto = if asks { "&to={w.unsure_to}&log={w.world}" } else { String() }
+        w.op = i64.wrap((try post(ctx, port, "changes?run={run}{upto}", kind, body, DELIVERED)).raw)
+        w.asks = asks
+        w.telling = if asks { 0 } else { w.lost }
         w.then = w.from
         w.kept = w.from
         w.gone = 0
@@ -785,6 +819,7 @@ fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, now: i64, b
     w.more = waiting > 0
     if changes.is_empty() {
         w.from = at
+        if not w.more and w.lost == 0 and w.unsure == 0 { w.fresh = true }
         return
     }
     let tick = try ctx.server_tick()
@@ -793,7 +828,7 @@ fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, now: i64, b
     put_u64_le(mut body, u64.wrap(now - (tick - last).max(0) * 50))
     put_u32_le(mut body, u32.wrap(changes.len() / 20))
     body.extend(changes)
-    w.op = i64.wrap((try post(ctx, port, "changes?from={begins}&to={at}&run={run}", kind, body, DELIVERED)).raw)
+    w.op = i64.wrap((try post(ctx, port, "changes?from={begins}&to={at}&run={run}&log={w.world}", kind, body, DELIVERED)).raw)
     w.then = at
     w.kept = kept
     w.gone = gone

@@ -9,7 +9,7 @@ import std.fs.{metadata, read_text, remove_dir_all, separator, temp_dir, write_t
 import std.json.{Json, parse}
 import server.mobs.{spot_of}
 import server.people.{People, Person, Rules, is_picture, picture_of, plain_skin, read_people}
-import server.places.{Seen, Unsaved, read_body, without_first}
+import server.places.{Heard, Numbers, Seen, Unsaved, read_body, without_first}
 import server.sessions.{MORE_FOR, May, Player, SESSION_FOR, Sessions, TOKEN_FOR}
 import server.settings.{FIRST, Settings}
 import server.skins.{is_skin}
@@ -379,8 +379,42 @@ fn changes_are_let_go_of_once_the_save_has_them() {
     // Saved with the stone in it, some time later.
     var saved = Ground.new()
     saved.put(5, y, 5, "stone")
-    let after = saved.chunks(states, 0, 0)[7].value.copy()
+    var after = saved.chunks(states, 0, 0)[7].value.copy()
+    after.saved = u32.wrap(NOW / 1000 + 5)
+
     assert(u.over(0, 0, 0, after, NOW + 40000) == none and u.over(0, 0, 0, c, NOW + 40000) == none, "it's still kept")
+}
+
+fn blocks(b: List<u8>) -> usize {
+    return if b.is_empty() { 0 } else { read_body(b)!.count }
+}
+
+@test
+fn a_body_that_comes_twice_is_taken_once() {
+    let ten = body([((1, 1, 1), 5), ((2, 1, 1), 5), ((3, 1, 1), 5), ((4, 1, 1), 5), ((5, 1, 1), 5), ((6, 1, 1), 5), ((7, 1, 1), 5), ((8, 1, 1), 5), ((9, 1, 1), 5), ((10, 1, 1), 5)])
+    let b = read_body(ten)!
+    var h = Heard.new()
+    assert(not h.has_some(b, Numbers {}) and not h.has_some(b, Numbers { from: some(1), to: some(11) }))
+    // With no numbers it's taken as it is, as often as it comes.
+    for _ in 0..2 { assert(h.new_in(ten, b, Numbers {}) == ten) }
+    assert(h.new_in(ten, b, Numbers { from: some(1), to: some(11) }) == ten and h.new_in(ten, b, Numbers { from: some(1), to: some(11) }).is_empty())
+    // Some of the next one has come before, and none of the one after that, nor of another log's.
+    assert(h.has_some(b, Numbers { from: some(10), to: some(16) }) and not h.has_some(b, Numbers { from: some(11), to: some(21) }) and not h.has_some(b, Numbers { from: some(1), to: some(11), log: 2 }))
+    // Half of it is new, and that's the later half.
+    let half = h.new_in(ten, b, Numbers { from: some(6), to: some(16) })
+    assert(blocks(half) == 5 and half[half.len() - 100..].copy() == ten[ten.len() - 100..].copy())
+    // Something else was counted too, so nobody knows which are new.
+    assert(blocks(h.new_in(ten, b, Numbers { from: some(10), to: some(40) })) == 10 and h.new_in(ten, b, Numbers { from: some(10), to: some(40) }).is_empty())
+    // A dimension that's loaded again counts from the start.
+    assert(blocks(h.new_in(ten, b, Numbers { from: some(1), to: some(11), log: 2 })) == 10 and h.new_in(ten, b, Numbers { from: some(1), to: some(11), log: 2 }).is_empty())
+    // Those that went without an answer are lost only if they aren't here.
+    var gone: List<u8> = [2, 19]
+    gone.extend("minecraft:overworld".to_bytes())
+    put_u64_le(mut gone, u64.wrap(NOW))
+    put_u64_le(mut gone, 3)
+    let l = read_body(gone)!
+    assert(h.new_in(gone, l, Numbers { to: some(11), log: 2 }).is_empty() and h.new_in(gone, l, Numbers { to: some(12), log: 2 }) == gone and h.new_in(gone, l, Numbers {}) == gone)
+    assert(h.new_in(gone, l, Numbers { to: some(5), log: 3 }) == gone, "another log's say nothing of this one")
 }
 
 @test

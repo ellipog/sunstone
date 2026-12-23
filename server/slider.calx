@@ -99,9 +99,10 @@ impl Slider {
 
     // What there is to know. None of these takes longer the more there is.
 
-    /// Takes in the body of a `/link/changes`. This is all there is to call for one.
-    pub fn changed(mut self, body: own List<u8>) {
-        self.out.send(Message.Changed(body))
+    /// Takes in the body of a `/link/changes`, and whether some of it may be in the record already, as when the last server
+    /// ended before it had answered. This is all there is to call for one.
+    pub fn changed(mut self, body: own List<u8>, may_be_known: bool) {
+        self.out.send(Message.Changed(body, may_be_known))
     }
 
     /// Takes in what a `/link/hello` says, which may be the same again: whether the game's numbers for block states are the

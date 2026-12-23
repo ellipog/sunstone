@@ -13,7 +13,7 @@ import std.process.{Command, Output, Stdio, exit, output_all}
 import std.thread
 import tiles.{ask}
 
-const PARTS: [str; 25] = ["farm", "kept", "again", "looked", "drawn", "sides", "traps", "heights", "pockets", "halls", "nether", "events", "entities", "scramble", "live", "world", "levels", "paths", "ready", "timing", "ahead", "lists", "waits", "drift", "players"]
+const PARTS: [str; 26] = ["roofs", "farm", "kept", "again", "looked", "drawn", "sides", "traps", "heights", "pockets", "halls", "nether", "events", "entities", "scramble", "live", "world", "levels", "paths", "ready", "timing", "ahead", "lists", "waits", "drift", "players"]
 // The four regions around 0, 0.
 const CORNERS: [(i32, i32); 4] = [(0, 0), (-32, -32), (0, -32), (-32, 0)]
 
@@ -45,7 +45,6 @@ fn main() ! Error {
 
     // These start servers of their own, and only one can have the port.
     for p in ["sides", "traps", "heights", "pockets", "halls", "nether"] {
-
         try t.note(p, try Command.new("{bin}/{p}").args([server.copy(), jar.copy(), blocks.copy(), "{out}/{p}", port.copy()]).output())
     }
     try t.note("events", try Command.new("{bin}/events").args([server.copy(), jar.copy(), blocks.copy(), world.copy(), "{out}/events", port.copy()]).output())
@@ -95,6 +94,7 @@ fn main() ! Error {
     }
 
     try t.note("players", try Command.new("{bin}/players").args([server.copy(), jar.copy(), world.copy(), "{out}/players"]).output())
+    try t.note("roofs", try Command.new("{bin}/roofs").args([server.copy(), jar.copy(), blocks.copy(), "{out}/roofs"]).output())
 
     if not t.waiting.is_empty() { println("Not checked yet: {t.waiting.join("; ")}.") }
     println("{t.found.len()} checks found something{if t.found.is_empty() { String() } else { ": {t.found.join(", ")}" }}. What each said is in {out}.")

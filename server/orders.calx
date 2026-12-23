@@ -11,8 +11,8 @@ import server.record.{Bound}
 pub enum Message {
     /// Whether the game's numbers for block states are the table's, and when it loaded the world, in milliseconds.
     Hello(bool, i64)
-    /// The body of a `/link/changes`.
-    Changed(List<u8>)
+    /// The body of a `/link/changes`, and whether some of it may be in the record already.
+    Changed(List<u8>, bool)
     /// Chunks of a region were saved: the dimension's number, the region, and their places in it.
     Saved(usize, i32, i32, List<u16>)
     /// There's one more dimension, which goes last.

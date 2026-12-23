@@ -1,0 +1,237 @@
+/// What's written down of the changes the game may not have saved yet: that it's read back as it was, that nothing after a gap
+/// or a break is, and that a change is let go of only once the save surely has it. From the project's folder:
+///
+///     calx test tests/journal.calx
+module tests.journal
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
+import std.env.{os}
+import std.fs.{exists, list, make_dir, metadata, read, remove_dir, remove_dir_all, remove_file, temp_dir, write}
+import server.chunk.{Chunk}
+import server.journal.{Begun, Found, Journal, Note, clear, highest, read_back, write_whole}
+import server.places.{Unsaved, read_body}
+import server.states.{States, UNKNOWN}
+import tests.ground.{GROUND, Ground, table}
+
+const RUN: i64 = 1799999000000
+const NOW: i64 = 1800000000000
+
+fn body(changes: List<((i32, i32, i32), u32)>) -> List<u8> {
+    var b: List<u8> = [1, 19]
+    b.extend("minecraft:overworld".to_bytes())
+    put_i64_le(mut b, NOW)
+    put_u32_le(mut b, u32.wrap(changes.len()))
+    for ((x, y, z), after) in changes {
+        for v in [x, y, z] { put_i32_le(mut b, v) }
+        put_u32_le(mut b, 0)
+        put_u32_le(mut b, after)
+    }
+    return b
+}
+
+fn begun(number: u64, last: u64, size: u64?) -> Begun {
+    return Begun { id: 1, run: RUN, heard: Map(), last: last, number: number, size: size }
+}
+
+// A new run's journal, with an empty whole file.
+fn fresh(dir: String) -> Journal {
+    let size = write_whole(dir, 1, RUN, 0, [])!
+    return Journal.go_on(dir, begun(1, 0, some(size)), NOW)
+}
+
+fn numbers(f: Found) -> List<u64> { return f.notes.map(|n| n.number) }
+
+@test
+fn what_is_written_is_read_back() {
+    let dir = "{temp_dir()!}/unsaved"
+    var j = fresh(dir)
+    var all: List<Note> = []
+    for i in 0..5 { all.push(j.add(7, i64(i) * 10 + 10, body([((i, 64, 0), 1), ((0, 64, i), 2)]), NOW + i64(i))) }
+    // It's there before the one that sent it is told so, and whatever becomes of this program.
+    let f = read_back(dir, RUN)
+    assert(f.notes == all and f.last == 5 and f.highest == 1)
+    // Another run of the game has nothing here.
+    let other = read_back(dir, RUN + 1)
+    assert(other.notes.is_empty() and other.last == 0 and other.highest == 1)
+    assert(read_back("{dir}/nowhere", RUN).highest == 0)
+    if os() != "windows" {
+        assert(metadata(dir)!.mode & 0o777 == 0o700, "others may look in it")
+        for name in list(dir)! { assert(metadata("{dir}/{name}")!.mode & 0o777 == 0o600, "others may read {name}") }
+    }
+    j.shut()
+    clear(dir)
+    assert(not exists(dir))
+}
+
+@test
+fn one_that_was_cut_off_or_broken_ends_it() {
+    let dir = "{temp_dir()!}/unsaved"
+    var j = fresh(dir)
+    for i in 0..4 { _ = j.add(7, i64(i) + 1, body([((i, 64, 0), 1)]), NOW) }
+    j.shut()
+    let file = "{dir}/1.new"
+    let good = read(file)!
+    let each = (good.len() - 36) / 4
+    for n in 0..good.len() {
+        write(file, good[..n].copy())!
+        let whole = if n < 36 { 0usize } else { (n - 36) / each }
+        assert(read_back(dir, RUN).notes.len() == whole, "{n} bytes")
+        var bad = good.copy()
+        bad[n] = bad[n] ^ 0x10
+        write(file, bad)!
+        // Whichever byte is wrong, what comes before it still holds, and nothing after it does.
+        let f = read_back(dir, RUN)
+        assert(f.notes.len() == (if n < 36 { 0 } else { (n - 36) / each }), "byte {n}: {f.notes.len()}")
+        assert(f.last == u64(f.notes.len()))
+    }
+    write(file, good)!
+    // Without its whole file there's no telling what's missing.
+    let first = "{dir}/1.whole"
+    let start = read(first)!
+    for n in 0..start.len() {
+        write(first, start[..n].copy())!
+        assert(read_back(dir, RUN).notes.is_empty(), "{n} bytes")
+        var bad = start.copy()
+        bad[n] = bad[n] ^ 0x10
+        write(first, bad)!
+        assert(read_back(dir, RUN).notes.is_empty(), "byte {n}")
+    }
+    remove_file(first)!
+    let f = read_back(dir, RUN)
+    assert(f.notes.is_empty() and f.last == 0 and f.highest == 1)
+    remove_dir_all(dir)!
+}
+
+@test
+fn it_goes_on_in_the_next_and_the_older_ones_go() {
+    let dir = "{temp_dir()!}/unsaved"
+    var j = fresh(dir)
+    _ = j.add(7, 10, body([((1, 64, 1), 1)]), NOW)
+    assert(j.turn(NOW + 1000) == none)
+    // It's old by now, though it's short.
+    assert(j.turn(NOW + 700000) == some(2u64) and j.turn(NOW + 800000) == none, "it's asked for twice")
+    let second = j.add(7, 20, body([((2, 64, 1), 1)]), NOW + 800000)
+    // The server ended before the whole one was made, so all of it is still there.
+    assert(numbers(read_back(dir, RUN)) == [1u64, 2])
+    let size = write_whole(dir, 2, RUN, 1, [Note { number: 0, at: NOW, log: 0, to: 0, body: body([((1, 64, 1), 1)]) }])!
+    j.made(2, some(size), NOW + 800000)
+    var names = list(dir)!
+    names.sort()
+    assert(names == ["2.new", "2.whole"], "{names}")
+    let f = read_back(dir, RUN)
+    assert(f.notes.len() == 2 and f.notes[1] == second and f.last == 2 and f.highest == 2 and highest(dir) == 2)
+    // One that has grown long goes on in the next as well.
+    var long: List<((i32, i32, i32), u32)> = []
+    for i in 0..65536 { long.push(((i, 64, 0), 1)) }
+    var many = 0
+    while j.turn(NOW + 800001) == none {
+        _ = j.add(7, 30, body(long), NOW + 800001)
+        many += 1
+        assert(many < 10)
+    }
+    assert(many == 4, "{many}")
+    // It couldn't be made, which costs nothing as long as nothing is missing.
+    j.made(3, none, NOW + 800002)
+    _ = j.add(7, 40, body([((3, 64, 1), 1)]), NOW + 800002)
+    assert(read_back(dir, RUN).last == 7 and j.trouble() == none)
+    j.shut()
+    remove_dir_all(dir)!
+}
+
+@test
+fn nothing_after_a_gap_is_read() {
+    let dir = "{temp_dir()!}/unsaved"
+    var j = fresh(dir)
+    _ = j.add(7, 10, body([((1, 64, 1), 1)]), NOW)
+    assert(j.turn(NOW + 700000) == some(2u64))
+    // Something's in the way of both files.
+    for kind in ["new", "part"] { make_dir("{dir}/2.{kind}")! }
+    let lost = j.add(7, 20, body([((2, 64, 1), 1)]), NOW + 700000)
+    // It's told once, and it isn't tried again for each that comes.
+    assert(lost.number == 2 and j.trouble() != none and j.trouble() == none)
+    if let ok(_) = write_whole(dir, 2, RUN, 1, []) { panic("it was written all the same") }
+    j.made(2, none, NOW + 700000)
+    for kind in ["new", "part"] { remove_dir("{dir}/2.{kind}")! }
+    _ = j.add(7, 30, body([((3, 64, 1), 1)]), NOW + 701000)
+    assert(read_back(dir, RUN).last == 1 and j.turn(NOW + 705000) == none)
+    // There's room again. What comes from here on is written, but until there's a whole one, it's after a gap.
+    assert(j.turn(NOW + 711000) == some(3u64))
+    let next = j.add(7, 40, body([((4, 64, 1), 1)]), NOW + 711000)
+    assert(next.number == 4 and exists("{dir}/3.new"))
+    assert(read_back(dir, RUN).last == 1, "it's read in spite of the gap")
+    let size = write_whole(dir, 3, RUN, 3, [])!
+    j.made(3, some(size), NOW + 711500)
+    let f = read_back(dir, RUN)
+    assert(f.last == 4 and f.notes == [next])
+    assert(j.turn(NOW + 730000) == none, "it still thinks something's missing")
+    j.shut()
+    remove_dir_all(dir)!
+}
+
+fn state(name: str) -> u32 { return table().by_name["minecraft:{name}"].default }
+
+fn saved(g: Ground, states: States, at: i64) -> Chunk {
+    var c = g.chunks(states, 0, 0)[7].value.copy()
+    c.saved = u32.wrap(at / 1000)
+    return c
+}
+
+@test
+fn a_whole_file_says_the_same_as_the_changes_did() {
+    let states = table()
+    let dir = "{temp_dir()!}/unsaved"
+    let y = GROUND + 1
+    var one = Unsaved.new()
+    // The same place twice, places under zero, and a block whose number the map doesn't know.
+    let bodies = [body([((5, y, 5), state("stone")), ((-3, y, -20), state("stone")), ((6, y, 6), state("stone"))]), body([((5, y, 5), 0), ((7, -60, 7), 65535), ((8, y, 8), 999999)])]
+    for (i, b) in bodies.enumerate() { _ = one.take(1, b, read_body(b)!, true, NOW + i64.wrap(i) * 1000) }
+    _ = write_whole(dir, 4, RUN, 9, one.notes(["minecraft:the_nether", "minecraft:overworld"]))!
+    let f = read_back(dir, RUN)
+    assert(f.last == 9 and f.highest == 4)
+    var two = Unsaved.new()
+    for n in f.notes {
+        let b = read_body(n.body)!
+        assert(b.dimension == "minecraft:overworld" and b.time == n.at)
+        _ = two.take(1, n.body, b, true, n.at)
+    }
+    assert(one.changed() == two.changed(), "{one.changed()} {two.changed()}")
+    let c = saved(Ground.new(), states, NOW - 1000)
+    var (a, b) = (one.settle(1, 0, 0, c, NOW), two.settle(1, 0, 0, c, NOW))
+    a.sort()
+    b.sort()
+    assert(a == b and a.len() == 3 and a.any(|n| n.1 == UNKNOWN), "{a} {b}")
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_change_goes_only_once_the_save_surely_has_it() {
+    let states = table()
+    let y = GROUND + 1
+    let b = body([((5, y, 5), state("stone"))])
+    let without = Ground.new()
+    var with = Ground.new()
+    with.put(5, y, 5, "stone")
+    // The save, when it was written, when it's looked at, and whether the change is still kept and laid over it.
+    for (what, has_it, at, look, stays, is_laid) in [
+        ("from before", false, -5000i64, 100000i64, true, true),
+        // It was copied before the change and written after it, as on a slow disk.
+        ("written later, without it", false, 5000, 100000, true, true),
+        ("with it", true, 5000, 100000, false, false),
+        ("with it, just now", true, 5000, 6000, true, false),
+        // The block was the same before, and something else in between that's still on its way to the disk.
+        ("from before, with the same block", true, -5000, 100000, true, false),
+        ("from before, with the same block, long ago", true, -5000, 700000, false, false),
+        ("written long after, without it", false, 700000, 800000, false, false),
+    ] {
+        var u = Unsaved.new()
+        _ = u.take(0, b, read_body(b)!, true, NOW)
+        let news = u.settle(0, 0, 0, if has_it { saved(with, states, NOW + at) } else { saved(without, states, NOW + at) }
+            , NOW + look)
+        assert(u.changed().is_empty() != stays, "{what}: it's {if stays { "gone" } else { "kept" }}")
+        assert(news.is_empty() != is_laid, "{what}: {news}")
+    }
+    // A chunk that isn't there says nothing.
+    var u = Unsaved.new()
+    _ = u.take(0, b, read_body(b)!, true, NOW)
+    assert(u.settle(0, 0, 0, Chunk.nothing(), NOW + 900000).is_empty() and u.changed().len() == 1)
+}

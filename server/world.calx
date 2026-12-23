@@ -337,6 +337,18 @@ pub fn entry(header: List<u8>, x: i32, z: i32) -> (u32, u32) {
     return (place, saved)
 }
 
+/// When each of some chunks was last written, in seconds since 1970, by the headers alone, or 0 for one that isn't there.
+pub fn written(folder: String, wanted: List<(i32, i32)>) -> List<u32> {
+    var headers = Map<(i32, i32), List<u8>>()
+    var out: List<u32> = []
+    for (x, z) in wanted {
+        let at = (x >> 5, z >> 5)
+        if not headers.contains(at) { headers.insert(at, if let ok(h) = read_part("{folder}/r.{at.0}.{at.1}.mca", 0, HEADER) { h } else { [] }) }
+        out.push(if let h = headers.find(at) { entry(h, x, z).1 } else { 0 })
+    }
+    return out
+}
+
 /// Whether a chunk can be there: past the header, and at least a sector long.
 pub fn is_place(place: u32) -> bool {
     return place >> 8 >= 2 and place & 255 != 0

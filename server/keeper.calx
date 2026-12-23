@@ -127,7 +127,7 @@ struct Mind {
     started: i64
     knows: bool
     // Bodies that came before the record was open.
-    early: List<List<u8>>
+    early: List<(List<u8>, bool)>
     early_bytes: usize
     // What a mistake in the server stopped, which isn't tried again until something there changes.
     failed: Set<u64>
@@ -187,7 +187,7 @@ impl Task for Keeper {
             var next = unsafe { self.orders.wait_for(200000000) }
             if pending() {
                 while let o = next {
-                    if let Changed(_) = o { mind.take(o, 0) }
+                    if let Changed(_, _) = o { mind.take(o, 0) }
                     next = self.orders.next()
                 }
                 mind.close()
@@ -270,7 +270,7 @@ impl Mind {
             ok(r) => {
                 var mine = r
                 mine.trust(self.knows)
-                for b in self.early { _ = mine.take(b, running) }
+                for (b, may_be_known) in self.early { _ = mine.take(b, running, may_be_known) }
                 if self.early_bytes > MOST_WAIT {
                     for d in self.dimensions { _ = mine.take(loss_of(d.value.id, now), running) }
                 }
@@ -310,7 +310,7 @@ impl Mind {
                 if not knows { self.say("The map was made for another version of the game, so it can't tell which blocks change. The history goes on once both are of the same version.") }
                 self.forget_all()
             },
-            Changed(b) => self.changed(b, running),
+            Changed(b, may_be_known) => self.changed(b, may_be_known, running),
             Saved(d, rx, rz, chunks) => {
                 var tiles = Set<(i32, i32)>()
                 for i in chunks { tiles.insert(((rx * 32 + i32(i) % 32) >> 2, (rz * 32 + i32(i) / 32) >> 2)) }
@@ -329,15 +329,15 @@ impl Mind {
         self.record = none
     }
 
-    fn changed(mut self, b: own List<u8>, running: i64) {
+    fn changed(mut self, b: own List<u8>, may_be_known: bool, running: i64) {
         var tiles: List<u64> = []
         var is_loss = false
         if let r = mut self.record {
-            tiles = r.take(b, running)
+            tiles = r.take(b, running, may_be_known)
             is_loss = b.len() > 0 and b[0] == 2
         } else {
             self.early_bytes += b.len()
-            if self.early_bytes <= MOST_WAIT { self.early.push(b) } else { self.say("The history couldn't be opened for so long that some of what changed is lost.") }
+            if self.early_bytes <= MOST_WAIT { self.early.push((b, may_be_known)) } else { self.say("The history couldn't be opened for so long that some of what changed is lost.") }
             return
         }
         if is_loss { self.forget_all() }

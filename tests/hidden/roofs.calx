@@ -1,0 +1,499 @@
+// Checks that nobody is shown under a roof the game hasn't saved yet: how long it takes from the roof's last block until
+// they're gone from the map, and that they stay gone when the map's own server is started again while the game runs. The game
+// passes each change on once. So a server that starts anew, as it does for a new setting or after a crash, has to know that it
+// hasn't heard of all that's changed since the last save.
+//
+// Then it takes away the roof, which shows them again, and has the server end in the middle of a burst, find what the last
+// one kept missing, broken or cut short, and hear of another run of the game. With SMALL_DISK, an empty folder on a disk of
+// some 30 MB that's for this alone, it fills that up as well.
+//
+//     calx run --release tests/hidden/roofs.calx -- SERVER CLIENT.jar BLOCKS.json NEW_FOLDER [SMALL_DISK]
+//
+// It plays the game's plugin, on a world of its own, and the server picks its own port. It takes about three minutes.
+import std.bytes.{put_i32_le, put_u32_le, put_u64_le}
+import std.env.{args}
+import std.fs.{absolute, append, disk_usage, exists, list, make_dir_all, read, read_text, remove_dir_all, remove_file, write, write_text}
+import std.http.{Header, Response, request}
+import std.http.sse.{EventSource, connect}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+import std.path
+import std.process.{Child, Command, Stdio, attach, exit}
+import std.thread
+import std.thread.{Task}
+import std.time.{Timestamp}
+import area.{read_table}
+import scene.{flat, write_world}
+
+const KEY: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+struct Site {
+    child: Child
+    url: String
+}
+
+fn now_ms() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+
+fn pause(ms: u64) { unsafe { thread.sleep(ms * 1000000) } }
+
+fn ask(method: str, url: String, headers: List<(str, String)>, body: List<u8>) -> Response ! Error {
+    var all: List<Header> = []
+    for (name, value) in headers { all.push(Header { name: String(name), value: value.copy() }) }
+    var r = request(String(method), url, all, body, 10000, 1 << 26, redirects: 0)
+    return try r.wait()
+}
+
+fn start(server: String, jar: String, world: String, folder: String, started: i64, far: i64 = 0) -> Site ! Error {
+    let log = path.join(folder, "log.txt")
+    // The plugin takes away the last one's before it starts another.
+    if let err(_) = remove_file(path.join(folder, "run.json")) {}
+    let child = try Command.new(server).args([world.copy(), "--linked", folder.copy(), "--jar", jar.copy(), "--data", "data", "--web", folder.copy()]).stdout(Stdio.Append(log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()
+    for _ in 0..1000 {
+        pause(20)
+        let ok(some(run)) = read_text(path.join(folder, "run.json")) else continue
+        let ok(j) = parse(run) else continue
+        let s = Site { child: child, url: "http://127.0.0.1:{(j.get("port") ?? Json.Null).as_i64() ?? 0}" }
+        for _ in 0..1000 {
+            if let ok(r) = ask("GET", "{s.url}/world.json", [], []) { if r.status == 200 { break } }
+            pause(20)
+        }
+        try s.hello(started, far)
+        return s
+    }
+    fail "the server isn't up; see {log}"
+}
+
+impl Site {
+    // `far` is the number of the change after the last that a server has said it has.
+    fn hello(self, started: i64, far: i64, version: str = "26.4.1") ! Error {
+        let upto = if far > 0 { ",\"changes\":\{\"minecraft:overworld\":\{\"log\":7,\"to\":{far}\}\}" } else { String() }
+        try self.plugin("hello", "\{\"version\":\"{version}\",\"server\":\{\"pid\":1\},\"started\":{started}{upto}\}".to_bytes())
+    }
+
+    // Ends it on the spot, as a crash does.
+    fn crash(own self) {
+        var s = self
+        s.child.kill()
+        _ = s.child.wait()
+    }
+
+    fn plugin(self, to: String, body: List<u8>) ! Error {
+        // It may still be reading what the last one kept, and then the plugin sends it again.
+        for _ in 0..50 {
+            let r = try ask("POST", "{self.url}/link/{to}", [("Authorization", "Bearer {KEY}")], body)
+            if r.status == 200 { return }
+            if r.status != 503 { fail "/link/{to} gave {r.status}" }
+            pause(20)
+        }
+        fail "/link/{to} gave 503 for a second"
+    }
+
+    fn stands(self, at: (f64, f64, f64)) ! Error {
+        try self.plugin("players", "\{\"at\":{now_ms()},\"players\":[\{\"uuid\":\"uuid-of-Ann\",\"name\":\"Ann\",\"dimension\":\"minecraft:overworld\",\"at\":[{at.0},{at.1},{at.2}],\"turn\":0,\"head\":0,\"tilt\":0,\"skin\":\"wide/steve\",\"pose\":\"standing\",\"hidden\":[]\}]\}".to_bytes())
+    }
+
+    // Has Ann stand somewhere for so long, and gives whether she was shown at the end, and when she was last, in milliseconds.
+    fn watch(self, s: mut EventSource, at: (f64, f64, f64), ms: i64) -> (bool, i64) ! Error {
+        let begun = now_ms()
+        var shown = false
+        var last: i64 = -1
+        while now_ms() - begun < ms {
+            try self.stands(at)
+            let until = now_ms() + 250
+            while now_ms() < until {
+                let ok(is_ready) = s.ready() else fail "the stream broke"
+                if not is_ready {
+                    pause(5)
+                    continue
+                }
+                let ok(some(e)) = s.next() else fail "the stream ended"
+                if e.event == "players" { shown = e.data.contains("Ann") }
+            }
+            if shown { last = now_ms() - begun }
+        }
+        return (shown, last)
+    }
+
+    fn listen(self) -> EventSource ! Error {
+        return match connect("{self.url}/events", []) {
+            ok(s) => s,
+            err(e) => fail "{e}",
+        }
+    }
+}
+
+fn changes(all: List<(i32, i32, i32)>, state: u32) -> List<u8> {
+    var b: List<u8> = [1, 19]
+    b.extend("minecraft:overworld".to_bytes())
+    put_u64_le(mut b, u64.wrap(now_ms()))
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for (x, y, z) in all {
+        for v in [x, y, z] { put_i32_le(mut b, v) }
+        put_u32_le(mut b, 0)
+        put_u32_le(mut b, state)
+    }
+    return b
+}
+
+// Which part of the test this is, and what it counts.
+struct Tally {
+    bad: i32
+}
+
+impl Tally {
+    fn is(mut self, what: String, good: bool, more: String = "") {
+        println("  {if good { "ok   " } else { "FAILS" }} {what}{if good or more.is_empty() { String() } else { ": {more}" }}")
+        if not good { self.bad += 1 }
+    }
+}
+
+// A game with a map: what's needed to start another server, and how far the last one said it was.
+struct Play {
+    server: String
+    jar: String
+    world: String
+    folder: String
+    started: i64
+    far: i64
+    roof: List<(i32, i32, i32)>
+    stone: u32
+    ann: (f64, f64, f64)
+}
+
+impl Play {
+    fn begin(self) -> Site ! Error { return try start(self.server, self.jar, self.world, self.folder, self.started, self.far) }
+
+    // Closes the pit, or opens it, and has an answer for that.
+    fn cover(mut self, m: Site, closed: bool) ! Error {
+        let n = i64.wrap(self.roof.len())
+        try m.plugin("changes?from={self.far}&to={self.far + n}&run={self.started}&log=7", changes(self.roof, if closed { self.stone } else { 0 }))
+        self.far += n
+    }
+
+    // Whether Ann is ever shown while she stands in the pit for so long, and whether she is at the end.
+    fn sees(self, m: Site, ms: i64) -> (bool, bool) ! Error {
+        var s = try m.listen()
+        let (at_the_end, last) = try m.watch(mut s, self.ann, ms)
+        s.close()
+        return (last >= 0, at_the_end)
+    }
+
+    fn log(self) -> String {
+        if let ok(some(t)) = read_text(path.join(self.folder, "log.txt")) { return t }
+        return String()
+    }
+
+    fn kept(self) -> String { return path.join(self.folder, "unsaved") }
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 4 { fail "it takes SERVER CLIENT.jar BLOCKS.json NEW_FOLDER, and may take SMALL_DISK" }
+    let (server, jar) = (try absolute(a[0]), try absolute(a[1]))
+    let top = try absolute(a[3])
+    if exists(top) { fail "{top} is there already; name a new folder, as this never overwrites one" }
+    let (world, folder) = (path.join(top, "world"), path.join(top, "link"))
+    try make_dir_all(folder)
+    try write_text(path.join(folder, "link.key"), KEY)
+    let table = try read_table(a[2])
+    let stone = u32(table.state(Tag.String("minecraft:stone")))
+    // A pit that's open to the sky, as it was when the game last saved.
+    var land = flat("a pit", 0, 0)
+    land.fill(28, 32, 58, 63, 28, 32, "air")
+    try write_world([land], world, table)
+    let ann = (30.5, 58.0, 30.5)
+    let started = now_ms() - 600000
+
+    var bad = 0
+    var m = try start(server, jar, world, folder, started)
+    var s = try m.listen()
+    let (open, _) = try m.watch(mut s, ann, 4000)
+    if not open { fail "Ann doesn't show in an open pit, so this can't be tried" }
+    var roof: List<(i32, i32, i32)> = []
+    for x in 28..33 { for z in 28..33 { roof.push((x, 63, z)) } }
+    try m.plugin("changes?from=0&to={roof.len()}&run={started}", changes(roof, stone))
+    let (still, last) = try m.watch(mut s, ann, 7000)
+    println("  {if still or last > 5500 { "FAILS" } else { "ok   " }} someone who's just roofed themselves in is shown for {last.max(0)} ms after the game says so")
+    if still or last > 5500 { bad += 1 }
+    s.close()
+
+    // The game runs on, with nothing saved. It sends a new server only what's changed since.
+    m.child.kill()
+    _ = m.child.wait()
+    m = try start(server, jar, world, folder, started)
+    var again = try m.listen()
+    try m.plugin("changes?from={roof.len()}&to={roof.len() + 1}&run={started}", changes([(100, 64, 100)], stone))
+    let (_, seen) = try m.watch(mut again, ann, 9000)
+    println("  {if seen >= 0 { "FAILS" } else { "ok   " }} once the map's server has started again, someone under a roof that isn't saved yet {if seen >= 0 { "is shown" } else { "isn't shown" }}")
+    if seen >= 0 { bad += 1 }
+    again.close()
+    m.child.kill()
+    _ = m.child.wait()
+
+    // The same place in a folder of its own, for all that follows.
+    var t = Tally { bad: bad }
+    let second = path.join(top, "second")
+    try make_dir_all(second)
+    try write_text(path.join(second, "link.key"), KEY)
+    var p = Play { server: server, jar: jar, world: world, folder: second, started: started, far: 1, roof: roof, stone: stone, ann: ann }
+    try after_a_start(mut p, mut t)
+    try in_a_burst(mut p, mut t)
+    try after_no_answer(mut p, mut t)
+    try without_what_was_kept(mut p, mut t)
+    try in_another_run(mut p, mut t)
+    try of_another_version(mut p, mut t)
+    if a.len() > 4 {
+        p.folder = try absolute(a[4])
+        if not (try list(p.folder)).filter(|n| not n.starts_with(".")).is_empty() { fail "{p.folder} has something in it already" }
+        try write_text(path.join(p.folder, "link.key"), KEY)
+        p.started += 1000
+        p.far = 1
+        try on_a_full_disk(mut p, mut t)
+    }
+    println("{t.bad} problems")
+    if t.bad > 0 { exit(1) }
+}
+
+// The map isn't only dark after a start: it knows what has changed, and goes by it.
+fn after_a_start(p: mut Play, t: mut Tally) ! Error {
+    p.far = 0
+    var m = try p.begin()
+    // Before any change has been told of, nothing can be missing.
+    t.is("she's shown in the open pit, however long the game has run", (try p.sees(m, 4000)).1)
+    try p.cover(m, true)
+    m.crash()
+    m = try p.begin()
+    for i in 0..3 {
+        t.is("under the roof she's never shown, after start {i + 1}", not (try p.sees(m, 4000)).0)
+        // The last one stays.
+        if i == 2 { break }
+        m.crash()
+        m = try p.begin()
+    }
+    try p.cover(m, false)
+    t.is("and with the roof gone she is", (try p.sees(m, 5000)).1)
+    m.crash()
+    m = try p.begin()
+    t.is("also after another start", (try p.sees(m, 4000)).1)
+    t.is("and nothing was missing", not p.log().contains("doesn't know all"), p.log())
+    // A body that comes twice, as when its answer got lost, and in between it was opened again.
+    try p.cover(m, true)
+    let far = p.far
+    try p.cover(m, false)
+    p.far = far - i64.wrap(p.roof.len())
+    try p.cover(m, true)
+    p.far = far + i64.wrap(p.roof.len())
+    t.is("a change that comes twice counts once", (try p.sees(m, 5000)).1)
+    // The numbers count what's in chests too if another plugin asks for that, so they don't say how many blocks there are.
+    try m.plugin("changes?from={p.far + 50}&to={p.far + 200}&run={p.started}&log=7", changes(p.roof, p.stone))
+    p.far += 200
+    let half = "changes?from={p.far - 100}&to={p.far + 100}&run={p.started}&log=7"
+    try m.plugin(half, changes(p.roof, 0))
+    p.far += 100
+    t.is("one that comes twice in part leaves nothing out", (try p.sees(m, 5000)).1)
+    try m.plugin("changes?from={p.far - 100}&to={p.far + 100}&run={p.started}&log=7", changes(p.roof, p.stone))
+    p.far += 100
+    t.is("  nor when it's a roof", not (try p.sees(m, 5000)).1)
+    m.crash()
+}
+
+// Some went without an answer, and the plugin can't read them again.
+fn after_no_answer(p: mut Play, t: mut Tally) ! Error {
+    p.started += 1000
+    p.far = 0
+    let m = try p.begin()
+    try p.cover(m, false)
+    try m.plugin("changes?to={p.far}&run={p.started}&log=7", lost(3))
+    t.is("what went without an answer isn't lost if it's there", (try p.sees(m, 4000)).1)
+    try m.plugin("changes?to={p.far + 1}&run={p.started}&log=7", lost(3))
+    t.is("and is if it isn't", not (try p.sees(m, 4000)).1)
+    m.crash()
+}
+
+fn lost(n: u64) -> List<u8> {
+    var b: List<u8> = [2, 19]
+    b.extend("minecraft:overworld".to_bytes())
+    put_u64_le(mut b, u64.wrap(now_ms()))
+    put_u64_le(mut b, n)
+    return b
+}
+
+// Ends a process after some nanoseconds, whatever else goes on.
+struct Killer {
+    whom: u32
+    after: u64
+}
+
+impl Task for Killer {
+    fn run(own self) {
+        unsafe { thread.sleep(self.after) }
+        if let p = attach(self.whom) { if let err(_) = p.kill() {} }
+    }
+}
+
+// It ends at any moment while a big body is on its way: before it's read, while it's written down, or before the answer.
+fn in_a_burst(p: mut Play, t: mut Tally) ! Error {
+    var filler: List<(i32, i32, i32)> = p.roof.copy()
+    for i in 0..65536 - p.roof.len() { filler.push((2000 + i32.wrap(i % 256), 64 + i32.wrap(i / 65536), i32.wrap(i / 256))) }
+    let n = i64.wrap(filler.len())
+    var answered = 0
+    var cut = 0
+    // In millionths of a second from when it's sent, as all of it takes one or two thousandths.
+    for wait in [0u64, 300, 700, 1200, 2000, 5000] {
+        var m = try p.begin()
+        var headers: List<Header> = [Header { name: "Authorization", value: "Bearer {KEY}" }]
+        headers.push(Header { name: "Content-Type", value: "application/octet-stream" })
+        // Waits until it takes changes at all.
+        try p.cover(m, false)
+        let to = "changes?from={p.far}&to={p.far + n}&run={p.started}&log=7"
+        let big = changes(filler, p.stone)
+        _ = unsafe { Thread.spawn(Killer { whom: m.child.id(), after: wait * 1000 }) }
+        var r = request("POST", "{m.url}/link/{to}", headers, big, 10000, 1 << 26, redirects: 0)
+        let has_it = if let ok(said) = r.wait() { said.status == 200 } else { false }
+        m.crash()
+        if has_it { answered += 1 } else { cut += 1 }
+        let before = p.far
+        if has_it { p.far += n }
+        m = try p.begin()
+        // Whatever it hadn't an answer for, the plugin sends again before it tells of anyone.
+        if not has_it {
+            try m.plugin(to, changes(filler, p.stone))
+            p.far = before + n
+        }
+        let (ever, _) = try p.sees(m, 3000)
+        try p.cover(m, false)
+        let (_, after) = try p.sees(m, 5000)
+        t.is("ended {wait} µs into a burst, {if has_it { "with" } else { "without" }} an answer: she's never shown under the roof, and is without it", not ever and after, "{ever} {after}")
+        m.crash()
+    }
+    println("        {answered} of those bursts had an answer, and {cut} hadn't")
+    t.is("and nothing was missing after any of them", not p.log().contains("doesn't know all"))
+}
+
+// What was kept is gone, or can't be made out. Nobody's shown then, though she's in the open for all the save says.
+fn without_what_was_kept(p: mut Play, t: mut Tally) ! Error {
+    for how in ["gone", "broken", "cut short", "made empty"] {
+        // Each in a run of its own, as nobody's shown for ten minutes after it.
+        p.started += 1000
+        p.far = 0
+        var m = try p.begin()
+        try p.cover(m, true)
+        try p.cover(m, true)
+        m.crash()
+        let names = (try list(p.kept())).filter(|n| n.ends_with(".new"))
+        t.is("one file has what has come since", names.len() == 1, names.join(" "))
+        let file = path.join(p.kept(), names[0])
+        var b = try read(file)
+        match how {
+            "gone" => try remove_dir_all(p.kept()),
+            "broken" => {
+                b[100] = b[100] ^ 1
+                try write(file, b)
+            },
+            "cut short" => try write(file, b[..b.len() - 1].copy()),
+            _ => try write(file, []),
+        }
+        m = try p.begin()
+        t.is("with it {how}, she isn't shown", not (try p.sees(m, 4000)).0)
+        // Nor does opening the pit help, as anything else may have changed too.
+        try p.cover(m, false)
+        t.is("  whatever comes after that", not (try p.sees(m, 3000)).0)
+        t.is("  and the owner is told", p.log().contains("so it shows no players for ten minutes"))
+        m.crash()
+        m = try p.begin()
+        t.is("  and the next one knows that it's so", not (try p.sees(m, 3000)).0)
+        m.crash()
+    }
+}
+
+// The game has started anew, so the world is as it was saved, whatever the last run had changed.
+fn in_another_run(p: mut Play, t: mut Tally) ! Error {
+    p.started += 1000
+    p.far = 0
+    var m = try p.begin()
+    try p.cover(m, true)
+    t.is("a roof in one run of the game", not (try p.sees(m, 3000)).1)
+    p.started += 1000
+    p.far = 0
+    try m.hello(p.started, 0)
+    t.is("isn't there in the next, as it was never saved", (try p.sees(m, 4000)).1)
+    let late = try ask("POST", "{m.url}/link/changes?from=1&to=26&run={p.started - 1000}&log=7", [("Authorization", "Bearer {KEY}")], changes(p.roof, p.stone))
+    t.is("and what comes from the last run isn't taken", late.status == 409 and (String.from_utf8(late.body.copy()) ?? String()).contains("again"), "{late.status}")
+    try p.cover(m, true)
+    m.crash()
+    p.started += 1000
+    p.far = 0
+    m = try p.begin()
+    t.is("nor for a server that starts along with the game", (try p.sees(m, 4000)).1)
+    m.crash()
+}
+
+// The game is updated while the map runs on, so the same numbers are other blocks. The map doesn't know which.
+fn of_another_version(p: mut Play, t: mut Tally) ! Error {
+    p.started += 1000
+    p.far = 0
+    let m = try p.begin()
+    try p.cover(m, false)
+    t.is("she's shown where a block has gone", (try p.sees(m, 5000)).1)
+    p.started += 1000
+    p.far = 0
+    try m.hello(p.started, 0, "99.1")
+    t.is("and after an update too, as long as nothing changes", (try p.sees(m, 5000)).1)
+    try p.cover(m, false)
+    t.is("but then nobody knows what that is, so she isn't", not (try p.sees(m, 5000)).1)
+    t.is("and the owner is told", p.log().contains("the game runs 99.1"))
+    p.started += 1000
+    p.far = 0
+    try m.hello(p.started, 0)
+    try p.cover(m, false)
+    t.is("until both are of one version again", (try p.sees(m, 5000)).1)
+    m.crash()
+}
+
+fn fill(folder: String) ! Error {
+    if (try unsafe { disk_usage(folder) }).total > 200000000 { fail "{folder} isn't on a small disk, and this fills it up" }
+    let file = path.join(folder, "filler")
+
+    for size in [1usize << 20, 1 << 16, 1 << 12, 1 << 9, 1] {
+        let some_of_it: List<u8> = [7; size]
+        for _ in 0..4096 { if let err(_) = append(file, some_of_it) { break } }
+    }
+}
+
+fn on_a_full_disk(p: mut Play, t: mut Tally) ! Error {
+    let filler = path.join(p.folder, "filler")
+    p.far = 0
+    var m = try p.begin()
+    t.is("on a small disk she's shown in the open", (try p.sees(m, 4000)).1)
+    try fill(p.folder)
+    // More than what may be left of the last block.
+    for _ in 0..200 {
+        try p.cover(m, false)
+        try p.cover(m, true)
+    }
+    t.is("with the disk full, a roof still hides her", not (try p.sees(m, 4000)).1)
+    t.is("and the owner is told", p.log().is_empty() or p.log().contains("can't write down"))
+    m.crash()
+    try remove_file(filler)
+    m = try p.begin()
+    t.is("a server that starts after that shows nobody, as it can't know of the roof", not (try p.sees(m, 5000)).0)
+    m.crash()
+
+    // Once there's room again, what's missing is written down without a word from anyone.
+    p.started += 1000
+    p.far = 0
+    m = try p.begin()
+    try fill(p.folder)
+    for _ in 0..200 {
+        try p.cover(m, false)
+        try p.cover(m, true)
+    }
+    try remove_file(filler)
+    pause(12000)
+    m.crash()
+    m = try p.begin()
+    t.is("with room again for a while, the next one knows of the roof", not (try p.sees(m, 4000)).0)
+    try p.cover(m, false)
+    t.is("and of all the rest, so she's shown without it", (try p.sees(m, 5000)).1)
+    m.crash()
+}

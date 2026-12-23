@@ -1,0 +1,337 @@
+/// What the game has told of and may not have saved yet, written down. The game passes each change on once. So a map's
+/// server that starts anew while the game runs on, after a crash or for a new setting, reads here what the one before it
+/// knew, and nobody shows under a roof that isn't saved yet.
+///
+/// `N.whole` has all that wasn't saved when it was made, and `N.new` each body of `/link/changes` that has come since. The
+/// main thread adds to the newest before it says that it has a body. When that has grown long, or old, it goes on in
+/// the next, and the thread that knows what's saved makes the `whole` that goes with it and takes the older ones away. So
+/// there are never more than a few, however long nothing is saved.
+///
+/// Each body has a number, so one that couldn't be written, as on a full disk, leaves a gap that shows. Nothing after a
+/// gap is read. What's missing at the end shows too, since the plugin says how far it has had an answer.
+///
+/// It isn't synced to the disk. That's only for when the machine itself goes down, and then the game's gone too.
+module server.journal
+
+import std.bytes.{i64_le, put_i64_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.env.{os}
+import std.fs.{File, create_new, is_dir, list, make_dir_all, read, remove_dir, remove_file, rename, set_mode}
+import std.path
+import std.zlib.{crc32_range}
+
+const MAGIC: str = "SUNSAVED"
+/// A file's head: the magic, the run of the game, the number of the last body that's in it, for a whole one, how long it
+/// is, for a whole one too, and a checksum of all that.
+const HEAD: usize = 36
+/// What comes before each body: its length, a checksum of the rest, its number, when it came, which of the game's logs it's
+/// from, and the number of the change after its last.
+const ABOUT: usize = 40
+/// The longest body there can be, with room to spare.
+const LONGEST: usize = 16777216
+/// How long a file may get before the next is begun, in bytes, or twice as long as the last whole one if that's more. And
+/// how old, in milliseconds, so that what's long saved doesn't stay.
+const FULL: u64 = 4194304
+const OLD: i64 = 600000
+/// How long to wait before a whole one is tried again after something couldn't be written, in milliseconds.
+const AGAIN: i64 = 10000
+
+/// A body of `/link/changes`, and what's known of it.
+pub struct Note {
+    /// Which it is of those that have come in this run of the game, from 1. In a whole file it says nothing.
+    pub number: u64
+    /// When it came, in milliseconds since 1970.
+    pub at: i64
+    /// Which of the game's logs its changes are from, and the number of the one after its last there, or 0.
+    pub log: i64
+    pub to: i64
+    pub body: List<u8>
+}
+
+/// What a folder had for a run of the game.
+pub struct Found {
+    pub notes: List<Note>
+    /// The number of the last body.
+    pub last: u64
+    /// The highest number that any file there has.
+    pub highest: u64
+}
+
+/// Where to go on after what was there has been read.
+pub struct Begun {
+    /// Which start it belongs to.
+    pub id: u32
+    pub run: i64
+    /// For each dimension, which of the game's logs its last changes were from, and the number of the one after them.
+    pub heard: Map<String, (i64, i64)>
+    pub last: u64
+    /// The number the files go on with, and how long the whole one is, or nothing if it couldn't be written.
+    pub number: u64
+    pub size: u64?
+}
+
+fn file_of(folder: String, number: u64, kind: String) -> String {
+    return path.join(folder, "{number}.{kind}")
+}
+
+// The number of a file and its kind, if it's one of these.
+fn name_of(file: String) -> (u64, String)? {
+    let (number, kind) = file.split_once(".") else return none
+    if kind != "whole" and kind != "new" and kind != "part" { return none }
+    let n = i64.parse(number) else return none
+    return if n < 1 { none } else { some((u64.wrap(n), kind)) }
+}
+
+fn files_in(folder: String) -> List<(u64, String)> {
+    var out: List<(u64, String)> = []
+    let ok(names) = list(folder) else return out
+    for n in names { if let f = name_of(n) { out.push(f) } }
+    out.sort()
+    return out
+}
+
+/// The highest number that a file in a folder has, or 0.
+pub fn highest(folder: String) -> u64 {
+    let files = files_in(folder)
+    return if files.is_empty() { 0 } else { files[files.len() - 1].0 }
+}
+
+fn head(run: i64, last: u64, size: u64) -> List<u8> {
+    var b: List<u8> = MAGIC.to_bytes()
+    put_i64_le(mut b, run)
+    put_u64_le(mut b, last)
+    put_u64_le(mut b, size)
+    let sum = crc32_range(b, 0, b.len())
+    put_u32_le(mut b, sum)
+    return b
+}
+
+// The run, the last body's number and the length that a file's head says, if it's one of these.
+fn read_head(b: List<u8>) -> (i64, u64, u64)? {
+    if b.len() < HEAD or b[..8].copy() != MAGIC.to_bytes() or crc32_range(b, 0, HEAD - 4) != u32_le(b, HEAD - 4) { return none }
+    return some((i64_le(b, 8), u64_le(b, 16), u64_le(b, 24)))
+}
+
+fn put_note(b: mut List<u8>, n: Note) {
+    let at = b.len()
+    put_u32_le(mut b, u32.wrap(n.body.len()))
+    var rest: List<u8> = []
+    rest.reserve(ABOUT - 8 + n.body.len())
+    put_u64_le(mut rest, n.number)
+    put_i64_le(mut rest, n.at)
+    put_i64_le(mut rest, n.log)
+    put_i64_le(mut rest, n.to)
+    rest.extend(n.body)
+    put_u32_le(mut b, crc32_range(rest, 0, rest.len()))
+    b.reserve(rest.len())
+    b.extend(rest)
+    assert(b.len() - at == ABOUT + n.body.len())
+}
+
+// The note that starts at `at`, or nothing if it isn't there whole.
+fn read_note(b: List<u8>, at: usize) -> Note? {
+    if b.len() - at < ABOUT { return none }
+    let len = usize(u32_le(b, at))
+    if len > LONGEST or b.len() - at - ABOUT < len { return none }
+    let end = at + ABOUT + len
+    if crc32_range(b, at + 8, end) != u32_le(b, at + 4) { return none }
+    return some(Note { number: u64_le(b, at + 8), at: i64_le(b, at + 16), log: i64_le(b, at + 24), to: i64_le(b, at + 32), body: b[at + ABOUT..end].copy() })
+}
+
+/// Reads what a folder has for a run of the game, up to the first thing that's missing or broken. Without a whole file
+/// that's from this run, it has nothing.
+pub fn read_back(folder: String, run: i64) -> Found {
+    var found = Found { notes: [], last: 0, highest: 0 }
+    let files = files_in(folder)
+    if files.is_empty() { return found }
+    found.highest = files[files.len() - 1].0
+    var first: u64 = 0
+    for i in 0..files.len() {
+        let (number, kind) = files[files.len() - 1 - i].copy()
+        if kind != "whole" { continue }
+        let ok(b) = read(file_of(folder, number, "whole")) else continue
+        let (whose, last, size) = read_head(b) else continue
+        if whose != run { continue }
+        // The newest is the one that counts. One before it has less, and what came after that is gone.
+        if size != u64(b.len()) { return found }
+        var notes: List<Note> = []
+        var at = HEAD
+        while at < b.len() {
+            let n = read_note(b, at) else return found
+            at += ABOUT + n.body.len()
+            notes.push(n)
+        }
+        found.notes = notes
+        found.last = last
+        first = number
+        break
+    }
+    if first == 0 { return found }
+    for number in first..=found.highest {
+        // Nothing may have come since the last one was begun.
+        let ok(b) = read(file_of(folder, number, "new")) else return found
+        let (whose, _, _) = read_head(b) else return found
+        if whose != run { return found }
+        var at = HEAD
+        while at < b.len() {
+            // One that's cut off was being written as the server ended, so nobody was told that it's here.
+            let n = read_note(b, at) else return found
+            if n.number != found.last + 1 { return found }
+            at += ABOUT + n.body.len()
+            found.last = n.number
+            found.notes.push(n)
+        }
+    }
+    return found
+}
+
+/// Makes the whole file with a number, of notes that say all there is up to the body with the number `last`, and takes away
+/// every file before it. Gives its length. If it can't be written, all that was there stays.
+pub fn write_whole(folder: String, number: u64, run: i64, last: u64, notes: List<Note>) -> u64 ! String {
+    try make_private(folder)
+    var body: List<u8> = []
+    for n in notes { put_note(mut body, n) }
+    let size = HEAD + body.len()
+    let part = file_of(folder, number, "part")
+    if let err(_) = remove_file(part) {}
+    let f = match create_new(part, 0o600) {
+        ok(f) => f,
+        err(e) => fail "{e}",
+    }
+    var why = String()
+    if let err(e) = f.write_parts([(0, head(run, last, u64(size))), (u64(HEAD), body)], false) { why = "{e}" }
+    if let err(e) = f.close() { why = "{e}" }
+    if why.is_empty() { if let err(e) = rename(part, file_of(folder, number, "whole")) { why = "{e}" } }
+    if not why.is_empty() {
+        if let err(_) = remove_file(part) {}
+        fail why
+    }
+    for (n, kind) in files_in(folder) { if n < number { if let err(_) = remove_file(file_of(folder, n, kind)) {} } }
+    return u64(size)
+}
+
+/// Takes away all there is, once the game has stopped.
+pub fn clear(folder: String) {
+    for (n, kind) in files_in(folder) { if let err(_) = remove_file(file_of(folder, n, kind)) {} }
+    // It stays if there's anything else in it.
+    if let err(_) = remove_dir(folder) {}
+}
+
+// What's under ground is in these files too, as it is in the world, so they're nobody else's to read.
+fn make_private(folder: String) ! String {
+    if not is_dir(folder) { if let err(e) = make_dir_all(folder) { fail "{e}" } }
+    if os() != "windows" { if let err(e) = set_mode(folder, 0o700) { fail "{e}" } }
+}
+
+/// The main thread's side: the file that's being added to.
+pub struct Journal {
+    folder: String
+    run: i64
+    file: File?
+    number: u64
+    size: u64
+    // When the first note in it came.
+    since: i64
+    limit: u64
+    // The number of the last body that has come.
+    last: u64
+    // Whether something isn't here, as it couldn't be written, and so nothing more goes in until there's a whole one again.
+    // `may_write` is for the file that's begun along with that.
+    has_gap: bool
+    may_write: bool
+    tried: i64
+    // The number of the whole file that's being made, or 0.
+    making: u64
+    why: String?
+}
+
+impl Journal {
+    pub fn go_on(folder: String, begun: Begun, now: i64) -> Journal {
+        let is_whole = begun.size != none
+        return Journal {
+            folder: folder.copy(), run: begun.run, file: none,
+            number: begun.number, size: 0, since: 0, limit: (begun.size ?? 0).max(FULL / 2) * 2, last: begun.last, has_gap: not is_whole, may_write: is_whole,
+            tried: now, making: 0, why: none,
+        }
+    }
+
+    /// Takes in a body, and gives the note that's made of it. By then it's in the file, if that can be written.
+    pub fn add(mut self, log: i64, to: i64, body: own List<u8>, now: i64) -> Note {
+        self.last += 1
+        let n = Note { number: self.last, at: now, log: log, to: to, body: body }
+        if self.may_write {
+            if let err(e) = self.write(n) {
+                self.has_gap = true
+                self.may_write = false
+                self.tried = now
+                self.why = some(e)
+                self.shut()
+            }
+        }
+        return n
+    }
+
+    fn write(mut self, n: Note) ! String {
+        if self.file == none {
+            let f = match create_new(file_of(self.folder, self.number, "new"), 0o600) {
+                ok(f) => f,
+                err(e) => fail "{e}",
+            }
+            var why = String()
+            if let err(e) = f.write_parts([(0, head(self.run, 0, 0))], false) { why = "{e}" }
+            self.file = some(f)
+            self.size = u64(HEAD)
+            self.since = n.at
+            if not why.is_empty() { fail why }
+        }
+        var b: List<u8> = []
+        put_note(mut b, n)
+        let len = u64(b.len())
+        if let f = self.file { if let err(e) = f.write_parts([(self.size, b)], false) { fail "{e}" } }
+        self.size += len
+    }
+
+    /// Whether it's time for a whole file, and if so, its number. What comes from now on goes in the one that's added to
+    /// after it. So ask before the next body is added, and have it made of all up to the last.
+    pub fn turn(mut self, now: i64) -> u64? {
+        if self.making != 0 { return none }
+        let is_due = if self.has_gap { now - self.tried >= AGAIN } else { self.size > self.limit or (self.size > 0 and now - self.since > OLD) }
+        if not is_due { return none }
+        self.shut()
+        self.number += 1
+        self.size = 0
+        self.may_write = true
+        self.tried = now
+        self.making = self.number
+        return some(self.number)
+    }
+
+    /// Takes in how long the whole file came to be, or that it couldn't be written.
+    pub fn made(mut self, number: u64, size: u64?, now: i64) {
+        if number != self.making { return }
+        self.making = 0
+        if let s = size {
+            self.limit = (s * 2).max(FULL)
+            // Something may have gone wrong again since it was begun.
+            if self.may_write { self.has_gap = false }
+            return
+        }
+        // The ones before it are still there, and all is well if they have all.
+        if self.has_gap {
+            self.may_write = false
+            self.tried = now
+            self.shut()
+        }
+    }
+
+    /// Why something couldn't be written, once.
+    pub fn trouble(mut self) -> String? {
+        let why = self.why.copy()
+        self.why = none
+        return why
+    }
+
+    /// Closes the file.
+    pub fn shut(mut self) {
+        if let f = self.file.take() { if let err(_) = f.close() {} }
+    }
+}

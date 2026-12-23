@@ -765,7 +765,7 @@ impl Site {
             // What has come is handed on at once: whatever's still here when the program is asked to stop is lost.
             if let l = mut self.link {
                 s.hello(l.knows_states(), l.started)
-                for b in l.changes { s.changed(b.copy()) }
+                for (b, may_be_known) in l.changes { s.changed(b.copy(), may_be_known) }
                 l.changes.clear()
             }
             due = s.turn(mut self.desk)

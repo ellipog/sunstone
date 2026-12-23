@@ -95,7 +95,7 @@ impl Run {
     }
 
     // Says whether a place is as it should be in a tile at some time.
-    fn expect(mut self, tx: i32, tz: i32, at: i64?, place: (i32, i32, i32), want: str, when: str) ! Error {
+    fn expect(mut self, tx: i32, tz: i32, at: i64?, place: (i32, i32, i32), want: str, when: String) ! Error {
         let (t, _) = try self.tile(tx, tz, at)
         let got = if let b = t.find(place) { b.copy() } else { String() }
         if got != want { self.found("{when}: {place} shows \"{got}\", and not \"{want}\"") }
@@ -229,6 +229,41 @@ impl Run {
                 if tag != tags[i] { self.found("minute {n} is another after the map was {if dead { "stopped dead" } else { "asked to stop" }}") }
             }
         }
+
+        // The map stops dead and starts again while the game runs on. It reads back what the last one kept for itself, and none of
+        // that is told to the past again: a change that's there twice doesn't follow from itself, and its block would lose its
+        // past. The last one hadn't been answered, and wasn't in the record yet, so that comes again and has to go in.
+        let run = now()
+        self.game.stop(dead: true)
+        try self.game.start(some(run))
+        if not self.game.has_history() { fail "there's no history" }
+        let (one, two) = ((x, y + 8, z), (x, y + 9, z))
+        let told = try self.game.link("changes?from=1&to=2&run={run}&log=3", body((base + 52 * 60000), [(one.0, one.1, one.2, 0, bricks)]))
+        unsafe { sleep(3000000000) }
+        let second = body((base + 54 * 60000), [(two.0, two.1, two.2, 0, planks)])
+        let taken = try self.game.link("changes?from=2&to=3&run={run}&log=3", second)
+        self.game.stop(dead: true)
+        try self.game.start(some(run), 2)
+        if not self.game.has_history() { fail "there's no history" }
+        var again = try self.game.link("changes?from=2&to=3&run={run}&log=3", second)
+        // Once more, but by now it's surely written.
+        unsafe { sleep(3000000000) }
+        self.game.stop(dead: true)
+        try self.game.start(some(run), 2)
+        if not self.game.has_history() { fail "there's no history" }
+        again = again.max(try self.game.link("changes?from=2&to=3&run={run}&log=3", second))
+        // The last minute there is can only be asked for as it began, so something has to come after the one that's looked at.
+        let three = (x, y + 10, z)
+        let later = try self.game.link("changes?from=3&to=4&run={run}&log=3", body((base + 56 * 60000), [(three.0, three.1, three.2, 0, bricks)]))
+        if (told, taken, again, later) != (200, 200, 200, 200) { self.found("changes with their numbers give {told}, {taken}, {again} and {later}") }
+        unsafe { sleep(3000000000) }
+        for (n, place, want) in [(51i64, one, ""), (53, one, "bricks"), (53, two, ""), (55, two, "oak_planks")] {
+            try self.expect(tx, tz, some((base + n * 60000)), place, want, "minute {n}, after the map started again while the game ran on")
+        }
+        land.over.insert(one, bricks)
+        land.over.insert(two, planks)
+        land.over.insert(three, bricks)
+        try self.save(land, states, tx, tz, one, "bricks")
 
         // Some of what happens is lost: that the wall was taken down, though not that it's gone.
         try self.game.tell(lost((base + 60 * 60000), 5))
