@@ -1,5 +1,6 @@
 // The mobs' shaders. A corner is moved by its part's matrix, which is three pixels of a picture of
 // them all, then turned the way the mob faces and put where it stands, from the camera.
+import { hardPixels } from "../faces/shader";
 import { LIGHT, SHADOW } from "../shaders";
 
 /** The texture units a layer may use for itself. Unit 0 has the blocks' textures. */
@@ -56,7 +57,12 @@ void main() {
 const TEXEL = `
 uniform sampler2D uSheet;
 uniform sampler2DArray uBlocks;
-vec4 texel() { return vLayer < 0.0 ? texture(uSheet, vUv) : texture(uBlocks, vec3(vUv, vLayer)); }
+${hardPixels("blockAt", "uBlocks")}
+vec4 texel() {
+  vec2 dx = dFdx(vUv);
+  vec2 dy = dFdy(vUv);
+  return vLayer < 0.0 ? textureGrad(uSheet, vUv, dx, dy) : blockAt(vec3(vUv, vLayer), dx, dy);
+}
 `;
 
 export const MOB_FRAGMENT = `${HEAD}

@@ -219,6 +219,25 @@ void handOn() {
   vShare = vec3(uCell, ((aPart.y >> 8) & ${LEAFY}u) != 0u ? THIS.leaves.x : 0.0, THIS.leaves.y);
 }`;
 
+/**
+ * For a fragment shader: a function that gives a texture with hard edges between its pixels where they're larger than the
+ * screen's. That's what the texture is set to as well, but many graphics cards blend pixels all the same once textures are
+ * to stay sharp from the side, as with Direct3D and on phones. So it asks for the very middle of a pixel, where there's
+ * nothing to blend.
+ */
+export const hardPixels = (name: string, texture: string) => `
+vec4 ${name}(vec3 at, vec2 dx, vec2 dy) {
+  vec2 size = vec2(textureSize(${texture}, 0).xy);
+  vec2 p = at.xy * size;
+  // Which way across the texture its pixels are smaller than the screen's.
+  vec2 small = step(1.0, (abs(dx) + abs(dy)) * size);
+  p = mix(clamp(floor(p), vec2(0.0), size - 1.0) + 0.5, p, small);
+  small = max(small, 0.001);
+  return textureGrad(${texture}, vec3(p / size, at.z), dx * small, dy * small);
+}`;
+/** `pixelAt`, for the blocks' textures. */
+export const PIXEL = hardPixels("pixelAt", "uTextures");
+
 /** For a fragment shader: `look(tint)` is the texture's colour, with what's laid over it, and how it's tinted. */
 export const FACE_LOOK = `
 in vec2 vUv;
@@ -272,6 +291,7 @@ vec2 leaned(vec2 way, uint turn) {
   if ((turn & 1u) != 0u) way = way.yx;
   return vec2((turn & 2u) != 0u ? -way.x : way.x, (turn & 4u) != 0u ? -way.y : way.y);
 }
+${PIXEL}
 // How sharp the edge of a hole is: as sharp as the screen, whatever size the texture has on it.
 float edged(float a) { return clamp((a - 0.5) / max(fwidth(a), 0.001) + 0.5, 0.0, 1.0); }
 vec4 look(out vec3 tint) {
@@ -297,9 +317,9 @@ vec4 look(out vec3 tint) {
     dx = leaned(dx, turn);
     dy = leaned(dy, turn);
   }
-  vec4 t = vLook.y == 0u ? texture(uTextures, vec3(vUv, vLayer)) : textureGrad(uTextures, vec3(uv, vLayer), dx, dy);
+  vec4 t = pixelAt(vec3(uv, vLayer), dx, dy);
   if (!varied && (vLook.x & ${u(OVER)}) != 0u) {
-    vec4 over = vLook.y == 0u ? texture(uTextures, vec3(uv, float((vLook.x >> ${MORE}) & 2047u))) : textureGrad(uTextures, vec3(uv, float((vLook.x >> ${MORE}) & 2047u)), dx, dy);
+    vec4 over = pixelAt(vec3(uv, float((vLook.x >> ${MORE}) & 2047u)), dx, dy);
     t.rgb = mix(t.rgb, over.rgb * vTint, edged(over.a));
     tint = vec3(1.0);
   }

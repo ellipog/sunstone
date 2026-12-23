@@ -13,7 +13,7 @@ import chrome.{Chrome, Page, start_chrome}
 import proxy.{Line, Proxy}
 import run.{Setup, Site, start}
 
-const TESTS: [str; 13] = ["links", "typed", "sizes", "zoom", "time", "no-storage", "calm", "two-tabs", "lost", "lost-early", "gone", "other-look", "bad-line"]
+const TESTS: [str; 14] = ["links", "typed", "sizes", "zoom", "hard-pixels", "time", "no-storage", "calm", "two-tabs", "lost", "lost-early", "gone", "other-look", "bad-line"]
 
 struct Check {
     s: Setup
@@ -181,6 +181,18 @@ impl Check {
                 _ = try p.run(String("document.getElementById('show-more').click(); document.querySelector('#quality input[value=low]').click()"))
                 _ = try p.run(String("new Promise(r => setTimeout(r, 300))"))
                 try self.well(mut p, String("without storage"))
+                p.close()
+            }
+            // Some graphics cards blend a texture's pixels though they're told not to. Here one is told to, and it must make no
+            // difference. Two pictures without that say how much changes by itself, as where something moves.
+            "hard-pixels" => {
+                var p = try self.tab(String("#32/64/32/14/30/40/11"))
+                self.want((try p.settle()) == "ready", String("near the ground it doesn't get ready"))
+                let said = try p.run(String("(async () => \{ const g = sunstone.gl; const grab = () => new Promise(r => \{ const was = sunstone.onframe; sunstone.onframe = () => \{ sunstone.onframe = was; was?.(); const w = g.drawingBufferWidth, h = g.drawingBufferHeight, b = new Uint8Array(w * h * 4); g.bindFramebuffer(g.READ_FRAMEBUFFER, null); g.readPixels(0, 0, w, h, g.RGBA, g.UNSIGNED_BYTE, b); r(b) \}; sunstone.wake() \}); const blend = (on) => \{ g.activeTexture(g.TEXTURE0); g.bindTexture(g.TEXTURE_2D_ARRAY, sunstone.textures.texture); g.texParameteri(g.TEXTURE_2D_ARRAY, g.TEXTURE_MAG_FILTER, on ? g.LINEAR : g.NEAREST) \}; const apart = (a, b) => \{ let n = 0; for (let i = 0; i < a.length; i += 4) if (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]) > 24) n++; return n * 400 / a.length \}; await new Promise(r => setTimeout(r, 1500)); const one = await grab(), two = await grab(); blend(true); const three = await grab(); blend(false); return JSON.stringify([apart(one, two), apart(two, three)]) \})()"))
+                var each: List<f64> = []
+                for n in said.replace("[", "").replace("]", "").split(",") { each.push(f64.parse(n) ?? 100.0) }
+                self.want(each.len() == 2 and each[1] < each[0] + 1.0, "on a card that blends, {if each.len() == 2 { "{each[1]:.1}" } else { said.copy() }}% of the picture is another, and {if each.len() == 2 { "{each[0]:.1}" } else { "?" }}% by itself")
+                try self.picture(mut p)
                 p.close()
             }
             "calm" => {

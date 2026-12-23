@@ -1,6 +1,6 @@
 // The shaders. Every place in them is relative to the camera, so far from 0, 0 is as steady as near.
 import { MORE } from "./faces/layout";
-import { FACE_LOOK, FACE_OUT, FACES, LEAFY, QUADS } from "./faces/shader";
+import { FACE_LOOK, FACE_OUT, FACES, hardPixels, LEAFY, PIXEL, QUADS } from "./faces/shader";
 
 /** The texture unit each sampler reads from, the same in every program. A layer's own go on 0 and on 8 to 12. */
 export const UNITS = {
@@ -492,8 +492,9 @@ precision highp sampler2DArray;
 in vec2 vUv;
 flat in float vLayer;
 uniform sampler2DArray uTextures;
+${cut ? PIXEL : ""}
 void main() {
-  ${cut ? "if (texture(uTextures, vec3(vUv, vLayer)).a < 0.5) discard;" : ""}
+  ${cut ? "if (pixelAt(vec3(vUv, vLayer), dFdx(vUv), dFdy(vUv)).a < 0.5) discard;" : ""}
 }`;
 
 // The land's height at a column, over into the regions beside this one.
@@ -642,17 +643,21 @@ uniform int uLayer;
 out vec4 oColor;
 ${LIGHT}
 float speck(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453) - 0.5; }
+${hardPixels("colorAt", "uColors")}
+${hardPixels("slopeAt", "uNormals")}
 void main() {
   float layer = float(uLayer);
   vec3 uv = vec3(vPlace / 512.0, layer);
-  vec4 c = texture(uColors, uv);
+  vec2 dx = dFdx(uv.xy);
+  vec2 dy = dFdy(uv.xy);
+  vec4 c = colorAt(uv, dx, dy);
   // Rock stays whatever blocks are drawn there, since no tile has any of it.
   bool rock = isCut() && c.a > 0.125;
   if (vShown > 0.0 && (!rock || isInside()) && dither() < vShown) discard;
   if (isVoid() && c.a > 0.12 && (vFace == 1 || vFace == 7)) discard;
   float water = uVoid > 0.5 ? 0.0 : smoothstep(0.1, 0.45, c.a);
 
-  vec2 slope = texture(uNormals, uv).rg * 2.0 - 1.0;
+  vec2 slope = slopeAt(uv, dx, dy).rg * 2.0 - 1.0;
   vec3 rough = vec3(slope.x, sqrt(max(0.05, 1.0 - dot(slope, slope))), slope.y);
   float y = vAt.y + uEyeHeight;
   float off = length(vAt);
