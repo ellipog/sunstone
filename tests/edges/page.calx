@@ -13,7 +13,7 @@ import chrome.{Chrome, Page, start_chrome}
 import proxy.{Line, Proxy}
 import run.{Setup, Site, start}
 
-const TESTS: [str; 14] = ["links", "typed", "sizes", "zoom", "hard-pixels", "time", "no-storage", "calm", "two-tabs", "lost", "lost-early", "gone", "other-look", "bad-line"]
+const TESTS: [str; 15] = ["links", "typed", "sizes", "zoom", "hard-pixels", "under-ground", "time", "no-storage", "calm", "two-tabs", "lost", "lost-early", "gone", "other-look", "bad-line"]
 
 struct Check {
     s: Setup
@@ -192,6 +192,16 @@ impl Check {
                 var each: List<f64> = []
                 for n in said.replace("[", "").replace("]", "").split(",") { each.push(f64.parse(n) ?? 100.0) }
                 self.want(each.len() == 2 and each[1] < each[0] + 1.0, "on a card that blends, {if each.len() == 2 { "{each[1]:.1}" } else { said.copy() }}% of the picture is another, and {if each.len() == 2 { "{each[0]:.1}" } else { "?" }}% by itself")
+                try self.picture(mut p)
+                p.close()
+            }
+            // Nobody's told what's deep under ground. From there it's dark all around, and neither the sky nor the hills show
+            // through the ground from its inside.
+            "under-ground" => {
+                var p = try self.tab(String("#32/30/32/0/45/-20/12"))
+                self.want((try p.settle()) == "ready", String("under ground it doesn't get ready"))
+                let said = try p.run(String("(async () => \{ const g = sunstone.gl; const grab = () => new Promise(r => \{ const was = sunstone.onframe; sunstone.onframe = () => \{ sunstone.onframe = was; was?.(); const w = g.drawingBufferWidth, h = g.drawingBufferHeight, b = new Uint8Array(w * h * 4); g.bindFramebuffer(g.READ_FRAMEBUFFER, null); g.readPixels(0, 0, w, h, g.RGBA, g.UNSIGNED_BYTE, b); r(b) \}; sunstone.wake() \}); const v = \{ x: 32, y: 30, z: 32 \}; sunstone.walker = () => (\{ eyes: \{ at: [v.x, v.y, v.z], turn: v.turn, tilt: v.tilt, field: 1.2, near: 0.11 \}, moved: true \}); let most = 0; for (const [turn, tilt] of [[0, 0], [1.6, -0.2], [3.1, 0], [4.7, -0.9]]) \{ v.turn = turn; v.tilt = tilt; await new Promise(r => setTimeout(r, 1500)); const b = await grab(); let n = 0; for (let i = 0; i < b.length; i += 4) if (b[i] + b[i + 1] + b[i + 2] > 90) n++; most = Math.max(most, n * 400 / b.length) \} return String(most) \})()"), 30.0)
+                self.want((f64.parse(said) ?? 100.0) < 2.0, "from under ground {said}% of what's seen isn't dark")
                 try self.picture(mut p)
                 p.close()
             }

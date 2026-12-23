@@ -9,13 +9,13 @@ import { Darkroom, type Lens } from "./darkroom";
 import { HIGH } from "./rays/grid";
 import { AROUND, Tracer } from "./rays/tracer";
 import { type Look, lookOf, USUAL } from "./looks";
-import { FaceStore, type Kept } from "./faces/store";
+import { FaceStore, INSIDE, type Kept } from "./faces/store";
 import { Keep, keepName } from "./keep";
 import { Lists, NOTHING_THERE, type Place, type Record as TileRecord, tilesOf } from "./lists";
 import { type Part, Reel } from "./past";
 import { Blocks, tablesOf } from "./ready";
 import {
-  BLOCK_VERTEX, blockFragment, CURTAIN_FRAGMENT, CURTAIN_VERTEX, link, MIST_FRAGMENT, MIST_VERTEX, type Program, SCENE_SIZE, SHADOW_VERTEX, shadowFragment, SKY_FRAGMENT, SKY_VERTEX, UNITS,
+  BLOCK_VERTEX, blockFragment, CURTAIN_FRAGMENT, CURTAIN_VERTEX, INSIDE_FRAGMENT, INSIDE_VERTEX, link, MIST_FRAGMENT, MIST_VERTEX, type Program, SCENE_SIZE, SHADOW_VERTEX, shadowFragment, SKY_FRAGMENT, SKY_VERTEX, UNITS,
   VEIL_FRAGMENT, WHOLE_VERTEX,
 } from "./shaders";
 import { BlockShapes, type Outline, seenIn, type Seen } from "./outline";
@@ -263,6 +263,10 @@ interface Drawn {
 }
 
 export const FOV = 0.82;
+/** A bit more than the game moves a plant from the middle of its place, in blocks. */
+const SINKS = 0.27;
+/** How far off a cave may be for someone outside to look into it and see where the map ends, in blocks. */
+const NEAR_CAVES = 160;
 /** What stands for the view's distance while someone walks: how far off there are sharp shadows, and such. */
 const STROLL = 64;
 /** Pixels a block is wide at one block's distance, in a window 900 high. */
@@ -441,7 +445,7 @@ export class SunMap {
   // Everything on the graphics card, made anew when its context is lost.
   private land!: Land;
   private nextLand: Land | null = null;
-  private programs!: Record<"solid" | "fading" | "cut" | "water" | "curtain" | "shade" | "shadeCut" | "mist" | "sky" | "veil", Program>;
+  private programs!: Record<"solid" | "fading" | "cut" | "water" | "inside" | "curtain" | "shade" | "shadeCut" | "mist" | "sky" | "veil", Program>;
   private readonly layerPrograms = new WeakMap<WebGLProgram, true>();
   private ripple!: Pattern;
   private faces!: FaceStore;
@@ -1336,6 +1340,7 @@ export class SunMap {
       fading: block("FADING"),
       cut: block("CUT"),
       water: block("WATER"),
+      inside: read(INSIDE_VERTEX, INSIDE_FRAGMENT),
       curtain: link(gl, CURTAIN_VERTEX, CURTAIN_FRAGMENT),
       shade: read(SHADOW_VERTEX, shadowFragment(false)),
       shadeCut: read(SHADOW_VERTEX, shadowFragment(true)),
@@ -2175,6 +2180,7 @@ export class SunMap {
       if (!used) {
         gl.useProgram(p.program);
         gl.uniform2f(p.at.uLevels, this.sea(), this.eye[1]);
+        gl.uniform1f(p.at.uDark, this.isUnder() && !this.roofed() ? 1 : 0);
         used = true;
       }
       gl.bindVertexArray(c.array);
@@ -2576,9 +2582,15 @@ export class SunMap {
     gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
     this.drawCurtains(seen);
+    // Someone in a cave may look past the last blocks that are sent there, and out through the hill.
+    const inside = this.eyes !== null && !this.roofed();
+    // From out in the open it's only the near caves that anyone can look into.
+    if (inside) this.drawInside(this.isUnder() ? seen : seen.filter((d) => d.node.off < NEAR_CAVES));
 
     // The land, wherever no blocks are drawn, and the mist past the end of it.
+    if (inside) gl.disable(gl.CULL_FACE);
     this.land.draw({ matrix: this.matrix, eye: this.eye });
+    gl.enable(gl.CULL_FACE);
     this.land.bind();
     gl.bindVertexArray(this.bare);
     gl.useProgram(p.mist.program);
@@ -2594,6 +2606,7 @@ export class SunMap {
     gl.uniform3fv(p.sky.at.uRight, this.right.map((v) => v * t * (w / h)));
     gl.uniform3fv(p.sky.at.uUp, up.map((v) => v * t));
     gl.uniform1f(p.sky.at.uStars, light.stars);
+    gl.uniform1f(p.sky.at.uDark, inside && this.isUnder() ? 1 : 0);
     gl.disable(gl.CULL_FACE);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.enable(gl.CULL_FACE);
@@ -2780,10 +2793,27 @@ export class SunMap {
     return inView(m, x - 1, n.low - this.eye[1], z - 1, x + n.wide + 1, n.top - this.eye[1], z + n.wide + 1);
   }
 
+  // Draws the inside of the ground, wherever nothing's before it.
+  private drawInside(list: Drawn[]) {
+    const { gl, programs: { inside: p } } = this;
+    gl.cullFace(gl.FRONT);
+    // The whole blocks are there a second time, a bit smaller, since the game lets grass sink into the ground it's on and
+    // lean into the block beside it.
+    const near = list.filter((d) => d.node.cell === 1);
+    for (const [pass, sunk, parts] of [[INSIDE, 0, 0], [INSIDE, SINKS, 0], [INSIDE + 1, 0, 1], [INSIDE + 1, 1, 2]]) {
+      gl.useProgram(p.program);
+      gl.uniform1f(p.at.uParts, parts);
+      gl.uniform1f(p.at.uSunk, sunk);
+      this.drawPass(p, sunk || parts ? near : list, pass);
+    }
+    gl.cullFace(gl.BACK);
+  }
+
   /** `toward` is the way to the sun, when what's drawn is what it shines on. */
   private drawPass(p: Program, list: Drawn[], pass: number, toward?: Vec3, view = this.matrix) {
     const { gl, eye, faces } = this;
-    faces.begin(p, view, !toward);
+    const behind = pass >= INSIDE;
+    faces.begin(p, view, !toward && !behind);
     gl.uniform2f(p.at.uLevels, this.sea(), eye[1]);
     gl.uniform1f(p.at.uInto, 1);
     gl.uniform4fv(p.at.uUnder, NONE_OVER);
@@ -2794,6 +2824,8 @@ export class SunMap {
       // The ways a side can look and still be seen: from where the eye is, or from where the light is.
       const ways = toward
         ? (toward[1] > 0 ? 2 : 1) | (toward[2] > 0 ? 8 : 4) | (toward[0] > 0 ? 32 : 16)
+        : behind
+        ? (eye[1] > n.low ? 1 : 0) | (eye[1] < n.top ? 2 : 0) | (z < 0 ? 4 : 0) | (z + n.wide > 0 ? 8 : 0) | (x < 0 ? 16 : 0) | (x + n.wide > 0 ? 32 : 0)
         : (eye[1] > n.top ? 0 : 1) | (eye[1] < n.low - n.cell ? 0 : 2) | (z + n.wide < 0 ? 0 : 4) | (z > 0 ? 0 : 8) | (x + n.wide < 0 ? 0 : 16) | (x > 0 ? 0 : 32);
       const off = Math.hypot(Math.max(0, x, -x - n.wide), Math.max(0, eye[1] - n.top, n.low - eye[1]), Math.max(0, z, -z - n.wide));
       // One that's changing places with others is drawn by itself, since only it has these.

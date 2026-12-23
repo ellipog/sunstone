@@ -10,6 +10,8 @@ const HIGH = 2048;
 const ROW_BYTES = ROW * 8;
 /** How light what's between a tree's leaves is, next to the leaves themselves. */
 const LEAF_DARK = 0.76;
+/** The passes that draw the solid blocks once more, from their inside: the whole ones, and the one after it the rest. */
+export const INSIDE = 3;
 
 interface Page {
   texture: WebGLTexture;
@@ -378,6 +380,9 @@ export class FaceStore {
       for (let i = 0; i < 6; i++) if (p.ways & (1 << WAYS[i])) squares(first + i, seen & (this.near ? this.facing(WAYS[i], p) : 0xffff), kind);
       put(kind);
     };
+    // The ground's inside: the whole blocks, and then what else is solid.
+    if (pass === INSIDE) return void (sides(FIRST[0]), batch.parts === had && batch.tiles--);
+    if (pass === INSIDE + 1) return void (squares(ODD[0], seen, QUADS), put(QUADS), batch.parts === had && batch.tiles--);
     sides(FIRST[pass]);
     // Leaves far off have no holes, so they're as solid as anything and nothing shows between them.
     if (pass === (p.far ? 0 : 1)) sides(LEAVES, LEAFY);

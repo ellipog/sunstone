@@ -1,5 +1,5 @@
 // The shaders. Every place in them is relative to the camera, so far from 0, 0 is as steady as near.
-import { MORE } from "./faces/layout";
+import { FACING, MORE } from "./faces/layout";
 import { FACE_LOOK, FACE_OUT, FACES, hardPixels, LEAFY, PIXEL, QUADS } from "./faces/shader";
 
 /** The texture unit each sampler reads from, the same in every program. A layer's own go on 0 and on 8 to 12. */
@@ -23,6 +23,8 @@ precision highp sampler2DShadow;
 `;
 
 // What every program is told about the view and the light, once a frame.
+const DITHER = `// A pattern to fade by: of each patch of pixels, the share under a value is that value.
+float dither() { return fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))); }`;
 const SCENE = `
 layout(std140) uniform Scene {
   highp mat4 uToScreen;
@@ -86,8 +88,7 @@ uniform highp sampler2D uNoise;
 const float FACE[6] = float[6](0.55, 1.0, 0.82, 0.82, 0.68, 0.68);
 const vec3 NORMAL[6] = vec3[6](vec3(0,-1,0), vec3(0,1,0), vec3(0,0,-1), vec3(0,0,1), vec3(-1,0,0), vec3(1,0,0));
 float level(float l) { return l / (4.0 - 3.0 * l); }
-// A pattern to fade by: of each patch of pixels, the share under a value is that value.
-float dither() { return fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))); }
+${DITHER}
 // Where rays work out the light, a colour is left as it is, without any on it. They do around the view's
 // middle, and towards the edge of that the two ways share the pixels between them.
 vec3 litAt = vec3(1e9);
@@ -255,7 +256,7 @@ vec3 place(vec3 at, int flags) {
   return p;
 }`;
 
-export const BLOCK_VERTEX = `${HEAD}
+const blockVertex = (inside: boolean) => `${HEAD}
 ${FACES}
 ${PLACE}
 ${SCENE}${EXPLORED}
@@ -264,6 +265,8 @@ out vec3 vAt;
 out float vShade;
 out float vEdge;
 flat out vec2 vLight;
+${inside ? `uniform float uSunk;      // how much further in everything is drawn, or 1 for right over the floor of its cell
+out float vWide;          // 1 all over a side that reaches from one edge of its cell to the other, both ways` : ""}
 // How far the wind moves a leaf or a plant. It goes by the place alone, so what touches moves together.
 vec3 blown(vec3 at) {
   vec3 w = at + vec3(uPlace.x, uEyeHeight, uPlace.y);
@@ -283,6 +286,11 @@ void main() {
   }
   // A joined face goes a hair over its edges, so no light shows between it and the smaller ones beside it.
   vAt += fOut * length(vAt) * 2e-5;
+  ${inside ? `vWide = all(lessThan(abs(fract(fAt.xz + 0.5) - 0.5), vec2(0.004))) ? 1.0 : 0.0;
+  if (uSunk < 1.0) {
+    int side = int(fLook.x >> ${FACING}) & 7;
+    vAt[side < 2 ? 1 : side < 4 ? 2 : 0] -= (side & 1) == 1 ? uSunk : -uSunk;
+  } else vAt.y -= fract(fAt.y - 0.004) - 0.01;` : ""}
 
   vShade = fShade;
   vLight = fLight;
@@ -290,6 +298,8 @@ void main() {
   gl_Position = uToScreen * vec4(vAt, 1.0);
 }
 `;
+export const BLOCK_VERTEX = blockVertex(false);
+export const INSIDE_VERTEX = blockVertex(true);
 
 // Which pixels are a tile's own while it changes places with others: those of the dither under how far
 // it's in, but not under how far finer tiles are in over that square of 64 blocks.
@@ -334,6 +344,9 @@ bool planed(vec3 at, bool glows) {
 /** How much of its light water gives back by itself, near and in the land's pictures. */
 export const WATER_LIGHT = 1.3;
 
+/** What's seen where nobody's told what there is: deep under ground, and through a cave past where the map ends. */
+const UNTOLD = "vec3(0.028, 0.03, 0.036)";
+
 /**
  * The curtains along a tile's borders. A tile leaves out the sides its own level has covered, so
  * where the next tile is at another level, a little lower or higher, these stand behind the gap.
@@ -370,6 +383,7 @@ uniform float uCell;
 ${SHARE}
 uniform sampler2DArray uColors;
 uniform sampler2DArray uFarColors;
+uniform float uDark;      // 1 for someone under ground, who may see them from their inside
 out vec4 oColor;
 ${LIGHT}
 ${SHADOW}
@@ -378,6 +392,10 @@ void main() {
   // One between two squares of its tile is there while the tile has either of them.
   float d = dither();
   if (d >= uInto || d < min(finer(vAt.xz - normal.xz * 0.05), finer(vAt.xz + normal.xz * 0.05))) discard;
+  if (uDark > 0.5) {
+    oColor = vec4(${UNTOLD}, 1.0);
+    return;
+  }
   vec3 p = pictureAt(vAt.xz - normal.xz * 0.5 * uCell);
   if (p.z < 0.0) discard;
   vec3 c = p.z >= FIRST_FAR ? textureLod(uFarColors, smaller(p), 0.0).rgb : textureLod(uColors, p, log2(uCell)).rgb;
@@ -388,6 +406,37 @@ void main() {
 
 export type BlockPass = "SOLID" | "FADING" | "CUT" | "WATER";
 
+
+
+/**
+ * The ground from its inside, which is dark. Nobody can look out through it but from a cave, past the last blocks that are
+ * sent there. Of what isn't a whole block, as farmland isn't, only the tops count and the sides at the edge of its cell,
+ * since models leave out sides that are never seen. One as wide as its cell has a dark floor too: the blocks beside it
+ * show over it, so their sides are there, and they'd be seen from under it.
+ */
+export const INSIDE_FRAGMENT = `${HEAD}
+${SCENE}
+${DITHER}
+flat in vec3 vShare;
+#define uCell vShare.x
+uniform vec3 uOrigin;
+${SHARE}
+in vec3 vAt;
+in float vWide;
+flat in uvec2 vLook;
+uniform float uParts;     // 1 for what isn't a whole block, and 2 for its floors
+out vec4 oColor;
+void main() {
+  float share = dither();
+  if (share >= uInto || share < finer(vAt.xz)) discard;
+  int side = int(vLook.x >> ${FACING}) & 7;
+  if (uParts > 1.5 && (side != 1 || vWide < 0.999)) discard;
+  if (uParts > 0.5 && side != 1) {
+    vec3 at = vAt + vec3(uPlace.x, uEyeHeight, uPlace.y);
+    if (abs(fract((side < 2 ? at.y : side < 4 ? at.z : at.x) + 0.5) - 0.5) > 0.01) discard;
+  }
+  oColor = vec4(${UNTOLD}, 1.0);
+}`;
 
 export const blockFragment = (pass: BlockPass) => `${HEAD}
 #define ${pass}
@@ -655,6 +704,11 @@ void main() {
   bool rock = isCut() && c.a > 0.125;
   if (vShown > 0.0 && (!rock || isInside()) && dither() < vShown) discard;
   if (isVoid() && c.a > 0.12 && (vFace == 1 || vFace == 7)) discard;
+  // From below it's as the blocks are from their inside.
+  if (!gl_FrontFacing) {
+    oColor = vec4(${UNTOLD}, 1.0);
+    return;
+  }
   float water = uVoid > 0.5 ? 0.0 : smoothstep(0.1, 0.45, c.a);
 
   vec2 slope = slopeAt(uv, dx, dy).rg * 2.0 - 1.0;
@@ -823,6 +877,9 @@ void main() {
 export const SKY_FRAGMENT = `${HEAD}
 in vec3 vLook;
 uniform float uStars;
+uniform float uDark;      // 1 for someone under ground
+uniform highp sampler2DArray uHeights;
+uniform highp sampler2DArray uFarHeights;
 out vec4 oColor;
 ${LIGHT}
 float hash(vec3 p) {
@@ -838,7 +895,25 @@ void main() {
     vec3 at = look * (uMistLevel - uEyeHeight) / look.y;
     vec2 off = abs(at.xz - uFog.zw);
     if (max(off.x, off.y) < 7600.0 && explored(at) > 0.8) {
-      oColor = vec4(finish(isCut() ? ROCK * 0.6 : vec3(0.028, 0.03, 0.036), at, 4.0), 1.0);
+      oColor = vec4(finish(isCut() ? ROCK * 0.6 : ${UNTOLD}, at, 4.0), 1.0);
+      return;
+    }
+  }
+  // For someone under ground it's only there if the way to it comes out. One that's still in the ground where the last of
+  // the land is known has nothing there to be stopped by.
+  if (uDark > 0.5) {
+    bool under = false;
+    float off = 6.0;
+    for (int i = 0; i < 44; i++) {
+      vec3 at = look * off;
+      vec3 p = pictureAt(at.xz);
+      off *= 1.16;
+      if (p.z < 0.0 || explored(at) < 0.8) continue;
+      float h = p.z >= FIRST_FAR ? texelFetch(uFarHeights, ivec3(p.xy * 128.0, p.z - FIRST_FAR), 0).r : texelFetch(uHeights, ivec3(p.xy * 512.0, p.z), 0).r;
+      under = h < ${HIGHEST} && at.y + uEyeHeight < h + 1.0;
+    }
+    if (under) {
+      oColor = vec4(${UNTOLD}, 1.0);
       return;
     }
   }
