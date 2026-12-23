@@ -22,8 +22,10 @@ const OVER = 1.75;
 /** How far from its middle a thumb has the stick all the way over, in pixels. */
 const STICK = 46;
 
-const KEYS: Record<string, "ahead" | "back" | "left" | "right" | "up" | "down" | "west" | "east" | "raise" | "lower"> = {
-  KeyW: "ahead", KeyS: "back", KeyA: "left", KeyD: "right", Space: "up", ShiftLeft: "down", ShiftRight: "down",
+/** C crouches as Ctrl does, since Ctrl and W together close the tab on Windows and Linux, and no page can keep that from happening. */
+const KEYS: Record<string, "ahead" | "back" | "left" | "right" | "up" | "down" | "run" | "west" | "east" | "raise" | "lower"> = {
+  KeyW: "ahead", KeyS: "back", KeyA: "left", KeyD: "right", Space: "up", ShiftLeft: "run", ShiftRight: "run",
+  ControlLeft: "down", ControlRight: "down", KeyC: "down",
   ArrowUp: "ahead", ArrowDown: "back", ArrowLeft: "west", ArrowRight: "east", PageUp: "raise", PageDown: "lower",
 };
 
@@ -300,7 +302,7 @@ export class PlayerMode {
       right: this.thumb ? this.thumb.dx : on("right") - on("left"),
       up: this.held.has("up") || this.buttons.up,
       down: this.held.has("down") || this.buttons.down,
-      run: this.runs || pushed > 0.97,
+      run: this.runs || this.held.has("run") || pushed > 0.97,
       hops: this.touched,
     };
     if (wish.ahead <= 0) this.runs = false;
@@ -380,9 +382,15 @@ export class PlayerMode {
   }
 
   private keys() {
+    // Whoever walks while they crouch with Ctrl is asked before the tab closes. It's only there for as long as the key is
+    // down, as a browser keeps a page that has it less ready to come back to.
+    const asks = (e: BeforeUnloadEvent) => e.preventDefault();
+    const guard = (on: boolean) => (on ? addEventListener("beforeunload", asks) : removeEventListener("beforeunload", asks));
     addEventListener("keydown", (e) => {
-      if (!this.on || e.metaKey || e.ctrlKey || e.altKey) return;
+      // With Ctrl down the others still walk, and don't save or bookmark the page.
+      if (!this.on || e.metaKey || e.altKey) return;
       const k = KEYS[e.code];
+      if (e.key === "Control") guard(true);
       if (!k || (e.target as Element).closest?.("input, summary, [role=slider]")) return;
       // Space presses whichever button has the focus, and that's not what it's for here.
       e.preventDefault();
@@ -397,11 +405,15 @@ export class PlayerMode {
     });
     addEventListener("keyup", (e) => {
       const k = KEYS[e.code];
+      if (e.key === "Control") guard(false);
       if (!k) return;
       this.held.delete(k);
       if (k === "ahead") this.runs = false;
     });
-    addEventListener("blur", () => this.held.clear());
+    addEventListener("blur", () => {
+      this.held.clear();
+      guard(false);
+    });
   }
 
   // The left part of the screen walks, wherever a thumb comes down on it, and the rest looks about.

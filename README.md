@@ -70,11 +70,12 @@ Then open http://127.0.0.1:8123. Only this machine can reach it.
 
 | | Keys and mouse | Phone |
 | --- | --- | --- |
-| Walk | W A S D, W twice to run | Left thumb, pushed all the way to run |
+| Walk | W A S D | Left thumb |
+| Sprint | Shift, or W twice | Left thumb, pushed all the way |
 | Look about | Mouse, or the arrow keys | Right thumb |
 | Jump | Space | The button. Blocks in the way are jumped by themselves |
-| Fly | Space twice, then Space and Shift for up and down, and scroll for how fast | The button twice |
-| Sneak | Shift | |
+| Fly | Space twice, then Space and Ctrl for up and down, Shift for faster, and scroll for how fast | The button twice |
+| Crouch | Ctrl or C. In most browsers on Windows and Linux, Ctrl and W together close the tab, so the page has the browser ask first. C has no such trouble | |
 | Go back | Esc, twice if the mouse is caught | Back to the map |
 
 You're stopped by what stops a player, but doors don't. You can't go further into a cave than the map shows, since nothing past there has left the server.
