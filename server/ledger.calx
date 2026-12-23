@@ -1,0 +1,817 @@
+/// What's written down of the past, and how. docs/history.md has the format.
+///
+/// What's new goes at the end of a journal, a frame at a time. Once there's enough of it, or a day of it, it's bound
+/// into a book: a file that's sorted by place, small, and never changed again. Both are only ever read as far as their
+/// checksums say they're whole.
+module server.ledger
+
+import std.bytes.{put_u32_le, put_u64_le, u32_le, u64_le}
+import std.fs.{File, FsError, open_read, read, read_part, rename_synced, write_parts}
+import std.zstd.{compress, decompress, xxh64}
+import server.states.{States, UNKNOWN}
+
+/// The first bytes of a book and of a journal. The last two are the version of the format.
+const BOOK: u64 = 0x31304B4F4F424E53
+const JOURNAL: u64 = 0x31304C524A4E4E53
+/// About how much of a book is packed together, in bytes, before it's packed. A tile of the past takes a little of each of
+/// many books, so there shouldn't be much around it.
+const PAGE: usize = 16384
+/// How hard books are packed. They're written once and take little.
+const LEVEL: i32 = 12
+/// The most a page or a book's contents may unpack to.
+const MOST: u64 = 268435456
+/// A place that changes more often than this in one book, which is a day's at most, has a machine there, a door that's much
+/// used, or a field that grows. Of its changes only the first is kept, and what all the others came to.
+const BUSY: usize = 16
+
+/// A block that became another in some minute. The minute is counted from 1970, and the block was `after` when it ended.
+pub struct Change {
+    /// Where it is in its tile, as `place_in` has it.
+    pub place: u32
+    pub minute: u32
+    pub before: u16
+    pub after: u16
+}
+
+/// The number of a place in its tile of 64 × 64 blocks. The lowest come first.
+pub fn place_in(x: i32, y: i32, z: i32) -> u32 {
+    return u32.wrap(y + 2048) << 12 | u32.wrap(z & 63) << 6 | u32.wrap(x & 63)
+}
+
+/// The lowest and the highest place there's room for. A world can't be higher.
+pub const LOWEST: i32 = -2048
+pub const HIGHEST: i32 = 2047
+
+/// A tile as one number: its dimension, by its place in a list, and where it is.
+pub fn tile_key(dimension: usize, x: i32, z: i32) -> u64 {
+    return u64(dimension) << 48 | u64.wrap(x & 0xFFFFFF) << 24 | u64.wrap(z & 0xFFFFFF)
+}
+
+pub fn tile_of(key: u64) -> (usize, i32, i32) {
+    return (usize.wrap(key >> 48), i32.wrap(key >> 24 & 0xFFFFFF) << 8 >> 8, i32.wrap(key & 0xFFFFFF) << 8 >> 8)
+}
+
+// Names of states. What a number means changes with the game's version, so names are what's written.
+
+/// Gives states their names.
+pub struct Namer {
+    firsts: List<(u32, String)>
+}
+
+impl Namer {
+    pub fn new(states: States) -> Namer {
+        var firsts: List<(u32, String)> = []
+        for (name, b) in states.by_name { firsts.push((b.first, name.copy())) }
+        firsts.sort()
+        return Namer { firsts: firsts }
+    }
+
+    /// Such as `minecraft:oak_slab[type=top,waterlogged=false]`, or `?` for one the table doesn't have.
+    pub fn name(self, states: States, id: u16) -> String {
+        if id == UNKNOWN or self.firsts.is_empty() { return String("?") }
+        var low: usize = 0
+        var high = self.firsts.len()
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if self.firsts[middle].0 <= u32(id) { low = middle } else { high = middle }
+        }
+        let (first, name) = self.firsts[low].copy()
+        let b = states.by_name.find(name) else return String("?")
+        if u32(id) < first or u32(id) >= first + b.count { return String("?") }
+        if b.properties.is_empty() { return name }
+        let said = b.properties.map(|p| "{p.name}={p.values[usize((u32(id) - first) / p.stride) % p.values.len()]}")
+        return "{name}[{said.join(",")}]"
+    }
+}
+
+/// The state with a name such as `Namer` gives, or `UNKNOWN`. A property that's new since has its usual value.
+pub fn state_named(states: States, text: String) -> u16 {
+    let (name, rest) = text.split_once("[") ?? (text.copy(), String())
+    let b = states.by_name.find(name) else return UNKNOWN
+    var state = b.default
+    for pair in rest.trim_suffix("]").split(",") {
+        let (key, value) = pair.split_once("=") else continue
+        for p in b.properties {
+            if p.name != key { continue }
+            if let k = p.values.position(|v| v == value) {
+                let now = (state - b.first) / p.stride % u32.wrap(p.values.len())
+                state = state - now * p.stride + u32.wrap(k) * p.stride
+            }
+        }
+    }
+    return u16.wrap(state)
+}
+
+// Numbers of any length, seven bits to a byte.
+
+pub fn put(out: mut List<u8>, value: u64) {
+    var left = value
+    while left >= 128 {
+        out.push(u8.wrap(left & 127) | 128)
+        left = left >> 7
+    }
+    out.push(u8.wrap(left))
+}
+
+// One that may be under 0.
+fn put_signed(out: mut List<u8>, value: i64) {
+    put(mut out, u64.wrap(value << 1 ^ value >> 63))
+}
+
+fn put_text(out: mut List<u8>, text: String) {
+    put(mut out, u64(text.len()))
+    out.extend(text.to_bytes())
+}
+
+/// Reads those numbers. What runs past the end is `bad`, and is 0 from then on.
+struct Taker {
+    at: usize
+    end: usize
+    bad: bool
+}
+
+impl Taker {
+    fn new(from: usize, end: usize) -> Taker {
+        return Taker { at: from, end: end, bad: false }
+    }
+
+    fn take(mut self, b: List<u8>) -> u64 {
+        var out: u64 = 0
+        var shift: u32 = 0
+        loop {
+            if self.at >= self.end or shift > 63 {
+                self.bad = true
+                return 0
+            }
+            let one = b[self.at]
+            self.at += 1
+            out |= u64(one & 127) << shift
+            if one < 128 { return out }
+            shift += 7
+        }
+    }
+
+    fn signed(mut self, b: List<u8>) -> i64 {
+        let v = self.take(b)
+        return i64.wrap(v >> 1) ^ -i64.wrap(v & 1)
+    }
+
+    fn text(mut self, b: List<u8>) -> String {
+        let n = usize.wrap(self.take(b))
+        if self.bad or n > self.end - self.at {
+            self.bad = true
+            return String()
+        }
+        self.at += n
+        return String.from_utf8(b[self.at - n..self.at]) ?? String("?")
+    }
+}
+
+// Books.
+
+/// One tile's changes in a book: in which page they are, where they start in it, how many there are, and the minute of the
+/// last of them.
+struct Leaf {
+    key: u64
+    page: u32
+    from: u32
+    count: u32
+    last: u32
+}
+
+struct Page {
+    at: u64
+    packed: u32
+    flat: u32
+    mark: u64
+}
+
+/// When changes were lost, and in which dimension.
+pub struct Loss {
+    pub dimension: usize
+    pub minute: u32
+}
+
+/// A book that's been opened. Its contents are in memory, and its pages are read when they're needed.
+pub struct Book {
+    pub path: String
+    /// The first and the last journal that's in it.
+    pub first: u32
+    pub last: u32
+    /// Later than this minute nothing in it can be, as the clock was set back after it was written.
+    pub no_later: u32
+    /// The minutes it's about.
+    pub from: u32
+    pub to: u32
+    pub size: u64
+    pub count: u64
+    /// The names of the states in it, and what each is in the table now.
+    names: List<String>
+    states: List<u16>
+    pub losses: List<Loss>
+    leaves: List<Leaf>
+    pages: List<Page>
+}
+
+/// What goes in a book: the changes of each tile, by the tile's key, with a state's place in `names` where a `Change` has
+/// the state.
+pub struct Draft {
+    /// Every dimension there's a number for.
+    pub dimensions: List<String>
+    pub names: List<String>
+    pub tiles: List<(u64, List<Change>)>
+    pub losses: List<Loss>
+    pub from: u32
+    pub to: u32
+    pub first: u32
+    pub last: u32
+}
+
+/// Sorts a tile's changes by place, and leaves out what comes to nothing. Those of one place stay in the order they came.
+/// Of a place that changes all the time, the first change is kept, and one for all the others.
+pub fn tidy(changes: mut List<Change>) {
+    changes.sort_by_key(|c| c.place)
+    var out: List<Change> = []
+    out.reserve(changes.len())
+    var i: usize = 0
+    while i < changes.len() {
+        var end = i + 1
+        while end < changes.len() and changes[end].place == changes[i].place { end += 1 }
+        let busy = end - i > BUSY
+        let start = out.len()
+        for k in i..end {
+            let c = changes[k]
+            if out.len() > start {
+                let was = out[out.len() - 1]
+                // The first of a busy place's stays by itself, as that's often when what's so busy was put there.
+                let same = (busy and out.len() > start + 1) or was.minute == c.minute
+                // Only if one follows from the other. Otherwise something's missing between them, and that must show.
+                if same and was.after == c.before {
+                    let last = out.len() - 1
+                    out[last].after = c.after
+                    out[last].minute = c.minute
+                    if out[last].before == c.after { _ = out.pop() }
+                    continue
+                }
+            }
+            if c.before != c.after { out.push(c) }
+        }
+        i = end
+    }
+    changes = out
+}
+
+// So that tiles beside each other are near each other in the file: the bits of both coordinates in turn.
+fn along(key: u64) -> (usize, u64) {
+    let (d, x, z) = tile_of(key)
+    var out: u64 = 0
+    let (a, b) = (u64.wrap(x + 0x800000), u64.wrap(z + 0x800000))
+    for i in 0u32..24 { out |= (a >> i & 1) << (i * 2) | (b >> i & 1) << (i * 2 + 1) }
+    return (d, out)
+}
+
+// A tile's changes in bytes: how many, then where, when and what, each kind together as they pack better so.
+fn put_tile(out: mut List<u8>, changes: List<Change>, from: u32) {
+    var places: List<u8> = []
+    var minutes: List<u8> = []
+    var states: List<u8> = []
+    var last_place: u32 = 0
+    var last_minute = i64(from)
+    var i: usize = 0
+    while i < changes.len() {
+        var end = i + 1
+        while end < changes.len() and changes[end].place == changes[i].place { end += 1 }
+        let step = u64(changes[i].place - last_place)
+        put(mut places, step << 1 | (if end - i > 1 { 1 } else { 0 }))
+        if end - i > 1 { put(mut places, u64(end - i)) }
+        last_place = changes[i].place
+        put(mut states, u64(changes[i].before))
+        for k in i..end {
+            let c = changes[k]
+            put_signed(mut minutes, i64(c.minute) - last_minute)
+            last_minute = i64(c.minute)
+            // Almost always it was what the last change made it.
+            let broken = k > i and changes[k - 1].after != c.before
+            put(mut states, u64(c.after) << 1 | (if broken { 1 } else { 0 }))
+            if broken { put(mut states, u64(c.before)) }
+        }
+        i = end
+    }
+    put(mut out, u64(places.len()))
+    put(mut out, u64(minutes.len()))
+    put(mut out, u64(states.len()))
+    out.extend(places)
+    out.extend(minutes)
+    out.extend(states)
+}
+
+/// A tile's changes packed much as they are in a book, to be kept in memory. They have to be sorted by place.
+pub fn pack(changes: List<Change>) -> List<u8> {
+    var out: List<u8> = []
+    if not changes.is_empty() { put_tile(mut out, changes, changes[0].minute) }
+    return compress(out, 1)
+}
+
+/// The same for a list of small numbers, much alike.
+pub fn pack_bytes(all: List<u8>) -> List<u8> {
+    return if all.is_empty() { [] } else { compress(all, 1) }
+}
+
+pub fn unpack_bytes(b: List<u8>, count: usize) -> List<u8> {
+    if count == 0 { return [] }
+    let ok(flat) = decompress(b, MOST) else return []
+    return if flat.len() == count { flat } else { [] }
+}
+
+/// And unpacked, with how many there were and the minute of the first.
+pub fn unpack(b: List<u8>, count: usize, first: u32) -> List<Change> {
+    if count == 0 { return [] }
+    let ok(flat) = decompress(b, MOST) else return []
+    return take_tile(flat, 0, count, first) ?? []
+}
+
+fn take_tile(b: List<u8>, at: usize, count: usize, from: u32) -> List<Change>? {
+    var head = Taker.new(at, b.len())
+    let (n, m, s) = (usize.wrap(head.take(b)), usize.wrap(head.take(b)), usize.wrap(head.take(b)))
+    if head.bad or n > b.len() or m > b.len() or s > b.len() or head.at + n + m + s > b.len() { return none }
+    var places = Taker.new(head.at, head.at + n)
+    var minutes = Taker.new(head.at + n, head.at + n + m)
+    var states = Taker.new(head.at + n + m, head.at + n + m + s)
+    var out: List<Change> = []
+    out.reserve(count)
+    var place: u32 = 0
+    var minute = i64(from)
+    while out.len() < count {
+        let step = places.take(b)
+        place += u32.wrap(step >> 1)
+        let many = if step & 1 != 0 { usize.wrap(places.take(b)) } else { 1 }
+        var was = u16.wrap(states.take(b))
+        if places.bad or states.bad or many == 0 or many > count - out.len() { return none }
+        for _ in 0..many {
+            minute += minutes.signed(b)
+            let what = states.take(b)
+            if what & 1 != 0 { was = u16.wrap(states.take(b)) }
+            if minutes.bad or states.bad { return none }
+            let after = u16.wrap(what >> 1)
+            out.push(Change { place: place, minute: u32.wrap(minute), before: was, after: after })
+            was = after
+        }
+    }
+    return some(out)
+}
+
+// The same, but only the changes at places that are wanted, added to the end of `out` with the states that `states` has
+// for the book's numbers. `false` if it isn't whole.
+fn sift_tile(b: List<u8>, at: usize, count: usize, from: u32, no_later: u32, states: List<u16>, wants: Fn(u32) -> bool, out: mut List<Change>) -> bool {
+    var head = Taker.new(at, b.len())
+    let (n, m, s) = (usize.wrap(head.take(b)), usize.wrap(head.take(b)), usize.wrap(head.take(b)))
+    if head.bad or n > b.len() or m > b.len() or s > b.len() or head.at + n + m + s > b.len() { return false }
+    var places = Taker.new(head.at, head.at + n)
+    var minutes = Taker.new(head.at + n, head.at + n + m)
+    var numbers = Taker.new(head.at + n + m, head.at + n + m + s)
+    var place: u32 = 0
+    var minute = i64(from)
+    var done: usize = 0
+    while done < count {
+        let step = places.take(b)
+        place += u32.wrap(step >> 1)
+        let many = if step & 1 != 0 { usize.wrap(places.take(b)) } else { 1 }
+        var was = usize.wrap(numbers.take(b))
+        if places.bad or numbers.bad or many == 0 or many > count - done or was >= states.len() { return false }
+        done += many
+        let is_wanted = wants(place)
+        for _ in 0..many {
+            minute += minutes.signed(b)
+            let what = numbers.take(b)
+            if what & 1 != 0 { was = usize.wrap(numbers.take(b)) }
+            let is = usize.wrap(what >> 1)
+            if minutes.bad or numbers.bad or was >= states.len() or is >= states.len() { return false }
+            if is_wanted { out.push(Change { place: place, minute: u32.wrap(minute).min(no_later), before: states[was], after: states[is] }) }
+            was = is
+        }
+    }
+    return true
+}
+
+/// Writes a book at `path`, whole or not at all, and opens it. `old` is a book whose changes go before the draft's.
+pub fn bind(path: String, draft: own Draft, old: Book?, states: States) -> Book ! FsError {
+    var names = draft.names.copy()
+    var known = Map<String, u16>()
+    for (i, n) in names.enumerate() { known.insert(n.copy(), u16.wrap(i)) }
+    var tiles = draft.tiles
+    var losses = draft.losses.copy()
+    var (from, first) = (draft.from, draft.first)
+    var places = Map<u64, usize>()
+    for (i, t) in tiles.enumerate() { places.insert(t.0, i) }
+    var reader: Pages? = none
+    var turned: List<u16> = []
+    if let o = old {
+        from = from.min(o.from)
+        first = first.min(o.first)
+        var all = o.losses.copy()
+        all.extend(losses)
+        losses = all
+        for n in o.names {
+            var id = known.get(n) ?? u16.wrap(names.len())
+            if not known.contains(n) {
+                if names.len() >= 65535 { id = 0 } else {
+                    known.insert(n.copy(), id)
+                    names.push(n.copy())
+                }
+            }
+            turned.push(id)
+        }
+        for l in o.leaves {
+            if not places.contains(l.key) { tiles.push((l.key, [])) }
+        }
+        reader = some(try Pages.open(o))
+    }
+    tiles.sort_by_key(|t| along(t.0))
+
+    var body: List<u8> = []
+    put_u64_le(mut body, BOOK)
+    var parts: List<(u64, List<u8>)> = []
+    var pages: List<Page> = []
+    var leaves: List<Leaf> = []
+    var flat: List<u8> = []
+    var at: u64 = 8
+    var count: u64 = 0
+    var to = draft.to
+    parts.push((0, body))
+    for i in 0..tiles.len() {
+        let key = tiles[i].0
+        var all: List<Change> = []
+        if let o = old {
+            if let r = mut reader {
+                all = try r.raw(o, key)
+                for c in mut all {
+                    c.minute = c.minute.min(o.no_later)
+                    c.before = turned[usize(c.before)]
+                    c.after = turned[usize(c.after)]
+                }
+            }
+        }
+        all.extend(tiles[i].1)
+        tidy(mut all)
+        // Let go of at once, as a day of them may be a lot.
+        tiles[i].1 = []
+        if not all.is_empty() {
+            var last: u32 = 0
+            for c in all { last = last.max(c.minute) }
+            to = to.max(last)
+            leaves.push(Leaf { key: key, page: u32.wrap(pages.len()), from: u32.wrap(flat.len()), count: u32.wrap(all.len()), last: last })
+            count += u64(all.len())
+            put_tile(mut flat, all, from)
+        }
+        if flat.len() >= PAGE or (i + 1 == tiles.len() and not flat.is_empty()) {
+            let packed = compress(flat, LEVEL)
+            pages.push(Page { at: at, packed: u32.wrap(packed.len()), flat: u32.wrap(flat.len()), mark: xxh64(packed) })
+            parts.push((at, packed.copy()))
+            at += u64(packed.len())
+            flat.clear()
+        }
+    }
+    if let r = reader.take() { r.close() }
+
+    leaves.sort_by_key(|l| l.key)
+    var foot: List<u8> = []
+    for n in [u64(first), u64(draft.last), u64(from), u64(to), count, u64(names.len()), u64(losses.len()), u64(pages.len()), u64(leaves.len())] { put(mut foot, n) }
+    put(mut foot, u64(draft.dimensions.len()))
+    for d in draft.dimensions { put_text(mut foot, d) }
+    for n in names { put_text(mut foot, n) }
+    for l in losses {
+        put(mut foot, u64(l.dimension))
+        put(mut foot, u64(l.minute))
+    }
+    for p in pages {
+        put(mut foot, u64(p.packed))
+        put(mut foot, u64(p.flat))
+        put_u64_le(mut foot, p.mark)
+    }
+    var before: u64 = 0
+    for l in leaves {
+        put(mut foot, l.key - before)
+        before = l.key
+        put(mut foot, u64(l.page))
+        put(mut foot, u64(l.from))
+        put(mut foot, u64(l.count))
+        put(mut foot, u64(to - l.last))
+    }
+    var tail = compress(foot, LEVEL)
+    let mark = xxh64(tail)
+    let len = tail.len()
+    put_u64_le(mut tail, mark)
+    put_u32_le(mut tail, u32.wrap(len))
+    put_u64_le(mut tail, BOOK)
+    parts.push((at, tail))
+    // It has its own name only once all of it is on the disk.
+    let draft_path = "{path}.part"
+    try write_parts(draft_path, parts, true)
+    try rename_synced(draft_path, path)
+    var dimensions = draft.dimensions
+    return try open_book(path, states, mut dimensions)
+}
+
+/// Opens a book. It fails with `BadPath` if it isn't whole, or is of a later format. Its dimensions get the numbers they
+/// have in `dimensions`, and those that aren't there are added.
+pub fn open_book(path: String, states: States, dimensions: mut List<String>) -> Book ! FsError {
+    let file = try open_read(path)
+    let (size, foot) = match read_foot(file) {
+        ok(f) => f,
+        err(e) => {
+            try file.close()
+            fail e
+        },
+    }
+    try file.close()
+    let bad = FsError.BadPath
+    var t = Taker.new(0, foot.len())
+    let (first, last, from, to, count) = (u32.wrap(t.take(foot)), u32.wrap(t.take(foot)), u32.wrap(t.take(foot)), u32.wrap(t.take(foot)), t.take(foot))
+    let (names_len, losses_len, pages_len, leaves_len) = (t.take(foot), t.take(foot), t.take(foot), t.take(foot))
+    if t.bad or names_len > 65535 or losses_len.max(pages_len).max(leaves_len) > u64(foot.len()) { fail bad }
+    var turned: List<usize> = []
+    for _ in 0..t.take(foot) {
+        if t.bad { fail bad }
+        let id = t.text(foot)
+        turned.push(dimensions.position(|d| d == id) ?? dimensions.len())
+        if not dimensions.contains(id) { dimensions.push(id) }
+    }
+    var b = Book { path: path.copy(), first: first, last: last, no_later: u32.MAX, from: from, to: to, size: size, count: count, names: [], states: [], losses: [], leaves: [], pages: [] }
+    for _ in 0..names_len {
+        let name = t.text(foot)
+        b.states.push(state_named(states, name))
+        b.names.push(name)
+    }
+    for _ in 0..losses_len {
+        let dimension = usize.wrap(t.take(foot))
+        if dimension >= turned.len() { fail bad }
+        b.losses.push(Loss { dimension: turned[dimension], minute: u32.wrap(t.take(foot)) })
+    }
+    var at: u64 = 8
+    for _ in 0..pages_len {
+        let (packed, flat) = (t.take(foot), t.take(foot))
+        if t.at + 8 > foot.len() { fail bad }
+        b.pages.push(Page { at: at, packed: u32.wrap(packed), flat: u32.wrap(flat), mark: u64_le(foot, t.at) })
+        t.at += 8
+        at += packed
+    }
+    var key: u64 = 0
+    b.leaves.reserve(usize.wrap(leaves_len))
+    for _ in 0..leaves_len {
+        key += t.take(foot)
+        let (page, start, many, ago) = (t.take(foot), t.take(foot), t.take(foot), t.take(foot))
+        let (d, x, z) = tile_of(key)
+        if page >= pages_len or d >= turned.len() { fail bad }
+        b.leaves.push(Leaf { key: tile_key(turned[d], x, z), page: u32.wrap(page), from: u32.wrap(start), count: u32.wrap(many), last: to - u32.wrap(ago).min(to) })
+    }
+    if t.bad { fail bad }
+    b.leaves.sort_by_key(|l| l.key)
+    return b
+}
+
+// How long a book is, and its contents, if it's whole.
+fn read_foot(file: File) -> (u64, List<u8>) ! FsError {
+    let bad = FsError.BadPath
+    let size = try file.size()
+    if size < 28 { fail bad }
+    let head = try file.read_part(0, 8)
+    let end = try file.read_part(size - 20, 20)
+    if head.len() < 8 or end.len() < 20 or u64_le(head, 0) != BOOK or u64_le(end, 12) != BOOK { fail bad }
+    let len = u64(u32_le(end, 8))
+    if len + 28 > size { fail bad }
+    let packed = try file.read_part(size - 20 - len, usize.wrap(len))
+    if u64(packed.len()) != len or xxh64(packed) != u64_le(end, 0) { fail bad }
+    return match decompress(packed, MOST) {
+        ok(foot) => (size, foot),
+        err(_) => fail bad,
+    }
+}
+
+impl Book {
+    // Where a tile is in `leaves`, if it's there.
+    fn find(self, key: u64) -> usize? {
+        var low: usize = 0
+        var high = self.leaves.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if self.leaves[middle].key < key { low = middle + 1 } else { high = middle }
+        }
+        return if low < self.leaves.len() and self.leaves[low].key == key { some(low) } else { none }
+    }
+
+    pub fn has(self, key: u64) -> bool {
+        return self.find(key) != none
+    }
+
+    /// Each tile that something changed in, and the minute of the last change.
+    pub fn tiles(self) -> List<(u64, u32)> {
+        return self.leaves.map(|l| (l.key, l.last))
+    }
+
+    /// About how much memory it takes, in bytes.
+    pub fn weight(self) -> usize {
+        return self.leaves.len() * 24 + self.pages.len() * 24 + self.names.len() * 64 + 300
+    }
+}
+
+/// Reads a book's pages, and keeps the last one, as the next tile is often in it too.
+pub struct Pages {
+    file: File
+    page: u32
+    flat: List<u8>
+}
+
+impl Pages {
+    pub fn open(book: Book) -> Pages ! FsError {
+        return Pages { file: try open_read(book.path), page: u32.MAX, flat: [] }
+    }
+
+    pub fn close(own self) {
+        match self.file.close() {
+            ok => {},
+            err(_) => {},
+        }
+    }
+
+    // Reads the page a tile is in, if it's not the one that's there.
+    fn turn_to(mut self, book: Book, l: Leaf) ! FsError {
+        if self.page != l.page {
+            let p = book.pages[usize(l.page)]
+            let packed = try self.file.read_part(p.at, usize(p.packed))
+            if packed.len() != usize(p.packed) or xxh64(packed) != p.mark { fail FsError.BadPath }
+            match decompress(packed, u64(p.flat)) {
+                ok(flat) => self.flat = flat,
+                err(_) => fail FsError.BadPath,
+            }
+            self.page = l.page
+        }
+    }
+
+    // A tile's changes with the places of its states in the book's names.
+    fn raw(mut self, book: Book, key: u64) -> List<Change> ! FsError {
+        let at = book.find(key) else return []
+        let l = book.leaves[at]
+        try self.turn_to(book, l)
+        let all = take_tile(self.flat, usize(l.from), usize(l.count), book.from) else fail FsError.BadPath
+        for c in all {
+            if usize(c.before) >= book.names.len() or usize(c.after) >= book.names.len() { fail FsError.BadPath }
+        }
+        return all
+    }
+
+    /// Adds a tile's changes at the places that are wanted to the end of `out`, sorted by place and then by time.
+    pub fn sift(mut self, book: Book, key: u64, wants: Fn(u32) -> bool, out: mut List<Change>) ! FsError {
+        let at = book.find(key) else return
+        let l = book.leaves[at]
+        try self.turn_to(book, l)
+        if not sift_tile(self.flat, usize(l.from), usize(l.count), book.from, book.no_later, book.states, wants, mut out) { fail FsError.BadPath }
+    }
+
+    /// A tile's changes, sorted by place and then by time, with the states of the table that's used now.
+    pub fn changes(mut self, book: Book, key: u64) -> List<Change> ! FsError {
+        var all = try self.raw(book, key)
+        for c in mut all {
+            c.minute = c.minute.min(book.no_later)
+            c.before = book.states[usize(c.before)]
+            c.after = book.states[usize(c.after)]
+        }
+        return all
+    }
+}
+
+// Journals.
+
+/// Something that's written in a journal.
+pub enum Entry {
+    /// A dimension, which has the next number.
+    Dimension(String)
+    /// The changes of a minute in a dimension, each with its place in the world. States are by their places in the names.
+    Changes { dimension: usize, minute: u32, all: List<Spot> }
+    Lost(Loss)
+}
+
+pub struct Spot {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub before: u16
+    pub after: u16
+}
+
+/// The first bytes of a journal.
+pub fn journal_head() -> List<u8> {
+    var out: List<u8> = []
+    put_u64_le(mut out, JOURNAL)
+    return out
+}
+
+/// A frame for the end of a journal. `names` are those of states that haven't been in this journal before.
+pub fn frame(names: List<String>, entries: List<Entry>) -> List<u8> {
+    var body: List<u8> = []
+    put(mut body, u64(names.len()))
+    for n in names { put_text(mut body, n) }
+    for e in entries {
+        match e {
+            Dimension(id) => {
+                body.push(1)
+                put_text(mut body, id)
+            },
+            Changes { dimension, minute, all } => {
+                body.push(2)
+                put(mut body, u64(dimension))
+                put(mut body, u64(minute))
+                put(mut body, u64(all.len()))
+                var (x, y, z) = (0i64, 0i64, 0i64)
+                for s in all {
+                    put_signed(mut body, i64(s.x) - x)
+                    put_signed(mut body, i64(s.y) - y)
+                    put_signed(mut body, i64(s.z) - z)
+                    put(mut body, u64(s.before))
+                    put(mut body, u64(s.after))
+                    x = i64(s.x)
+                    y = i64(s.y)
+                    z = i64(s.z)
+                }
+            },
+            Lost(l) => {
+                body.push(3)
+                put(mut body, u64(l.dimension))
+                put(mut body, u64(l.minute))
+            },
+        }
+    }
+    let packed = compress(body, 3)
+    var out: List<u8> = []
+    put_u32_le(mut out, u32.wrap(packed.len()))
+    put_u64_le(mut out, xxh64(packed))
+    out.extend(packed)
+    return out
+}
+
+/// What's in a journal, as far as it's whole, with every state's name in the order they came. A crash can leave the last
+/// frame half written, and that's as if it had never been. `false` if it ended so.
+pub fn read_journal(path: String) -> (List<String>, List<Entry>, bool) ! FsError {
+    let b = try read(path)
+    var names: List<String> = []
+    var out: List<Entry> = []
+    if b.len() < 8 or u64_le(b, 0) != JOURNAL { return (names, out, false) }
+    var at: usize = 8
+    while at < b.len() {
+        if at + 12 > b.len() { return (names, out, false) }
+        let len = usize(u32_le(b, at))
+        if len > b.len() - at - 12 { return (names, out, false) }
+        let packed = b[at + 12..at + 12 + len]
+        if xxh64(packed) != u64_le(b, at + 4) { return (names, out, false) }
+        let ok(flat) = decompress(packed, MOST) else return (names, out, false)
+        if not read_frame(flat, mut names, mut out) { return (names, out, false) }
+        at += 12 + len
+    }
+    return (names, out, true)
+}
+
+fn read_frame(b: List<u8>, names: mut List<String>, out: mut List<Entry>) -> bool {
+    var t = Taker.new(0, b.len())
+    for _ in 0..t.take(b) {
+        if t.bad { return false }
+        names.push(t.text(b))
+    }
+    while t.at < b.len() and not t.bad {
+        let kind = b[t.at]
+        t.at += 1
+        match kind {
+            1 => out.push(Entry.Dimension(t.text(b))),
+            2 => {
+                let dimension = usize.wrap(t.take(b))
+                let minute = u32.wrap(t.take(b))
+                let n = t.take(b)
+                if t.bad or n > u64(b.len()) { return false }
+                var all: List<Spot> = []
+                all.reserve(usize.wrap(n))
+                var (x, y, z) = (0i64, 0i64, 0i64)
+                for _ in 0..n {
+                    x += t.signed(b)
+                    y += t.signed(b)
+                    z += t.signed(b)
+                    let (before, after) = (usize.wrap(t.take(b)), usize.wrap(t.take(b)))
+                    if t.bad or before >= names.len() or after >= names.len() { return false }
+                    all.push(Spot { x: i32.wrap(x), y: i32.wrap(y), z: i32.wrap(z), before: u16.wrap(before), after: u16.wrap(after) })
+                }
+                out.push(Entry.Changes { dimension: dimension, minute: minute, all: all })
+            },
+            3 => {
+                let dimension = usize.wrap(t.take(b))
+                out.push(Entry.Lost(Loss { dimension: dimension, minute: u32.wrap(t.take(b)) }))
+            },
+            _ => return false,
+        }
+    }
+    return not t.bad
+}
+
+/// Whether a file starts as a journal or a book of this format does.
+pub fn is_ours(path: String) -> bool {
+    return match read_part(path, 0, 8) {
+        ok(b) => b.len() == 8 and (u64_le(b, 0) == BOOK or u64_le(b, 0) == JOURNAL),
+        err(_) => false,
+    }
+}

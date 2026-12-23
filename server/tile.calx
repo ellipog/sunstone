@@ -168,7 +168,16 @@ pub struct Volume {
     places: List<u16>
     zeros: List<u8>
     spare: List<u8>
+    /// For the past alone, and empty otherwise: the state laid over each place, or `AS_SAVED`, and the light worked
+    /// out for that. See server/past.calx.
+    pub laid: List<u16>
+    pub lit: List<u8>
 }
+
+/// Laid over a place whose block is the one its chunk has.
+pub const AS_SAVED: u16 = 65534
+/// The light of a place that's as it would be without anything laid.
+pub const AS_LIT: u8 = 255
 
 /// Whether any of the tile's own chunks are there.
 pub fn any_inside(chunks: List<Shared<Chunk>>) -> bool {
@@ -189,7 +198,7 @@ impl Volume {
     pub fn new() -> Volume {
         return Volume {
             floor: 0, high: 0, kinds: [], open: [], shut: [], lamps: [], glowing: [], shown: Shown.new(), ground: [0; LAYER], lows: [NO_MAP; LAYER], next: [], last: [],
-            held: [], parts: [], looks: [], pairs: [0; 256], places: [65535; 65536], zeros: [0; TILE], spare: [],
+            held: [], parts: [], looks: [], pairs: [0; 256], places: [65535; 65536], zeros: [0; TILE], spare: [], laid: [], lit: [],
         }
     }
 
@@ -286,6 +295,8 @@ impl Volume {
         self.high = usize.wrap(top - floor)
         let cells = self.high * LAYER
         self.held = chunks.copy()
+        self.laid.clear()
+        self.lit.clear()
         // Air with the sky's light, until something's laid there.
         let empty = Part { states: 0, kinds: 0, blocks: 0, bits: 0, sky: LIT, glow: DARK, known: true }
         self.parts = [empty; (self.high + 15) / 16 * CHUNKS]
@@ -441,6 +452,11 @@ impl Volume {
 
     /// The state of the block in place `i`.
     pub fn block(self, i: usize) -> u16 {
+        return if i < self.laid.len() and self.laid[i] != AS_SAVED { self.laid[i] } else { self.saved_block(i) }
+    }
+
+    /// The state its chunk has there, whatever's been laid over it.
+    pub fn saved_block(self, i: usize) -> u16 {
         let (k, at) = part_at(i)
         let part = self.parts[k]
         if not part.known { return UNKNOWN }
@@ -453,8 +469,8 @@ impl Volume {
         return if index < part.kinds { self.held[k % CHUNKS].value.ids[part.states + index] } else { UNKNOWN }
     }
 
-    // The light that's saved for a place: the sky's in the top four bits, and that from blocks in the low.
-    fn saved_light(self, i: usize) -> u8 {
+    /// The light that's saved for a place: the sky's in the top four bits, and that from blocks in the low.
+    pub fn saved_light(self, i: usize) -> u8 {
         let (k, at) = part_at(i)
         let part = self.parts[k]
         let sky = if part.sky == LIT { 15u8 } else if part.sky == DARK { 0 } else { nibble(self.held[k % CHUNKS].value.light[part.sky + at / 2], at) }
@@ -658,6 +674,69 @@ impl Volume {
         return self.open[n] != 0 and not is_closed(self.covered_at(states, n), d ^ 1)
     }
 
+    // For the past, once other blocks have been laid over some.
+
+    /// Finds the places near enough to the open again.
+    pub fn see_again(mut self, states: States) {
+        refill(mut self.open, 0, self.kinds.len())
+        refill(mut self.shut, 0, self.kinds.len())
+        _ = self.find_ground(states)
+        self.next.clear()
+        self.see_from_sky(states)
+        self.next.clear()
+    }
+
+    /// Adds sections of air on top.
+    pub fn raise(mut self, sections: usize, states: States) {
+        let empty = Part { states: 0, kinds: 0, blocks: 0, bits: 0, sky: LIT, glow: DARK, known: true }
+        for _ in 0..sections * CHUNKS { self.parts.push(empty) }
+        self.high += sections * 16
+        for _ in 0..sections * 16 * LAYER {
+            self.kinds.push(states.kinds[0])
+            self.open.push(1)
+            self.shut.push(0)
+            if not self.lamps.is_empty() { self.lamps.push(0) }
+        }
+    }
+
+    /// Works out the light from blocks again, and gives it, or nothing if there's none. `more` are places where
+    /// something that glows has been laid.
+    pub fn light_again(mut self, more: List<u32>, states: States) -> List<u8> {
+        self.glowing.extend(more)
+        self.light_up(states)
+        return self.lamps.copy()
+    }
+
+    /// The light from blocks as it was last worked out, or nothing if there's none.
+    pub fn lamplight(self) -> List<u8> {
+        return self.lamps.copy()
+    }
+
+    /// The lowest layer the sky reaches in a column.
+    pub fn sky_ends(self, column: usize) -> usize {
+        return usize.wrap(self.ground[column])
+    }
+
+    /// Whether what's in a place is sent: it stands in an open one, or an open one looks at it.
+    pub fn is_sent(self, states: States, i: usize) -> bool {
+        if self.open[i] != 0 or self.shut[i] != 0 { return true }
+        if self.kinds[i] & SOLID == 0 { return false }
+        for d in 0usize..6 {
+            if self.is_seen(states, i, d) { return true }
+        }
+        return false
+    }
+
+    /// The place over side `d` of place `i`, if it's in the volume.
+    pub fn next_to(self, i: usize, d: usize) -> usize? {
+        return self.beside(i, d)
+    }
+
+    /// Which sides of what's in a place are closed, a bit for each.
+    pub fn sides_closed(self, states: States, i: usize) -> u8 {
+        return self.closed_at(states, i)
+    }
+
     // Works out the light from blocks again, from the glowing ones that show and through open places
     // alone. What's saved has the light of every torch and lava lake that's hidden in it too.
     fn light_up(mut self, states: States) {
@@ -704,6 +783,7 @@ impl Volume {
 
     /// The light in an open place: what's saved, but no more from blocks than those that show give.
     pub fn light_at(self, i: usize) -> u8 {
+        if i < self.lit.len() and self.lit[i] != AS_LIT { return self.lit[i] }
         let light = self.saved_light(i)
         if self.lamps.is_empty() { return light & 0xF0 }
         return (light & 0xF0) | (light & 15).min(self.lamps[i])

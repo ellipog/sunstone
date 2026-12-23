@@ -6,8 +6,8 @@ module server.overview
 import std.bytes.{put_u16_le, put_u32_le, u16_le}
 import std.zlib.{Format, compress, decompress}
 import server.chunk.{Chunk}
-import server.states.{AIR, PLAIN, SOLID, States, UNKNOWN}
-import server.tile.{LAYER, MARGIN, TILE, Volume, WIDE, place_of}
+import server.states.{AIR, FLUID, PLAIN, SOLID, States, UNKNOWN}
+import server.tile.{AS_SAVED, LAYER, MARGIN, TILE, Volume, WIDE, place_of}
 
 const SIDE: usize = 512
 /// The height of a column that isn't there.
@@ -53,6 +53,33 @@ impl Patch {
             b.extend(n.to_bytes())
         }
         return compress(b, Format.Raw, 1)
+    }
+
+    // Finds what's on top in column `c` of a volume, for place `at` of the patch.
+    fn look_down(mut self, at: usize, c: usize, v: Volume, states: States, through: List<bool>) {
+        self.tops[at] = 0
+        self.heights[at] = v.floor
+        self.depths[at] = 0
+        var y = v.high
+        while y > 0 {
+            y -= 1
+            let i = y * LAYER + c
+            // Past small things, and on through the air under them, down to what's in the way.
+            if v.kinds[i] & AIR != 0 { continue }
+            let id = v.block(i)
+            if through[usize(id)] and not states.is_snow(id) and states.closes[usize(id)] & 3 == 0 and y > 0 { continue }
+            self.tops[at] = if id == UNKNOWN { 0 } else { id }
+            self.heights[at] = v.floor + i32.wrap(y)
+            if v.kinds[i] & PLAIN == 0 or states.glows[usize(id)] != 0 { return }
+            var bottom = y
+            while bottom > 0 {
+                let under = (bottom - 1) * LAYER + c
+                if v.kinds[under] & FLUID == 0 or v.open[under] == 0 { break }
+                bottom -= 1
+            }
+            self.depths[at] = u8.wrap((y + 1 - bottom).min(255))
+            return
+        }
     }
 }
 
@@ -123,6 +150,34 @@ fn add_chunk(p: mut Patch, c: Chunk, states: States, x0: usize, z0: usize) -> bo
         }
     }
     return true
+}
+
+/// The patch of a tile of the past, whose volume has other blocks laid over it. The columns that nothing's laid in are as
+/// they are now. `through` says what the height of the ground is counted without, as no heightmap of the past is kept.
+pub fn patch_then(chunks: List<Shared<Chunk>>, v: Volume, states: States, through: List<bool>) -> List<u8> {
+    var p = blank()
+    var any = false
+    for (i, c) in chunks.enumerate() {
+        if add_chunk(mut p, c.value, states, i % 4 * 16, i / 4 * 16) { any = true }
+    }
+    if not any { return [] }
+    if v.laid.is_empty() { return p.bytes() }
+    for z in 0..TILE {
+        for x in 0..TILE {
+            let c = (z + MARGIN) * WIDE + x + MARGIN
+            if v.is_there(c) and is_laid_in(v, c, states) { p.look_down(z * TILE + x, c, v, states, through) }
+        }
+    }
+    return p.bytes()
+}
+
+// Whether anything that shows is laid where the sky comes down in a column, or right under it. What doesn't show may be
+// laid too, and that would tell what's under a carpet.
+fn is_laid_in(v: Volume, c: usize, states: States) -> bool {
+    for y in v.sky_ends(c).max(1) - 1..v.high {
+        if v.laid[y * LAYER + c] != AS_SAVED and v.is_sent(states, y * LAYER + c) { return true }
+    }
+    return false
 }
 
 // The state at `h` blocks above the lowest, unpacked alone.

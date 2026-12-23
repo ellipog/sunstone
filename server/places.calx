@@ -135,13 +135,13 @@ pub struct Body {
     pub time: i64
     /// How many changes were lost, for the kind of body that says so.
     pub lost: u64
-    // Where the changes start, and how many there are.
-    from: usize
+    /// Where the changes start, and how many there are.
+    pub from: usize
     pub count: usize
 }
 
 /// How long each change is in a body.
-const CHANGE: usize = 20
+pub const CHANGE: usize = 20
 
 /// Reads the head of a body, or gives nothing if it isn't one.
 pub fn read_body(b: List<u8>) -> Body? {

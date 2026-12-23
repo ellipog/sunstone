@@ -1,0 +1,635 @@
+/// The past of small worlds built by hand: what it shows, and what it mustn't. From the project's folder:
+///
+///     calx test tests/history/past.calx --release
+module tests.history.past
+
+import server.states.{States}
+import tests.ground.{GROUND, Sent, sent, table}
+import tests.history.story.{START, Story, Teller, Then}
+
+fn seen(t: Then, states: States) -> Sent {
+    return sent(t.bytes, states)
+}
+
+// What it shows.
+
+@test
+fn a_house_rises_as_it_was_built() {
+    let states = table()
+    var s = Story.new()
+    s.wait(5)
+    s.fill((20, 28), (GROUND, GROUND), (20, 28), "oak_planks")
+    s.wait(5)
+    s.fill((20, 28), (64, 67), (20, 20), "stone_bricks")
+    s.fill((20, 28), (64, 67), (28, 28), "stone_bricks")
+    s.fill((20, 20), (64, 67), (21, 27), "stone_bricks")
+    s.fill((28, 28), (64, 67), (21, 27), "stone_bricks")
+    s.wait(5)
+    s.fill((20, 28), (68, 68), (20, 28), "oak_planks")
+    s.put(24, 64, 24, "chest")
+    var t = Teller.new(s, states)
+    let now = t.now(states)
+    // Before anything: grass where nobody can see what's there now, and no hole.
+    let before = seen(t.at(START, states), states)
+    assert(not before.has("oak_planks") and not before.has("stone_bricks") and not before.has("chest"), "the house was there before it was built")
+    for z in 0..64 {
+        for x in 0..64 { assert(before.at(x, GROUND, z) != "", "there's a hole at {x} {z}") }
+    }
+    assert(before.at(24, GROUND, 24) == "grass_block")
+    // The walls without the roof, and nothing of what's inside.
+    let walls = seen(t.at(START + 11, states), states)
+    assert(walls.at(20, 67, 24) == "stone_bricks" and walls.at(24, 68, 24) == "" and not walls.has("chest"))
+    assert(t.at(START + 20, states).bytes == now)
+}
+
+@test
+fn a_quarry_is_whole_before_it_was_dug() {
+    let states = table()
+    var s = Story.new()
+    s.had(30, 50, 30, "diamond_ore")
+    s.had(26, 55, 30, "gold_ore")
+    s.wait(3)
+    s.fill((26, 36), (45, GROUND), (26, 36), "air")
+    var t = Teller.new(s, states)
+    let was = seen(t.at(START, states), states)
+    assert(not was.has("diamond_ore") and not was.has("gold_ore") and was.blocks.len() == 64 * 64, "{was.blocks.len()} blocks")
+    assert(was.at(30, GROUND, 30) == "grass_block")
+    let dug = seen(t.at(START + 4, states), states)
+    assert(dug.at(30, 44, 30) == "stone")
+}
+
+@test
+fn what_was_torn_down_stands_again() {
+    let states = table()
+    var s = Story.new()
+    s.had_all((10, 12), (64, 150), (10, 12), "bricks")
+    s.had(11, 90, 11, "diamond_block")
+    s.wait(2)
+    s.fill((10, 12), (64, 150), (10, 12), "air")
+    var t = Teller.new(s, states)
+    let was = seen(t.at(START, states), states)
+    // It's higher than anything there is now, and what's in its middle didn't show then either.
+    assert(was.at(10, 150, 10) == "bricks" and was.at(10, 64, 10) == "bricks" and not was.has("diamond_block"))
+    assert(was.at(11, 100, 11) == "" and was.at(11, 150, 11) == "bricks")
+}
+
+@test
+fn it_is_the_same_as_a_map_made_then() {
+    let states = table()
+    var s = Story.new()
+    s.had_all((5, 9), (64, 70), (5, 5), "cobblestone")
+    s.wait(1)
+    s.put(40, 64, 40, "oak_log")
+    s.fill((39, 41), (65, 66), (39, 41), "oak_leaves")
+    s.wait(1)
+    s.fill((5, 9), (64, 70), (5, 5), "air")
+    s.put(7, 64, 7, "torch")
+    s.fill((50, 55), (62, GROUND), (50, 55), "water")
+    s.wait(1)
+    s.put(20, 64, 20, "oak_fence")
+    s.put(20, 65, 20, "lantern")
+    s.put(40, 64, 40, "air")
+    var t = Teller.new(s, states)
+    for m in s.minutes() {
+        let past = seen(t.at(m, states), states)
+        var teller = Teller.new(at_that_time(s, m), states)
+        let then = seen(teller.at(u32.MAX, states), states)
+        for (at, b) in then.blocks {
+            // What's under the trunk is covered now or was then.
+            if at == (40, GROUND, 40) or at == (20, GROUND, 20) { continue }
+            let got = past.blocks.find(at) else panic("{b.0} at {at} isn't there at {m}")
+            assert(got.0 == b.0 and got.1 == b.1, "{at} at {m}: {got.0} with sides {got.1}, not {b.0} with {b.1}")
+        }
+        assert(past.blocks.len() == then.blocks.len(), "{past.blocks.len()} blocks at {m}, not {then.blocks.len()}")
+    }
+}
+
+// A story that ends at a minute.
+fn at_that_time(s: Story, minute: u32) -> Story {
+    var out = Story.new()
+    // Whatever it was then is what it had.
+    for (at, _, _, _) in s.changes {
+        var name = String()
+        for (other, when, before, after) in s.changes {
+            if other != at { continue }
+            if when < minute { name = after.copy() } else if name.is_empty() {
+                name = before.copy()
+                break
+            } else { break }
+        }
+        out.had(at.0, at.1, at.2, name)
+    }
+    if minute <= START + 2 { out.had_all((5, 9), (64, 70), (5, 5), "cobblestone") }
+    return out
+}
+
+@test
+fn a_tag_says_nothing_of_when() {
+    let states = table()
+    var s = Story.new()
+    s.wait(10)
+    s.put(30, 64, 30, "bricks")
+    s.put(30, 65, 30, "bricks")
+    s.wait(10)
+    s.put(30, 65, 30, "air")
+    s.put(30, 64, 30, "air")
+    s.wait(10)
+    s.put(31, 64, 31, "bricks")
+    var t = Teller.new(s, states)
+    let one = t.at(START + 1, states)
+    let two = t.at(START + 22, states)
+    assert(one.bytes == two.bytes and one.parts == two.parts)
+    // And it's known for how long an answer is good.
+    assert(one.turned.from == 0 and one.turned.to == START + 11 and two.turned.from == START + 21 and two.turned.to == START + 31, "{one.turned} {two.turned}")
+    assert(t.at(START + 15, states).bytes != one.bytes)
+}
+
+// What it mustn't tell. Each of these makes the same world twice, once with something hidden, and the past of both has to
+// be the same, byte for byte, at every minute anything happened: the tile, its summaries for the coarser ones, and the
+// patch of its overview.
+
+fn same_all_along(make: Fn(bool) -> Story, what: str, tx: i32 = 0, tz: i32 = 0) {
+    let states = table()
+    let plain = make(false)
+    let secret = make(true)
+    var one = Teller.new(plain, states, tx, tz)
+    var two = Teller.new(secret, states, tx, tz)
+    assert(one.now(states) == two.now(states), "{what}: they aren't the same now, so this checks nothing")
+    var minutes = plain.minutes()
+    minutes.extend(secret.minutes())
+    minutes.sort()
+    for m in minutes {
+        let a = one.at(m, states)
+        let b = two.at(m, states)
+        if a.bytes != b.bytes {
+            let (p, q) = (seen(a, states), seen(b, states))
+            for (at, block) in q.blocks {
+                if not p.blocks.contains(at) { panic("{what}: {block.0} at {at} shows at {m} only with the secret") }
+                if p.at(at.0, at.1, at.2) != block.0 { panic("{what}: at {at}, {block.0} with the secret and {p.at(at.0, at.1, at.2)} without, at {m}") }
+            }
+            for (at, block) in p.blocks {
+                if not q.blocks.contains(at) { panic("{what}: {block.0} at {at} shows at {m} only without the secret") }
+            }
+            panic("{what}: sides or light differ at {m}")
+        }
+        assert(a.parts == b.parts, "{what}: a coarser tile or the overview differs at {m}")
+    }
+}
+
+// A room of valuables from `low` up to right under the ground's top layer.
+fn room(s: mut Story, x: (i32, i32), y: (i32, i32), z: (i32, i32)) {
+    s.fill(x, y, z, "air")
+    s.wait(3)
+    s.put(x.0, y.0, z.0, "diamond_block")
+    s.put(x.0 + 1, y.0, z.0, "chest")
+    s.put(x.1, y.0, z.1, "glowstone")
+    s.put(x.1, y.0, z.0, "torch")
+    s.wait(40)
+}
+
+@test
+fn a_cellar_roofed_with_grass() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.wait(7)
+        if on {
+            room(mut s, (20, 29), (55, GROUND), (20, 29))
+            s.fill((20, 29), (GROUND, GROUND), (20, 29), "dirt")
+            s.wait(30)
+            // Grass grows over it one by one.
+            for x in 20..30 {
+                s.fill((x, x), (GROUND, GROUND), (20, 29), "grass_block")
+                s.wait(2)
+            }
+        }
+        s
+    }, "a cellar roofed with grass")
+}
+
+@test
+fn a_hidden_door_that_stood_open_for_a_minute() {
+    same_all_along(|on| {
+        var s = Story.new()
+        if on { s.had_all((30, 32), (50, 62), (30, 32), "air") }
+        s.wait(2)
+        s.put(40, 64, 40, "bricks")
+        if on {
+            for _ in 0..3 {
+                s.put(31, GROUND, 31, "air")
+                s.wait(1)
+                s.put(31, GROUND, 31, "grass_block")
+                s.wait(60)
+            }
+        }
+        s
+    }, "a hidden door in the ground")
+}
+
+// A mountain with steps, from x 20 on, so that its ground is at every height.
+fn mountain(s: mut Story) {
+    for x in 20..50 {
+        s.had_all((x, x), (GROUND, 62 + (x - 19).min(20)), (0, 63), "stone")
+    }
+}
+
+@test
+fn a_base_in_a_cliff_and_on_a_slope() {
+    same_all_along(|on| {
+        var s = Story.new()
+        mountain(mut s)
+        s.had_all((10, 60), (100, 100), (0, 0), "air")
+        s.wait(3)
+        if on {
+            // From the side, high up in the slope, with a door of stone.
+            s.fill((36, 45), (72, 74), (30, 33), "air")
+            s.put(40, 72, 31, "diamond_block")
+            s.put(41, 72, 31, "torch")
+            s.wait(30)
+            s.fill((36, 36), (72, 74), (30, 33), "stone")
+            s.fill((35, 38), (76, 80), (30, 33), "air")
+            s.wait(1)
+            for x in 35..39 { s.fill((x, x), (76, 62 + x - 19), (30, 33), "stone") }
+        }
+        s
+    }, "a base in a slope")
+}
+
+@test
+fn a_house_on_a_slope_rises_from_its_first_stone() {
+    let states = table()
+    var s = Story.new()
+    mountain(mut s)
+    s.wait(20)
+    // A wall along the slope, one down it, and a post by itself.
+    s.fill((25, 25), (69, 71), (10, 20), "stone_bricks")
+    for x in 26..31 { s.fill((x, x), (62 + x - 18, 74), (10, 10), "oak_planks") }
+    s.put(35, 79, 40, "bricks")
+    var t = Teller.new(s, states)
+    let was = seen(t.at(START, states), states)
+    assert(not was.has("stone_bricks") and not was.has("bricks"), "a wall was there before it was built")
+    assert(not was.has("oak_planks"), "the other wall was there before it was built")
+}
+
+@test
+fn a_hollow_in_a_slope_closed_with_a_door() {
+    let states = table()
+    var s = Story.new()
+    mountain(mut s)
+    // It was open before anything was written down, and what closes it is set into the slope.
+    s.had_all((30, 38), (72, 73), (30, 31), "air")
+    s.wait(400)
+    s.fill((30, 30), (72, 73), (30, 31), "spruce_planks")
+    s.put(33, 72, 30, "diamond_block")
+    var t = Teller.new(s, states)
+    for m in [START, START + 200, START + 401] {
+        let then = seen(t.at(m, states), states)
+        // Only the upper half of the door is to be seen, as there's stone in front of the lower one.
+        assert(then.at(30, 73, 30) == "spruce_planks" and then.at(30, 73, 31) == "spruce_planks" and not then.has("diamond_block"), "the hollow shows at {m}")
+    }
+}
+
+@test
+fn a_cliff_with_a_door_in_its_face() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.had_all((30, 60), (GROUND, 85), (0, 63), "stone")
+        if on { s.had_all((31, 40), (70, 72), (20, 23), "air") }
+        s.wait(3)
+        if on {
+            s.put(33, 70, 21, "gold_block")
+            s.fill((30, 30), (70, 71), (21, 21), "air")
+            s.wait(1)
+            s.fill((30, 30), (70, 71), (21, 21), "stone")
+        } else { s.wait(1) }
+        s.put(5, 64, 5, "bricks")
+        s
+    }, "a door in a cliff")
+}
+
+@test
+fn a_mound_piled_up_over_a_cellar() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.wait(20)
+        // The mound is there today either way. Without the secret it always was.
+        for k in 0..5 {
+            for z in 20 + k..30 - k {
+                for x in 20 + k..30 - k {
+                    let kind = if k == 4 { "grass_block" } else { "dirt" }
+                    if on { s.put(x, 64 + k, z, kind) } else { s.had(x, 64 + k, z, kind) }
+                }
+            }
+            if on { s.wait(3) }
+        }
+        if on {
+            s.fill((23, 26), (60, 65), (23, 26), "air")
+            s.put(24, 60, 24, "diamond_block")
+            s.wait(5)
+            s.fill((23, 26), (65, 65), (23, 26), "dirt")
+        }
+        s
+    }, "a mound over a cellar")
+}
+
+@test
+fn a_flower_bed_on_a_roof_is_not_the_ground() {
+    let states = table()
+    var s = Story.new()
+    s.wait(30)
+    house(mut s, "oak_planks")
+    s.wait(5)
+    s.fill((23, 25), (69, 69), (23, 25), "grass_block")
+    var t = Teller.new(s, states)
+    let before = seen(t.at(START, states), states)
+    assert(before.blocks.len() == 64 * 64, "{before.blocks.len()} blocks before the house was built")
+}
+
+@test
+fn a_door_that_was_open_as_the_record_began() {
+    let states = table()
+    var s = Story.new()
+    s.had_all((20, 28), (64, 67), (20, 28), "stone_bricks")
+    s.had_all((21, 27), (64, 66), (21, 27), "air")
+    s.had(24, 65, 20, "air")
+    s.wait(4)
+    s.put(24, 65, 20, "stone_bricks")
+    var t = Teller.new(s, states)
+    assert(seen(t.at(START, states), states).at(24, 65, 20) == "stone_bricks")
+}
+
+@test
+fn a_base_under_a_lake() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.had_all((15, 45), (58, GROUND), (15, 45), "water")
+        s.had_all((14, 46), (57, 57), (14, 46), "sand")
+        s.wait(3)
+        if on {
+            s.fill((20, 28), (50, 57), (20, 28), "air")
+            s.put(22, 50, 22, "diamond_block")
+            s.put(23, 50, 22, "sea_lantern")
+            s.wait(20)
+            s.fill((20, 28), (57, 57), (20, 28), "sand")
+        }
+        s
+    }, "a base under a lake")
+}
+
+@test
+fn a_shaft_under_a_tree() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.had(30, 64, 30, "oak_log")
+        s.had_all((28, 32), (67, 68), (28, 32), "oak_leaves")
+        s.had_all((30, 30), (65, 68), (30, 30), "oak_log")
+        s.wait(3)
+        // The tree is cut and grows back, with or without a shaft under it.
+        s.fill((28, 32), (67, 68), (28, 32), "air")
+        s.fill((30, 30), (64, 68), (30, 30), "air")
+        s.wait(2)
+        if on {
+            s.fill((30, 30), (40, GROUND), (30, 30), "ladder facing=north")
+            s.fill((28, 32), (40, 43), (28, 32), "air")
+            s.put(28, 40, 28, "diamond_block")
+        }
+        s.wait(9)
+        if on { s.put(30, GROUND, 30, "dirt") }
+        s.put(30, 64, 30, "oak_log")
+        s.wait(1)
+        s.fill((30, 30), (65, 68), (30, 30), "oak_log")
+        s.fill((28, 32), (67, 68), (28, 29), "oak_leaves")
+        s.fill((28, 32), (67, 68), (31, 32), "oak_leaves")
+        s.fill((28, 29), (67, 68), (30, 30), "oak_leaves")
+        s.fill((31, 32), (67, 68), (30, 30), "oak_leaves")
+        s
+    }, "a shaft under a tree")
+}
+
+// A house of 9 × 9 with a cellar beside it or under it.
+fn house(s: mut Story, floor: str) {
+    s.fill((20, 28), (GROUND, GROUND), (20, 28), floor)
+    s.wait(4)
+    s.fill((20, 28), (64, 67), (20, 20), "stone_bricks")
+    s.fill((20, 28), (64, 67), (28, 28), "stone_bricks")
+    s.fill((20, 20), (64, 67), (21, 27), "stone_bricks")
+    s.fill((28, 28), (64, 67), (21, 27), "stone_bricks")
+    s.wait(4)
+    s.fill((20, 28), (68, 68), (20, 28), "oak_planks")
+}
+
+@test
+fn a_cellar_under_a_house() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.wait(3)
+        if on { room(mut s, (21, 27), (55, GROUND), (21, 27)) } else { s.wait(43) }
+        house(mut s, "oak_planks")
+        s
+    }, "a cellar under a house")
+}
+
+@test
+fn a_cellar_right_beside_a_house() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.wait(3)
+        if on { room(mut s, (29, 34), (55, GROUND), (20, 28)) } else { s.wait(43) }
+        // The floor goes on outside the walls, over the cellar.
+        s.fill((29, 34), (GROUND, GROUND), (20, 28), "oak_planks")
+        house(mut s, "oak_planks")
+        s
+    }, "a cellar beside a house")
+}
+
+@test
+fn a_room_in_a_house_is_empty_then_too() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.wait(3)
+        house(mut s, "oak_planks")
+        s.wait(5)
+        if on {
+            // Through the roof, which is open for a while.
+            s.fill((22, 26), (68, 68), (22, 26), "air")
+            s.fill((22, 26), (64, 64), (22, 26), "gold_block")
+            s.put(24, 65, 24, "beacon")
+            s.wait(9)
+            s.fill((22, 26), (68, 68), (22, 26), "oak_planks")
+        }
+        s
+    }, "a treasury under a roof that was open")
+}
+
+@test
+fn covers_that_are_not_whole_blocks() {
+    for (k, cover) in ["oak_slab type=bottom", "oak_slab type=top", "oak_trapdoor half=top,open=false", "oak_trapdoor half=bottom,open=false", "white_carpet", "snow layers=2", "dirt_path", "farmland moisture=7"].enumerate() {
+        // At ground level, and lying on it.
+        for up in [0, 1] {
+            // From the side anyone can look in under these.
+            if up == 1 and (cover.contains("type=top") or cover.contains("half=top")) { continue }
+            same_all_along(|on| {
+                var s = Story.new()
+                s.wait(3)
+                if on {
+                    s.fill((30, 30), (40, GROUND), (30, 30), "ladder facing=north")
+                    s.fill((28, 32), (40, 42), (28, 32), "air")
+                    s.put(28, 40, 28, "diamond_block")
+                    s.put(29, 40, 28, "torch")
+                    s.wait(20)
+                } else {
+                    s.put(30, GROUND, 30, "air")
+                    s.wait(20)
+                }
+                // Without a shaft there's dirt under it. Neither is sent.
+                if up == 1 and not on { s.put(30, GROUND, 30, "dirt") }
+                s.put(30, GROUND + up, 30, cover)
+                s.wait(4)
+                s.put(10, 64, 10, "bricks")
+                s
+            }, ["a bottom slab", "a top slab", "a trapdoor at the top", "a trapdoor at the bottom", "a carpet", "snow", "a path", "a field"][k])
+        }
+    }
+}
+
+@test
+fn glass_covers_nothing() {
+    let states = table()
+    var s = Story.new()
+    s.wait(3)
+    s.fill((28, 32), (58, GROUND), (28, 32), "air")
+    s.put(30, 58, 30, "diamond_block")
+    s.wait(9)
+    s.fill((28, 32), (GROUND, GROUND), (28, 32), "glass")
+    var t = Teller.new(s, states)
+    // It's sent today, so it's shown then as well.
+    assert(seen(t.at(START + 20, states), states).has("diamond_block") and seen(t.at(START + 5, states), states).has("diamond_block"))
+    let before = seen(t.at(START + 2, states), states)
+    assert(not before.has("diamond_block") and before.blocks.len() == 64 * 64)
+}
+
+@test
+fn digging_far_below_changes_nothing() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.wait(3)
+        s.put(40, 64, 40, "bricks")
+        s.wait(9)
+        if on {
+            for k in 0..30 {
+                s.fill((10 + k, 11 + k), (20, 22), (30, 31), "air")
+                s.put(10 + k, 20, 30, "torch")
+                s.wait(1)
+            }
+        } else { s.wait(30) }
+        s.put(40, 65, 40, "bricks")
+        s
+    }, "a tunnel")
+    // And without anything else, it's not even said that there's another answer.
+    let states = table()
+    var s = Story.new()
+    s.fill((10, 40), (20, 22), (30, 31), "air")
+    var t = Teller.new(s, states)
+    let then = t.at(START, states)
+    assert(not then.turned.differs and then.turned.from == 0 and then.turned.to == u32.MAX)
+}
+
+@test
+fn a_secret_at_the_edge_of_a_tile() {
+    for (tx, tz) in [(0, 0), (-1, 0), (0, -1), (-1, -1)] {
+        same_all_along(|on| {
+            var s = Story.new()
+            s.wait(3)
+            if on {
+                room(mut s, (-4, 4), (55, GROUND), (-4, 4))
+                s.fill((-4, 4), (GROUND, GROUND), (-4, 4), "grass_block")
+            } else { s.wait(43) }
+            s.wait(2)
+            s.put(2, 64, 2, "bricks")
+            s
+        }, "a cellar under four tiles", tx, tz)
+    }
+}
+
+// Lost changes.
+
+@test
+fn nothing_low_is_told_from_before_a_loss() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.wait(3)
+        // A pit that's open today, and that held a cellar once. Its roof came and went while nothing was written down.
+        if on {
+            s.fill((20, 26), (56, 62), (20, 26), "air")
+            s.put(22, 56, 22, "diamond_block")
+        }
+        s.wait(20)
+        s.moment.losses = [s.minute]
+        s.wait(5)
+        s.fill((20, 26), (56, GROUND), (20, 26), "air")
+        s.wait(5)
+        s.put(40, 64, 40, "bricks")
+        s
+    }, "a cellar that's a pit now")
+}
+
+@test
+fn a_change_that_does_not_fit_shows_what_is_there_now() {
+    let states = table()
+    var s = Story.new()
+    // Later than what may have been a door as the record began.
+    s.wait(20)
+    s.put(10, 64, 10, "bricks")
+    s.put(12, 64, 12, "bricks")
+    s.wait(3)
+    s.put(10, 64, 10, "gold_block")
+    s.put(12, 64, 12, "gold_block")
+    s.wait(3)
+    s.put(14, 64, 14, "bricks")
+    // The middle of what became of one of them is lost.
+    s.changes.retain(|c| not (c.0 == (10, 64, 10) and c.3 == "gold_block"))
+    var t = Teller.new(s, states)
+    for m in [START, START + 21, START + 25] {
+        let got = seen(t.at(m, states), states)
+        assert(got.at(10, 64, 10) == "gold_block", "{got.at(10, 64, 10)} at {m}")
+        assert(got.at(14, 64, 14) == "")
+    }
+    assert(seen(t.at(START, states), states).at(12, 64, 12) == "" and seen(t.at(START + 21, states), states).at(12, 64, 12) == "bricks")
+}
+
+@test
+fn what_a_lost_roof_covered_does_not_show() {
+    let states = table()
+    var s = Story.new()
+    s.wait(3)
+    // A shed with a chest in it, above the ground. It's gone today.
+    s.fill((20, 24), (64, 66), (20, 24), "bricks")
+    s.fill((21, 23), (64, 66), (21, 23), "air")
+    s.put(22, 64, 22, "diamond_block")
+    s.fill((20, 24), (67, 67), (20, 24), "bricks")
+    s.wait(9)
+    s.fill((20, 24), (64, 67), (20, 24), "air")
+    s.wait(3)
+    s.put(40, 64, 40, "bricks")
+    var t = Teller.new(s, states)
+    assert(not seen(t.at(START + 6, states), states).has("diamond_block"))
+    // That the roof was taken off is lost. It doesn't fit, so nobody knows what it let through.
+    s.changes.retain(|c| not (c.0.1 == 67 and c.3 == "air"))
+    var u = Teller.new(s, states)
+    for m in s.minutes() { assert(not seen(u.at(m, states), states).has("diamond_block"), "at {m}") }
+}
+
+@test
+fn a_door_that_was_open_just_as_something_was_lost() {
+    let states = table()
+    var s = Story.new()
+    s.wait(3)
+    house(mut s, "oak_planks")
+    s.wait(5000)
+    s.moment.losses = [s.minute]
+    // The first that's written of this block again is that it was closed.
+    s.changes.push(((24, 65, 20), s.minute + 4, "air", "stone_bricks"))
+    s.changes.retain(|c| not (c.0 == (24, 65, 20) and c.1 < START + 4000))
+    var t = Teller.new(s, states)
+    let open = seen(t.at(s.minute + 2, states), states)
+    assert(open.at(24, 65, 20) == "stone_bricks", "the door shows as {open.at(24, 65, 20)}")
+}

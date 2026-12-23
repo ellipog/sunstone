@@ -1,0 +1,248 @@
+/// What's written of the past: books and journals, whole and broken. From the project's folder:
+///
+///     calx test tests/history/ledger.calx --release
+module tests.history.ledger
+
+import std.fs.{read, remove_dir_all, temp_dir, write}
+import std.random.{Random}
+import server.ledger.{Book, Change, Draft, Entry, Loss, Namer, Pages, Spot, bind, frame, journal_head, open_book, pack, place_in, read_journal, state_named, tidy, tile_key, tile_of, unpack}
+import server.states.{States, UNKNOWN, load_states}
+
+fn table() -> States {
+    return load_states("data/blocks.json")!
+}
+
+fn all_of(book: Book, key: u64) -> List<Change> {
+    var p = Pages.open(book)!
+    let out = p.changes(book, key)!
+    p.close()
+    return out
+}
+
+@test
+fn every_state_has_a_name_that_leads_back_to_it() {
+    let states = table()
+    let namer = Namer.new(states)
+    var n = 0
+    for (_, b) in states.by_name {
+        for id in b.first..b.first + b.count {
+            let name = namer.name(states, u16.wrap(id))
+            assert(state_named(states, name) == u16.wrap(id), "{name} is {state_named(states, name)}, not {id}")
+            n += 1
+        }
+    }
+    assert(n > 25000)
+    assert(namer.name(states, UNKNOWN) == "?" and state_named(states, "?") == UNKNOWN and state_named(states, "mod:marble[a=b]") == UNKNOWN)
+    // One with a property that's gone, or that's new, is still that block.
+    assert(state_named(states, "minecraft:oak_log[axis=x,burnt=true]") == state_named(states, "minecraft:oak_log[axis=x]"))
+    if let b = states.by_name.find("minecraft:oak_log") { assert(state_named(states, "minecraft:oak_log") == u16.wrap(b.default)) }
+}
+
+@test
+fn tiles_have_numbers_that_lead_back_to_them() {
+    for at in [(0usize, 0, 0), (3, -1, 5), (200, -468750, 468750), (1, 8388607, -8388608)] { assert(tile_of(tile_key(at.0, at.1, at.2)) == at) }
+}
+
+// Changes at random, as they come: some places again and again.
+fn some_changes(r: mut Random, n: usize, from: u32) -> List<Change> {
+    var now = Map<u32, u16>()
+    var minute = from
+    var out: List<Change> = []
+    for _ in 0..n {
+        if r.chance(0.2) { minute += u32.wrap(r.below(5)) }
+        let place = place_in(i32.wrap(r.below(8)), i32.wrap(r.below(400)) - 64, i32.wrap(r.below(64)))
+        let before = now.get(place) ?? 0
+        let after = u16.wrap(r.below(300))
+        now.insert(place, after)
+        out.push(Change { place: place, minute: minute, before: before, after: after })
+    }
+    return out
+}
+
+@test
+fn a_book_gives_back_what_was_put_in_it() {
+    let states = table()
+    let namer = Namer.new(states)
+    let dir = temp_dir()!
+    var r = Random.new(1)
+    var names: List<String> = []
+    for i in 0u16..300 { names.push(namer.name(states, i)) }
+    var tiles: List<(u64, List<Change>)> = []
+    for i in 0..40 {
+        let n = 1 + r.index(3000)
+        tiles.push((tile_key(usize.wrap(i % 2), i - 20, i * 7 % 13 - 6), some_changes(mut r, n, 30000000)))
+    }
+    let draft = Draft { dimensions: ["a", "b"], names: names, tiles: tiles.copy(), losses: [Loss { dimension: 1, minute: 30000007 }], from: 30000000, to: 30000100, first: 3, last: 5 }
+    let made = bind("{dir}/a.past", draft, none, states)!
+    var dimensions: List<String> = ["a", "b"]
+    let opened = open_book("{dir}/a.past", states, mut dimensions)!
+    for b in [made, opened] {
+        assert(b.first == 3 and b.last == 5 and b.from == 30000000 and b.losses.len() == 1 and b.losses[0].minute == 30000007)
+        for (key, all) in tiles {
+            var want = all.copy()
+            tidy(mut want)
+            assert(all_of(b, key) == want, "tile {tile_of(key)}")
+        }
+        assert(all_of(b, tile_key(0, 1000, 1000)).is_empty())
+    }
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_book_with_an_older_one_in_it_has_both() {
+    let states = table()
+    let namer = Namer.new(states)
+    let dir = temp_dir()!
+    var r = Random.new(2)
+    var names: List<String> = []
+    for i in 0u16..300 { names.push(namer.name(states, i)) }
+    var turned = names.copy()
+    turned.reverse()
+    let key = tile_key(0, 1, 2)
+    let other = tile_key(0, 5, 5)
+    let one = some_changes(mut r, 2000, 1000)
+    // The second book has its names in another order, as it will have.
+    var two = one[1000..].copy()
+    let first = bind("{dir}/a.past", Draft { dimensions: ["a", "b"], names: names, tiles: [(key, one[..1000].copy()), (other, one.copy())], losses: [], from: 1000, to: 2000, first: 1, last: 1 }, none, states)!
+    for c in mut two {
+        c.before = 299 - c.before
+        c.after = 299 - c.after
+    }
+    let both = bind("{dir}/b.past", Draft { dimensions: ["a", "b"], names: turned, tiles: [(key, two)], losses: [], from: 1500, to: 2500, first: 2, last: 2 }, some(first), states)!
+    var want = one.copy()
+    tidy(mut want)
+    assert(all_of(both, key) == want and all_of(both, other) == want)
+    assert(both.first == 1 and both.last == 2 and both.from == 1000)
+    remove_dir_all(dir)!
+}
+
+@test
+fn dimensions_keep_their_names_whatever_their_numbers() {
+    let states = table()
+    let dir = temp_dir()!
+    let one: List<Change> = [Change { place: 5, minute: 1000, before: 0, after: 1 }]
+    _ = bind("{dir}/a.past", Draft { dimensions: ["x", "y"], names: ["minecraft:air", "minecraft:stone"], tiles: [(tile_key(1, 3, 4), one.copy())], losses: [Loss { dimension: 1, minute: 7 }], from: 1000, to: 1001, first: 1, last: 1 }, none, states)!
+    var dimensions: List<String> = ["z", "y"]
+    let b = open_book("{dir}/a.past", states, mut dimensions)!
+    assert(dimensions == ["z", "y", "x"] and b.has(tile_key(1, 3, 4)) and b.losses[0].dimension == 1)
+    var others: List<String> = ["y"]
+    let c = open_book("{dir}/a.past", states, mut others)!
+    assert(others == ["y", "x"] and c.has(tile_key(0, 3, 4)) and c.losses[0].dimension == 0 and all_of(c, tile_key(0, 3, 4)) == one)
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_book_that_is_not_whole_is_never_read() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = Random.new(3)
+    let key = tile_key(0, 0, 0)
+    var names: List<String> = []
+    let namer = Namer.new(states)
+    for i in 0u16..300 { names.push(namer.name(states, i)) }
+    let all = some_changes(mut r, 500, 1000)
+    _ = bind("{dir}/a.past", Draft { dimensions: ["a", "b"], names: names, tiles: [(key, all.copy())], losses: [], from: 1000, to: 2000, first: 1, last: 1 }, none, states)!
+    var want = all.copy()
+    tidy(mut want)
+    let whole = read("{dir}/a.past")!
+    // Cut short anywhere, or with any byte changed, it's either refused or right.
+    for i in 0..whole.len() + 400 {
+        var b = whole.copy()
+        if i < whole.len() { b.truncate(i) } else {
+            let k = r.index(b.len())
+            b[k] = b[k] ^ u8.wrap(1 + r.below(255))
+        }
+        write("{dir}/b.past", b)!
+        var dimensions: List<String> = []
+        let ok(book) = open_book("{dir}/b.past", states, mut dimensions) else continue
+        assert(i >= whole.len(), "a book cut at {i} was opened")
+        var p = Pages.open(book)!
+        if let ok(got) = p.changes(book, key) { assert(got == want) }
+        p.close()
+    }
+    remove_dir_all(dir)!
+}
+
+fn journal() -> (List<u8>, List<usize>, List<Entry>) {
+    var r = Random.new(4)
+    var b = journal_head()
+    var ends: List<usize> = [b.len()]
+    var all: List<Entry> = []
+    let first: List<Entry> = [Entry.Dimension("minecraft:overworld")]
+    b.extend(frame(["minecraft:air", "minecraft:stone"], first))
+    all.extend(first)
+    ends.push(b.len())
+    for i in 0u32..12 {
+        var spots: List<Spot> = []
+        for _ in 0..r.range(1, 30) { spots.push(Spot { x: i32.wrap(r.range(-30000000, 30000000)), y: i32.wrap(r.range(-64, 320)), z: i32.wrap(r.range(-3000, 3000)), before: u16.wrap(r.below(2)), after: u16.wrap(r.below(2)) }) }
+        let mine: List<Entry> = [Entry.Changes { dimension: 0, minute: 100 + i, all: spots }, Entry.Lost(Loss { dimension: 0, minute: 100 + i }), Entry.Dimension("d{i}")]
+        b.extend(frame([], mine))
+        all.extend(mine)
+        ends.push(b.len())
+    }
+    return (b, ends, all)
+}
+
+@test
+fn a_journal_is_whole_up_to_where_it_was_cut() {
+    let dir = temp_dir()!
+    let (b, ends, all) = journal()
+    write("{dir}/j", b)!
+    let (names, got, whole) = read_journal("{dir}/j")!
+    assert(whole and names.len() == 2 and got == all)
+    // At any byte, what was written before the frame that's cut is all there, and nothing else.
+    for cut in 0..b.len() {
+        write("{dir}/j", b[..cut])!
+        let (_, some_of, is_whole) = read_journal("{dir}/j")!
+        var frames: usize = 0
+        for e in ends[1..] {
+            if e <= cut { frames += 1 }
+        }
+        let want: usize = if frames == 0 { 0 } else { frames * 3 - 2 }
+        assert(some_of == all[..want], "cut at {cut}")
+        assert(is_whole == ends.contains(cut), "cut at {cut}")
+    }
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_journal_with_a_byte_changed_ends_before_it() {
+    let dir = temp_dir()!
+    let (b, _, all) = journal()
+    var r = Random.new(5)
+    for _ in 0..600 {
+        var spoiled = b.copy()
+        let k = r.index(b.len())
+        spoiled[k] = spoiled[k] ^ u8.wrap(1 + r.below(255))
+        write("{dir}/j", spoiled)!
+        let (_, got, whole) = read_journal("{dir}/j")!
+        assert(not whole and got.len() < all.len() and got == all[..got.len()], "byte {k}")
+    }
+    remove_dir_all(dir)!
+}
+
+@test
+fn changes_are_the_same_once_unpacked() {
+    var r = Random.new(9)
+    for n in [0usize, 1, 2, 500] {
+        var all = some_changes(mut r, n, 5000)
+        all.sort_by_key(|c| c.place)
+        let first = if n == 0 { 0u32 } else { all[0].minute }
+        assert(unpack(pack(all), all.len(), first) == all)
+    }
+}
+
+@test
+fn a_place_that_never_rests_is_kept_once_a_day() {
+    var all: List<Change> = []
+    // A lamp on a clock, for a day, and a block beside it that was put there once.
+    for i in 0u32..1439 { all.push(Change { place: 7, minute: 6000 + i, before: u16.wrap(1 + i % 2), after: u16.wrap(2 - i % 2) }) }
+    all.push(Change { place: 8, minute: 6005, before: 0, after: 9 })
+    tidy(mut all)
+    assert(all.len() == 2 and all[0] == Change { place: 7, minute: 6000, before: 1, after: 2 }, "{all}")
+    assert(all[all.len() - 1] == Change { place: 8, minute: 6005, before: 0, after: 9 })
+    // What's missing between two changes still shows.
+    var broken: List<Change> = [Change { place: 1, minute: 5, before: 0, after: 1 }, Change { place: 1, minute: 5, before: 3, after: 4 }]
+    tidy(mut broken)
+    assert(broken.len() == 2)
+}

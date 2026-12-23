@@ -1,0 +1,550 @@
+/// Makes up stories on real land, and holds the past against a plain model of the rule, and against itself with
+/// everything that's covered now changed at random. From the project's folder:
+///
+///     calx run --release tests/history/random.calx -- WORLD FIRST_SEED STORIES [LOST]
+///
+/// WORLD is only read. Each story digs, covers, builds and tears down on one tile for some hours. Then, for some of its
+/// minutes, it checks that
+///
+/// - every block that shows is one that's there today, or was there and showed then, or is made-up ground,
+/// - every block that showed then and isn't covered now is there, but for covers that have been opened,
+/// - the tile, its summaries and its patch are the same, byte for byte, when all that isn't sent today is something else,
+///   and so is everything that's written of those places.
+///
+/// With LOST, that share of the changes is left out at random, in stretches, with a word that some were lost.
+module tests.history.random
+
+import std.env.{args}
+import std.pool.{set_workers}
+import std.process.{exit}
+import std.random.{Random}
+import server.chunk.{Chunk, LIGHT, Section, Span, bits_for, longs_for}
+import server.ledger.{Change, place_in}
+import server.levels.{summaries}
+import server.overview.{patch_then}
+import server.past.{Kin, Moment, Near, Turner}
+import server.states.{States, load_states}
+import server.tile.{Volume, any_inside}
+import tests.ground.{SKY}
+import tests.hidden.area.{Area, FLOOR, HIGH, LIMIT, NOTHING, SOLID, Table, UNKNOWN, look_at, read_area, read_table, steps}
+import tests.hidden.tiles.{read_tile}
+
+const SIDE: usize = 96
+const LAYER: usize = 9216
+const RIM: usize = 16
+const FROM: u32 = 5000
+const NONE: Span = Span { from: 0, len: 0 }
+
+struct Step {
+    i: usize
+    minute: u32
+    before: u16
+    after: u16
+}
+
+struct Story {
+    area: Area
+    steps: List<Step>
+    minute: u32
+    losses: List<u32>
+}
+
+struct Found {
+    text: List<String>
+    checked: u64
+    past: u64
+    made_up: u64
+    covers: u64
+    // Blocks that surely showed then, and do.
+    right: u64
+    // Blocks that were hidden then and show, which only a lost change can bring about.
+    bared: u64
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 3 { fail "it takes WORLD FIRST_SEED STORIES, and may take the share of changes to lose" }
+    let first = u64.parse(a[1]) ?? 1
+    let count = usize.parse(a[2]) ?? 10
+    let lost = if a.len() > 3 { f64.parse(a[3]) ?? 0.0 } else { 0.0 }
+    let table = try read_table("data/blocks.json")
+    let states = load_states("data/blocks.json")!
+    let folder = "{a[0]}/dimensions/minecraft/overworld/region"
+    set_workers(2)
+    var lands: List<Area> = []
+    for k in 0..count {
+        // The same land for the same story, whichever others are told.
+        var r = Random.new((first + u64(k)) * 977)
+        var land = try read_area(folder, table, i32.wrap(r.range(-14, 12)) * 4 - 1, i32.wrap(r.range(-14, 12)) * 4 - 1, 6)
+        while land.there.any(|t| not t) { land = try read_area(folder, table, i32.wrap(r.range(-14, 12)) * 4 - 1, i32.wrap(r.range(-14, 12)) * 4 - 1, 6) }
+        lands.push(land)
+    }
+
+    var found: List<Found> = []
+    for _ in 0..count { found.push(Found { text: [], checked: 0, past: 0, made_up: 0, covers: 0, right: 0, bared: 0 }) }
+    parallel for k in 0..count { found[k] = tell(lands[k], first + u64(k), lost, table, states) }
+    var sum = Found { text: [], checked: 0, past: 0, made_up: 0, covers: 0, right: 0, bared: 0 }
+    for (k, f) in found.enumerate() {
+        sum.checked += f.checked
+        sum.past += f.past
+        sum.made_up += f.made_up
+        sum.covers += f.covers
+        sum.right += f.right
+        sum.bared += f.bared
+        for t in f.text[..4usize.min(f.text.len())] { println("  FAILS story {first + u64(k)}: {t}") }
+        sum.text.extend(f.text)
+    }
+    println("{count} stories: {sum.checked} blocks of the past looked at, {sum.past} of them unlike today's, {sum.made_up} made up, {sum.right} that surely showed then and do, {sum.covers} covers left as they are now, {sum.bared} hidden then and shown for a change that was lost; {sum.text.len()} problems")
+    if not sum.text.is_empty() { exit(1) }
+}
+
+fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found {
+    var out = Found { text: [], checked: 0, past: 0, made_up: 0, covers: 0, right: 0, bared: 0 }
+    var r = Random.new(seed)
+    var s = Story { area: land.copy(), steps: [], minute: FROM + 5, losses: [] }
+    s.play(mut r, table)
+    let now = s.area.ids.copy()
+    let all = s.steps.copy()
+    if lost > 0.0 { s.lose(mut r, lost) }
+    if not any_inside(chunks_of(s.area, table, states)) { return out }
+
+    // What's sent today, by the model.
+    let far = steps(s.area, table)
+    var sent: List<bool> = [false; now.len()]
+    var may_change: List<bool> = [false; now.len()]
+    for i in 0..now.len() {
+        let l = look_at(s.area, table, far, i)
+        sent[i] = far[i] <= LIMIT or (l.shows and now[i] != NOTHING)
+        // A wall one step past the reach, or right behind a strip, rightly shows.
+        may_change[i] = not l.may and far[i] != LIMIT + 1 and now[i] != NOTHING
+    }
+    // Which full cubes are sent today.
+    var earth: List<bool> = [false; 65536]
+    for i in 0..now.len() {
+        if sent[i] and table.kinds[usize(now[i])] == SOLID { earth[usize(now[i])] = true }
+    }
+    for name in ["grass_block", "sand", "gravel", "mud", "snow_block", "stone"] { earth[usize(usual(table, name))] = true }
+    // The same world with everything else changed, and with another past there.
+    var other = Story { area: s.area.copy(), steps: [], minute: s.minute, losses: s.losses.copy() }
+    let kinds = ["stone", "air", "diamond_ore", "glowstone", "glass", "lava", "chest", "grass_block", "oak_planks", "white_carpet"].map(|n| usual(table, n))
+    for i in 0..now.len() {
+        if may_change[i] { other.area.ids[i] = kinds[r.index(kinds.len())] }
+    }
+    for t in s.steps {
+        if sent[t.i] { other.steps.push(t) }
+    }
+    for _ in 0..4000 {
+        let i = r.index(now.len())
+        if sent[i] or now[i] == NOTHING { continue }
+        let minute = FROM + u32.wrap(r.below(u64(s.minute - FROM + 3)))
+        other.steps.push(Step { i: i, minute: minute, before: kinds[r.index(kinds.len())], after: if r.coin() { other.area.ids[i] } else { kinds[r.index(kinds.len())] } })
+    }
+    other.steps.sort_by_key(|t| t.minute)
+
+    var one = Teller.new(s, table, states)
+    var two = Teller.new(other, table, states)
+    let (first, first_parts) = one.at(u32.MAX, states)
+    let (second, second_parts) = two.at(u32.MAX, states)
+    if first != second {
+        out.text.push("the two worlds aren't the same today")
+        return out
+    }
+    // Whether each part is the same today. If not, it's nothing of the past that tells them apart.
+    var now_parts: List<bool> = []
+    for (k, p) in first_parts.enumerate() {
+        now_parts.push(p == second_parts[k])
+        if p != second_parts[k] { println("  story {seed}: part {k} isn't the same today either") }
+    }
+    for _ in 0..5 {
+        let minute = FROM + u32.wrap(r.below(u64(s.minute - FROM + 2)))
+        let (bytes, parts) = one.at(minute, states)
+        let (bytes_too, parts_too) = two.at(minute, states)
+        // What's left out because it can't matter doesn't.
+        if one.thinned(minute, states) != bytes { out.text.push("at {minute} it matters what's left out beforehand") }
+        if bytes != bytes_too { out.text.push("at {minute} the tile tells of something covered now{difference(bytes, bytes_too, table)}") }
+        for (k, p) in parts.enumerate() {
+            if p != parts_too[k] and now_parts[k] { out.text.push("at {minute} {["the summary for level 1", "the summary for level 2", "the summary for level 3", "the overview's patch"][k.min(3)]} tells of something covered now") }
+        }
+
+        // The world as it was, and the same with all that's covered now as rock.
+        var then = s.area.copy()
+        for k in 0..all.len() {
+            let t = all[all.len() - 1 - k]
+            if t.minute >= minute { then.ids[t.i] = t.before }
+        }
+        var known = then.copy()
+        for i in 0..now.len() {
+            if not sent[i] { known.ids[i] = UNKNOWN }
+        }
+        // Past a cover that's shown as it is now, nothing's known of what showed then.
+        for t in all {
+            if hides(s.area, sent, table, t.i) { known.ids[t.i] = UNKNOWN }
+        }
+        let far_then = steps(then, table)
+        let far_known = steps(known, table)
+        let ok(tile) = read_tile(bytes, table.kinds) else {
+            out.text.push("the tile at {minute} isn't one")
+            return out
+        }
+        var got: List<u16> = [NOTHING; now.len()]
+        for b in tile.blocks {
+            let i = (usize.wrap(b.y - FLOOR) * SIDE + b.z + RIM) * SIDE + b.x + RIM
+            got[i] = b.id
+            out.checked += 1
+            if not sent[i] {
+                // Only made-up ground may stand where something's covered now.
+                out.made_up += 1
+                if table.kinds[usize(b.id)] != SOLID or now[i] == NOTHING { out.text.push("at {minute} {table.name(b.id)} shows where something's covered now, at {where(i)}") }
+                continue
+            }
+            if alike(b.id, now[i], table) { continue }
+            out.past += 1
+            // Where something hid it then there may be made-up ground, of a kind that's sent today.
+            if table.kinds[usize(b.id)] == SOLID and earth[usize(b.id)] and not look_at(known, table, far_known, i).shows {
+                out.made_up += 1
+                continue
+            }
+            if not alike(b.id, then.ids[i], table) {
+                if lost == 0.0 {
+                    out.text.push("at {minute} {table.name(b.id)} shows at {where(i)}, where {table.name(then.ids[i])} was and {table.name(now[i])} is")
+                }
+                continue
+            }
+            if not look_at(then, table, far_then, i).may {
+                out.bared += 1
+                if lost == 0.0 { out.text.push("at {minute} {table.name(b.id)} shows at {where(i)}, and it was hidden then{around(i, then, now, far_then, far, table)}") }
+            }
+        }
+        if lost > 0.0 { continue }
+        for i in 0..now.len() {
+            let (x, z) = (i % SIDE, i / SIDE % SIDE)
+            if x < RIM or z < RIM or x >= SIDE - RIM or z >= SIDE - RIM or not sent[i] or then.ids[i] == NOTHING { continue }
+            if not look_at(known, table, far_known, i).shows or table.kinds[usize(then.ids[i])] == 0 { continue }
+            if got[i] != NOTHING and alike(got[i], then.ids[i], table) {
+                out.right += 1
+                continue
+            }
+            // A fluid with none of its sides showing isn't sent.
+            if got[i] == NOTHING and table.wet[usize(then.ids[i])] { continue }
+            if hides(s.area, sent, table, i) {
+                out.covers += 1
+                continue
+            }
+            out.text.push("at {minute} {table.name(then.ids[i])} at {where(i)} should show, and {table.name(got[i])} does; {table.name(now[i])} is there now{around(i, then, now, far_known, far, table)}")
+        }
+    }
+    return out
+}
+
+// What's on each side of a place, then and now, and in how many steps it's reached.
+fn around(i: usize, then: Area, now: List<u16>, far_then: List<u8>, far: List<u8>, table: Table) -> String {
+    var out = String()
+    for (d, n) in [i - LAYER, i + LAYER, i - SIDE, i + SIDE, i - 1, i + 1].enumerate() {
+        if n < now.len() { out.push_str("; {["down", "up", "north", "south", "west", "east"][d]} {table.name(then.ids[n]).trim_prefix("minecraft:")} {far_then[n]}, now {table.name(now[n]).trim_prefix("minecraft:")} {far[n]}") }
+    }
+    return out
+}
+
+// What differs first between two tiles.
+fn difference(a: List<u8>, b: List<u8>, table: Table) -> String {
+    let ok(p) = read_tile(a.copy(), table.kinds) else return String()
+    let ok(q) = read_tile(b.copy(), table.kinds) else return String()
+    for (k, one) in p.blocks.enumerate() {
+        if k >= q.blocks.len() { return ": one has fewer blocks" }
+        let two = q.blocks[k]
+        if (one.x, one.y, one.z, one.id) != (two.x, two.y, two.z, two.id) { return ": {table.name(one.id)} at {one.x} {one.y} {one.z}, and {table.name(two.id)} at {two.x} {two.y} {two.z}" }
+        if one.mask != two.mask { return ": {table.name(one.id)} at {one.x} {one.y} {one.z} with sides {one.mask} and {two.mask}" }
+    }
+    return ": light, corners or biomes"
+}
+
+fn where(i: usize) -> String {
+    return "{i64.wrap(i % SIDE) - 16} {i32.wrap(i / LAYER) + FLOOR} {i64.wrap(i / SIDE % SIDE) - 16}"
+}
+
+fn usual(table: Table, name: str) -> u16 {
+    if let b = table.blocks.find("minecraft:{name}") { return u16.wrap(b.usual) }
+    panic("there's no {name}")
+}
+
+// The state of a block with one property set.
+fn with(table: Table, name: str, key: str, value: str) -> u16 {
+    if let b = table.blocks.find("minecraft:{name}") {
+        for p in b.props {
+            if p.name != key { continue }
+            let now = (b.usual - b.first) / p.stride % u32.wrap(p.values.len())
+            if let k = p.values.position(|v| v == value) { return u16.wrap(b.usual - now * p.stride + u32.wrap(k) * p.stride) }
+        }
+    }
+    panic("there's no {name} with {key}={value}")
+}
+
+// Whether two states are of the same block. Their unseen properties may differ.
+fn alike(a: u16, b: u16, table: Table) -> bool {
+    return a == b or (table.name(a) == table.name(b) and (table.name(a).ends_with("_leaves") or table.name(a).ends_with("sugar_cane") or table.name(a).ends_with("kelp")))
+}
+
+// Whether what's in a place covers something today, on any side.
+fn hides(a: Area, sent: List<bool>, table: Table, i: usize) -> bool {
+    if table.closes[usize(a.ids[i])] == 0 { return false }
+    if i < LAYER { return true }
+    for n in [i - LAYER, i + LAYER, i - SIDE, i + SIDE, i - 1, i + 1] {
+        if n < sent.len() and not sent[n] { return true }
+    }
+    return false
+}
+
+impl Story {
+    fn put(mut self, x: i32, y: i32, z: i32, id: u16) {
+        if x < 0 or z < 0 or x >= 96 or z >= 96 or y < FLOOR + 1 or y >= 300 { return }
+        let i = (usize.wrap(y - FLOOR) * SIDE + usize.wrap(z)) * SIDE + usize.wrap(x)
+        let was = self.area.ids[i]
+        if was == NOTHING or was == id { return }
+        self.steps.push(Step { i: i, minute: self.minute, before: was, after: id })
+        self.area.ids[i] = id
+    }
+
+    fn fill(mut self, x: (i32, i32), y: (i32, i32), z: (i32, i32), id: u16) {
+        for by in y.0..=y.1 {
+            for bz in z.0..=z.1 {
+                for bx in x.0..=x.1 { self.put(bx, by, bz, id) }
+            }
+        }
+    }
+
+    // The height of the ground: the highest full cube.
+    fn top(self, x: i32, z: i32, table: Table) -> i32 {
+        var y = HIGH - 1
+        let c = usize.wrap(z.max(0).min(95)) * SIDE + usize.wrap(x.max(0).min(95))
+        while y > 1 and table.kinds[usize(self.area.ids[y * LAYER + c])] != SOLID { y -= 1 }
+        return i32.wrap(y) + FLOOR
+    }
+
+    // Some hours of people at work.
+    fn play(mut self, r: mut Random, table: Table) {
+        let air = 0u16
+        let solids = ["stone_bricks", "oak_planks", "bricks", "cobblestone", "grass_block", "dirt", "stone", "sand", "white_wool", "diamond_block"].map(|n| usual(table, n))
+        let covers: List<u16> = [
+            usual(table, "grass_block"), usual(table, "dirt"), usual(table, "stone"), usual(table, "oak_planks"), with(table, "oak_slab", "type", "bottom"), with(table, "oak_slab", "type", "top"),
+            with(table, "oak_trapdoor", "half", "top"), with(table, "oak_trapdoor", "half", "bottom"), usual(table, "white_carpet"), usual(table, "glass"), usual(table, "water"), usual(table, "sand"), with(table, "snow", "layers", "3"), usual(table, "dirt_path"),
+        ]
+        let treasure = ["diamond_block", "chest", "torch", "glowstone", "crafting_table", "beacon", "lava", "gold_block"].map(|n| usual(table, n))
+        for _ in 0..r.range(8, 26) {
+            let (x, z) = (i32.wrap(r.range(4, 88)), i32.wrap(r.range(4, 88)))
+            let (w, d) = (i32.wrap(r.range(0, 9)), i32.wrap(r.range(0, 9)))
+            let y = self.top(x, z, table)
+            let stuff = solids[r.index(solids.len())]
+            match r.below(9) {
+                // A pit with something in it, that may be covered again, by what's around it or by something else.
+                0 | 1 | 2 => {
+                    let deep = i32.wrap(r.range(2, 12))
+                    let had = self.area.copy()
+                    for bz in z..=z + d {
+                        for bx in x..=x + w {
+                            let high = self.top(bx, bz, table)
+                            self.fill((bx, bx), (y - deep, high), (bz, bz), air)
+                        }
+                    }
+                    self.minute += u32.wrap(r.below(30))
+                    for _ in 0..r.below(5) { self.put(x + i32.wrap(r.below(u64.wrap(w) + 1)), y - deep, z + i32.wrap(r.below(u64.wrap(d) + 1)), treasure[r.index(treasure.len())]) }
+                    if r.chance(0.3) { self.fill((x + w, x + w + 14), (y - deep, y - deep + 1), (z, z + 1), air) }
+                    self.minute += u32.wrap(r.below(200))
+                    if r.chance(0.8) {
+                        let cover = covers[r.index(covers.len())]
+                        let natural = r.coin()
+                        for bz in z..=z + d {
+                            for bx in x..=x + w {
+                                let c = usize.wrap(bz.max(0).min(95)) * SIDE + usize.wrap(bx.max(0).min(95))
+                                let was = had.ids[usize.wrap(y - FLOOR) * LAYER + c]
+                                self.put(bx, y, bz, if natural and was != NOTHING and was != air { was } else { cover })
+                            }
+                        }
+                    }
+                },
+                // A house, that may be opened, or torn down.
+                3 | 4 => {
+                    let high = i32.wrap(r.range(3, 8))
+                    self.fill((x, x + w + 3), (y, y), (z, z + d + 3), stuff)
+                    self.minute += u32.wrap(r.below(5))
+                    self.fill((x, x + w + 3), (y + 1, y + high), (z, z + d + 3), stuff)
+                    self.fill((x + 1, x + w + 2), (y + 1, y + high - 1), (z + 1, z + d + 2), air)
+                    self.put(x + 1, y + 1, z + 1, treasure[r.index(treasure.len())])
+                    self.minute += u32.wrap(r.below(100))
+                    if r.coin() {
+                        self.fill((x + 1, x + 1), (y + 1, y + 2), (z, z), air)
+                        self.minute += u32.wrap(r.below(4))
+                        if r.coin() { self.fill((x + 1, x + 1), (y + 1, y + 2), (z, z), stuff) }
+                    }
+                    if r.chance(0.3) {
+                        self.minute += u32.wrap(r.below(300))
+                        self.fill((x, x + w + 3), (y + 1, y + high), (z, z + d + 3), air)
+                    }
+                },
+                // Single blocks, one after the other, in the open and under ground.
+                5 => {
+                    for _ in 0..60 {
+                        self.put(x + i32.wrap(r.below(8)), y + i32.wrap(r.range(-4, 5)), z + i32.wrap(r.below(8)), if r.coin() { air } else { solids[r.index(solids.len())] })
+                        self.minute += u32.wrap(r.below(2))
+                    }
+                },
+                // A tunnel from the side of whatever's there.
+                6 => self.fill((x, x + 20), (y - 5, y - 3), (z, z + 1), air),
+                // A hatch that's opened and shut.
+                7 => {
+                    self.fill((x, x), (y - 9, y - 1), (z, z), air)
+                    let hatch = covers[r.index(covers.len())]
+                    for _ in 0..r.range(1, 5) {
+                        self.put(x, y, z, hatch)
+                        self.minute += u32.wrap(r.below(60))
+                        self.put(x, y, z, air)
+                        self.minute += 1
+                    }
+                    self.put(x, y, z, hatch)
+                },
+                // Earth that's moved: a mound, or a hollow that's filled.
+                _ => self.fill((x, x + w), (y + 1, y + i32.wrap(r.range(1, 5))), (z, z + d), stuff),
+            }
+            self.minute += u32.wrap(r.below(40))
+        }
+        self.minute += 3
+    }
+
+    // Leaves out stretches of the changes, and says when.
+    fn lose(mut self, r: mut Random, share: f64) {
+        var out: List<Step> = []
+        var gone = false
+        for s in self.steps {
+            if r.chance(0.02) {
+                gone = r.chance(share)
+                if gone { self.losses.push(s.minute) }
+            }
+            // The word of it comes once there's room again.
+            if gone and self.losses[self.losses.len() - 1] < s.minute { self.losses.push(s.minute) }
+            if not gone { out.push(s) }
+        }
+        self.steps = out
+    }
+}
+
+// The chunks of an area as the server would have read them.
+fn chunks_of(a: Area, table: Table, states: States) -> List<Shared<Chunk>> {
+    var out: List<Shared<Chunk>> = []
+    for c in 0usize..36 {
+        if not a.there[c] {
+            out.push(Shared(Chunk.nothing()))
+            continue
+        }
+        var k = Chunk.nothing()
+        k.there = true
+        k.bottom = FLOOR
+        // Saved long after the last change.
+        k.saved = 4000000000
+        let from = c / 6 * 16 * SIDE + c % 6 * 16
+        for s in 0usize..24 {
+            var section = Section { y: i32.wrap(s) - 4, states: NONE, blocks: NONE, sky: NONE, glow: NONE, biomes: NONE, biome_cells: NONE }
+            var palette: List<u16> = []
+            var places = Map<u16, usize>()
+            var indexes: List<usize> = []
+            for i in 0usize..4096 {
+                let id = a.ids[(s * 16 + i / 256) * LAYER + from + i / 16 % 16 * SIDE + i % 16]
+                let n = places.get(id) ?? palette.len()
+                if n == palette.len() {
+                    places.insert(id, n)
+                    palette.push(id)
+                }
+                indexes.push(n)
+            }
+            section.states = Span { from: k.ids.len(), len: palette.len() }
+            k.ids.extend(palette)
+            if palette.len() > 1 {
+                let bits = bits_for(palette.len(), 4)
+                let each = 64 / usize(bits)
+                let start = k.longs.len()
+                for _ in 0..longs_for(4096, bits) { k.longs.push(0) }
+                for (i, n) in indexes.enumerate() { k.longs[start + i / each] |= u64(n) << (u32.wrap(i % each) * bits) }
+                section.blocks = Span { from: start, len: longs_for(4096, bits) }
+            }
+            // Half dark all over, so that light that's looked up where it shouldn't be is noticed.
+            section.sky = Span { from: k.light.len(), len: LIGHT }
+            for i in 0usize..LIGHT { k.light.push(u8.wrap(i * 7 + s)) }
+            k.sections.push(section)
+        }
+        k.map_bits = 9
+        k.map_each = 7
+        for (which, stops) in [(0usize, 0u8), (1, 1), (2, 2)] {
+            let start = k.longs.len()
+            for _ in 0..37 { k.longs.push(0) }
+            for i in 0usize..256 {
+                var y = HIGH
+                while y > 0 {
+                    let id = a.ids[(y - 1) * LAYER + from + i / 16 * SIDE + i % 16]
+                    let kind = table.kinds[usize(id)]
+                    if kind == SOLID or (stops == 0 and kind != 0) or (stops == 1 and (kind != 0 and (table.wet[usize(id)] or states.stands[usize(id)] != UNKNOWN))) or (stops == 2 and kind != 0 and not table.wet[usize(id)] and states.stands[usize(id)] != UNKNOWN) { break }
+                    y -= 1
+                }
+                k.longs[start + i / 7] |= u64(y) << (u32.wrap(i % 7) * 9)
+            }
+            let map = Span { from: start, len: 37 }
+            if which == 0 { k.surface = map } else if which == 1 { k.blocking = map } else {
+                k.floor = map
+                k.no_leaves = map
+            }
+        }
+        out.push(Shared(k))
+    }
+    return out
+}
+
+struct Teller {
+    chunks: List<Shared<Chunk>>
+    mine: List<Shared<Chunk>>
+    near: List<Near>
+    losses: List<u32>
+    turner: Turner
+    volume: Volume
+}
+
+impl Teller {
+    fn new(s: Story, table: Table, states: States) -> Teller {
+        let chunks = chunks_of(s.area, table, states)
+        var mine: List<Shared<Chunk>> = []
+        for i in 0usize..36 {
+            if i % 6 > 0 and i % 6 < 5 and i / 6 > 0 and i / 6 < 5 { mine.push(chunks[i].copy()) }
+        }
+        var near: List<Near> = []
+        for dz in -1..2 {
+            for dx in -1..2 {
+                var all: List<Change> = []
+                for t in s.steps {
+                    let (x, z) = (i32.wrap(t.i % SIDE) - 16, i32.wrap(t.i / SIDE % SIDE) - 16)
+                    if x >> 6 == dx and z >> 6 == dz { all.push(Change { place: place_in(x, i32.wrap(t.i / LAYER) + FLOOR, z), minute: t.minute, before: t.before, after: t.after }) }
+                }
+                all.sort_by_key(|c| c.place)
+                near.push(Near { dx: dx, dz: dz, all: Shared(all), hides: [] })
+            }
+        }
+        return Teller { chunks: chunks, mine: mine, near: near, losses: s.losses.copy(), turner: Turner.new(Shared(Kin.new(states))), volume: Volume.new() }
+    }
+
+    // The tile from only those changes that may matter, as the server keeps them.
+    fn thinned(mut self, minute: u32, states: States) -> List<u8> {
+        self.volume.fill(self.chunks, states, SKY)
+        self.volume.see(states, SKY)
+        let near = self.turner.thin(self.volume, self.near, states)
+        _ = self.turner.turn(mut self.volume, self.chunks, near, Moment { minute: minute, from: FROM, cut: false, started: 0, losses: self.losses.copy() }, states)
+        self.volume.look(states)
+        return self.volume.shown.bytes()
+    }
+
+    fn at(mut self, minute: u32, states: States) -> (List<u8>, List<List<u8>>) {
+        self.volume.fill(self.chunks, states, SKY)
+        self.volume.see(states, SKY)
+        let turned = self.turner.turn(mut self.volume, self.chunks, self.near, Moment { minute: minute, from: FROM, cut: false, started: 0, losses: self.losses.copy() }, states)
+        self.volume.look(states)
+        var parts: List<List<u8>> = []
+        for p in summaries(self.volume, states) { parts.push(p.copy()) }
+        parts.push(patch_then(self.mine, self.volume, states, self.turner.kin.value.through))
+        if turned.differs and not self.turner.is_clean(self.volume, states) { parts.push([]) }
+        return (self.volume.shown.bytes(), parts)
+    }
+}

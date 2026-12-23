@@ -1,0 +1,741 @@
+/// The record of what's changed: takes in what the game tells, writes it down, and finds it again. docs/history.md says
+/// what's kept, and what happens when the clock jumps or the disk is full.
+///
+/// It belongs to one thread. What's new is in memory, and in a journal in case the program stops. Once there's enough of
+/// it another thread binds it into a book, and until that's done it can still be looked up here.
+module server.record
+
+import std.bytes.{i32_le, put_i64_le, u32_le}
+import std.fs.{File, FileLock, FsError, exists, is_dir, list, make_dir_all, open, read_text, remove_file, rename_synced, set_mode, try_lock, write_text}
+import std.json.{Json, parse}
+import std.path
+import server.ledger.{Book, Change, Draft, Entry, HIGHEST, LOWEST, Loss, Namer, Spot, bind, frame, journal_head, open_book, place_in, read_journal, state_named, tidy, tile_key, tile_of}
+import server.past.{Kin}
+import server.places.{CHANGE, read_body}
+import server.states.{States, UNKNOWN}
+
+/// How many changes are bound into a book at once, and how long a journal gets, in bytes. A day of them is bound too,
+/// however few they are.
+const ENOUGH: usize = 65536
+const LONG: u64 = 8388608
+const A_DAY: u32 = 1440
+/// The most changes kept in memory while they can't be written, as when the disk is full. Past that they're lost.
+const MOST: usize = 262144
+/// A book that's bigger than this isn't added to any more, even on the same day, in bytes.
+const BIG: u64 = 16777216
+/// How many minutes the clock may be behind for a while without that meaning anything, and how long it must stay behind to
+/// be believed, in milliseconds.
+const A_LITTLE: u32 = 2
+const BELIEVED: i64 = 1800000
+/// How often a book that's too old may go, in milliseconds. A clock that's wrong for an hour then costs no more than one.
+const GO_EVERY: i64 = 3600000
+/// How long after a minute has ended the last of its changes may come, in milliseconds.
+const LATE: i64 = 15000
+/// The file that says there was a time when nothing was written down.
+const PAUSED: str = "paused"
+
+/// Says that nothing will be written down for a while in `folder`, if there's a history there, as its owner wants none.
+/// Whatever changes until it's opened again counts as lost.
+pub fn leave_gap(folder: String) {
+    if not is_dir(folder) { return }
+    if let err(e) = write_text(path.join(folder, PAUSED), "") { eprintln("The history in {folder} can't be told that it's off for now: {e}.") }
+}
+
+/// A body that says that changes to a dimension were lost, for those that were never even taken in.
+pub fn loss_of(dimension: String, time: i64) -> List<u8> {
+    var b: List<u8> = [2, u8.wrap(dimension.len())]
+    b.extend(dimension.to_bytes())
+    put_i64_le(mut b, time)
+    put_i64_le(mut b, 1)
+    return b
+}
+
+/// What's to be bound into a book, for the thread that does it.
+pub struct Binding {
+    pub path: String
+    pub draft: Draft
+    pub old: Shared<Book>?
+}
+
+/// What came of it.
+pub enum Bound {
+    Done(Book)
+    Failed(String)
+}
+
+/// Binds a book. It takes a while, so it's done beside everything else.
+pub fn bind_one(b: own Binding, states: States) -> Bound {
+    var old: Book? = none
+    if let o = b.old { old = some(o.value.copy()) }
+    return match bind(b.path, b.draft, old, states) {
+        ok(book) => Bound.Done(book),
+        err(e) => Bound.Failed("{e}"),
+    }
+}
+
+// The journal that's being written.
+struct Journal {
+    number: u32
+    file: File?
+    len: u64
+    // The number each state has in it, and how many dimensions are in it.
+    names: Map<u16, u16>
+    dimensions: usize
+}
+
+pub struct Record {
+    folder: String
+    states: Shared<States>
+    namer: Namer
+    kin: Kin
+    lock: FileLock?
+    /// Every dimension something's written of, in the order of their numbers here.
+    pub dimensions: List<String>
+    pub books: List<Shared<Book>>
+    // What's not in a book yet, by tile, and how many that is. What's being bound just now is in `binding`.
+    tiles: Map<u64, List<Change>>
+    count: usize
+    losses: List<Loss>
+    // The minute the first of it was from.
+    begun: u32
+    binding: Map<u64, List<Change>>
+    bound_losses: List<Loss>
+    bound_last: u32
+    is_binding: bool
+    // Where each place's change of this minute is in its tile's list, and which haven't been written in the journal.
+    fresh: Map<(u64, u32), usize>
+    unwritten: Set<(u64, usize)>
+    new_losses: List<Loss>
+    journal: Journal
+    /// The minute of the last change, and the one the record begins with.
+    pub last: u32
+    pub from: u32
+    /// Whether something older has been let go of.
+    pub cut: bool
+    // How late each journal's changes can be at most, for those written before the clock was set back.
+    limits: List<(u32, u32)>
+    behind_since: i64?
+    went_at: i64
+    /// The minute of the last change in each tile that has any.
+    pub touched: Map<u64, u32>
+    /// Whether the game's numbers for block states are the table's.
+    knows: bool
+    days: u32
+    most_bytes: u64
+    is_full: bool
+    notes: List<String>
+}
+
+impl Record {
+    /// Opens the record in `folder`, or begins one. It fails if another program has it.
+    pub fn open(folder: String, states: Shared<States>, days: usize, megabytes: usize, now: i64) -> Record ! Error {
+        try make_dir_all(folder)
+        // It says what's under ground as well, so it's for nobody else on this machine.
+        if let err(e) = set_mode(folder, 0o700) { eprintln("{folder} can't be kept from others: {e}") }
+        let lock = (try try_lock(path.join(folder, "lock"), [49])) else fail "another program has the history in {folder}"
+        var r = Record {
+            folder: folder.copy(), states: states.copy(), namer: Namer.new(states.value), kin: Kin.new(states.value), lock: some(lock), dimensions: [], books: [], tiles: Map(), count: 0, losses: [], begun: 0, binding: Map(),
+            bound_losses: [], bound_last: 0, is_binding: false, fresh: Map(), unwritten: Set(), new_losses: [], journal: Journal { number: 0, file: none, len: 0, names: Map(), dimensions: 0 }, last: 0, from: 0, cut: false, limits: [],
+            behind_since: none, went_at: now, touched: Map(), knows: true, days: u32.wrap(days.max(1)), most_bytes: u64(megabytes.max(1)) << 20, is_full: false, notes: [],
+        }
+        try r.load(minute_of(now))
+        let paused = path.join(folder, PAUSED)
+        if exists(paused) {
+            for d in r.dimensions.copy() { _ = r.take(loss_of(d, now), 0) }
+            r.flush()
+            r.sync()
+            // Until that's on the disk it's a loss again the next time.
+            if r.new_losses.is_empty() { if let err(_) = remove_file(paused) {} }
+        }
+        return r
+    }
+
+    /// Lets another program have it.
+    pub fn close(mut self) {
+        self.flush()
+        if let f = self.journal.file.take() {
+            match f.close() {
+                ok => {},
+                err(_) => {},
+            }
+        }
+        if let l = self.lock.take() {
+            match l.release() {
+                ok => {},
+                err(_) => {},
+            }
+        }
+    }
+
+    fn load(mut self, now: u32) ! Error {
+        self.read_about()
+        let names = try list(self.folder)
+        var books: List<Book> = []
+        for name in names {
+            let file = path.join(self.folder, name)
+            // Left by a program that stopped while it wrote one.
+            if name.starts_with("book-") and name.ends_with(".past.part") {
+                remove(file)
+                continue
+            }
+            if not name.starts_with("book-") or not name.ends_with(".past") { continue }
+            match open_book(file, self.states.value, mut self.dimensions) {
+                ok(b) => books.push(b),
+                err(FsError.BadPath) => {
+                    self.notes.push("{name} in the history isn't whole, so what's in it is left out. It's kept as {name}.broken.")
+                    if let err(e) = rename_synced(file, "{file}.broken") { eprintln("{file}: {e}") }
+                    self.lose_everywhere()
+                },
+                err(e) => fail "{file} can't be read: {e}",
+            }
+        }
+        // One that has all of another in it takes its place.
+        books.sort_by(|a, b| (a.first, b.last).cmp((b.first, a.last)))
+        var end: u32 = 0
+        while not books.is_empty() {
+            var b = books.remove(0)
+            if b.last <= end {
+                remove(b.path)
+                continue
+            }
+            end = b.last
+            b.no_later = self.limit_of(b.last)
+            self.last = self.last.max(b.to.min(b.no_later))
+            for (key, minute) in b.tiles() { self.touch(key, minute.min(b.no_later)) }
+            self.books.push(Shared(b))
+        }
+        var journals: List<u32> = []
+        for name in names {
+            if let n = u32.parse(name.trim_prefix("journal-")) {
+                if name.starts_with("journal-") { journals.push(n) }
+            }
+        }
+        journals.sort()
+        self.journal.number = end
+        for n in journals {
+            let file = self.journal_path(n)
+            if n <= end {
+                remove(file)
+                continue
+            }
+            let limit = self.limit_of(n)
+            self.replay(file, limit)
+            self.journal.number = n
+        }
+        // What's been read is in its own journals already.
+        self.unwritten.clear()
+        self.new_losses.clear()
+        self.fresh.clear()
+        if self.from == 0 {
+            self.from = if self.books.is_empty() and self.begun != 0 { self.begun } else if self.books.is_empty() { now } else { self.books[0].value.from }
+            try self.write_about()
+        }
+        self.last = self.last.max(self.from)
+        self.next_journal()
+    }
+
+    // Takes in what a journal has, as far as it's whole.
+    fn replay(mut self, file: String, limit: u32) {
+        let (names, entries, _) = match read_journal(file) {
+            ok(r) => r,
+            err(e) => {
+                self.notes.push("{file} can't be read, so what's in it is left out: {e}.")
+                return
+            },
+        }
+        let ids = names.map(|n| state_named(self.states.value, n))
+        // Its own numbers for dimensions, in the order they come.
+        var numbers: List<usize> = []
+        for e in entries {
+            match e {
+                Dimension(id) => numbers.push(self.number_of(id)),
+                Changes { dimension, minute, all } => {
+                    if dimension >= numbers.len() { continue }
+                    let at = minute.min(limit)
+                    self.go_to(at)
+                    for s in all { self.add_again(numbers[dimension], s, ids[usize(s.before)], ids[usize(s.after)]) }
+                },
+                Lost(l) => {
+                    if l.dimension < numbers.len() { self.losses.push(Loss { dimension: numbers[l.dimension], minute: l.minute.min(limit) }) }
+                },
+            }
+        }
+    }
+
+    // Adds a change from a journal. One that begins as the last of its minute did is that one, written again as it went on.
+    fn add_again(mut self, d: usize, s: Spot, was: u16, is: u16) {
+        let (before, after) = (self.kin.look(was), self.kin.look(is))
+        let key = tile_key(d, s.x >> 6, s.z >> 6)
+        if let at = self.fresh.get((key, place_in(s.x, s.y, s.z))) {
+            if let all = mut self.tiles.find(key) {
+                if at < all.len() and all[at].before == before {
+                    all[at].after = after
+                    return
+                }
+            }
+        }
+        _ = self.add(d, s.x, s.y, s.z, was, is)
+    }
+
+    // The latest that anything in a journal, or a book that ends with it, can be from.
+    fn limit_of(self, journal: u32) -> u32 {
+        var out = u32.MAX
+        for (before, minute) in self.limits {
+            if journal < before { out = out.min(minute) }
+        }
+        return out
+    }
+
+    fn journal_path(self, n: u32) -> String {
+        return path.join(self.folder, "journal-{n:06}")
+    }
+
+    fn number_of(mut self, id: String) -> usize {
+        if let k = self.dimensions.position(|d| d == id) { return k }
+        self.dimensions.push(id.copy())
+        return self.dimensions.len() - 1
+    }
+
+    // What's known of the record as a whole.
+
+    fn read_about(mut self) {
+        let ok(some(text)) = read_text(path.join(self.folder, "about.json")) else return
+        let ok(j) = parse(text) else return
+        self.from = u32.wrap((j.get("from") ?? Json.Null).as_i64() ?? 0)
+        self.cut = (j.get("cut") ?? Json.Null).as_bool() ?? false
+        let limits = j.get("limits") ?? Json.Null
+        for i in 0..limits.len() {
+            let one = limits.at(i) ?? Json.Null
+            self.limits.push((u32.wrap((one.at(0) ?? Json.Null).as_i64() ?? 0), u32.wrap((one.at(1) ?? Json.Null).as_i64() ?? 0)))
+        }
+    }
+
+    fn write_about(self) ! FsError {
+        let file = path.join(self.folder, "about.json")
+        try write_text("{file}.part", "\{\"format\":1,\"from\":{self.from},\"cut\":{self.cut},\"limits\":[{self.limits.map(|l| "[{l.0},{l.1}]").join(",")}]\}\n")
+        try rename_synced("{file}.part", file)
+    }
+
+    // Taking in.
+
+    /// Whether the game's numbers for block states are those of the table. If not, nobody knows what its changes are.
+    pub fn trust(mut self, knows: bool) {
+        self.knows = knows
+    }
+
+    /// Takes in a body, and gives the tiles that changed. `now` is this machine's time, and `running` for how many
+    /// milliseconds the program has run, which no clock that's set can change.
+    pub fn take(mut self, b: List<u8>, running: i64) -> List<u64> {
+        let body = read_body(b) else return []
+        self.follow_clock(minute_of(body.time), running)
+        let d = self.number_of(body.dimension)
+        let is_loss = b[0] == 2
+        if is_loss or not self.knows {
+            if is_loss or body.count > 0 { self.lose(d) }
+            return []
+        }
+        var out: List<u64> = []
+        for k in 0..body.count {
+            let at = body.from + k * CHANGE
+            let (x, y, z) = (i32_le(b, at), i32_le(b, at + 4), i32_le(b, at + 8))
+            let (before, after) = (u32_le(b, at + 12), u32_le(b, at + 16))
+            let key = self.add(d, x, y, z, if before < 65535 { u16.wrap(before) } else { UNKNOWN }, if after < 65535 { u16.wrap(after) } else { UNKNOWN }) else continue
+            if out.is_empty() or out[out.len() - 1] != key { out.push(key) }
+        }
+        if self.count > MOST { self.give_up() }
+        out.sort()
+        var tiles: List<u64> = []
+        for key in out {
+            if tiles.is_empty() or tiles[tiles.len() - 1] != key { tiles.push(key) }
+        }
+        return tiles
+    }
+
+    // Goes on to the minute that the clock says, if it's to be believed.
+    fn follow_clock(mut self, minute: u32, running: i64) {
+        if minute >= self.last {
+            self.behind_since = none
+            self.go_to(minute)
+            return
+        }
+        if self.last - minute <= A_LITTLE { return }
+        let since = self.behind_since ?? running
+        self.behind_since = some(since)
+        // Until it's sure, what happens counts as of the last minute there was.
+        if running - since < BELIEVED { return }
+        self.behind_since = none
+        if minute <= self.from {
+            self.note("The clock says it's earlier than when the history began, so what changes is written down at the last time there was until that's right again.")
+            return
+        }
+        self.note("The clock was set back, so whatever the history has from later than now counts as of now.")
+        self.set_back(minute)
+    }
+
+    // Has everything that's later than a minute count as of that minute.
+    fn set_back(mut self, minute: u32) {
+        self.flush()
+        self.next_journal()
+        self.limits.push((self.journal.number, minute))
+        if let err(e) = self.write_about() { self.note("The history can't be written: {e}.") }
+        for all in mut self.tiles.values() {
+            for c in mut all { c.minute = c.minute.min(minute) }
+        }
+        for all in mut self.binding.values() {
+            for c in mut all { c.minute = c.minute.min(minute) }
+        }
+        for l in mut self.losses { l.minute = l.minute.min(minute) }
+        for t in mut self.touched.values() { t = t.min(minute) }
+        var books: List<Shared<Book>> = []
+        for b in self.books {
+            var mine = b.value.copy()
+            mine.no_later = mine.no_later.min(minute)
+            books.push(Shared(mine))
+        }
+        self.books = books
+        self.begun = self.begun.min(minute)
+        self.last = minute
+        self.fresh.clear()
+    }
+
+    fn go_to(mut self, minute: u32) {
+        if minute == self.last { return }
+        self.last = self.last.max(minute)
+        self.fresh.clear()
+    }
+
+    fn touch(mut self, key: u64, minute: u32) {
+        let had = self.touched.get(key) ?? 0
+        self.touched.insert(key, had.max(minute))
+    }
+
+    // Adds a change of the minute it is. One that nothing on the map would show is left out.
+    fn add(mut self, d: usize, x: i32, y: i32, z: i32, was: u16, is: u16) -> u64? {
+        let (before, after) = (self.kin.look(was), self.kin.look(is))
+        if before == after or y < LOWEST or y > HIGHEST { return none }
+        let key = tile_key(d, x >> 6, z >> 6)
+        let place = place_in(x, y, z)
+        let now = self.last
+        self.touch(key, now)
+        if let at = self.fresh.get((key, place)) {
+            if let all = mut self.tiles.find(key) {
+                if at < all.len() and all[at].after == before {
+                    all[at].after = after
+                    self.unwritten.insert((key, at))
+                    return some(key)
+                }
+            }
+        }
+        if self.count == 0 and self.losses.is_empty() { self.begun = self.last }
+        if not self.tiles.contains(key) { self.tiles.insert(key, []) }
+        var at: usize = 0
+        if let all = mut self.tiles.find(key) {
+            at = all.len()
+            all.push(Change { place: place, minute: self.last, before: before, after: after })
+        }
+        self.count += 1
+        self.fresh.insert((key, place), at)
+        self.unwritten.insert((key, at))
+        return some(key)
+    }
+
+    fn lose(mut self, d: usize) {
+        let l = Loss { dimension: d, minute: self.last }
+        if self.losses.any(|o| o == l) { return }
+        if self.count == 0 and self.losses.is_empty() { self.begun = self.last }
+        self.losses.push(l)
+        self.new_losses.push(l)
+        // What comes after it isn't the same change as what was before.
+        self.fresh.clear()
+    }
+
+    fn lose_everywhere(mut self) {
+        for d in 0..self.dimensions.len() { self.lose(d) }
+    }
+
+    // There's no more room for what can't be written, so it's let go of.
+    fn give_up(mut self) {
+        self.note("The history couldn't be written for so long that some of what changed is lost.")
+        self.tiles.clear()
+        self.count = 0
+        self.fresh.clear()
+        self.unwritten.clear()
+        self.lose_everywhere()
+    }
+
+    fn note(mut self, text: String) {
+        if not self.notes.contains(text) { self.notes.push(text.copy()) }
+    }
+
+    /// What the owner should know that's new since this was last asked.
+    pub fn take_notes(mut self) -> List<String> {
+        let out = self.notes.copy()
+        self.notes.clear()
+        return out
+    }
+
+    // Writing.
+
+    // Begins the next journal. If it can't be made now it's tried again with the next thing to write.
+    fn next_journal(mut self) {
+        if let f = self.journal.file.take() {
+            match f.close() {
+                ok => {},
+                err(_) => {},
+            }
+        }
+        self.journal = Journal { number: self.journal.number + 1, file: none, len: 0, names: Map(), dimensions: 0 }
+    }
+
+    /// Writes what's new at the end of the journal. Call it every second or two.
+    pub fn flush(mut self) {
+        if self.unwritten.is_empty() and self.new_losses.is_empty() { return }
+        var names: List<String> = []
+        var entries: List<Entry> = []
+        for d in self.journal.dimensions..self.dimensions.len() { entries.push(Entry.Dimension(self.dimensions[d].copy())) }
+        for l in self.new_losses { entries.push(Entry.Lost(l)) }
+        // By minute and dimension, and in the order they were made.
+        var order: List<(u32, usize, u64, usize)> = []
+        for (key, at) in self.unwritten {
+            if let all = self.tiles.find(key) { order.push((all[at].minute, tile_of(key).0, key, at)) }
+        }
+        order.sort()
+        var known = self.journal.names.copy()
+        var i: usize = 0
+        while i < order.len() {
+            let (minute, d, _, _) = order[i]
+            var spots: List<Spot> = []
+            while i < order.len() and order[i].0 == minute and order[i].1 == d {
+                let (_, _, key, at) = order[i]
+                i += 1
+                let (_, tx, tz) = tile_of(key)
+                let all = self.tiles.find(key) else continue
+                let c = all[at]
+                var ids: [u16; 2] = [c.before, c.after]
+                for k in 0usize..2 {
+                    if not known.contains(ids[k]) {
+                        known.insert(ids[k], u16.wrap(known.len()))
+                        names.push(self.namer.name(self.states.value, ids[k]))
+                    }
+                    ids[k] = known.get(ids[k]) ?? 0
+                }
+                spots.push(Spot { x: tx * 64 + i32.wrap(c.place & 63), y: i32.wrap(c.place >> 12) - 2048, z: tz * 64 + i32.wrap(c.place >> 6 & 63), before: ids[0], after: ids[1] })
+            }
+            entries.push(Entry.Changes { dimension: d, minute: minute, all: spots })
+        }
+        if let err(e) = self.append(frame(names, entries)) {
+            if not self.is_full { self.notes.push("The history can't be written: {e}. It's kept in memory for now, and it's tried again.") }
+            self.is_full = true
+            // Some of it may be there. What comes after half a frame would never be found, so it goes in a new journal.
+            self.next_journal()
+            return
+        }
+        if self.is_full {
+            self.notes.push("The history can be written again, and nothing of it is lost.")
+            self.is_full = false
+        }
+        self.journal.names = known
+        self.journal.dimensions = self.dimensions.len()
+        self.unwritten.clear()
+        self.new_losses.clear()
+    }
+
+    fn append(mut self, bytes: own List<u8>) ! FsError {
+        if self.journal.file == none {
+            let file = try open(self.journal_path(self.journal.number))
+            self.journal.len = 0
+            self.journal.file = some(file)
+        }
+        let at = self.journal.len.max(8)
+        let len = u64(bytes.len())
+        if let f = self.journal.file {
+            if self.journal.len == 0 { try f.write_parts([(0u64, journal_head())], false) }
+            try f.write_parts([(at, bytes)], false)
+        }
+        self.journal.len = at + len
+    }
+
+    /// Has the system put what's written on the disk. Call it every few seconds.
+    pub fn sync(self) {
+        if self.journal.len == 0 { return }
+        if let f = self.journal.file {
+            if let err(e) = f.sync() { eprintln("The history may not be on the disk: {e}") }
+        }
+    }
+
+    /// What to bind into a book now, if it's time to. Tell `bound` what came of it.
+    pub fn to_bind(mut self) -> Binding? {
+        if self.is_binding or (self.count == 0 and self.losses.is_empty()) { return none }
+        if self.count < ENOUGH and self.journal.len < LONG and self.last - self.begun.min(self.last) < A_DAY { return none }
+        return self.bind_now()
+    }
+
+    /// The same whether it's time to or not.
+    pub fn bind_now(mut self) -> Binding? {
+        if self.is_binding or (self.count == 0 and self.losses.is_empty()) { return none }
+        self.flush()
+        // It couldn't be written, so there's no room for a book either.
+        if self.is_full { return none }
+        let last = self.journal.number
+        self.next_journal()
+        self.binding = self.tiles.copy()
+        self.tiles.clear()
+        self.bound_losses = self.losses.copy()
+        self.losses.clear()
+        self.bound_last = last
+        self.count = 0
+        self.fresh.clear()
+        self.is_binding = true
+        return some(self.binding_of())
+    }
+
+    fn binding_of(self) -> Binding {
+        var names: List<String> = []
+        var known = Map<u16, u16>()
+        var tiles: List<(u64, List<Change>)> = []
+        for (key, all) in self.binding {
+            var mine = all.copy()
+            tidy(mut mine)
+            for c in mut mine {
+                for id in [c.before, c.after] {
+                    if known.contains(id) { continue }
+                    known.insert(id, u16.wrap(names.len()))
+                    names.push(self.namer.name(self.states.value, id))
+                }
+                c.before = known.get(c.before) ?? 0
+                c.after = known.get(c.after) ?? 0
+            }
+            tiles.push((key, mine))
+        }
+        // The same day's book goes on, so that a year is no more than some hundreds of them.
+        var old: Shared<Book>? = none
+        var first = self.bound_last
+        if not self.books.is_empty() {
+            let b = self.books[self.books.len() - 1].copy()
+            first = b.value.last + 1
+            if b.value.from / A_DAY == self.begun / A_DAY and b.value.size < BIG.min(self.most_bytes / 8) {
+                first = b.value.first
+                old = some(b)
+            }
+        } else {
+            first = 1
+        }
+        let file = path.join(self.folder, "book-{first:06}-{self.bound_last:06}.past")
+        return Binding { path: file, draft: Draft { dimensions: self.dimensions.copy(), names: names, tiles: tiles, losses: self.bound_losses.copy(), from: self.begun, to: self.last, first: first, last: self.bound_last }, old: old }
+    }
+
+    /// Takes in what came of binding a book. If it failed, this gives it to be tried again, in a while.
+    pub fn bound(mut self, result: own Bound) -> Binding? {
+        match result {
+            Done(book) => {
+                var kept: List<Shared<Book>> = []
+                var b = book
+                b.no_later = self.limit_of(b.last)
+                for old in self.books {
+                    if old.value.first < b.first { kept.push(old.copy()) } else if old.value.path != b.path { remove(old.value.path) }
+                }
+                kept.push(Shared(b.copy()))
+                self.books = kept
+                for n in b.first..b.last + 1 {
+                    let file = self.journal_path(n)
+                    // There's none for a minute with nothing in it.
+                    if let err(e) = remove_file(file) {
+                        if e != FsError.NotFound { eprintln("{file} can't be removed: {e}") }
+                    }
+                }
+                self.binding.clear()
+                self.bound_losses.clear()
+                self.is_binding = false
+                self.make_room()
+                return none
+            },
+            Failed(e) => {
+                self.note("A part of the history can't be bound yet, and it's tried again: {e}.")
+                return some(self.binding_of())
+            },
+        }
+    }
+
+    /// Lets go of the oldest book if there's too much, or it's too old.
+    pub fn tidy_up(mut self, now: i64) {
+        self.make_room()
+        if self.books.len() < 2 or now - self.went_at < GO_EVERY { return }
+        let ends = self.books[0].value.to
+        if u64(ends) + u64(self.days) * u64(A_DAY) >= u64(minute_of(now)) { return }
+        self.went_at = now
+        self.drop_first()
+    }
+
+    fn make_room(mut self) {
+        while self.books.len() > 1 and self.size() > self.most_bytes { self.drop_first() }
+    }
+
+    /// How many bytes the books take.
+    pub fn size(self) -> u64 {
+        var sum: u64 = 0
+        for b in self.books { sum += b.value.size }
+        return sum
+    }
+
+    fn drop_first(mut self) {
+        let b = self.books.remove(0)
+        self.from = self.from.max(b.value.to.min(b.value.no_later) + 1)
+        self.cut = true
+        // First it's said to be gone. The other way round, a crash in between would leave a record that begins too early.
+        if let err(e) = self.write_about() { self.note("The history can't be written: {e}.") }
+        remove(b.value.path)
+    }
+
+    // Finding.
+
+    /// The first and the last minute that can be asked for, as it's now.
+    pub fn range(self, now: i64) -> (u32, u32) {
+        let closed = if now > LATE { minute_of(now - LATE) } else { 0 }
+        // While the clock's behind, what happens counts as of the last minute, which isn't over.
+        let end = if closed < self.last { self.last } else { closed }
+        return (self.from, end.max(self.from))
+    }
+
+    /// When changes to a dimension were lost.
+    pub fn lost_in(self, d: usize) -> List<u32> {
+        var out: List<u32> = []
+        for b in self.books {
+            for l in b.value.losses {
+                if l.dimension == d { out.push(l.minute.min(b.value.no_later)) }
+            }
+        }
+        for l in self.bound_losses {
+            if l.dimension == d { out.push(l.minute) }
+        }
+        for l in self.losses {
+            if l.dimension == d { out.push(l.minute) }
+        }
+        return out
+    }
+
+    /// The changes of a tile that aren't in a book, in the order they were made.
+    pub fn recent(self, key: u64) -> List<Change> {
+        var out: List<Change> = []
+        if let all = self.binding.find(key) { out.extend(all) }
+        if let all = self.tiles.find(key) { out.extend(all) }
+        return out
+    }
+
+    /// How many changes are in memory, and how many in books.
+    pub fn counts(self) -> (usize, u64) {
+        var sum: u64 = 0
+        for b in self.books { sum += b.value.count }
+        return (self.count, sum)
+    }
+}
+
+/// The minute a time in milliseconds is in, from 1970.
+pub fn minute_of(ms: i64) -> u32 {
+    return u32.wrap((ms / 60000).max(0).min(i64(u32.MAX) - A_DAY_OF))
+}
+
+const A_DAY_OF: i64 = 1440
+
+fn remove(file: String) {
+    if let err(e) = remove_file(file) { eprintln("{file} can't be removed: {e}") }
+}

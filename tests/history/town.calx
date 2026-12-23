@@ -1,0 +1,680 @@
+/// Ten players on a real world for some days: they build, mine, farm, fell trees and go through doors, and what they
+/// leave running goes on without them. It's made up, but every change follows from the one before it at its place.
+module tests.history.town
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
+import std.fs.{copy_dir_all}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.random.{Random}
+import server.chunk.{Chunk}
+import server.ledger.{Namer}
+import server.past.{Kin}
+import server.states.{AIR, FLUID, LEAVES, PLAIN, SIZE, SOLID, States}
+import server.world.{Reader}
+
+pub const DAY: i64 = 86400000
+pub const REGIONS: str = "dimensions/minecraft/overworld/region"
+/// How far from the middle people build, in blocks.
+const TOWN: i64 = 340
+
+/// Blocks as they are, over the world they started from.
+pub struct Land {
+    folder: String
+    reader: Reader
+    states: Shared<States>
+    chunks: Map<(i32, i32), Shared<Chunk>>
+    pub over: Map<(i32, i32, i32), u16>
+}
+
+impl Land {
+    pub fn new(folder: String, states: Shared<States>) -> Land {
+        return Land { folder: folder.copy(), reader: Reader.new(states), states: states.copy(), chunks: Map(), over: Map() }
+    }
+
+    fn chunk(mut self, x: i32, z: i32) -> Shared<Chunk> {
+        if let c = self.chunks.find((x, z)) { return c.copy() }
+        let got = self.reader.chunks(self.folder, [(x, z)], [none])
+        self.chunks.insert((x, z), got.chunks[0].copy())
+        return got.chunks[0].copy()
+    }
+
+    pub fn at(mut self, x: i32, y: i32, z: i32) -> u16 {
+        if let id = self.over.get((x, y, z)) { return id }
+        let c = self.chunk(x >> 4, z >> 4)
+        for s in c.value.sections {
+            if s.y == y >> 4 { return c.value.block(s, usize.wrap(x & 15), usize.wrap(y & 15), usize.wrap(z & 15)) }
+        }
+        return 0
+    }
+
+    pub fn is_there(mut self, x: i32, z: i32) -> bool {
+        return self.chunk(x >> 4, z >> 4).value.there
+    }
+
+    /// The highest full cube in a column.
+    pub fn top(mut self, x: i32, z: i32) -> i32 {
+        var y = 200
+        while y > -60 {
+            let id = self.at(x, y, z)
+            if self.states.value.kinds[usize(id)] & SOLID != 0 { return y }
+            y -= 1
+        }
+        return y
+    }
+}
+
+pub struct Town {
+    pub land: Land
+    states: Shared<States>
+    r: Random
+    /// The time, in milliseconds, and what's changed since the last body was made.
+    pub time: i64
+    waiting: List<(i32, i32, i32, u16, u16)>
+    sent_at: i64
+    /// Whether somebody digs cellars at the edge of the town, where nobody else is, and covers them so that nothing's to
+    /// be seen.
+    pub edge: bool
+    // Every change with its time, to take them back.
+    log: List<(i64, (i32, i32, i32), u16)>
+    /// The bodies as the link would bring them, with their times.
+    pub bodies: List<(i64, List<u8>)>
+    pub changes: u64
+    // How fast time goes, in hundredths.
+    pace: i64
+    // Where each player builds and mines, and the fields and machines.
+    sites: List<(i32, i32)>
+    fields: List<(i32, i32, i32)>
+    machines: List<(i32, i32, i32)>
+}
+
+fn usual(states: States, name: str) -> u16 {
+    if let b = states.by_name.find("minecraft:{name}") { return u16.wrap(b.default) }
+    panic("there's no {name}")
+}
+
+fn with(states: States, name: str, key: str, value: usize) -> u16 {
+    if let b = states.by_name.find("minecraft:{name}") {
+        for p in b.properties {
+            if p.name == key { return u16.wrap(b.default - (b.default - b.first) / p.stride % u32.wrap(p.values.len()) * p.stride + u32.wrap(value) * p.stride) }
+        }
+    }
+    panic("there's no {name} with {key}")
+}
+
+impl Town {
+    pub fn new(folder: String, states: Shared<States>, seed: u64, begin: i64) -> Town {
+        return Town { land: Land.new(folder, states), states: states.copy(), r: Random.new(seed), time: begin, waiting: [], sent_at: begin, edge: false, log: [], bodies: [], changes: 0, pace: 100, sites: [], fields: [], machines: [] }
+    }
+
+    fn put(mut self, x: i32, y: i32, z: i32, id: u16) {
+        let was = self.land.at(x, y, z)
+        if was == id or not self.land.is_there(x, z) { return }
+        self.land.over.insert((x, y, z), id)
+        self.waiting.push((x, y, z, was, id))
+        self.log.push((self.time, (x, y, z), was))
+        self.changes += 1
+    }
+
+    // Some time goes by, and what's changed is told a few times a second at most.
+    fn wait(mut self, ms: i64) {
+        self.time += ms * self.pace / 100
+        if self.time - self.sent_at < 250 { return }
+        self.tell()
+    }
+
+    // The same for a time that's never quite the same.
+    fn dawdle(mut self, least: i64, more: u64) {
+        let ms = least + i64.wrap(self.r.below(more))
+        self.wait(ms)
+    }
+
+    pub fn tell(mut self) {
+        self.sent_at = self.time
+        if self.waiting.is_empty() { return }
+        // Each is written down with the time it's told, not the moment it was made just before.
+        for k in self.log.len() - self.waiting.len()..self.log.len() { self.log[k].0 = self.time }
+        let name = "minecraft:overworld"
+        var b: List<u8> = [1, u8.wrap(name.len())]
+        b.extend(name.to_bytes())
+        put_i64_le(mut b, self.time)
+        put_u32_le(mut b, u32.wrap(self.waiting.len()))
+        for (x, y, z, was, is) in self.waiting {
+            put_i32_le(mut b, x)
+            put_i32_le(mut b, y)
+            put_i32_le(mut b, z)
+            put_u32_le(mut b, u32(was))
+            put_u32_le(mut b, u32(is))
+        }
+        self.bodies.push((self.time, b))
+        self.waiting.clear()
+    }
+
+    fn somewhere(mut self) -> (i32, i32) {
+        return (i32.wrap(self.r.range(-TOWN, TOWN)), i32.wrap(self.r.range(-TOWN, TOWN)))
+    }
+
+    /// One day. `players` are on for three hours each, one after the other and side by side, and each does a little of
+    /// everything.
+    pub fn day(mut self, players: usize, begin: i64) {
+        let states = self.states.copy()
+        while self.sites.len() < players {
+            let at = self.somewhere()
+            self.sites.push(at)
+        }
+        if self.fields.is_empty() {
+            for _ in 0..4 {
+                let (x, z) = self.somewhere()
+                let y = self.land.top(x, z)
+                self.fields.push((x, y, z))
+            }
+            for _ in 0..3 {
+                let (x, z) = self.somewhere()
+                let y = self.land.top(x, z) + 1
+                self.machines.push((x, y, z))
+            }
+        }
+        // Six stretches of the day of half an hour for each player, all of them told in the order of time: one player's
+        // stretch is another place's, so it's enough that the machines and the fields go on in between.
+        let stretches = players * 6
+        let length = DAY * 2 / 3 / i64.wrap(stretches)
+        for k in 0..stretches {
+            // The day is over, even if somebody would like to go on.
+            if self.time > begin + DAY - 3600000 {
+                // Nobody leaves a cellar open.
+                if self.edge and k % 6 > 0 and k % 6 <= 4 { self.dig_cellar(k / 6 * 6 + 4, states.value) }
+                break
+            }
+            self.time = self.time.max(begin + i64.wrap(k) * length)
+            let (x, z) = self.sites[k % players]
+            // Half an hour of work in the time there is, as others are at it as well.
+            self.pace = length * 100 / 1800000
+            let until = self.time + length * 9 / 10
+            while self.time < until {
+                match self.r.below(12) {
+                    0 | 1 | 2 | 3 => self.build(x, z, states.value),
+                    4 | 5 | 6 => self.mine(x, z, states.value),
+                    7 => self.fell(x, z, states.value),
+                    8 => self.farm(states.value),
+                    9 | 10 => self.fiddle(x, z, states.value),
+                    _ => self.live(x, z, states.value),
+                }
+            }
+            self.pace = 100
+            if self.edge { self.dig_cellar(k, states.value) }
+            // They move on now and then.
+            if self.r.chance(0.12) { self.sites[k % players] = self.somewhere() }
+            self.run_machines(states.value, length)
+        }
+        self.tell()
+    }
+
+    /// Takes back every change from a time on.
+    pub fn go_back(mut self, time: i64) {
+        while let (at, place, was) = self.log.pop() {
+            if at < time { return }
+            self.land.over.insert(place, was)
+        }
+    }
+
+    // Digs a cellar from above, puts something in it, and covers it with just what was there, some stretches later. It
+    // takes no time and no luck of anyone else's, so without it all else is the same.
+    fn dig_cellar(mut self, k: usize, s: States) {
+        let i = i32.wrap(k / 6)
+        let (x, z) = (452, i * 40 - 200)
+        let deep = 9
+        if k % 6 == 0 {
+            for dz in 0..7 {
+                for dx in 0..7 {
+                    let top = self.land.top(x + dx, z + dz)
+                    for y in top - deep..top + 1 {
+                        // What's above the ground stays, so it's dug from the side.
+                        self.put(x + dx, y, z + dz, 0)
+                    }
+                }
+            }
+            return
+        }
+        if k % 6 == 2 {
+            let y = self.land.top(x + 3, z + 3) + 1
+            for (n, name) in ["diamond_block", "chest", "glowstone", "beacon", "lava"].enumerate() { self.put(x + 1 + i32.wrap(n), y, z + 3, usual(s, name)) }
+            return
+        }
+        if k % 6 != 4 { return }
+        // What each column had at the top, and how high that was.
+        var had: List<((i32, i32, i32), u16)> = []
+        var tops = Map<(i32, i32), i32>()
+        for (_, at, was) in self.log {
+            if at.0 < x or at.0 >= x + 7 or at.2 < z or at.2 >= z + 7 or was == 0 { continue }
+            had.push((at, was))
+            tops.insert((at.0, at.2), (tops.get((at.0, at.2)) ?? -1000).max(at.1))
+        }
+        for dz in -1..8 {
+            for dx in -1..8 {
+                if tops.contains((x + dx, z + dz)) { continue }
+                let top = self.land.top(x + dx, z + dz)
+                tops.insert((x + dx, z + dz), top)
+            }
+        }
+        // On a slope a column is seen from the side as well, down to where the ones beside it end.
+        for (at, was) in had {
+            var low = i32.MAX
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] { low = low.min(tops.get((at.0 + dx, at.2 + dz)) ?? -1000) }
+            if at.1 < low.min(tops.get((at.0, at.2)) ?? -1000) { continue }
+            // First with dirt, and grass on it later, as it would be.
+            if self.land.at(at.0, at.1, at.2) == 0 {
+                self.put(at.0, at.1, at.2, usual(s, "dirt"))
+                self.put(at.0, at.1, at.2, was)
+            }
+        }
+    }
+
+    // A house, block by block, at the pace of someone who's quick: the floor, the walls, a roof and what goes in it.
+    fn build(mut self, x0: i32, z0: i32, s: States) {
+        let walls = ["stone_bricks", "oak_planks", "bricks", "spruce_planks", "cobblestone", "white_terracotta", "polished_andesite"]
+        let floors = ["oak_planks", "spruce_planks", "stone_bricks", "polished_andesite"]
+        let wall = usual(s, walls[self.r.index(walls.len())])
+        let floor = usual(s, floors[self.r.index(floors.len())])
+        let (glass, log, slab, torch, chest, bed) = (usual(s, "glass_pane"), usual(s, "oak_log"), usual(s, "spruce_slab"), usual(s, "torch"), usual(s, "chest"), usual(s, "red_bed"))
+        let x = x0 + i32.wrap(self.r.range(-40, 40))
+        let z = z0 + i32.wrap(self.r.range(-40, 40))
+        let (w, d, h) = (i32.wrap(self.r.range(6, 14)), i32.wrap(self.r.range(6, 14)), i32.wrap(self.r.range(4, 9)))
+        let y = self.land.top(x + w / 2, z + d / 2)
+        // The ground is made even first.
+        for bz in z..z + d {
+            for bx in x..x + w {
+                var top = self.land.top(bx, bz)
+                while top > y {
+                    self.put(bx, top, bz, 0)
+                    self.wait(450)
+                    top -= 1
+                }
+                self.put(bx, y, bz, floor)
+                self.wait(600)
+            }
+        }
+        for up in 1..h {
+            for k in 0..2 * (w + d) - 4 {
+                let (bx, bz) = if k < w { (x + k, z) } else if k < w + d - 1 { (x + w - 1, z + k - w + 1) } else if k < 2 * w + d - 2 { (x + 2 * w + d - 3 - k, z + d - 1) } else { (x, z + 2 * (w + d) - 4 - k) }
+                let corner = (bx == x or bx == x + w - 1) and (bz == z or bz == z + d - 1)
+                let window = not corner and up % 4 == 2 and k % 3 != 0
+                if up < 3 and bx == x + w / 2 and bz == z { continue }
+                self.put(bx, y + up, bz, if corner { log } else if window { glass } else { wall })
+                self.dawdle(250, 900)
+                // One in twenty is wrong, and put again.
+                if self.r.chance(0.05) {
+                    self.put(bx, y + up, bz, 0)
+                    self.wait(1500)
+                    self.put(bx, y + up, bz, wall)
+                }
+            }
+            self.dawdle(0, 60000)
+        }
+        for bz in z - 1..z + d + 1 {
+            for bx in x - 1..x + w + 1 {
+                self.put(bx, y + h, bz, slab)
+                self.wait(420)
+            }
+        }
+        for _ in 0..8 {
+            let (bx, bz) = (x + 1 + i32.wrap(self.r.below(u64.wrap(w - 2))), z + 1 + i32.wrap(self.r.below(u64.wrap(d - 2))))
+            let thing = [torch, chest, bed, torch][self.r.index(4)]
+            self.put(bx, y + 1, bz, thing)
+            self.wait(5000)
+        }
+    }
+
+    // Someone who can't make up their mind: gardens, paths, hedges and details, of all kinds of blocks, put, taken and put
+    // again, and water that's poured out and flows.
+    fn fiddle(mut self, x0: i32, z0: i32, s: States) {
+        let kinds = [
+            "oak_leaves", "stone_bricks", "mossy_stone_bricks", "cracked_stone_bricks", "andesite", "cobblestone", "gravel", "coarse_dirt", "oak_stairs", "stone_brick_stairs", "spruce_trapdoor", "lantern", "oak_fence", "cobblestone_wall",
+            "poppy", "dandelion", "short_grass", "fern", "azalea", "moss_block", "barrel", "flower_pot", "stone_button", "spruce_slab", "white_wool", "glass", "campfire", "oak_sign", "dirt_path", "podzol",
+        ]
+        let x = x0 + i32.wrap(self.r.range(-35, 35))
+        let z = z0 + i32.wrap(self.r.range(-35, 35))
+        for _ in 0..260 {
+            let bx = x + i32.wrap(self.r.range(-9, 10))
+            let bz = z + i32.wrap(self.r.range(-9, 10))
+            let y = self.land.top(bx, bz) + i32.wrap(self.r.range(0, 4))
+            var id = usual(s, kinds[self.r.index(kinds.len())])
+            // Turned one way or another.
+            if self.r.coin() {
+                if let b = s.by_name.find("minecraft:{kinds[self.r.index(kinds.len())]}") { id = u16.wrap(b.first + u32.wrap(self.r.below(u64(b.count)))) }
+            }
+            self.put(bx, y, bz, id)
+            self.dawdle(400, 3500)
+            if self.r.chance(0.3) {
+                self.put(bx, y, bz, 0)
+                self.dawdle(200, 90000)
+                if self.r.coin() { self.put(bx, y, bz, usual(s, kinds[(usize.wrap(bx & 31) + usize.wrap(bz & 31)) % kinds.len()])) }
+            }
+        }
+        // A bucket of water, and what becomes of it.
+        let y = self.land.top(x, z) + 1
+        for wide in 0..6 {
+            for dz in -wide..=wide {
+                for dx in -wide..=wide {
+                    if dx.abs() + dz.abs() == wide and self.land.at(x + dx, y, z + dz) == 0 { self.put(x + dx, y, z + dz, with(s, "water", "level", usize.wrap(wide))) }
+                }
+            }
+            self.wait(250)
+        }
+    }
+
+    // Straight tunnels two high at the height of the ores, with a torch now and then, and what ore there is beside them.
+    fn mine(mut self, x0: i32, z0: i32, s: States) {
+        let torch = usual(s, "torch")
+        let cobble = usual(s, "cobblestone")
+        var x = x0 + i32.wrap(self.r.range(-30, 30))
+        var z = z0 + i32.wrap(self.r.range(-30, 30))
+        let y = i32.wrap(self.r.range(-58, 20))
+        for _ in 0..6 {
+            let along = self.r.coin()
+            let step = if self.r.coin() { 1 } else { -1 }
+            for k in 0..self.r.range(30, 70) {
+                if along { x += step } else { z += step }
+                self.put(x, y + 1, z, 0)
+                self.wait(700)
+                self.put(x, y, z, 0)
+                self.wait(700)
+                if k % 9 == 0 { self.put(x, y, z, torch) }
+                for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 2, 0), (0, -1, 0)] {
+                    let id = self.land.at(x + dx, y + dy, z + dz)
+                    if self.is_ore(id, s) {
+                        self.put(x + dx, y + dy, z + dz, 0)
+                        self.wait(1200)
+                    }
+                }
+                if self.r.chance(0.02) { self.put(x, y - 1, z, cobble) }
+            }
+        }
+    }
+
+    fn is_ore(self, id: u16, s: States) -> bool {
+        _ = self.changes
+        for name in ["coal_ore", "iron_ore", "copper_ore", "deepslate_iron_ore", "deepslate_gold_ore", "deepslate_redstone_ore", "deepslate_diamond_ore", "deepslate_lapis_ore", "gold_ore"] {
+            if usual(s, name) == id { return true }
+        }
+        return false
+    }
+
+    // Trees: the trunk is cut, the leaves go by themselves in the minutes after, and one grows again.
+    fn fell(mut self, x0: i32, z0: i32, s: States) {
+        let (log, leaves, sapling) = (usual(s, "oak_log"), usual(s, "oak_leaves"), usual(s, "oak_sapling"))
+        for _ in 0..14 {
+            let x = x0 + i32.wrap(self.r.range(-60, 60))
+            let z = z0 + i32.wrap(self.r.range(-60, 60))
+            let y = self.land.top(x, z)
+            let high = i32.wrap(self.r.range(4, 7))
+            self.put(x, y + 1, z, sapling)
+            self.wait(60000)
+            for up in 1..=high { self.put(x, y + up, z, log) }
+            for up in high - 1..high + 2 {
+                let wide = if up < high + 1 { 2 } else { 1 }
+                for dz in -wide..=wide {
+                    for dx in -wide..=wide {
+                        if (dx != 0 or dz != 0 or up > high) and self.land.at(x + dx, y + up, z + dz) == 0 { self.put(x + dx, y + up, z + dz, leaves) }
+                    }
+                }
+            }
+            if self.r.coin() { continue }
+            for up in 1..=high {
+                self.put(x, y + up, z, 0)
+                self.wait(600)
+            }
+            for up in high - 1..high + 2 {
+                for dz in -2..=2 {
+                    for dx in -2..=2 {
+                        if self.land.at(x + dx, y + up, z + dz) == leaves {
+                            self.put(x + dx, y + up, z + dz, 0)
+                            self.dawdle(0, 2500)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // A field of 12 × 12 that's harvested, sown, and grows, each plant in its own time.
+    fn farm(mut self, s: States) {
+        let i = self.r.index(self.fields.len())
+        let (x, y, z) = self.fields[i]
+        for bz in z..z + 12 {
+            for bx in x..x + 12 {
+                self.put(bx, y, bz, with(s, "farmland", "moisture", 7))
+                self.put(bx, y + 1, bz, with(s, "wheat", "age", 0))
+                self.wait(400)
+            }
+        }
+        var ages: List<usize> = [0; 144]
+        for _ in 0..144 * 6 {
+            let k = self.r.index(144)
+            if ages[k] < 7 {
+                ages[k] += 1
+                self.put(x + i32.wrap(k % 12), y + 1, z + i32.wrap(k / 12), with(s, "wheat", "age", ages[k]))
+            }
+            self.wait(1100)
+        }
+    }
+
+    // Doors, small changes of mind, a creeper.
+    fn live(mut self, x0: i32, z0: i32, s: States) {
+        let (door, open) = (with(s, "oak_door", "open", 1), with(s, "oak_door", "open", 0))
+        let y = self.land.top(x0, z0)
+        self.put(x0, y + 1, z0, door)
+        for _ in 0..40 {
+            self.put(x0, y + 1, z0, open)
+            self.wait(1500)
+            self.put(x0, y + 1, z0, door)
+            self.dawdle(0, 40000)
+        }
+        if self.r.chance(0.3) {
+            let (x, z) = (x0 + 20, z0 + 5)
+            let mid = self.land.top(x, z)
+            for dy in -3..3 {
+                for dz in -3..4 {
+                    for dx in -3..4 {
+                        if dx * dx + dy * dy + dz * dz < 9 { self.put(x + dx, mid + dy, z + dz, 0) }
+                    }
+                }
+            }
+            self.wait(1000)
+        }
+    }
+
+    // Machines that run whether anyone's there or not: 40 lamps and pistons each that go on and off, some of them in any
+    // one minute.
+    fn run_machines(mut self, s: States, length: i64) {
+        let (on, off) = (with(s, "redstone_lamp", "lit", 0), with(s, "redstone_lamp", "lit", 1))
+        let from = self.time
+        // Told minute by minute for some minutes of each stretch, as each minute is one change at most.
+        for m in 0i64..(length / 60000).min(15) {
+            self.time = from + m * 60000
+            for i in 0..self.machines.len() {
+                let (x, y, z) = self.machines[i]
+                for k in 0..40 {
+                    if self.r.chance(0.5) {
+                        let at = (x + k % 8, y + k / 8 % 5, z)
+                        let was = self.land.at(at.0, at.1, at.2)
+                        self.put(at.0, at.1, at.2, if was == on { off } else { on })
+                    }
+                }
+            }
+            self.wait(300)
+        }
+    }
+}
+
+/// Copies a world, and saves in the copy what's become of it, as the game would.
+pub fn save(land: Land, world: String, to: String, states: States) ! Error {
+    try copy_dir_all(world, to)
+    try save_over(land, "{to}/{REGIONS}", states)
+}
+
+/// Saves in a region folder every block that's laid over a land.
+pub fn save_over(land: Land, folder: String, states: States) ! Error {
+    let namer = Namer.new(states)
+    let through = Kin.new(states).through.copy()
+    var chunks = Map<(i32, i32), List<((i32, i32, i32), u16)>>()
+    for (at, id) in land.over {
+        let c = (at.0 >> 4, at.2 >> 4)
+        if let l = mut chunks.find(c) { l.push((at, id)) } else { chunks.insert(c, [(at, id)]) }
+    }
+    var regions = Map<(i32, i32), List<(i32, i32)>>()
+    for (c, _) in chunks {
+        let r = (c.0 >> 5, c.1 >> 5)
+        if let l = mut regions.find(r) { l.push(c) } else { regions.insert(r, [c]) }
+    }
+    for (r, all) in regions {
+        var file = try RegionFile.open("{folder}/r.{r.0}.{r.1}.mca")
+        for c in all {
+            var root = (try file.read(c.0, c.1)) ?? Tag.End
+            if let l = chunks.find(c) {
+                let (before, _) = blocks_of(root, states)
+                put_blocks(mut root, l, states, namer)
+                map_heights(mut root, before, states, through)
+            }
+            try file.write(c.0, c.1, root)
+        }
+        try file.close()
+    }
+}
+
+// Every block of a chunk, layer by layer from its lowest section, and that section's height.
+fn blocks_of(root: Tag, states: States) -> (List<u16>, i32) {
+    let Tag.List(sections) = root.get("sections") ?? Tag.End else return ([], 0)
+    var low = i32.MAX
+    var high = i32.MIN
+    for s in sections {
+        let y = i32.wrap((s.get("Y") ?? Tag.End).as_int() ?? 0)
+        if s.get("block_states") == none { continue }
+        low = low.min(y)
+        high = high.max(y)
+    }
+    if low > high { return ([], 0) }
+    var out: List<u16> = [0; usize.wrap(high - low + 1) * 4096]
+    for s in sections {
+        let held = s.get("block_states") else continue
+        let y = i32.wrap((s.get("Y") ?? Tag.End).as_int() ?? 0)
+        let Tag.List(palette) = held.get("palette") ?? Tag.End else continue
+        let ids: List<u16> = palette.map(|e| states.of(e))
+        let base = usize.wrap(y - low) * 4096
+        let bits = bits_of(ids.len())
+        let each = usize(64 / bits)
+        if let Tag.LongArray(longs) = held.get("data") ?? Tag.End {
+            for i in 0usize..4096 { out[base + i] = ids[usize.wrap((u64.wrap(longs[i / each]) >> (u32.wrap(i % each) * bits)) & ((1u64 << bits) - 1))] }
+        } else if not ids.is_empty() {
+            for i in 0usize..4096 { out[base + i] = ids[0] }
+        }
+    }
+    return (out, low)
+}
+
+// Works out a chunk's heightmaps again in the columns where something at the top is another than it was, and leaves them as
+// the game had them in the others. Without any from before, in all of them.
+fn map_heights(root: mut Tag, before: List<u16>, states: States, through: List<bool>) {
+    let (now, low) = blocks_of(root, states)
+    _ = low
+    let old = root.get("Heightmaps") ?? Tag.End
+    var out = Tag.Compound(LinkedMap())
+    for (m, name) in ["WORLD_SURFACE", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR"].enumerate() {
+        var longs: List<i64> = [0; 37]
+        var has_old = false
+        if let Tag.LongArray(known) = old.get(name) ?? Tag.End {
+            if known.len() == 37 {
+                longs = known.copy()
+                has_old = true
+            }
+        }
+        for c in 0usize..256 {
+            let shift = u32.wrap(c % 7) * 9
+            let had = usize.wrap(u64.wrap(longs[c / 7]) >> shift & 511)
+            var is_same = has_old and before.len() == now.len()
+            if is_same {
+                for y in (had.max(1) - 1)..now.len() / 256 { if now[y * 256 + c] != before[y * 256 + c] { is_same = false } }
+            }
+            if is_same { continue }
+            var y = now.len() / 256
+            while y > 0 {
+                let id = usize(now[(y - 1) * 256 + c])
+                let kind = states.kinds[id]
+                let there = kind & AIR == 0
+                let hard = there and not through[id] and kind & PLAIN == 0
+                let stops = match m {
+                    0 => there,
+                    1 => hard or kind & FLUID != 0,
+                    2 => (hard or kind & FLUID != 0) and kind & SIZE != LEAVES,
+                    _ => hard,
+                }
+                if stops { break }
+                y -= 1
+            }
+            longs[c / 7] = i64.wrap((u64.wrap(longs[c / 7]) & ~(511u64 << shift)) | (u64(y) << shift))
+        }
+        _ = out.insert(String(name), Tag.LongArray(longs))
+    }
+    _ = root.insert("Heightmaps", out)
+}
+
+// Changes blocks in a chunk's NBT.
+fn put_blocks(root: mut Tag, places: List<((i32, i32, i32), u16)>, states: States, namer: Namer) {
+    let Tag.List(sections) = root.get("sections") ?? Tag.End else return
+    var out: List<Tag> = []
+    for s in sections {
+        let y = i32.wrap((s.get("Y") ?? Tag.End).as_int() ?? -100)
+        let here = places.filter(|p| p.0.1 >> 4 == y)
+        if here.is_empty() {
+            out.push(s.copy())
+            continue
+        }
+        let held = s.get("block_states") ?? Tag.End
+        let Tag.List(old) = held.get("palette") ?? Tag.End else continue
+        var palette = old.copy()
+        var ids: List<u16> = old.map(|e| states.of(e))
+        var indexes: List<usize> = [0; 4096]
+        if let Tag.LongArray(longs) = held.get("data") ?? Tag.End {
+            let bits = bits_of(palette.len())
+            let each = usize(64 / bits)
+            for i in 0usize..4096 { indexes[i] = usize.wrap((u64.wrap(longs[i / each]) >> (u32.wrap(i % each) * bits)) & ((1u64 << bits) - 1)) }
+        }
+        for ((x, by, z), id) in here {
+            let k = ids.position(|n| n == id) ?? ids.len()
+            if k == ids.len() {
+                ids.push(id)
+                palette.push(entry_of(namer.name(states, id)))
+            }
+            indexes[usize.wrap(((by & 15) * 16 + (z & 15)) * 16 + (x & 15))] = k
+        }
+        let bits = bits_of(palette.len())
+        let each = usize(64 / bits)
+        var longs: List<i64> = [0; (4096 + each - 1) / each]
+        for (i, p) in indexes.enumerate() { longs[i / each] |= i64.wrap(u64(p) << (u32.wrap(i % each) * bits)) }
+        var blocks = Tag.Compound(LinkedMap())
+        if palette.len() > 1 { _ = blocks.insert("data", Tag.LongArray(longs)) }
+        _ = blocks.insert("palette", Tag.List(palette))
+        var section = s.copy()
+        _ = section.insert("block_states", blocks)
+        out.push(section)
+    }
+    _ = root.insert("sections", Tag.List(out))
+}
+
+fn entry_of(text: String) -> Tag {
+    let (name, rest) = text.split_once("[") ?? (text.copy(), String())
+    if rest.is_empty() { return Tag.String(name) }
+    var held = Tag.Compound(LinkedMap())
+    for p in rest.trim_suffix("]").split(",") {
+        if let (k, v) = p.split_once("=") { _ = held.insert(k, Tag.String(v)) }
+    }
+    var out = Tag.Compound(LinkedMap())
+    _ = out.insert("id", Tag.String(name))
+    _ = out.insert("properties", held)
+    return out
+}
+
+fn bits_of(n: usize) -> u32 {
+    var bits: u32 = 4
+    while (1usize << bits) < n { bits += 1 }
+    return bits
+}

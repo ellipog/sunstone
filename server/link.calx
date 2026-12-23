@@ -88,6 +88,9 @@ pub struct Link {
     // The game's version, and when it loaded the world, as `hello` has them.
     pub version: String
     pub started: i64
+    // The version the table of blocks was made for, and the one the world says it's of, once they're known.
+    table_version: String
+    world_version: String
     // Lines for the game's console, and those that have been said.
     lines: List<String>
     said: Set<String>
@@ -149,7 +152,7 @@ impl Link {
         var link = Link {
             folder: folder.copy(), key: sha256(key.to_bytes()), settings: settings, text: text, sessions: Sessions.open(path.join(folder, "sessions.json"), now_ms()),
             people: People.new(), places: none, words: Receiver(), numbers: Map(), skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
-            heard_at: unsafe { Instant.now() }, game: none, had_people: false, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, lines: [], said: Set(), closing: [], heard: Map(), changes: [], has_news: false, is_over: false,
+            heard_at: unsafe { Instant.now() }, game: none, had_people: false, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), lines: [], said: Set(), closing: [], heard: Map(), changes: [], has_news: false, is_over: false,
         }
         for w in wrong { link.tell(w) }
         return link
@@ -181,15 +184,26 @@ impl Link {
         for d in dimensions { self.numbers.insert(d.value.id.copy(), self.numbers.len()) }
         let asks = Receiver<Ask>()
         self.places = some(Places.new(asks.sender()))
-        // The game's numbers for block states are the table's if both are of one version. If the game hasn't said which
-        // it is, the world has. If neither has, the numbers aren't relied on.
         let ours = version_in(table)
-        let theirs = if self.version.is_empty() { version_of(world) ?? String() } else { self.version.copy() }
-        let knows = not ours.is_empty() and theirs == ours
+        self.table_version = ours.copy()
+        self.world_version = version_of(world) ?? String()
+        let knows = self.knows_states()
+        let theirs = self.runs()
         let runs = if theirs.is_empty() { String("a version it doesn't say") } else { theirs }
         if not knows { self.tell("The map was made for Minecraft {ours}, and the game runs {runs}. Players near blocks that have just changed are left out until the next save.") }
         _ = unsafe { Thread.spawn(Scout { asks: asks, out: self.words.sender(), waker: self.waker, states: states.copy(), dimensions: dimensions.copy(), knows: knows }) }
         self.stage = Stage.Ready
+    }
+
+    // The version of the game, or nothing if nobody says. If the game hasn't, the world has.
+    fn runs(self) -> String {
+        return if self.version.is_empty() { self.world_version.copy() } else { self.version.copy() }
+    }
+
+    /// Whether the game's numbers for block states are the table's, as they are if both are of one version. If nobody says
+    /// which the game is of, they aren't relied on.
+    pub fn knows_states(self) -> bool {
+        return not self.table_version.is_empty() and self.runs() == self.table_version
     }
 
     /// Takes in a dimension that's new, which has the number after the last.

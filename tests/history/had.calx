@@ -1,0 +1,125 @@
+/// What browsers have had of the past and can have again at once, and that it goes by their own asking alone. From the
+/// project's folder:
+///
+///     calx test tests/history/had.calx --release
+module tests.history.had
+
+import std.random.{Random}
+import server.desk.{Answer, answer_of}
+import server.had.{Had}
+
+const ROOM: usize = 1 << 20
+const SECOND: u64 = 1000000000
+const ANN: u64 = 11
+const BEN: u64 = 22
+
+fn answer(n: usize, size: usize) -> Shared<Answer> {
+    var b: List<u8> = []
+    for i in 0..size { b.push(u8.wrap(n >> (i % 4 * 8)) ^ u8.wrap(i)) }
+    return answer_of(b, size)
+}
+
+@test
+fn a_browser_has_again_what_it_had_and_no_other_does() {
+    var h = Had.new(ROOM)
+    let a = answer(1, 1000)
+    assert(h.again(ANN, 5, SECOND) == none)
+    h.went(ANN, 5, a, SECOND)
+    assert(h.again(ANN, 5, 2 * SECOND)!.value.mark == a.value.mark)
+    // Another one has to wait for it, and so has one that nobody knows, also after it went out to that one.
+    assert(h.again(BEN, 5, 2 * SECOND) == none and h.again(0, 5, 2 * SECOND) == none and h.again(ANN, 6, 2 * SECOND) == none)
+    h.went(0, 5, a, 2 * SECOND)
+    assert(h.again(0, 5, 3 * SECOND) == none)
+    // What it is by now comes the next time, whoever had it looked at again.
+    h.renew(5, answer(2, 1000), 4 * SECOND)
+    assert(h.again(ANN, 5, 5 * SECOND)!.value.mark == answer(2, 1000).value.mark)
+}
+
+@test
+fn it_is_over_after_a_while_whoever_else_asks() {
+    for busy in [false, true] {
+        var h = Had.new(ROOM)
+        h.went(ANN, 5, answer(1, 1000), SECOND)
+        for t in 2u64..200 {
+            if busy {
+                h.went(BEN, 5, answer(1, 1000), t * SECOND)
+                h.went(BEN, 1000 + t, answer(usize.wrap(t) + 10, 100), t * SECOND)
+            }
+            h.rest(t * SECOND)
+            // Asked as if at each moment, without that being an ask of its own.
+            var then = h.copy()
+            assert((then.again(ANN, 5, t * SECOND) != none) == (t <= 101), "{t} s, {busy}")
+        }
+        assert(busy or h.weight() == 0, "nothing is kept once nobody asks")
+    }
+}
+
+@test
+fn it_is_looked_at_again_now_and_then() {
+    var h = Had.new(ROOM)
+    h.went(ANN, 5, answer(1, 1000), SECOND)
+    assert(not h.is_due(5, 10 * SECOND) and h.is_due(5, 11 * SECOND) and not h.is_due(5, 12 * SECOND) and h.is_due(5, 21 * SECOND))
+}
+
+@test
+fn what_is_at_once_goes_by_how_much_else_was_given_since() {
+    // However often the others ask for the same, it counts once, and whether they had Ann's too makes no difference.
+    var r = Random.new(4)
+    var (at_once, waited) = (0, 0)
+    for round in 0..300 {
+        var h = Had.new(ROOM)
+        let most = r.range(1000, 60000)
+        var now = SECOND
+        h.went(ANN, 1, answer(1, 5000), now)
+        var sizes = Map<u64, usize>()
+        var given = Set<u64>()
+        for _ in 0..r.range(1, 300) {
+            now += 1000000
+            let k = 1 + r.below(60)
+            if k == 1 {
+                h.went(BEN, 1, answer(1, 5000), now)
+                continue
+            }
+            if not sizes.contains(k) { sizes.insert(k, usize.wrap(r.range(100, most))) }
+            if h.again(BEN, k, now) == none { h.went(BEN, k, answer(usize.wrap(k) + 7, sizes[k]), now) }
+            given.insert(k)
+        }
+        var bytes: usize = 0
+        for k in given { bytes += sizes[k] + 300 }
+        let got = h.again(ANN, 1, now)
+        assert((got != none) == (bytes < ROOM / 4 * 3), "{round}: {bytes} bytes were given since")
+        if let a = got {
+            assert(a.value.mark == answer(1, 5000).value.mark)
+            at_once += 1
+        } else { waited += 1 }
+        assert(h.weight() <= ROOM)
+    }
+    assert(at_once > 20 and waited > 20, "{at_once} at once and {waited} not")
+}
+
+@test
+fn many_more_uses_than_are_remembered_mix_nothing_up() {
+    var h = Had.new(ROOM)
+    var r = Random.new(9)
+    var all: List<Shared<Answer>> = []
+    for n in 0usize..40 { all.push(answer(n, 1000 + n * 10)) }
+    // What each browser had last, by which use of all it was.
+    var now = SECOND
+    for i in 0u64..100000 {
+        now += 100000
+        let k = r.below(40)
+        let who = 1 + r.below(3)
+        if h.again(who, k, now) == none { h.went(who, k, all[usize.wrap(k)], now) }
+        // All of it together is far less than the room, so whoever had one lately has it again.
+        if i % 1000 == 999 { assert(h.again(who, k, now)!.value.mark == all[usize.wrap(k)].value.mark, "{i}") }
+    }
+}
+
+@test
+fn many_moments_that_look_the_same_take_the_room_of_one() {
+    var h = Had.new(ROOM)
+    let a = answer(3, 50000)
+    for k in 0u64..1000 { h.went(ANN, k, a, SECOND + k) }
+    assert(h.weight() < 60000)
+    for k in 0u64..1000 { assert(h.again(ANN, k, 2 * SECOND) != none, "{k}") }
+}

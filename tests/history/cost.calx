@@ -1,0 +1,77 @@
+/// What a tile of the past costs to make, on one thread: the first time, and once what it takes is kept. From the
+/// project's folder:
+///
+///     calx run --release tests/history/cost.calx -- MADE_FOLDER
+module tests.history.cost
+
+import std.env.{args}
+import std.fs.{read_text}
+import std.time.{Instant, Timestamp}
+import server.chunk.{Chunk}
+import server.dimensions.{Dimension}
+import server.ledger.{Book, tile_key}
+import server.orders.{Errand, Sieve, Trail, Want}
+import server.past.{Kin, Moment}
+import server.record.{Record}
+import server.rewind.{Rewinder}
+import server.states.{load_states}
+import server.work.{chunks_of}
+import tests.ground.{SKY}
+import tests.history.town.{REGIONS}
+
+fn main() ! Error {
+    let a = args()
+    let story = (try read_text("{a[0]}/story.txt") ?? String()).trim().split(" ")
+    let (first, last) = (u32.parse(story[0]) ?? 0, u32.parse(story[1]) ?? 0)
+    let states = Shared(load_states("data/blocks.json")!)
+    let start = unsafe { Instant.now() }
+    var r = try Record.open("{a[0]}/history", states, 365, 2048, unsafe { Timestamp.now() }.unix_ms)
+    let opened = unsafe { Instant.now() }.secs_since(start) * 1000.0
+    var weight: usize = 0
+    for b in r.books { weight += b.value.weight() }
+    println("the history opens in {opened:.0} ms, with {r.books.len()} books that take {weight >> 10} KB of memory")
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{a[0]}/world/{REGIONS}", shape: SKY })
+    var maker = Rewinder.new(states, Shared(Kin.new(states.value)))
+    var times: List<List<f64>> = [[], [], []]
+    var (kept, bytes, tiles, differ) = (0usize, 0usize, 0, 0)
+    for z in -5..5 {
+        for x in -5..5 {
+            var trails: List<Trail> = []
+            for i in 0..9 { trails.push(Trail { key: tile_key(0, x + i % 3 - 1, z + i / 3 - 1), recent: [] }) }
+            var books: List<Shared<Book>> = []
+            for b in r.books { if trails.any(|t| b.value.has(t.key)) { books.push(b.copy()) } }
+            var chunks: List<Shared<Chunk>?> = []
+            for _ in chunks_of(x, z) { chunks.push(none) }
+            var sifted: Shared<Sieve>? = none
+            // The first time, then at another moment, and then without anything of the past, which is what today costs.
+            for k in 0usize..3 {
+                let minute = if k == 0 { (first + last) / 2 } else if k == 1 { first + (last - first) / 3 } else { u32.MAX }
+                let e = Errand {
+                    id: 0, want: Want.Tile(Moment { minute: minute, from: first, cut: false, started: 0, losses: [] }), dimension: d.copy(), x: x, z: z, chunks: chunks.copy(), sifted: if k == 2 { none } else { sifted.copy() },
+                    trails: if k == 0 { trails.copy() } else { [] }, books: if k == 0 { books.copy() } else { [] }, parts: [],
+                }
+                let begin = unsafe { Instant.now() }
+                let made = maker.make(e)
+                let ms = unsafe { Instant.now() }.secs_since(begin) * 1000.0
+                if made.parts.len() == 4 and made.parts[0].value.is_empty() { break }
+                times[k].push(ms)
+                if k > 0 { continue }
+                tiles += 1
+                if not made.same { differ += 1 }
+                for (cx, cz, c) in made.chunks {
+                    for (i, at) in chunks_of(x, z).enumerate() { if at == (cx, cz) { chunks[i] = some(c.copy()) } }
+                }
+                sifted = made.sifted.copy()
+                if let all = sifted { for n in all.value.tiles { kept += n.count; bytes += n.packed.len() + n.hides.len() } }
+            }
+        }
+    }
+    println("{tiles} tiles, {differ} of them different then, {kept / usize.wrap(tiles.max(1))} changes kept for each in {bytes / usize.wrap(tiles.max(1)) >> 10} KB")
+    for (i, n) in ["the first time", "at another moment", "nothing of the past"].enumerate() {
+        var all = times[i].copy()
+        all.sort_by(|p, q| p.total_cmp(q))
+        // In the middle, as others use this machine too.
+        println("  {n}: {all[all.len() / 2]:.1} ms, and {all[all.len() * 9 / 10]:.1} for one in ten")
+    }
+    r.close()
+}

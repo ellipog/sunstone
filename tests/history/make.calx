@@ -1,0 +1,58 @@
+/// Has ten made-up players live on a copy of a world for some days, writes their history as the server would, and says how
+/// many bytes a day of it takes. From the project's folder:
+///
+///     calx run --release tests/history/make.calx -- WORLD NEW_FOLDER DAYS [SEED]
+///
+/// WORLD is only read. The copy goes in NEW_FOLDER/world, the history in NEW_FOLDER/history, and what was sent in
+/// NEW_FOLDER/story.txt: the first and the last minute.
+module tests.history.make
+
+import std.env.{args}
+import std.fs.{exists, list, make_dir_all, metadata, write_text}
+import std.time.{Instant, Timestamp}
+import server.record.{Record, bind_one, minute_of}
+import server.states.{load_states}
+import tests.history.town.{DAY, REGIONS, Town, save}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 3 { fail "it takes WORLD NEW_FOLDER DAYS, and may take a SEED" }
+    let out = a[1].copy()
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    let days = i64.parse(a[2]) ?? 1
+    let states = Shared(load_states("data/blocks.json")!)
+    // The last of it was two hours ago.
+    let begin = (unsafe { Timestamp.now() }.unix_ms - 7200000) / 60000 * 60000 - days * DAY
+    var town = Town.new("{a[0]}/{REGIONS}", states, if a.len() > 3 { u64.parse(a[3]) ?? 1 } else { 1 }, begin)
+    try make_dir_all(out)
+    var r = try Record.open("{out}/history", states, 365, 2048, begin)
+    var last: u64 = 0
+    for d in 0..days {
+        let was = town.changes
+        town.bodies.clear()
+        town.day(10, begin + d * DAY)
+        var sent: usize = 0
+        let start = unsafe { Instant.now() }
+        for (_, b) in town.bodies {
+            sent += b.len()
+            _ = r.take(b, 0)
+            if let binding = r.to_bind() { _ = r.bound(bind_one(binding, states.value)) }
+        }
+        r.flush()
+        let took = unsafe { Instant.now() }.secs_since(start)
+        let (in_memory, bound) = r.counts()
+        var written = r.size()
+        for name in try list("{out}/history") {
+            if name.starts_with("journal-") { written += (try metadata("{out}/history/{name}")).size }
+        }
+        println("day {d + 1}: {town.changes - was} changes in {town.bodies.len()} bodies of {sent >> 10} KB, taken in in {took * 1000.0:.0} ms; {written >> 10} KB so far in {r.books.len()} books, {in_memory} changes in memory and {bound} bound")
+        last = written
+    }
+    if let b = r.bind_now() { _ = r.bound(bind_one(b, states.value)) }
+    let (_, bound) = r.counts()
+    println("{town.changes} changes in {days} days: {bound} are left once those of a minute are one and what never rests is kept once a day. {r.size() >> 10} KB in all: {r.size() / u64.wrap(days) >> 10} KB a day, {f64.nearest(r.size()) / f64.nearest(bound):.2} bytes for each that's kept and {f64.nearest(r.size()) / f64.nearest(town.changes):.2} for each there was")
+    _ = last
+    r.close()
+    try save(town.land, a[0], "{out}/world", states.value)
+    try write_text("{out}/story.txt", "{minute_of(begin)} {minute_of(town.time)}\n")
+}

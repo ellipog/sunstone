@@ -1,0 +1,177 @@
+/// What browsers have had of the past, so that each of them can have it again at once. Whoever drags the slider back over
+/// the same days doesn't wait for them twice.
+///
+/// Whether something comes at once goes by three things alone: that this browser had it, how long ago that was, and how much
+/// else everybody has been given of the past since. Never by whether it's still good. What the keeper keeps is let go of as
+/// soon as anything changes there, under ground too, so having to wait again would tell of digging. What's here stays, and
+/// it's looked at again after it has gone out, for the next time.
+module server.had
+
+import server.desk.{Answer, mixed}
+import server.store.{Marks, Store}
+
+/// How long a browser can have something again at once, and after how long without anybody asking all of it is let go of, in
+/// nanoseconds. The second is longer, so that nobody can tell whether someone else has asked meanwhile.
+const AGAIN_FOR: u64 = 100000000000
+const QUIET: u64 = 120000000000
+/// How old something may be before it's looked at again, in nanoseconds.
+const FRESH: u64 = 10000000000
+/// How many things are remembered, and how many uses.
+const REMEMBERED: usize = 32768
+const USES: usize = 32768
+
+// The last uses of answers, one after another, and how many bytes of different ones there have been since any of them. Only
+// the last use of each answer counts, however often it's used.
+struct Uses {
+    // A Fenwick tree of how many bytes the answers have whose last use is at each place. Places are taken again after
+    // `USES` others.
+    sums: List<u64>
+    // Which answer has each place, how much it is, and where each one's last use was.
+    tags: List<u64>
+    weights: List<u64>
+    places: Map<u64, u64>
+    // The number of the next use.
+    next: u64
+}
+
+impl Uses {
+    fn new() -> Uses {
+        return Uses { sums: [0; USES + 1], tags: [0; USES], weights: [0; USES], places: Map(), next: 0 }
+    }
+
+    fn add(mut self, place: usize, more: u64) {
+        var i = place + 1
+        while i <= USES {
+            self.sums[i] = self.sums[i].wrapping_add(more)
+            i += i & (~i + 1)
+        }
+    }
+
+    // How many bytes there are at the places before one.
+    fn before(self, place: usize) -> u64 {
+        var i = place
+        var sum: u64 = 0
+        while i > 0 {
+            sum = sum.wrapping_add(self.sums[i])
+            i -= i & (~i + 1)
+        }
+        return sum
+    }
+
+    // Takes one off the place it has.
+    fn leave(mut self, place: usize) {
+        if self.weights[place] == 0 { return }
+        let less = 0u64.wrapping_sub(self.weights[place])
+        self.add(place, less)
+        self.weights[place] = 0
+        _ = self.places.remove(self.tags[place])
+    }
+
+    // An answer is used.
+    fn use_it(mut self, tag: u64, weight: u64) {
+        if let last = self.places.get(tag) { self.leave(usize.wrap(last) % USES) }
+        let place = usize.wrap(self.next) % USES
+        self.leave(place)
+        self.add(place, weight)
+        self.tags[place] = tag
+        self.weights[place] = weight
+        self.places.insert(tag, self.next)
+        self.next += 1
+    }
+
+    // How many bytes of other answers than this one have been used since a use, or nothing if that's too long ago to know.
+    fn since(self, then: u64, tag: u64) -> u64? {
+        if self.next - then > u64(USES) { return none }
+        let (from, to) = (usize.wrap(then) % USES + 1, usize.wrap(self.next - 1) % USES + 1)
+        var sum = if from <= to { self.before(to) - self.before(from) } else { self.before(USES) - self.before(from) + self.before(to) }
+        if let last = self.places.get(tag) {
+            if last > then { sum -= self.weights[usize.wrap(last) % USES] }
+        }
+        return some(sum)
+    }
+}
+
+pub struct Had {
+    // Each answer once, by its tag, however many moments look like that.
+    answers: Store<Answer>
+    room: usize
+    // The tag each thing had when it last went out, and when it was last looked at.
+    tags: Marks
+    looked_at: Marks
+    uses: Uses
+    // Which use it was when each browser last had each thing, and when that was.
+    seen_by: Marks
+    seen_at: Marks
+    asked_at: u64
+}
+
+impl Had {
+    /// It keeps `room` bytes at most.
+    pub fn new(room: usize) -> Had {
+        return Had {
+            answers: Store.new(room), room: room, tags: Marks.new(REMEMBERED), looked_at: Marks.new(REMEMBERED), uses: Uses.new(), seen_by: Marks.new(REMEMBERED), seen_at: Marks.new(REMEMBERED), asked_at: 0,
+        }
+    }
+
+    /// What a browser gets at once for thing `k`, if it's had it lately. 0 is a browser that nobody knows.
+    pub fn again(mut self, browser: u64, k: u64, now: u64) -> Shared<Answer>? {
+        self.asked_at = now
+        if browser == 0 { return none }
+        let mine = mixed(browser, k)
+        let then = self.seen_by.get(mine) else return none
+        if now - (self.seen_at.get(mine) ?? 0) > AGAIN_FOR { return none }
+        let tag = self.tags.get(k) else return none
+        // Less than this can't have pushed it out: the last seven eighths of the room stay, and one is for the answer itself.
+        // It's counted from this browser's own use, as another's would say that somebody else has been there.
+        let since = self.uses.since(then, tag) else return none
+        if since >= u64(self.room) / 4 * 3 { return none }
+        let a = self.answers.find(tag) else return none
+        self.uses.use_it(tag, u64(weight_of(a.value)))
+        self.see(mine, now)
+        return some(a)
+    }
+
+    /// Something went out to a browser by the timetable.
+    pub fn went(mut self, browser: u64, k: u64, a: Shared<Answer>, now: u64) {
+        self.asked_at = now
+        if browser == 0 { return }
+        self.renew(k, a, now)
+        self.see(mixed(browser, k), now)
+    }
+
+    /// Puts something newer in the place of what went out for `k`.
+    pub fn renew(mut self, k: u64, a: Shared<Answer>, now: u64) {
+        if self.answers.find(a.value.mark) == none { self.answers.insert(a.value.mark, a.copy(), weight_of(a.value)) }
+        self.uses.use_it(a.value.mark, u64(weight_of(a.value)))
+        self.tags.set(k, a.value.mark)
+        self.looked_at.set(k, now)
+    }
+
+    /// Whether it's time to look at `k` again. If so, that counts as done.
+    pub fn is_due(mut self, k: u64, now: u64) -> bool {
+        if now - (self.looked_at.get(k) ?? 0) < FRESH { return false }
+        self.looked_at.set(k, now)
+        return true
+    }
+
+    /// Lets go of all of it once nobody has asked for a while. Call it now and then.
+    pub fn rest(mut self, now: u64) {
+        if self.answers.len() == 0 or now - self.asked_at < QUIET { return }
+        self = Had.new(self.room)
+    }
+
+    /// How many bytes it holds.
+    pub fn weight(self) -> usize {
+        return self.answers.weight()
+    }
+
+    // The last use was this browser's.
+    fn see(mut self, mine: u64, now: u64) {
+        self.seen_by.set(mine, self.uses.next - 1)
+        self.seen_at.set(mine, now)
+    }
+}
+
+fn weight_of(a: Answer) -> usize {
+    return a.body.len() + 300
+}

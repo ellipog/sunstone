@@ -1,0 +1,167 @@
+/// Small worlds with a past: flat ground where blocks are put and taken away, minute by minute, with every change
+/// written down as the link would tell of it.
+module tests.history.story
+
+import server.chunk.{Chunk}
+import server.ledger.{Change, place_in}
+import server.levels.{summaries}
+import server.overview.{patch_then}
+import server.past.{Kin, Moment, Near, Turned, Turner}
+import server.states.{States}
+import server.tile.{TILE, Volume}
+import tests.ground.{GROUND, Ground, SKY, entry}
+
+/// The minute stories begin at.
+pub const START: u32 = 1000
+
+pub struct Story {
+    blocks: Map<(i32, i32, i32), String>
+    /// Where each thing happened, in the order it did, and what it was before and after.
+    pub changes: List<((i32, i32, i32), u32, String, String)>
+    pub minute: u32
+    pub moment: Moment
+}
+
+impl Story {
+    pub fn new() -> Story {
+        return Story { blocks: Map(), changes: [], minute: START, moment: Moment { minute: 0, from: START, cut: false, started: 0, losses: [] } }
+    }
+
+    pub fn at(self, x: i32, y: i32, z: i32) -> String {
+        if let b = self.blocks.find((x, y, z)) { return b.copy() }
+        return if y > GROUND { "air" } else if y == GROUND { "grass_block" } else { "stone" }
+    }
+
+    /// What was there before anything was written down.
+    pub fn had(mut self, x: i32, y: i32, z: i32, block: String) {
+        self.blocks.insert((x, y, z), block.copy())
+    }
+
+    pub fn had_all(mut self, x: (i32, i32), y: (i32, i32), z: (i32, i32), block: String) {
+        for by in y.0..=y.1 {
+            for bz in z.0..=z.1 {
+                for bx in x.0..=x.1 { self.had(bx, by, bz, block) }
+            }
+        }
+    }
+
+    pub fn put(mut self, x: i32, y: i32, z: i32, block: String) {
+        let was = self.at(x, y, z)
+        if was == block { return }
+        self.changes.push(((x, y, z), self.minute, was, block.copy()))
+        self.blocks.insert((x, y, z), block.copy())
+    }
+
+    pub fn fill(mut self, x: (i32, i32), y: (i32, i32), z: (i32, i32), block: String) {
+        for by in y.0..=y.1 {
+            for bz in z.0..=z.1 {
+                for bx in x.0..=x.1 { self.put(bx, by, bz, block) }
+            }
+        }
+    }
+
+    /// Some minutes go by.
+    pub fn wait(mut self, minutes: u32) {
+        self.minute += minutes
+    }
+
+    /// The world as it was once every change up to a minute, and not in it, was made.
+    pub fn world_at(self, minute: u32) -> Ground {
+        var g = Ground.new()
+        for (at, b) in self.blocks { g.put(at.0, at.1, at.2, b) }
+        // Backwards, so that what each was before is what stays.
+        for k in 0..self.changes.len() {
+            let (at, when, before, _) = self.changes[self.changes.len() - 1 - k].copy()
+            if when >= minute { g.put(at.0, at.1, at.2, before) }
+        }
+        return g
+    }
+
+    /// The minutes at which something may look different from the one before, and the last.
+    pub fn minutes(self) -> List<u32> {
+        var out: List<u32> = [START]
+        for c in self.changes {
+            if not out.contains(c.1) { out.push(c.1) }
+            if not out.contains(c.1 + 1) { out.push(c.1 + 1) }
+        }
+        out.sort()
+        return out
+    }
+
+    /// The changes around a tile, as they're looked up.
+    pub fn near(self, states: States, tx: i32, tz: i32) -> List<Near> {
+        var out: List<Near> = []
+        var known = Map<String, u16>()
+        for dz in -1..2 {
+            for dx in -1..2 {
+                var mine: List<Change> = []
+                for (at, minute, before, after) in self.changes {
+                    if at.0 >> 6 != tx + dx or at.2 >> 6 != tz + dz { continue }
+                    var ids: [u16; 2] = [0; 2]
+                    for (k, name) in [before.copy(), after.copy()].enumerate() {
+                        ids[k] = known.get(name) ?? states.of(entry(name))
+                        known.insert(name.copy(), ids[k])
+                    }
+                    mine.push(Change { place: place_in(at.0, at.1, at.2), minute: minute, before: ids[0], after: ids[1] })
+                }
+                mine.sort_by_key(|c| c.place)
+                out.push(Near { dx: dx, dz: dz, all: Shared(mine), hides: [] })
+            }
+        }
+        return out
+    }
+}
+
+/// A tile of a story's past, and all that's made of it.
+pub struct Then {
+    pub bytes: List<u8>
+    /// The summaries for the coarser tiles, and the patch of the overview.
+    pub parts: List<List<u8>>
+    pub turned: Turned
+}
+
+/// Tells what a story's world looks like at any minute, as the server would.
+pub struct Teller {
+    chunks: List<Shared<Chunk>>
+    mine: List<Shared<Chunk>>
+    near: List<Near>
+    moment: Moment
+    turner: Turner
+    volume: Volume
+}
+
+impl Teller {
+    pub fn new(s: Story, states: States, tx: i32 = 0, tz: i32 = 0) -> Teller {
+        let chunks = s.world_at(u32.MAX).chunks(states, tx, tz)
+        var own_ones: List<Shared<Chunk>> = []
+        for i in 0usize..36 {
+            if i % 6 > 0 and i % 6 < 5 and i / 6 > 0 and i / 6 < 5 { own_ones.push(chunks[i].copy()) }
+        }
+        return Teller { chunks: chunks, mine: own_ones, near: s.near(states, tx, tz), moment: s.moment.copy(), turner: Turner.new(Shared(Kin.new(states))), volume: Volume.new() }
+    }
+
+    pub fn at(mut self, minute: u32, states: States) -> Then {
+        self.volume.fill(self.chunks, states, SKY)
+        self.volume.see(states, SKY)
+        var moment = self.moment.copy()
+        moment.minute = minute
+        let turned = self.turner.turn(mut self.volume, self.chunks, self.near, moment, states)
+        self.volume.look(states)
+        if turned.differs { assert(self.turner.is_clean(self.volume, states), "something's sent that isn't now") }
+        var parts: List<List<u8>> = []
+        for p in summaries(self.volume, states) { parts.push(p.copy()) }
+        parts.push(patch_then(self.mine, self.volume, states, self.turner.kin.value.through))
+        return Then { bytes: self.volume.shown.bytes(), parts: parts, turned: turned }
+    }
+
+    /// The same for the present.
+    pub fn now(mut self, states: States) -> List<u8> {
+        self.volume.fill(self.chunks, states, SKY)
+        self.volume.see(states, SKY)
+        self.volume.look(states)
+        return self.volume.shown.bytes()
+    }
+}
+
+/// The tile's own places, from 0 up to this, both ways.
+pub const SIDE: i32 = i32.wrap(TILE)

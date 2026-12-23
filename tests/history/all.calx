@@ -1,0 +1,163 @@
+// Builds and runs every check of the past, and says which found something. From the project's folder:
+//
+//     calx run --release tests/history/all.calx -- CLIENT.jar WORLD FOLDER PORT [PART...]
+//
+// WORLD is a real world, which is only read. Everything it makes goes in FOLDER, up to about a gigabyte, with what each
+// check said. It uses PORT and the two after it. One thing runs at a time.
+//
+// It takes some ten minutes. To share a machine, name the parts to run, a few at a time and `build` first:
+//
+//     build    what the others need. Again after any change
+//     unit     the files, the record and the rule, on small worlds built by hand
+//     random   stories on real land, with changes lost and without, against a plain model of the rule
+//     whole    a day of ten players through real servers: against a copy from then, with cellars and without, and a backup
+//     feed     changes told to a running server, before and after they are saved, and through a crash
+//     day      how many bytes a day takes, what a tile costs, and how long dragging the slider takes
+//     clock    whether digging shows in how long anything takes. This and `day` want a machine that isn't busy
+//     disk     a disk that's full
+import std.env.{args, variable}
+import std.fs.{absolute, copy_dir_all, exists, make_dir_all, read_text, remove_dir_all, write, write_text}
+import std.process.{Command, Output, exit}
+
+const PROGRAMS: [str; 9] = ["random", "sheds", "whole", "feed", "make", "live", "clock", "cost", "disk"]
+const PARTS: [str; 8] = ["build", "unit", "random", "whole", "feed", "day", "clock", "disk"]
+/// The file that says a folder is this program's own.
+const MARK: str = "made by tests.history.all"
+
+struct Tally {
+    out: String
+    build: String
+    calx: String
+    found: List<String>
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 4 { fail "it takes CLIENT.jar WORLD FOLDER PORT, and may take the parts to run" }
+    let (jar, world, out, port) = (try absolute(a[0]), try absolute(a[1]), try absolute(a[2]), a[3].copy())
+    var parts: List<String> = a[4..]
+    if parts.is_empty() {
+        for p in PARTS { parts.push(String(p)) }
+    }
+    for p in parts {
+        if not PARTS.any(|k| p == k) { fail "there's no part {p}" }
+    }
+    if exists(out) and not exists("{out}/{MARK}") { fail "{out} is there already and isn't this program's; name another folder" }
+    try make_dir_all("{out}/bin")
+    try write_text("{out}/{MARK}", "")
+    var t = Tally { out: out.copy(), build: "{out}/build", calx: variable("CALX") ?? String("calx"), found: [] }
+    let server = "{out}/bin/sunstone"
+    for part in parts {
+        match part {
+            "build" => {
+                try t.stage()
+                try t.make("server/sunstone.calx", server)
+                for p in PROGRAMS { try t.make("tests/history/{p}.calx", "{out}/bin/{p}") }
+            },
+            "unit" => {
+                for p in ["ledger", "past", "record", "had"] {
+                    let o = try Command.new(t.calx).args(["test", "tests/history/{p}.calx", "--release"]).dir(t.build).output()
+                    try t.note(p, o)
+                }
+            },
+            "random" => {
+                for (first, count, lost) in [(1, 60, "0"), (1000, 30, "0.5"), (1040, 30, "0.9")] { try t.run("random", [world.copy(), "{first}", "{count}", String(lost)], "random from {first}") }
+                try t.run("sheds", [], "sheds")
+            },
+            "whole" => {
+                try t.clear("whole")
+                try t.run("whole", [server.copy(), jar.copy(), world.copy(), "{out}/whole", port.copy()], "whole")
+            },
+            "feed" => {
+                try t.clear("feed")
+                try t.run("feed", [server.copy(), jar.copy(), world.copy(), "{out}/feed"], "feed")
+            },
+            "day" => {
+                try t.clear("day")
+                try t.run("make", [world.copy(), "{out}/day", "1"], "a day")
+                try t.run("cost", ["{out}/day"], "cost")
+                try t.run("live", [server.copy(), jar.copy(), "{out}/day", port.copy(), "12"], "live")
+            },
+            "clock" => {
+                try t.clear("clock")
+                try t.run("clock", [server.copy(), jar.copy(), world.copy(), "{out}/clock", port.copy(), "40000"], "clock")
+            },
+            _ => try t.full_disk(),
+        }
+    }
+    println("{t.found.len()} checks found something{if t.found.is_empty() { String() } else { ": {t.found.join(", ")}" }}. What each said is in {out}.")
+    if not t.found.is_empty() { exit(1) }
+}
+
+impl Tally {
+    // Copies what's built. What reads tiles and knows the rule is shared with tests/hidden, whose files are scripts with no
+    // module line, so they get one here.
+    fn stage(self) ! Error {
+        if exists(self.build) { try remove_dir_all(self.build) }
+        try make_dir_all(self.build)
+        for part in ["server", "tests", "data"] { try copy_dir_all(part, "{self.build}/{part}") }
+        for file in ["area", "tiles"] {
+            let text = (try read_text("tests/hidden/{file}.calx")) ?? String()
+            try write_text("{self.build}/tests/hidden/{file}.calx", "module tests.hidden.{file}\n\n{text}")
+        }
+    }
+
+    // Lets go of what a part made the last time.
+    fn clear(self, name: str) ! Error {
+        if exists("{self.out}/{name}") { try remove_dir_all("{self.out}/{name}") }
+    }
+
+    fn make(self, from: String, to: String) ! Error {
+        let o = try Command.new(self.calx).args(["build", "--release", from.copy(), "-o", to.copy()]).dir(self.build).output()
+        if not o.status.success() { fail "{from} doesn't build:\n{String.from_utf8(o.stdout.copy()) ?? "?"}{String.from_utf8(o.stderr.copy()) ?? "?"}" }
+    }
+
+    fn run(mut self, program: str, given: List<String>, name: String) ! Error {
+        let o = try Command.new("{self.out}/bin/{program}").args(given).dir(self.build).output()
+        try self.note(name, o)
+    }
+
+    // On a disk of 3 MB. Only a Mac lets anybody make one.
+    fn full_disk(mut self) ! Error {
+        let image = "{self.out}/small.dmg"
+        let at = "{self.out}/small"
+        try make_dir_all(at)
+        var is_made = exists(image)
+        if not is_made {
+            if let ok(o) = Command.new("hdiutil").args(["create", "-size", "3m", "-fs", "HFS+", "-volname", "small", image.copy()]).output() { is_made = o.status.success() }
+        }
+        if not is_made {
+            println("wait  disk: there's no way to make a small disk here")
+            return
+        }
+        _ = try Command.new("hdiutil").args(["attach", image.copy(), "-mountpoint", at.copy(), "-nobrowse"]).output()
+        // On that disk, and nowhere else.
+        if exists("{at}/room") { try remove_dir_all("{at}/room") }
+        var said: Output? = none
+        if let ok(o) = Command.new("{self.out}/bin/disk").args(["{at}/room"]).dir(self.build).output() { said = some(o) }
+        _ = try Command.new("hdiutil").args(["detach", at.copy()]).output()
+        let result = said else fail "the test of a full disk couldn't be run"
+        try self.note("disk", result)
+    }
+
+    // Keeps what a check said, and gives its last line, or all its lines that name a problem.
+    fn note(mut self, name: String, o: Output) ! Error {
+        var said = o.stdout.copy()
+        said.extend(o.stderr)
+        try write("{self.out}/{name.replace(" ", "-")}.txt", said)
+        let lines = (String.from_utf8(said) ?? String()).trim().lines()
+        let last = if lines.is_empty() { String("nothing said") } else { lines[lines.len() - 1].copy() }
+        if o.status.success() {
+            println("ok    {name}: {last.trim()}")
+            return
+        }
+        println("FOUND {name}: {last.trim()}")
+        self.found.push(name.copy())
+        var shown = 0
+        for l in lines {
+            if not (l.contains("FAIL") or l.contains("PROBLEM") or l.contains("panic") or l.contains("error")) { continue }
+            shown += 1
+            if shown <= 12 { println("        {l.trim()}") }
+        }
+    }
+}

@@ -14,6 +14,8 @@
 //     textures  without a client jar: turned off, and then fetched from Mojang, 40 MB
 //     burst     more blocks changed at once than can be passed on in a tick, or than the game keeps. It takes RECORDER too,
 //               which is tests/calcite/recorder.calx, built
+//     history   the page goes back in time, to before a board in the air was put and another taken away. It takes Chrome, and
+//               port 8229 for it, and three minutes, as the page shows no history that's shorter than two
 //     show      starts everything with one bot who walks about, and stays up until NEW_FOLDER/stop is there
 //
 // CALCITE is the server's program. BOTS is tests/calcite/bots.calx, built in a Calcite checkout: copy it to
@@ -21,9 +23,10 @@
 // tests/calcite/vanish packed, for the part that needs it. BASE is a server's folder with a world, its settings and an
 // accepted EULA, which is copied and never changed. The world has to be made around its spawn, 12 chunks each way.
 import std.env.{args}
-import std.fs.{absolute, copy, copy_dir_all, exists, list, make_dir_all, read, read_text, remove_file, rename, write, write_text}
+import std.fs.{absolute, copy, copy_dir_all, exists, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, write, write_text}
 import std.http.{Header, Response, request}
 import std.http.sse.{EventSource, connect}
+import std.image.{Image}
 import std.json.{Json, parse}
 import std.path
 import std.process.{Child, Command, Stdio, attach, exit}
@@ -31,7 +34,7 @@ import std.thread
 import std.time.{Instant}
 import std.zip.{Writer, Zip}
 import std.zlib.{Format, decompress}
-import browser.{Browser}
+import browser.{Browser, Tab}
 
 struct Check {
     good: i32
@@ -223,6 +226,7 @@ fn main() ! Error {
         "map" => try map(a),
         "show" => try show(a),
         "burst" => try burst(a),
+        "history" => try history(a),
         "page" => try pages(a),
         "textures" => try textures(a),
         "hello" => try hello(a),
@@ -922,6 +926,105 @@ fn pages(a: List<String>) ! Error {
     println("        the visitor's page: {visitor.notes.join(" | ")}")
     chrome.end()
     g.end(c)
+}
+
+// From the blocks that change in the game to the page: a purple board in the air that's there when the history begins and is
+// taken away, and a red one beside it that comes. No land has such colours.
+fn history(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up", g.up())
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (x, z) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
+    // Over the trees, and under where the page looks from.
+    let y = i32.saturate(f64.parse(where[1])!.floor()) + 14
+    let (purple, red) = ("{x - 12} {y} {z - 5} {x - 3} {y} {z + 5}", "{x + 3} {y} {z - 5} {x + 12} {y} {z + 5}")
+    let folder = path.join(g.folder, "plugins/sunstone")
+
+    // It's turned off for a while, so that something can be there before it begins.
+    c.is("there's a history from the start", waits_for(|| history_of(g).0 > 0, 10000))
+    let (first, _) = g.run_json()
+    try write_text(path.join(folder, "sunstone.toml"), "history = false\n")
+    c.is("the map starts again without one", waits_for(|| g.run_json().0 != first and g.run_json().0 != 0, 40000) and g.up() and history_of(g).0 == 0)
+    c.is("what there was is still there, and says that it was off", exists(path.join(folder, "history/paused")))
+    try remove_dir_all(path.join(folder, "history"))
+    try g.console("fill {purple} minecraft:magenta_concrete")
+    try g.console("save-all flush")
+    wait(3000)
+    let (second, _) = g.run_json()
+    try write_text(path.join(folder, "sunstone.toml"), "history = true\n")
+    c.is("and again with one", waits_for(|| g.run_json().0 != second and g.run_json().0 != 0, 40000) and g.up())
+    c.is("which begins now", waits_for(|| history_of(g).0 > 0, 10000))
+    let from = history_of(g).0
+    wait(2000)
+    try g.console("fill {purple} minecraft:air")
+    try g.console("fill {red} minecraft:red_concrete")
+    wait(1000)
+    try g.console("save-all flush")
+    c.is("two minutes later it's long enough for the page", waits_for(|| history_of(g).1 - from >= 120000, 150000))
+
+    // As the page asks for it.
+    let (tx, tz) = ((x + 7) >> 6, z >> 6)
+    let now = try ask("GET", "{g.url()}/tile/0/0/{tx}/{tz}", [])
+    let then = try ask("GET", "{g.url()}/tile/0/0/{tx}/{tz}?at={from}", [])
+    let tag = then.header("ETag") ?? String()
+    c.is("the tile was another then", now.status == 200 and then.status == 200 and then.body != now.body and not tag.is_empty() and tag != (now.header("ETag") ?? ""), "{now.status} and {then.status}")
+    c.is("with its tag there's nothing to send", (try ask("GET", "{g.url()}/tile/0/0/{tx}/{tz}?at={from}", [("If-None-Match", tag.copy())])).status == 304)
+    let listed = try ask("POST", "{g.url()}/tiles?at={from}", [("Content-Type", "application/json")], "[[0,0,{tx},{tz},\"{tag.replace("\"", "")}\"]]")
+    c.is("nor in a list", listed.status == 200 and listed.body.len() == 20 and listed.body[4] == 48 and listed.body[5] == 1, "{listed.status}, {listed.body.len()} bytes")
+
+    var chrome = try Browser.start(path.join(g.folder, "chrome"), "8229")
+    let view = "{g.url()}/#{x}/{y - 14}/{z}/60/0/75/12"
+    var page = try chrome.open(view)
+    c.is("the page comes up", page.until("!!window.sunstone && window.sunstone.tally.ready > 0", 60000), page.notes.join(" | "))
+    c.is("now the red board is there, and the purple one isn't", shows_boards(mut page, path.join(g.folder, "now.png"), false, true))
+    c.is("the page has a way back", page.until("!document.getElementById('show-past').hidden", 10000))
+    _ = page.run("document.getElementById('show-past').click()")
+    _ = page.run("document.getElementById('days').dispatchEvent(new KeyboardEvent('keydown', \{ key: 'Home', bubbles: true \}))")
+    c.is("it goes to the first moment", page.until("window.sunstone.past.shown === {from}", 15000), page.run("window.sunstone.past.shown"))
+    c.is("then the purple board is there, and the red one isn't", shows_boards(mut page, path.join(g.folder, "then.png"), true, false))
+    _ = page.run("document.getElementById('days').dispatchEvent(new KeyboardEvent('keydown', \{ key: 'End', bubbles: true \}))")
+    c.is("and back to now", page.until("window.sunstone.past.shown === 0", 15000) and shows_boards(mut page, path.join(g.folder, "again.png"), false, true))
+    var linked = try chrome.open("{view}&then={from}")
+    c.is("a link to that moment shows it too", linked.until("!!window.sunstone && window.sunstone.past.shown === {from}", 60000) and shows_boards(mut linked, path.join(g.folder, "linked.png"), true, false), linked.notes.join(" | "))
+    println("        the page: {page.notes.join(" | ")}")
+    chrome.end()
+    g.end(c)
+}
+
+// What `/history.json` says, or nothing if there's no history.
+fn history_of(g: Game) -> (i64, i64) {
+    let ok(r) = ask("GET", "{g.url()}/history.json", []) else return (0, 0)
+    if r.status != 200 { return (0, 0) }
+    let ok(j) = parse(text(r)) else return (0, 0)
+    return ((j.get("from") ?? Json.Null).as_i64() ?? 0, (j.get("to") ?? Json.Null).as_i64() ?? 0)
+}
+
+// Waits until a page shows the boards that it should and no other. Its last picture is kept.
+fn shows_boards(page: mut Tab, file: String, purple: bool, red: bool) -> bool {
+    var last = String()
+    for _ in 0..30 {
+        wait(500)
+        if let err(_) = page.picture(file) { continue }
+        let ok(bytes) = read(file) else continue
+        let ok(im) = Image.decode(bytes) else continue
+        let each = im.pixels.len() / (im.width() * im.height())
+        var (purples, reds) = (0, 0)
+        for i in 0..im.width() * im.height() {
+            let (r, g, b) = (i32(im.pixels[i * each]), i32(im.pixels[i * each + 1]), i32(im.pixels[i * each + 2]))
+            if r > 70 and g * 2 < r and g * 2 < b { purples += 1 }
+            if r > 70 and g * 2 < r and b * 2 < r { reds += 1 }
+        }
+        last = "{purples} purple and {reds} red"
+        if (if purple { purples > 3000 } else { purples < 300 }) and (if red { reds > 3000 } else { reds < 300 }) {
+            println("        {last}")
+            return true
+        }
+    }
+    println("        {last}, in {file}")
+    return false
 }
 
 fn has_ended(g: Game, cookie: String) -> bool {

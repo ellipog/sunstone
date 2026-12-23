@@ -1,0 +1,258 @@
+/// The threads that make the past. They're not the ones that make the present, so that how long the past takes, which goes
+/// by how much was dug where nobody sees it, never holds up a tile of today.
+module server.rewind
+
+import std.bytes.{put_u32_le}
+import std.memory.{trim}
+import std.panic.{isolate_owned}
+import std.thread.{Task}
+import std.zlib.{Format, compress}
+import server.chunk.{Chunk}
+import server.ledger.{Change, Pages, pack, pack_bytes, unpack, unpack_bytes}
+import server.levels.{join, summaries}
+import server.orders.{Errand, Fetched, Message, Sieve, Sifted}
+import server.overview.{overview, patch_then}
+import server.past.{Kin, Moment, Near, Turner, is_settled}
+import server.states.{States}
+import server.store.{mark_of}
+import server.tile.{MARGIN, TILE, Volume, WIDE, any_inside, is_inside}
+import server.work.{chunks_of, own_chunks}
+import server.world.{Reader}
+
+/// How long a thread waits for work before it lets go of what it works in, in nanoseconds.
+const IDLE: u64 = 5000000000
+
+pub struct Historian {
+    pub errands: Receiver<Errand>
+    pub out: Sender<Message>
+    pub states: Shared<States>
+    pub kin: Shared<Kin>
+}
+
+impl Task for Historian {
+    fn run(own self) {
+        var out = self.out
+        let states = self.states
+        var maker: Rewinder? = none
+        loop {
+            var next = unsafe { self.errands.wait_for(IDLE) }
+            if next == none {
+                maker = none
+                trim()
+                next = self.errands.wait()
+            }
+            let errand = next else return
+            let id = errand.id
+            let what = "{errand.x} {errand.z} in {errand.dimension.value.id}"
+            match isolate_owned((maker.take() ?? Rewinder.new(states, self.kin), errand), make_one) {
+                ok((back, made)) => {
+                    maker = some(back)
+                    out.send(Message.Made(made))
+                },
+                err(p) => {
+                    var made = nothing(id)
+                    made.failed = true
+                    made.notes.push("A mistake in the server stopped the past of tile {what}, at {p.location}: {p.message}.")
+                    out.send(Message.Made(made))
+                },
+            }
+        }
+    }
+}
+
+fn make_one(given: own (Rewinder, Errand)) -> (Rewinder, Fetched) {
+    var maker = given.0
+    let made = maker.make(given.1)
+    return (maker, made)
+}
+
+fn nothing(id: u32) -> Fetched {
+    return Fetched { id: id, same: false, from: 0, to: u32.MAX, body: [], raw: 0, parts: [], chunks: [], sifted: none, moved: false, fits: 0, odd: 0, odd_since: u32.MAX, torn: false, failed: false, notes: [] }
+}
+
+/// Makes the past on one thread.
+pub struct Rewinder {
+    states: Shared<States>
+    reader: Reader
+    volume: Volume
+    turner: Turner
+}
+
+impl Rewinder {
+    pub fn new(states: Shared<States>, kin: Shared<Kin>) -> Rewinder {
+        return Rewinder { states: states.copy(), reader: Reader.new(states), volume: Volume.new(), turner: Turner.new(kin) }
+    }
+
+    pub fn make(mut self, e: Errand) -> Fetched {
+        var made = nothing(e.id)
+        var bytes: List<u8> = []
+        match e.want {
+            Tile(moment) => bytes = self.tile(e, moment, mut made),
+            Level(l) => bytes = join(l, e.x, e.z, e.parts, self.states.value, e.dimension.value.shape.sky),
+            Overview => bytes = overview(e.parts),
+            Check(started) => {
+                self.check(e, started, mut made)
+                return made
+            },
+        }
+        made.raw = bytes.len()
+        // Packed as the present is, so that what looks the same is the same.
+        if not bytes.is_empty() { made.body = compress(bytes, Format.Gzip, 1) }
+        made.notes.extend(self.reader.take_notes())
+        return made
+    }
+
+    // Holds a tile's blocks against the changes to them. Wherever the game has saved a place since it last changed, or
+    // loaded it, it should be what that change left.
+    fn check(mut self, e: Errand, started: u32, made: mut Fetched) {
+        let wanted = own_chunks(e.x, e.z)
+        var held: List<Shared<Chunk>?> = []
+        for _ in wanted { held.push(none) }
+        let got = self.reader.chunks(e.dimension.value.folder, wanted, held)
+        if got.torn { return }
+        var all: List<Change> = []
+        for b in e.books {
+            let ok(opened) = Pages.open(b.value) else return
+            var pages = opened
+            for t in e.trails {
+                if let ok(some_of) = pages.changes(b.value, t.key) { all.extend(some_of) }
+            }
+            pages.close()
+        }
+        for t in e.trails { all.extend(t.recent) }
+        all.sort_by_key(|c| c.place)
+        for (i, c) in all.enumerate() {
+            if i + 1 < all.len() and all[i + 1].place == c.place { continue }
+            let (x, y, z) = (usize(c.place & 63), i32.wrap(c.place >> 12) - 2048, usize(c.place >> 6 & 63))
+            let chunk = got.chunks[z / 16 * 4 + x / 16].copy()
+            if not chunk.value.there or not is_settled(chunk.value.saved, c.minute, started) { continue }
+            var now: u16 = 0
+            for s in chunk.value.sections {
+                if s.y == y >> 4 { now = chunk.value.block(s, x % 16, usize.wrap(y & 15), z % 16) }
+            }
+            if self.turner.kin.value.look(now) == self.turner.kin.value.look(c.after) { made.fits += 1 } else {
+                made.odd += 1
+                made.odd_since = made.odd_since.min(c.minute)
+            }
+        }
+    }
+
+    fn tile(mut self, e: Errand, moment: Moment, made: mut Fetched) -> List<u8> {
+        let wanted = chunks_of(e.x, e.z)
+        let got = self.reader.chunks(e.dimension.value.folder, wanted, e.chunks)
+        for i in got.read { made.chunks.push((wanted[i].0, wanted[i].1, got.chunks[i].copy())) }
+        if got.torn {
+            made.torn = true
+            return []
+        }
+        if not any_inside(got.chunks) {
+            made.same = true
+            for _ in 0..4 { made.parts.push(Shared(List<u8>())) }
+            return []
+        }
+        let shape = e.dimension.value.shape
+        self.volume.fill(got.chunks, self.states.value, shape)
+        self.volume.see(self.states.value, shape)
+        var near: List<Near> = []
+        let mark = mark_of_chunks(got.chunks)
+        if let known = e.sifted {
+            // What covers something may be another since. It's looked for anew then, and nothing old is ever gone by.
+            if known.value.mark != mark {
+                made.moved = true
+                return []
+            }
+            for s in known.value.tiles { near.push(Near { dx: s.dx, dz: s.dz, all: Shared(unpack(s.packed, s.count, s.first)), hides: unpack_bytes(s.hides, s.places) }) }
+        } else if not e.trails.is_empty() {
+            let all = sift(self.volume, self.states.value, e, mut made)
+            if made.moved { return [] }
+            near = self.turner.thin(self.volume, all, self.states.value)
+            var sifted: List<Sifted> = []
+            for n in near {
+                let count = n.all.value.len()
+                sifted.push(Sifted { dx: n.dx, dz: n.dz, count: count, first: if count == 0 { 0 } else { n.all.value[0].minute }, packed: pack(n.all.value), places: n.hides.len(), hides: pack_bytes(n.hides) })
+            }
+            if mark != 0 { made.sifted = some(Shared(Sieve { mark: mark, tiles: sifted })) }
+        }
+        let turned = self.turner.turn(mut self.volume, got.chunks, near, moment, self.states.value)
+        self.volume.look(self.states.value)
+        if turned.differs and not self.turner.is_clean(self.volume, self.states.value) {
+            // It never has been so. If it is, the present is all that may be shown.
+            made.notes.push("The past of tile {e.x} {e.z} in {e.dimension.value.id} would have shown something it mustn't, so it's shown as it is now. Please report this.")
+            self.volume.fill(got.chunks, self.states.value, shape)
+            self.volume.see(self.states.value, shape)
+            self.volume.look(self.states.value)
+        }
+        made.same = self.volume.laid.is_empty()
+        made.from = turned.from
+        made.to = turned.to
+        for p in summaries(self.volume, self.states.value) { made.parts.push(Shared(p.copy())) }
+        var mine: List<Shared<Chunk>> = []
+        for (i, c) in got.chunks.enumerate() {
+            if is_inside(i) { mine.push(c.copy()) }
+        }
+        made.parts.push(Shared(patch_then(mine, self.volume, self.states.value, self.turner.kin.value.through)))
+        return if made.same { List<u8>() } else { self.volume.shown.bytes() }
+    }
+}
+
+// The changes of the nine tiles at places that are sent today. What's changed anywhere else isn't even kept in memory, and
+// there's far more of that.
+fn sift(v: Volume, states: States, e: Errand, made: mut Fetched) -> List<Near> {
+    var out: List<List<Change>> = []
+    for _ in e.trails { out.push([]) }
+    for b in e.books {
+        let ok(opened) = Pages.open(b.value) else {
+            made.moved = true
+            return []
+        }
+        var pages = opened
+        for (i, t) in e.trails.enumerate() {
+            if not b.value.has(t.key) { continue }
+            let (x0, z0) = window(i)
+            match pages.sift(b.value, t.key, |place| is_wanted(v, place, x0, z0, states), mut out[i]) {
+                ok => {},
+                err(_) => made.notes.push("A part of {b.value.path} isn't whole, so it's left out of the past."),
+            }
+        }
+        pages.close()
+    }
+    var near: List<Near> = []
+    for (i, t) in e.trails.enumerate() {
+        let (x0, z0) = window(i)
+        for c in t.recent {
+            if is_wanted(v, c.place, x0, z0, states) { out[i].push(c) }
+        }
+        var all = out[i].copy()
+        all.sort_by_key(|c| c.place)
+        let at = i32.wrap(i)
+        near.push(Near { dx: at % 3 - 1, dz: at / 3 - 1, all: Shared(all), hides: [] })
+    }
+    return near
+}
+
+// A mark of the versions of some chunks, by where each is in its file and when it was saved. It's 0 if one was saved only
+// just before it was read, as it may be saved again in the same second and look like the same version.
+fn mark_of_chunks(chunks: List<Shared<Chunk>>) -> u64 {
+    var b: List<u8> = []
+    for c in chunks {
+        if not c.value.settled { return 0 }
+        put_u32_le(mut b, c.value.place)
+        put_u32_le(mut b, c.value.saved)
+    }
+    return mark_of(b).max(1)
+}
+
+// Where the north-west corner of one of the nine tiles is in the volume of the one in the middle.
+fn window(i: usize) -> (i32, i32) {
+    let at = i32.wrap(i)
+    return ((at % 3 - 1) * i32.wrap(TILE) + i32.wrap(MARGIN), (at / 3 - 1) * i32.wrap(TILE) + i32.wrap(MARGIN))
+}
+
+// Whether a place is one that's sent today, or that's higher than anything there is.
+fn is_wanted(v: Volume, place: u32, x0: i32, z0: i32, states: States) -> bool {
+    let (x, z) = (x0 + i32.wrap(place & 63), z0 + i32.wrap(place >> 6 & 63))
+    if x < 0 or z < 0 or x >= i32.wrap(WIDE) or z >= i32.wrap(WIDE) { return false }
+    let y = i32.wrap(place >> 12) - 2048 - v.floor
+    if y < 0 { return false }
+    return y >= i32.wrap(v.high) or v.is_sent(states, (usize.wrap(y) * WIDE + usize.wrap(z)) * WIDE + usize.wrap(x))
+}

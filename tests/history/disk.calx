@@ -1,0 +1,124 @@
+/// The record on a disk that fills up, and gets room again. From the project's folder:
+///
+///     calx run --release tests/history/disk.calx -- FOLDER_ON_A_SMALL_DISK
+///
+/// all.calx makes such a disk, on a Mac. Everything in the folder is this test's own.
+module tests.history.disk
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
+import std.env.{args}
+import std.fs.{disk_usage, make_dir_all, remove_file, write}
+import std.process.{exit}
+import std.random.{Random}
+import server.ledger.{Change, Pages, tidy}
+import server.record.{Record, bind_one}
+import server.states.{load_states}
+
+const T: i64 = 1800000000000
+
+fn main() ! Error {
+    let folder = args()[0].copy()
+    let states = Shared(load_states("data/blocks.json")!)
+    try make_dir_all(folder)
+    var r = try Record.open("{folder}/history", states, 365, 100, T)
+    var random = Random.new(2)
+    var now = Map<(i32, i32, i32), u32>()
+    var (full_at, free_at, bindings, failed) = (0, 0, 0, 0)
+    for k in 0..900 {
+        // Nearly all of the room is taken for a while.
+        if k == 150 {
+            let left = unsafe { disk_usage(folder)! }.available
+            var filler: List<u8> = []
+            for _ in 0..usize.wrap(left / 8) { filler.extend([1u8, 2, 3, 4, 5, 6, 7, 8]) }
+            var n = filler.len()
+            // As much as there's room for.
+            loop {
+                match write("{folder}/filler", filler[..n]) {
+                    ok => break,
+                    err(_) => n = n / 100 * 98,
+                }
+            }
+        }
+        if k == 600 { try remove_file("{folder}/filler") }
+        var all: List<(i32, i32, i32, u32, u32)> = []
+        for _ in 0..120 {
+            let at = (i32.wrap(random.below(200)), i32.wrap(random.below(200)), i32.wrap(random.below(64)))
+            let (was, is) = (now.get(at) ?? 0, u32.wrap(random.below(20000)))
+            now.insert(at, is)
+            all.push((at.0, at.1, at.2, was, is))
+        }
+        _ = r.take(body(T + i64(k) * 20000, all), 0)
+        r.flush()
+        if k % 200 == 199 {
+            if let b = r.bind_now() {
+                bindings += 1
+                if r.bound(bind_one(b, states.value)) != none {
+                    failed += 1
+                    // It's tried again until there's room.
+                    try remove_file("{folder}/filler")
+                }
+            }
+        }
+        for n in r.take_notes() {
+            println("  {k}: {n}")
+            if n.contains("can't be written") { full_at = k }
+            if n.contains("nothing of it is lost") { free_at = k }
+        }
+    }
+    var bad = 0
+    if full_at == 0 or free_at == 0 {
+        bad += 1
+        println("  PROBLEM: the disk was never full, or never had room again")
+    }
+    let before = everything(r)
+    r.close()
+    var again = try Record.open("{folder}/history", states, 365, 100, T)
+    let after = everything(again)
+    again.close()
+    // Each place ends as it is, and each change follows from the last.
+    var broken = 0
+    for (k, c) in after.enumerate() { if k > 0 and after[k - 1].0 == c.0 and after[k - 1].1.place == c.1.place and after[k - 1].1.after != c.1.before { broken += 1 } }
+    println("{after.len()} changes after it's opened again, {before.len()} before, {broken} that don't follow; {bindings} books bound, {failed} at the first try not")
+    if after != before or broken > 0 or after.len() < 60000 {
+        bad += 1
+        println("  PROBLEM: something was lost")
+    }
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+fn everything(r: Record) -> List<(u64, Change)> {
+    var out: List<(u64, Change)> = []
+    var keys: List<u64> = []
+    for (k, _) in r.touched { keys.push(k) }
+    keys.sort()
+    for key in keys {
+        var all: List<Change> = []
+        for b in r.books {
+            if not b.value.has(key) { continue }
+            var p = Pages.open(b.value)!
+            all.extend(p.changes(b.value, key)!)
+            p.close()
+        }
+        all.extend(r.recent(key))
+        tidy(mut all)
+        for c in all { out.push((key, c)) }
+    }
+    return out
+}
+
+fn body(time: i64, all: List<(i32, i32, i32, u32, u32)>) -> List<u8> {
+    let name = "minecraft:overworld"
+    var b: List<u8> = [1, u8.wrap(name.len())]
+    b.extend(name.to_bytes())
+    put_i64_le(mut b, time)
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for (x, y, z, was, is) in all {
+        put_i32_le(mut b, x)
+        put_i32_le(mut b, y)
+        put_i32_le(mut b, z)
+        put_u32_le(mut b, was)
+        put_u32_le(mut b, is)
+    }
+    return b
+}

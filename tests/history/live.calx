@@ -1,0 +1,156 @@
+/// Drags the slider on a running server, and says how long that takes and what comes back. From the project's folder:
+///
+///     calx run --release tests/history/live.calx -- SERVER CLIENT.jar MADE_FOLDER PORT [TILES_A_SIDE]
+///
+/// MADE_FOLDER is what make.calx made. The server is started here, and stopped again.
+module tests.history.live
+
+import std.bytes.{u32_le, u64_le}
+import std.env.{args}
+import std.fs.{read_text}
+import std.http.{Header, get, post}
+import std.process.{Command, Stdio, exit}
+import std.random.{Random}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+/// What came back for one tile of a list.
+struct Got {
+    status: u32
+    tag: u64
+    body: List<u8>
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 4 { fail "it takes SERVER CLIENT.jar MADE_FOLDER PORT" }
+    let (made, port) = (a[2].copy(), a[3].copy())
+    let side = if a.len() > 4 { i32.parse(a[4]) ?? 12 } else { 12 }
+    let story = (try read_text("{made}/story.txt") ?? String()).trim().split(" ")
+    let (first, last) = (i64.parse(story[0]) ?? 0, i64.parse(story[1]) ?? 0)
+    var child = try Command.new(a[0]).args(["{made}/world", "--jar", a[1].copy(), "--port", port.copy(), "--history", "{made}/history", "--report", "--on-demand"]).stdout(Stdio.File("{made}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    let url = "http://127.0.0.1:{port}"
+    var bad: usize = 1
+    match run(url, first, last, side) {
+        ok(n) => bad = n,
+        err(e) => println("  PROBLEM: {e}"),
+    }
+    child.kill()
+    _ = child.wait()
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+fn run(url: String, first: i64, last: i64, side: i32) -> usize ! Error {
+    var bad: usize = 0
+    for _ in 0..200 {
+        unsafe { sleep(50000000) }
+        if let ok(res) = ask(url, "/history.json") { if res.0 == 200 { break } }
+    }
+    let (status, text) = try ask(url, "/history.json")
+    println("/history.json: {status} {String.from_utf8(text) ?? "?"}")
+    if status != 200 { fail "there's no history" }
+    // As a browser, that gets a cookie with the page and sends it from then on.
+    var page = get("{url}/world.json", [], 5000, 1 << 24)
+    let cookie = ((try page.wait()).header("set-cookie") ?? String()).split(";")[0].copy()
+    let half = side / 2
+    // The view: near tiles in the middle, as many again from further away, and the overviews.
+    var tiles: List<(i32, i32, i32)> = []
+    for z in -half..side - half { for x in -half..side - half { tiles.push((0, x, z)) } }
+    println("{tiles.len()} near tiles")
+    let now = try list(url, tiles, none, [], cookie)
+    let again = try list(url, tiles, none, [], cookie)
+    println("today: {now.1:.0} ms, and {again.1:.0} ms once they're kept")
+    var tags = now.0.map(|g| g.tag)
+    var r = Random.new(5)
+    var steps: List<i64> = []
+    var sizes: List<f64> = []
+    // From one end to the other, a step each time, as someone who drags it.
+    for step in 0i64..14 {
+        let at = first + (last - first) * (14 - step) / 14
+        let (got, took) = try list(url, tiles, some(at * 60000), tags, cookie)
+        steps.push(at)
+        var bytes: usize = 0
+        for g in got { bytes += g.body.len() }
+        sizes.push(f64.nearest(bytes) / 1048576.0)
+        let (new, same, empty) = (count(got, 200), count(got, 304), count(got, 204))
+        if new + same + empty != got.len() {
+            bad += 1
+            println("  PROBLEM: {got.map(|g| g.status)}")
+        }
+        println("{last - at} minutes back: {took:.0} ms, {new} look different from the step before, {same} the same")
+        for (i, g) in got.enumerate() { if g.status == 200 or g.status == 304 { tags[i] = g.tag } }
+        // The same place alone gives the same, with the same tag.
+        if step % 5 == 0 {
+            for _ in 0..12 {
+                let i = r.index(tiles.len())
+                var ask_one = get("{url}/tile/0/{tiles[i].0}/{tiles[i].1}/{tiles[i].2}?at={at * 60000 + i64.wrap(r.below(59999))}", [], 30000, 1 << 26)
+                let res = try ask_one.wait()
+                if res.status == 204 { continue }
+                let tag = res.header("etag") ?? String()
+                if tag != "\"{tags[i]}\"" {
+                    bad += 1
+                    println("  PROBLEM: tile {tiles[i]} alone has the tag {tag}, and in the list {tags[i]}")
+                }
+            }
+        }
+    }
+    let (_, back) = try list(url, tiles, some((first + (last - first) / 2) * 60000), tags, cookie)
+    println("back to the middle: {back:.0} ms")
+    // Back over the last of them, and forth again, as someone does who looks for the day something was built.
+    println("MB for each step: {sizes.map(|s| "{s:.1}").join(" ")}")
+    var over: List<String> = []
+    for i in [13usize, 12, 11, 10, 11, 12, 13, 12, 11, 10] {
+        let (got, took) = try list(url, tiles, some(steps[i] * 60000), tags, cookie)
+        for (k, g) in got.enumerate() { if g.status == 200 or g.status == 304 { tags[k] = g.tag } }
+        over.push("{took:.0}")
+    }
+    println("the last four steps, there and back: {over.join(" ")} ms")
+    let (_, stranger) = try list(url, tiles, some(steps[13] * 60000), tags, "")
+    println("and somebody else: {stranger:.0} ms")
+    // The far view: every level, and the overviews.
+    for level in 1..5 {
+        var far: List<(i32, i32, i32)> = []
+        let shift = if level == 4 { 3u32 } else { u32.wrap(level) }
+        let (low, high) = ((-half) >> shift, (side - half) >> shift)
+        for z in low..=high { for x in low..=high { far.push((level, x, z)) } }
+        let (today, t0) = try list(url, far, none, [], cookie)
+        let (then, t1) = try list(url, far, some((first + (last - first) / 3) * 60000), today.map(|g| g.tag), cookie)
+        let (once_more, t2) = try list(url, far, some((first + (last - first) / 3 + 7) * 60000), then.map(|g| g.tag), cookie)
+        println("level {level}: {far.len()} tiles, today {t0:.0} ms, then {t1:.0} ms with {count(then, 200)} different, and seven minutes later {t2:.0} ms with {count(once_more, 200)}")
+        for g in then { if g.status != 200 and g.status != 304 and g.status != 204 { bad += 1 } }
+    }
+    return bad
+}
+
+fn count(all: List<Got>, status: u32) -> usize {
+    return all.count(|g| g.status == status)
+}
+
+fn ask(url: String, path: str) -> (i32, List<u8>) ! Error {
+    var one = get("{url}{path}", [], 5000, 1 << 20)
+    let res = try one.wait()
+    return (i32.wrap(res.status), res.body.copy())
+}
+
+// Asks for a list of tiles, at a time or as they're now, and how many milliseconds it took.
+fn list(url: String, tiles: List<(i32, i32, i32)>, at: i64?, tags: List<u64>, cookie: String) -> (List<Got>, f64) ! Error {
+    var all: List<String> = []
+    for (i, t) in tiles.enumerate() { all.push(if i < tags.len() and tags[i] != 0 { "[0,{t.0},{t.1},{t.2},\"{tags[i]}\"]" } else { "[0,{t.0},{t.1},{t.2}]" }) }
+    let query = if let ms = at { "?at={ms}" } else { "" }
+    let start = unsafe { Instant.now() }
+    let headers: List<Header> = if cookie.is_empty() { [] } else { [Header { name: "Cookie", value: cookie.copy() }] }
+    var one = post("{url}/tiles{query}", headers, "[{all.join(",")}]".to_bytes(), 60000, 1 << 28)
+    let res = try one.wait()
+    let took = unsafe { Instant.now() }.secs_since(start) * 1000.0
+    if res.status != 200 { fail "a list gave {res.status}" }
+    var out: List<Got> = tiles.map(|_| Got { status: 0, tag: 0, body: [] })
+    var i: usize = 0
+    let b = res.body.copy()
+    while i + 20 <= b.len() {
+        let (which, status, len) = (usize(u32_le(b, i)), u32_le(b, i + 4), usize(u32_le(b, i + 8)))
+        out[which] = Got { status: status, tag: u64_le(b, i + 12), body: b[i + 20..i + 20 + len] }
+        i += 20 + len
+    }
+    return (out, took)
+}

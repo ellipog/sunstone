@@ -106,6 +106,8 @@ Ray traced sends rays through the blocks within about 94 blocks of the middle of
 | `--timings` | Says with each tile how long it took to make | Left out |
 | `--pretend N` | Makes up N players who walk about near the spawn | None |
 | `--report` | Prints how much is kept in memory every ten seconds | Left out |
+| `--history DIR` | Shows the past that's kept in this folder, as from a Calcite server's `plugins/sunstone/history`. By itself it records nothing, since only a game says what changes | No past |
+| `--history-days N`, `--history-megabytes N` | How long the past is kept, and how many megabytes of it. The oldest goes first. While someone looks at the past, it takes up to three eighths of `--memory` more, and as many threads again as `--threads` | 365, 2048 |
 | `--data DIR`, `--web DIR` | Where `blocks.json` and the built page are | `data`, `web/dist` |
 
 ## Links with a picture
@@ -167,6 +169,7 @@ On the machine:
 - `tools/`: measuring, checking and taking pictures.
 - `tests/`: the server's own tests, and those for what's hidden. `tests/preview.calx` is for links with a picture, and `tools/preview_load.calx` measures what they cost everyone else.
 - `docs/contract.md`: what the parts agree on, and `docs/calcite.md` the same for a Calcite server.
+- `docs/history.md`: how the past is kept, and what keeps it from telling what's hidden. `tests/history/all.calx` checks that.
 
 ## License
 

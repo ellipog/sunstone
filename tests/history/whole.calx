@@ -1,0 +1,286 @@
+/// The past through a real server, on a copy of a real world where ten players lived for a day. From the project's folder:
+///
+///     calx run --release tests/history/whole.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT
+///
+/// WORLD is only read. It checks that
+///
+/// - the map of the past is the map of a copy that was saved at that time, but for what's covered now,
+/// - somebody's cellars, dug in the open and covered again, change no byte of any answer, at any time,
+/// - a world that was restored from a backup is noticed, and one that wasn't isn't taken for one.
+module tests.history.whole
+
+import std.env.{args}
+import std.fs.{copy_dir_all, exists, make_dir_all, read, read_text, write, write_text}
+import std.http.{get}
+import std.process.{Child, Command, Stdio, exit}
+import std.thread.{sleep}
+import std.time.{Timestamp}
+import std.zlib.{Format, decompress}
+import server.record.{Record, bind_one, minute_of}
+import server.states.{States, load_states}
+import tests.hidden.area.{SOLID, Table, read_table}
+import tests.hidden.tiles.{read_tile}
+import tests.history.town.{DAY, Land, REGIONS, Town, save}
+
+struct Given {
+    server: String
+    jar: String
+    world: String
+    out: String
+    port: i32
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER PORT" }
+    let g = Given { server: a[0].copy(), jar: a[1].copy(), world: a[2].copy(), out: a[3].copy(), port: i32.parse(a[4]) ?? 8230 }
+    if exists(g.out) { fail "{g.out} is there already; name a new folder, as this never overwrites one" }
+    try make_dir_all(g.out)
+    let states = Shared(load_states("data/blocks.json")!)
+    let begin = (unsafe { Timestamp.now() }.unix_ms - 7200000) / 60000 * 60000 - DAY
+    let half = try live(g, states, "plain", begin, false)
+    _ = try live(g, states, "secret", begin, true)
+    let table = try read_table("data/blocks.json")
+    var bad = 0
+    // A server for each world, and one for the copy that was saved halfway.
+    var one = try serve(g, "plain", "plain/world", g.port, true)
+    var two = try serve(g, "secret", "secret/world", g.port + 1, true)
+    var then = try serve(g, "then", "plain/then", g.port + 2, false)
+    match compare_all(g, begin, half, table) {
+        ok(n) => bad += n,
+        err(e) => {
+            bad += 1
+            println("  PROBLEM: {e}")
+        },
+    }
+    // They look at the world some seconds after they start.
+    unsafe { sleep(9000000000) }
+    stop(mut one)
+    stop(mut two)
+    stop(mut then)
+    for name in ["plain", "secret"] {
+        if (try read_text("{g.out}/{name}.log") ?? String()).contains("restored from a backup") {
+            bad += 1
+            println("  PROBLEM: the {name} world was taken for one that was restored")
+        }
+    }
+
+    // The copy from halfway put back in the place of the world, with the history gone on.
+    try copy_dir_all("{g.out}/plain/history", "{g.out}/back/history")
+    var back = try serve_with(g, "back", "{g.out}/plain/then", "{g.out}/back/history", g.port)
+    match look_at_backup(g, half, begin, table) {
+        ok(n) => bad += n,
+        err(e) => {
+            bad += 1
+            println("  PROBLEM: {e}")
+        },
+    }
+    unsafe { sleep(12000000000) }
+    stop(mut back)
+    var is_said = false
+    for l in (try read_text("{g.out}/back.log") ?? String()).lines() {
+        if l.contains("restored from a backup") {
+            is_said = true
+            println("said of the backup: {l}")
+        }
+    }
+    if not is_said {
+        bad += 1
+        println("  PROBLEM: nothing was said of a world that was restored")
+    }
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+// A day in the town, and halfway through it a copy. With a secret, somebody digs cellars at its edge and covers them.
+fn live(g: Given, states: Shared<States>, name: str, begin: i64, secret: bool) -> u32 ! Error {
+    try make_dir_all("{g.out}/{name}")
+    var r = try Record.open("{g.out}/{name}/history", states, 365, 2048, begin)
+    var town = Town.new("{g.world}/{REGIONS}", states, 4, begin)
+    town.edge = secret
+    town.day(10, begin)
+    let half = begin + DAY / 2
+    for (_, b) in town.bodies {
+        _ = r.take(b, 0)
+        if let binding = r.to_bind() { _ = r.bound(bind_one(binding, states.value)) }
+    }
+    r.close()
+    try save(town.land, g.world, "{g.out}/{name}/world", states.value)
+    if not secret {
+        // Everything since is taken back, from the last to the first.
+        town.go_back(half / 60000 * 60000)
+        try save(town.land, g.world, "{g.out}/{name}/then", states.value)
+    }
+    println("{name}: {town.changes} changes in a day")
+    return minute_of(half)
+}
+
+fn serve(g: Given, name: str, world: str, port: i32, past: bool) -> Child ! Error {
+    return try serve_with(g, name, "{g.out}/{world}", if past { "{g.out}/{name}/history" } else { String() }, port)
+}
+
+fn serve_with(g: Given, name: str, world: String, history: String, port: i32) -> Child ! Error {
+    // The game has only just loaded it.
+    try write_text("{world}/session.lock", "x")
+    var all: List<String> = [world.copy(), "--jar", g.jar.copy(), "--port", "{port}", "--on-demand", "--threads", "3"]
+    if not history.is_empty() { all.extend([String("--history"), history.copy()]) }
+    let child = try Command.new(g.server).args(all).stdout(Stdio.File("{g.out}/{name}.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    for _ in 0..300 {
+        unsafe { sleep(50000000) }
+        var one = get("http://127.0.0.1:{port}/{if history.is_empty() { "world.json" } else { "history.json" }}", [], 5000, 1 << 20)
+        if let ok(res) = one.wait() { if res.status == 200 { return child } }
+    }
+    fail "{name} didn't start; see {g.out}/{name}.log"
+}
+
+fn stop(c: mut Child) {
+    c.kill()
+    _ = c.wait()
+}
+
+struct Answer {
+    status: i32
+    tag: String
+    body: List<u8>
+}
+
+fn ask(port: i32, path: String) -> Answer ! Error {
+    var tries = 0
+    loop {
+        var one = get("http://127.0.0.1:{port}{path}", [], 30000, 1 << 27)
+        let res = try one.wait()
+        if res.status == 503 and tries < 40 {
+            tries += 1
+            unsafe { sleep(100000000) }
+            continue
+        }
+        return Answer { status: i32.wrap(res.status), tag: res.header("etag") ?? String(), body: res.body.copy() }
+    }
+}
+
+fn compare_all(g: Given, begin: i64, half: u32, table: Table) -> i32 ! Error {
+    var bad = 0
+    // What was really there, for the few that the map of the copy doesn't say.
+    var truth = Land.new("{g.out}/plain/then/{REGIONS}", Shared(load_states("data/blocks.json")!))
+    var tally = Tally { right: 0, now: 0, made_up: 0, missing: 0, wrong: 0 }
+    for z in -7..7 {
+        for x in -7..7 {
+            let path = "/tile/0/0/{x}/{z}"
+            let past = try ask(g.port, "{path}?at={i64(half) * 60000 + 30000}")
+            let then = try ask(g.port + 2, path)
+            let now = try ask(g.port, path)
+            if past.status != then.status {
+                bad += 1
+                println("  PROBLEM: {path} gives {past.status} for the past, and {then.status} in the copy")
+            }
+            if past.status != 200 or then.status != 200 or now.status != 200 { continue }
+            try tally.add(past.body, then.body, now.body, table, x * 64, z * 64, mut truth)
+        }
+    }
+    let all = tally.right + tally.now + tally.made_up + tally.missing + tally.wrong
+    println("halfway through the day: {tally.right} blocks are as in the copy from then, {tally.now} as they are now, {tally.made_up} made up, {tally.missing} left out, {tally.wrong} neither: {f64.nearest(tally.right) * 100.0 / f64.nearest(all):.2}% as in the copy")
+    bad += i32.wrap(tally.wrong)
+
+    // Every answer of the two worlds, at some moments of the day.
+    var paths: List<String> = []
+    for z in -8..8 { for x in 4..8 { paths.push("/tile/0/0/{x}/{z}") } }
+    for l in 1u32..4 {
+        for z in (-8 >> l)..(8 >> l) { for x in 0..(8 >> l) + 1 { paths.push("/tile/0/{l}/{x}/{z}") } }
+    }
+    for (x, z) in [(0, 0), (0, -1), (1, 0)] { paths.push("/overview/0/{x}/{z}") }
+    var (same, differ) = (0, 0)
+    for k in 0i64..5 {
+        // Some while the cellars were open.
+        let query = if k == 4 { String() } else { "?at={begin + [2i64, 5, 9, 16][usize.wrap(k)] * 3600000 + 1200000}" }
+        for p in paths {
+            let (a, b) = (try ask(g.port, "{p}{query}"), try ask(g.port + 1, "{p}{query}"))
+            if a.status == b.status and a.tag == b.tag and a.body == b.body {
+                same += 1
+                continue
+            }
+            differ += 1
+            if differ <= 5 { println("  PROBLEM: {p}{query} tells of the cellars") }
+        }
+    }
+    // What it's like some hours after the copy was made, for when that's put back.
+    for (x, z) in around() {
+        let late = try ask(g.port, "/tile/0/0/{x}/{z}?at={i64(half) * 60000 + LATER}")
+        try write("{g.out}/late.{x}.{z}", late.body)
+    }
+    println("{same} answers are the same byte for byte with somebody's cellars and without, and {differ} aren't")
+    return bad + differ
+}
+
+struct Tally {
+    right: u64
+    now: u64
+    made_up: u64
+    missing: u64
+    wrong: u64
+}
+
+fn blocks(body: List<u8>, table: Table) -> Map<(usize, i32, usize), u16> ! Error {
+    var out = Map<(usize, i32, usize), u16>()
+    let tile = try read_tile(try decompress(body, Format.Gzip, 1 << 27), table.kinds)
+    for b in tile.blocks { out.insert((b.x, b.y, b.z), b.id) }
+    return out
+}
+
+impl Tally {
+    fn add(mut self, past: List<u8>, then: List<u8>, now: List<u8>, table: Table, x0: i32, z0: i32, truth: mut Land) ! Error {
+        let p = try blocks(past, table)
+        let t = try blocks(then, table)
+        let n = try blocks(now, table)
+        for (at, id) in p {
+            let was = t.get(at) ?? 0
+            let is = n.get(at) ?? 0
+            // Some things are never told apart on the map, such as how far a leaf is from its trunk.
+            if table.name(was) == table.name(id) { self.right += 1 } else if is == id { self.now += 1 } else if table.kinds[usize(id)] == SOLID and is == 0 { self.made_up += 1 } else if table.name(truth.at(x0 + i32.wrap(at.0), at.1, z0 + i32.wrap(at.2))) == table.name(id) {
+                // Water in the middle of water has no side that shows, unless what's beside it is left as it is now.
+                self.right += 1
+            } else {
+                self.wrong += 1
+                if self.wrong <= 5 { println("  PROBLEM: {table.name(id)} at {x0 + i32.wrap(at.0)} {at.1} {z0 + i32.wrap(at.2)}, where {table.name(was)} was and {table.name(is)} is") }
+            }
+        }
+        for (at, _) in t {
+            if not p.contains(at) { self.missing += 1 }
+        }
+    }
+}
+
+// How long after the copy was made the slider is looked at, in milliseconds.
+const LATER: i64 = 21600000
+
+fn around() -> List<(i32, i32)> {
+    var out: List<(i32, i32)> = []
+    for z in -4..4 { for x in -4..4 { out.push((x, z)) } }
+    return out
+}
+
+// What the slider shows once the world is the one from halfway: what's there now, and what was before, and nothing that's
+// neither.
+fn look_at_backup(g: Given, half: u32, begin: i64, table: Table) -> i32 ! Error {
+    var bad = 0
+    var (is_now, was_so, made_up, neither) = (0, 0, 0, 0)
+    for (x, z) in around() {
+        let path = "/tile/0/0/{x}/{z}"
+        let today = try ask(g.port, path)
+        if today.status != 200 { continue }
+        // A time after the backup was made and before it was put back, when the world went another way.
+        let now = try blocks(today.body, table)
+        let then = try blocks(try read("{g.out}/late.{x}.{z}"), table)
+        let late = try ask(g.port, "{path}?at={i64(half) * 60000 + LATER}")
+        for (at, id) in try blocks(late.body, table) {
+            if (now.get(at) ?? 0) == id { is_now += 1 } else if (then.get(at) ?? 0) == id { was_so += 1 } else if table.kinds[usize(id)] == SOLID and not now.contains(at) { made_up += 1 } else { neither += 1 }
+        }
+        let early = try ask(g.port, "{path}?at={begin}")
+        if early.status != 200 or (try blocks(early.body, table)).len() < 1000 {
+            bad += 1
+            println("  PROBLEM: {path} at the start of the day isn't a tile")
+        }
+    }
+    println("after a backup from halfway, at a time after it: {is_now} blocks are as they are now, {was_so} as they really were, {made_up} made up and {neither} neither")
+    if neither > 0 { bad += 1 }
+    return bad
+}

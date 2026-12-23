@@ -1,0 +1,276 @@
+/// Tells a running map of changes as the plugin would, before and after the game has saved them, and stops it dead in
+/// between. From the project's folder:
+///
+///     calx run --release tests/history/feed.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER
+///
+/// WORLD is only read. The times it tells are ahead of the clock, which the record believes, so that minutes go by at once.
+module tests.history.feed
+
+import std.env.{args}
+import std.fs.{copy_dir_all, exists, make_dir_all, read_text, write_text}
+import std.http.{Header, get}
+import std.process.{exit}
+import std.thread.{sleep}
+import std.time.{Instant}
+import std.zlib.{Format, decompress}
+import server.states.{States, load_states}
+import tests.hidden.area.{Table, read_table}
+import tests.hidden.tiles.{read_tile}
+import tests.history.game.{Game, body, lost, now}
+import tests.history.town.{Land, REGIONS, save_over}
+
+struct Run {
+    game: Game
+    out: String
+    table: Table
+    bad: i32
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 4 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER" }
+    if exists(a[3]) { fail "{a[3]} is there already; name a new folder, as this never overwrites one" }
+    try make_dir_all(a[3])
+    try copy_dir_all(a[2], "{a[3]}/world")
+    let game = try Game.new(a[0], a[1], "{a[3]}/world", "{a[3]}/sunstone", SETTINGS)
+    var r = Run { game: game, out: a[3].copy(), table: try read_table("data/blocks.json"), bad: 0 }
+    let states = Shared(load_states("data/blocks.json")!)
+    match r.go(states, states.value) {
+        ok => {},
+        err(e) => r.found("{e}"),
+    }
+    r.game.stop(dead: true)
+    println("{r.bad} problems")
+    if r.bad > 0 { exit(1) }
+}
+
+const SETTINGS: str = "download-textures = false\npreviews = false\nhistory = true\n"
+
+fn usual(states: States, name: str) -> u16 {
+    if let b = states.by_name.find("minecraft:{name}") { return u16.wrap(b.default) }
+    panic("there's no {name}")
+}
+
+impl Run {
+    fn found(mut self, what: String) {
+        self.bad += 1
+        println("  PROBLEM: {what}")
+    }
+
+    // Starts the map as a game would that has just loaded the world.
+    fn start(mut self) ! Error {
+        try self.game.start()
+        if not self.game.has_history() { fail "there's no history; see {self.game.folder}/log.txt" }
+    }
+
+    // The blocks of a tile, and its tag.
+    fn tile(self, tx: i32, tz: i32, at: i64?) -> (Map<(i32, i32, i32), String>, String) ! Error {
+        var one = get("{self.game.url}/tile/0/0/{tx}/{tz}{if let ms = at { "?at={ms}" } else { "" }}", [], 30000, 1 << 26)
+        let res = try one.wait()
+        if res.status != 200 { fail "a tile gives {res.status}" }
+        let t = try read_tile(try decompress(res.body, Format.Gzip, 1 << 27), self.table.kinds)
+        var out = Map<(i32, i32, i32), String>()
+        for b in t.blocks { out.insert((tx * 64 + i32.wrap(b.x), b.y, tz * 64 + i32.wrap(b.z)), self.table.name(b.id).trim_prefix("minecraft:").copy()) }
+        return (out, res.header("etag") ?? String())
+    }
+
+    // How many milliseconds it takes a browser with a cookie to get a tile, and its tag.
+    fn timed(self, cookie: String, tx: i32, tz: i32, at: i64) -> (f64, String) ! Error {
+        let start = unsafe { Instant.now() }
+        var one = get("{self.game.url}/tile/0/0/{tx}/{tz}?at={at}", [Header { name: "Cookie", value: cookie.copy() }], 30000, 1 << 26)
+        let res = try one.wait()
+        return (unsafe { Instant.now() }.secs_since(start) * 1000.0, res.header("etag") ?? String())
+    }
+
+    // Has a browser get a tile that it has had. It should be there at once, and the same.
+    fn had(mut self, cookie: String, tx: i32, tz: i32, at: i64, tag: String, when: str) ! Error {
+        var best = 1000.0
+        for _ in 0..3 {
+            let (ms, got) = try self.timed(cookie, tx, tz, at)
+            best = best.min(ms)
+            if got != tag { self.found("a browser that comes back {when} gets another tile") }
+        }
+        println("  again {when}: {best:.1} ms")
+        if best > 80.0 { self.found("a browser that comes back {when} has to wait {best:.1} ms") }
+    }
+
+    // Says whether a place is as it should be in a tile at some time.
+    fn expect(mut self, tx: i32, tz: i32, at: i64?, place: (i32, i32, i32), want: str, when: str) ! Error {
+        let (t, _) = try self.tile(tx, tz, at)
+        let got = if let b = t.find(place) { b.copy() } else { String() }
+        if got != want { self.found("{when}: {place} shows \"{got}\", and not \"{want}\"") }
+    }
+
+    // Has the game save what's been done, and waits until the map has seen it.
+    fn save(self, land: Land, states: States, tx: i32, tz: i32, place: (i32, i32, i32), want: str) ! Error {
+        try save_over(land, "{self.out}/world/{REGIONS}", states)
+        for _ in 0..200 {
+            unsafe { sleep(100000000) }
+            let (t, _) = try self.tile(tx, tz, none)
+            let got = if let b = t.find(place) { b.copy() } else { String() }
+            if got == want { return }
+        }
+        fail "the map never saw what was saved"
+    }
+
+    fn go(mut self, shared: Shared<States>, states: States) ! Error {
+        try self.start()
+        try self.others()
+        let folder = "{self.out}/world/{REGIONS}"
+        var land = Land.new(folder, shared)
+        let (bricks, planks, diamond) = (usual(states, "bricks"), usual(states, "oak_planks"), usual(states, "diamond_block"))
+        // Dry land in the middle of a tile.
+        var (x, z, y) = (0, 0, 0)
+        for k in 0..400 {
+            x = (k % 20 - 10) * 64 + 30
+            z = (k / 20 - 10) * 64 + 30
+            if not land.is_there(x, z) { continue }
+            y = land.top(x, z)
+            let top = land.at(x, y, z)
+            let beside = land.top(x + 6, z) + 1
+            if y > 63 and top == usual(states, "grass_block") and land.at(x, y + 1, z) == 0 and land.at(x + 6, beside, z) == 0 { break }
+        }
+        let (tx, tz) = (x >> 6, z >> 6)
+        let grass = land.at(x, y, z)
+        // Each step is some minutes after the last, all of them ahead of the clock.
+        let base = (now() / 60000 + 30) * 60000
+
+        let up = (x, y + 1, z)
+        println("at {x} {y} {z}, in tile {tx} {tz}")
+        let (_, first_tag) = try self.tile(tx, tz, none)
+
+        // Told, and not saved yet.
+        let first = body((base + 0 * 60000), [(x, y + 1, z, 0, bricks), (x, y + 2, z, 0, bricks)])
+        try self.game.tell(first)
+        try self.game.tell(body((base + 3 * 60000), [(x + 1, y + 1, z, 0, planks)]))
+        try self.expect(tx, tz, some((base + 0 * 60000)), up, "", "before a block was put, and before it's saved")
+        try self.expect(tx, tz, some((base + 1 * 60000)), up, "bricks", "after a block was put, and before it's saved")
+        try self.expect(tx, tz, none, up, "", "today, before it's saved")
+        let (_, tag_before) = try self.tile(tx, tz, some((base + 0 * 60000)))
+        if tag_before != first_tag { self.found("the tile before anything changed has another tag than today's") }
+
+        // Saved.
+        land.over.insert((x, y + 1, z), bricks)
+        land.over.insert((x, y + 2, z), bricks)
+        land.over.insert((x + 1, y + 1, z), planks)
+        try self.save(land, states, tx, tz, up, "bricks")
+        try self.expect(tx, tz, some((base + 0 * 60000)), up, "", "before a block was put, once it's saved")
+        try self.expect(tx, tz, some((base + 2 * 60000)), up, "bricks", "after a block was put, once it's saved")
+        try self.expect(tx, tz, some((base + 2 * 60000)), (x + 1, y + 1, z), "", "before the second was put")
+
+        // A cellar beside it, dug in the open, filled, and covered with what was there.
+        var (dug, filled, covered) = (List<(i32, i32, i32, u16, u16)>(), List<(i32, i32, i32, u16, u16)>(), List<(i32, i32, i32, u16, u16)>())
+        for dz in 0..4 {
+            for dx in 0..4 {
+                let (cx, cz) = (x + 5 + dx, z - 2 + dz)
+                let top = land.top(cx, cz)
+                for h in top - 7..=top {
+                    dug.push((cx, h, cz, land.at(cx, h, cz), 0))
+                    // Its sides stay shut on a slope.
+                    if h > top - 5 { covered.push((cx, h, cz, 0, land.at(cx, h, cz))) } else { land.over.insert((cx, h, cz), 0) }
+                }
+                if dx == 1 and dz == 1 {
+                    filled.push((cx, top - 7, cz, 0, diamond))
+                    land.over.insert((cx, top - 7, cz), diamond)
+                }
+            }
+        }
+        // A browser that has had the tile gets it at once, and digging never changes that.
+        var page = get("{self.game.url}/world.json", [], 10000, 1 << 24)
+        let cookie = ((try page.wait()).header("set-cookie") ?? String()).split(";")[0].copy()
+        let (first_ms, had_tag) = try self.timed(cookie, tx, tz, (base + 2 * 60000))
+        println("  the first time: {first_ms:.1} ms")
+        if first_ms < 115.0 { self.found("a browser that has never had it gets it after {first_ms:.1} ms, and somebody else had it") }
+        try self.had(cookie, tx, tz, (base + 2 * 60000), had_tag, "before anything is dug")
+        let (whole, _) = try self.tile(tx, tz, none)
+        try self.game.tell(body((base + 20 * 60000), dug))
+        try self.game.tell(body((base + 22 * 60000), filled))
+        try self.had(cookie, tx, tz, (base + 2 * 60000), had_tag, "while a cellar is dug")
+        try self.game.tell(body((base + 40 * 60000), covered))
+        try self.had(cookie, tx, tz, (base + 2 * 60000), had_tag, "once it's covered")
+        // Covered before the game ever saved it, so today never showed it, and nor may the past.
+        try save_over(land, folder, states)
+        unsafe { sleep(4000000000) }
+        try self.had(cookie, tx, tz, (base + 2 * 60000), had_tag, "once that's saved")
+        // By now it's looked at again after it has gone out, and the next time it's what came of that.
+        unsafe { sleep(7000000000) }
+        for _ in 0..2 {
+            try self.had(cookie, tx, tz, (base + 2 * 60000), had_tag, "a while later")
+            unsafe { sleep(1000000000) }
+        }
+        for n in [21i64, 23, 39, 41] {
+            let (then, _) = try self.tile(tx, tz, some((base + n * 60000)))
+            if then != whole { self.found("minute {n} tells of a cellar that was dug and covered") }
+        }
+
+        // What isn't one of the plugin's words changes nothing.
+        for b in [List<u8>(), [1u8, 3, 4], [9u8; 40], body((base + 50 * 60000), [])[..20], [1u8; 5000]] {
+            let got = try self.game.link("changes", b)
+            if got != 400 { self.found("{b.len()} bytes that say nothing give {got}, and not 400") }
+        }
+
+        // The machine stops dead, some seconds after the last of it was told. Then it's asked to stop, right after.
+        unsafe { sleep(3000000000) }
+        var tags: List<String> = []
+        for n in [0i64, 2, 10, 39, 41] { tags.push((try self.tile(tx, tz, some((base + n * 60000)))).1) }
+        for dead in [true, false] {
+            let late = (x, y + 6, z)
+            if not dead {
+                _ = try self.game.link("changes", body((base + 50 * 60000), [(late.0, late.1, late.2, 0, bricks)]))
+                unsafe { sleep(50000000) }
+                land.over.insert(late, bricks)
+            }
+            self.game.stop(dead)
+            if not dead { try save_over(land, folder, states) }
+            try self.start()
+            if not dead { try self.expect(tx, tz, some((base + 45 * 60000)), late, "", "before a block that was told of just before the map was asked to stop") }
+            for (i, n) in [0i64, 2, 10, 39, 41].enumerate() {
+                let (_, tag) = try self.tile(tx, tz, some((base + n * 60000)))
+                if tag != tags[i] { self.found("minute {n} is another after the map was {if dead { "stopped dead" } else { "asked to stop" }}") }
+            }
+        }
+
+        // Some of what happens is lost: that the wall was taken down, though not that it's gone.
+        try self.game.tell(lost((base + 60 * 60000), 5))
+        land.over.insert((x, y + 1, z), 0)
+        try self.save(land, states, tx, tz, up, "")
+        // It doesn't fit any more, so it's as it is now, and the others are as they were. They're saved half a minute from
+        // now by the clock, but the times told are later still, so the record can't be sure of them before the game loads.
+        self.game.stop(dead: true)
+        try self.start()
+        try self.expect(tx, tz, some((base + 10 * 60000)), (x, y + 2, z), "bricks", "after a loss, what still fits")
+        try self.expect(tx, tz, none, up, "", "today, after a loss")
+
+        // What can't be asked for.
+        for (path, want) in [("/tile/0/0/{tx}/{tz}?at=soon", 400), ("/entities/0/{tx}/{tz}?at={(base + 1 * 60000)}", 404), ("/tile/0/0/{tx}/{tz}?at=0", 200), ("/tile/0/0/{tx}/{tz}?at=99999999999999", 200), ("/tile/0/0/{tx}/{tz}?at=-5", 200), ("/overview/0/{tx >> 3}/{tz >> 3}?at={(base + 1 * 60000)}", 200)] {
+            let got = try self.game.status(path)
+            if got != want { self.found("{path} gives {got}, and not {want}") }
+        }
+        _ = grass
+
+        // Without a history there's none to ask for, and what's been written stays.
+        self.game.stop(dead: false)
+        try write_text("{self.game.folder}/sunstone.toml", SETTINGS.replace("history = true", "history = false"))
+        try self.game.start()
+        for path in [String("/history.json"), "/tile/0/0/{tx}/{tz}?at={base}"] {
+            let got = try self.game.status(path)
+            if got != 404 { self.found("{path} gives {got} when there's to be no history") }
+        }
+        self.game.stop(dead: false)
+        try write_text("{self.game.folder}/sunstone.toml", SETTINGS)
+        try self.start()
+        try self.expect(tx, tz, some((base + 10 * 60000)), (x, y + 2, z), "bricks", "after some time without a history")
+        let log = (try read_text("{self.game.folder}/log.txt")) ?? String()
+        for bad in ["error", "mistake", "would have shown", "panic"] { if log.contains(bad) { self.found("the map's log says \"{bad}\"") } }
+    }
+
+    // Nobody but the plugin may tell of changes, or a visitor could make up a past.
+    fn others(mut self) ! Error {
+        let b = body(now(), [])
+        let key = Header { name: "Authorization", value: "Bearer 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" }
+        for (who, headers) in [("just anyone", List<Header>()), ("someone with another key", [Header { name: "Authorization", value: "Bearer nothing" }]), ("someone from outside", [key, Header { name: "X-Forwarded-For", value: "203.0.113.9" }])] {
+            let got = try self.game.send("changes", b, headers)
+            if got != 404 { self.found("{who} gets {got} for telling of changes") }
+        }
+    }
+}

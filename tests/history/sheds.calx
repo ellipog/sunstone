@@ -1,0 +1,94 @@
+/// How often something that was hidden in a building above ground shows, once changes have been lost. From the project's
+/// folder:
+///
+///     calx run --release tests/history/sheds.calx -- [HOW_MANY] [SEED]
+///
+/// Each is a shed with a treasure in it that's torn down in the end, and one stretch of what happened is lost. Half of them
+/// stood before anything was written down. It's asked for the treasure at every minute at which it was hidden. This is
+/// known and can't be helped: nothing that's left says there was a roof. So it only counts, and fails if it's more than
+/// one in ten.
+module tests.history.sheds
+
+import std.env.{args}
+import std.pool.{set_workers}
+import std.process.{exit}
+import std.random.{Random}
+import server.states.{States}
+import tests.ground.{sent, table}
+import tests.history.story.{START, Story, Teller}
+
+fn main() {
+    let a = args()
+    let count = usize.parse(if a.len() > 0 { a[0].copy() } else { String("240") }) ?? 240
+    let seed = u64.parse(if a.len() > 1 { a[1].copy() } else { String("1") }) ?? 1
+    let states = table()
+    set_workers(2)
+    var shown: List<(bool, i32, i32)> = [(false, 0, 0); count]
+    parallel for i in 0..count { shown[i] = shed(seed + u64(i), states) }
+    var (sheds, old, minutes, asked) = (0, 0, 0, 0)
+    for (was_there, n, all) in shown {
+        asked += all
+        minutes += n
+        if n > 0 {
+            sheds += 1
+            if was_there { old += 1 }
+        }
+    }
+    println("{sheds} of {count} sheds show their treasure at some minute when it was hidden, {old} of them ones that stood before the record began; that's {minutes} of the {asked} minutes asked for")
+    if usize.wrap(sheds) * 10 > count { exit(1) }
+}
+
+// Whether the shed was there from the start, at how many minutes its treasure showed though it was hidden, and how many
+// were asked for.
+fn shed(seed: u64, states: States) -> (bool, i32, i32) {
+    var r = Random.new(seed)
+    var s = Story.new()
+    let was_there = r.coin()
+    let (x, z) = (i32.wrap(r.range(8, 50)), i32.wrap(r.range(8, 50)))
+    if was_there {
+        s.had_all((x, x + 4), (64, 67), (z, z + 4), "bricks")
+        s.had_all((x + 1, x + 3), (64, 66), (z + 1, z + 3), "air")
+        s.had(x + 2, 64, z + 2, "diamond_block")
+        s.wait(30)
+    } else {
+        s.wait(12)
+        for y in 64..67 {
+            s.fill((x, x + 4), (y, y), (z, z + 4), "bricks")
+            s.fill((x + 1, x + 3), (y, y), (z + 1, z + 3), "air")
+            s.wait(1)
+        }
+        s.put(x + 2, 64, z + 2, "diamond_block")
+        s.wait(1)
+        for k in 0..5 {
+            s.fill((x + k, x + k), (67, 67), (z, z + 4), "bricks")
+            s.wait(1)
+        }
+    }
+    let closed = s.minute
+    s.wait(u32.wrap(r.range(20, 90)))
+    let opened = s.minute
+    // Torn down row by row, from the top, and the treasure somewhere in between.
+    for y in 0..4 {
+        for k in 0..5 {
+            s.fill((x + k, x + k), (67 - y, 67 - y), (z, z + 4), "air")
+            s.wait(1)
+        }
+    }
+    s.wait(5)
+    s.put(40, 80, 60, "bricks")
+    let last = s.minute
+    // One stretch is lost, of any length, and the word of it comes as it ends.
+    let from = START + u32.wrap(r.below(u64(last - START)))
+    let to = from + u32.wrap(r.range(1, 40))
+    s.changes.retain(|c| c.1 < from or c.1 >= to)
+    s.moment.losses = [to]
+    var t = Teller.new(s, states)
+    var (shows, asked) = (0, 0)
+    var minute = closed
+    while minute <= opened {
+        asked += 1
+        if sent(t.at(minute, states).bytes, states).at(x + 2, 64, z + 2) == "diamond_block" { shows += 1 }
+        minute += 7
+    }
+    return (was_there, shows, asked)
+}

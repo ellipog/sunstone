@@ -1,0 +1,317 @@
+/// The main thread's side of the past: it passes on what's asked, and says when each answer goes out.
+///
+/// An answer goes out by a timetable that's set when it's asked for, one after another for each visitor. When it was
+/// ready is never seen: one that isn't there in time goes out some whole steps later. So nobody can tell how much there
+/// was to undo, which goes by what was dug under ground as well. Only what a browser has had before does it get at once,
+/// and server/had.calx says why that tells nothing.
+module server.slider
+
+import std.fs.{metadata}
+import std.http.server.{Response}
+import std.net.{Waker}
+import std.time.{Instant}
+import server.desk.{Answer, Desk, Reply, answer_of, mixed}
+import server.dimensions.{Dimension}
+import server.had.{Had}
+import server.keeper.{Keeper, key_of}
+import server.orders.{Message, OVERVIEW, Wish, Word}
+import server.record.{minute_of}
+import server.states.{States}
+import server.watch.{News}
+
+/// How long after it's asked for an answer goes out, at the least, for a near tile and for something coarser, and how
+/// far apart one visitor's answers are, in nanoseconds. They get longer on a machine that can't keep up.
+const NEAR: u64 = 120000000
+const COARSE: u64 = 240000000
+const APART: u64 = 4000000
+/// How many of the last answers it goes by whether the machine keeps up, and how many of those may be late.
+const RECENT: usize = 200
+const MOST_LATE: usize = 4
+const SLOWEST: u64 = 8
+/// How many bytes are kept for the past, for each megabyte the map may use. A third of it is for what browsers have had.
+const SHARE: usize = 393216
+/// The most answers that are looked at again at a time, after they went out at once.
+const CHECKS: usize = 256
+/// How long the history may take to open before there's taken to be none, in nanoseconds, and how long the last of it may
+/// take to be written at the end.
+const OPENS_IN: u64 = 5000000000
+const CLOSES_IN: u64 = 3000000000
+
+// An answer that's been asked for: the dimension, the level, whether it's an overview, where it is, and who asked.
+struct Slot {
+    what: (usize, usize, bool, i32, i32, String)
+    // The same with its minute as one number, and the browser that asked, or 0.
+    k: u64
+    browser: u64
+    // Whether it has gone out already, and is only looked at again.
+    is_check: bool
+    due: u64
+    step: u64
+    reply: Reply?
+}
+
+pub struct Slider {
+    out: Sender<Message>
+    words: Receiver<Word>
+    slots: Map<u32, Slot>
+    checks: usize
+    had: Had
+    // When each visitor's next answer may be begun.
+    lines: Map<String, u64>
+    // The answers that are there, by when they go out.
+    going: PriorityQueue<(u64, u32)>
+    opened: Instant
+    range: (u32, u32)?
+    // What the last hello said.
+    told: (bool, i64)
+    // How many times slower than it might everything goes, and which of the last answers were late.
+    pub pace: u64
+    lates: Deque<bool>
+    /// How many answers have gone out, and how many of them later than they should have.
+    pub count: u64
+    pub late: u64
+    /// What the owner should know.
+    pub notes: List<String>
+}
+
+impl Slider {
+    /// Begins to keep the past in `folder`. `memory` is how many megabytes the map may use, `world` the world's folder, and
+    /// `opened` what its clock counts from.
+    pub fn begin(folder: String, world: String, days: usize, megabytes: usize, threads: usize, memory: usize, states: Shared<States>, dimensions: List<Shared<Dimension>>, waker: Waker, opened: Instant) -> Slider {
+        let orders = Receiver<Message>()
+        let words = Receiver<Word>()
+        // The game writes this file as it loads the world, and never again.
+        let started = match metadata("{world}/session.lock") {
+            ok(m) => m.modified.unix_ms,
+            err(_) => 0,
+        }
+        let keeper = Keeper {
+            orders: orders.share(), back: orders.sender(), out: words.sender(), waker: waker, folder: folder.copy(), states: states.copy(), dimensions: dimensions.copy(), days: days, megabytes: megabytes, threads: threads, room: memory * SHARE / 3 * 2, started: started,
+        }
+        let out = orders.sender()
+        _ = unsafe { Thread.spawn(keeper) }
+        return Slider { out: out, words: words, slots: Map(), checks: 0, had: Had.new(memory * SHARE / 3), lines: Map(), going: PriorityQueue(), opened: opened, range: none, told: (true, 0), pace: 1, lates: Deque(), count: 0, late: 0, notes: [] }
+    }
+
+    fn clock(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.opened)
+    }
+
+    // What there is to know. None of these takes longer the more there is.
+
+    /// Takes in the body of a `/link/changes`. This is all there is to call for one.
+    pub fn changed(mut self, body: own List<u8>) {
+        self.out.send(Message.Changed(body))
+    }
+
+    /// Takes in what a `/link/hello` says, which may be the same again: whether the game's numbers for block states are the
+    /// ones the map knows, and when the game loaded the world, in milliseconds, or 0 if it doesn't say.
+    pub fn hello(mut self, knows: bool, started: i64) {
+        if self.told == (knows, started) { return }
+        self.told = (knows, started)
+        self.out.send(Message.Hello(knows, started))
+    }
+
+    /// Has the last of it written, for the program's end.
+    pub fn close(mut self) {
+        self.out.send(Message.Stop)
+        let begun = self.clock()
+        while self.clock() - begun < CLOSES_IN {
+            if let Stopped = unsafe { self.words.wait_for(CLOSES_IN) } { return }
+        }
+    }
+
+    /// Takes in what the watcher saw.
+    pub fn hear(mut self, news: News) {
+        match news {
+            Found(d) => self.out.send(Message.Found(d.copy())),
+            Saved { dimension, x, z, chunks, fresh: _, gone: _ } => self.out.send(Message.Saved(dimension, x, z, chunks.copy())),
+            Moved { dimension: _, x: _, z: _, chunks: _ } => {},
+        }
+    }
+
+    /// The answer to `/history.json`.
+    pub fn about(self) -> Response {
+        if let (from, to) = self.range { return Response.json("\{\"from\":{i64(from) * 60000},\"to\":{i64(to) * 60000}\}").with_header("Cache-Control", "no-cache") }
+        // A page that's told there's none doesn't ask again, and it's known in a moment.
+        return if self.clock() < OPENS_IN { Response.error(503).with_header("Retry-After", "1") } else { Response.error(404) }
+    }
+
+    // Asking.
+
+    /// Asks for a tile of `level`, or an overview, as it was at a time in milliseconds. `turn` gives the answer, unless it's
+    /// one that `browser` has had lately. 0 is a browser that nobody knows.
+    pub fn ask(mut self, desk: Desk, d: usize, level: usize, overview: bool, x: i32, z: i32, at: i64, asker: u32, client: String, browser: u64) -> Reply? {
+        let now = self.clock()
+        let kind = if overview { OVERVIEW } else { level }
+        let k = mixed(key_of(kind, d, x, z), u64(minute_of(at)))
+        var slot = Slot { what: (d, level, overview, x, z, client.copy()), k: k, browser: browser, is_check: true, due: now, step: 0, reply: none }
+        if let a = self.had.again(browser, k, now) {
+            if self.checks < CHECKS and self.had.is_due(k, now) {
+                self.checks += 1
+                self.slots.insert(asker, slot)
+                self.wish(desk, asker, (d, kind, x, z), at)
+            }
+            return some(Reply.Kept(a))
+        }
+        let begin = now.max(self.lines.get(client) ?? 0)
+        if self.lines.len() > 10000 { self.lines.clear() }
+        self.lines.insert(client.copy(), begin + APART * self.pace)
+        let step = (if kind == 0 { NEAR } else { COARSE }) * self.pace
+        slot.is_check = false
+        slot.due = begin + step
+        slot.step = step
+        self.slots.insert(asker, slot)
+        self.wish(desk, asker, (d, kind, x, z), at)
+        return none
+    }
+
+    fn wish(mut self, desk: Desk, asker: u32, what: (usize, usize, i32, i32), at: i64) {
+        let (d, kind, x, z) = what
+        self.out.send(Message.Ask(Wish { id: asker, dimension: d, kind: kind, x: x, z: z, at: at, parts: if kind == 0 { List<Shared<List<u8>>?>() } else { desk.known_parts(d, kind, x, z) } }))
+    }
+
+    /// Takes an answer of the desk's if it stands for one of the past, and says whether it does. It goes out when it's time.
+    pub fn holds(mut self, asker: u32, reply: Reply) -> bool {
+        if not self.slots.contains(asker) { return false }
+        self.ready(asker, reply.copy())
+        return true
+    }
+
+    /// Lets go of something nobody wants any more.
+    pub fn forget(mut self, asker: u32) {
+        if self.slots.remove(asker) != none { self.out.send(Message.Drop(asker)) }
+    }
+
+    // Takes down an answer until it's time.
+    fn ready(mut self, asker: u32, reply: own Reply) {
+        let now = self.clock()
+        var due: u64 = 0
+        var is_late = false
+        var checked: u64? = none
+        if let s = self.slots.find(asker) {
+            if s.is_check { checked = some(s.k) }
+        }
+        if let k = checked {
+            self.checks -= 1
+            _ = self.slots.remove(asker)
+            if let a = answer_in(reply) { self.had.renew(k, a, now) }
+            return
+        }
+        if let s = mut self.slots.find(asker) {
+            if now > s.due {
+                is_late = true
+                s.due += (now - s.due + s.step - 1) / s.step * s.step
+            }
+            due = s.due
+            s.reply = some(reply)
+        } else {
+            return
+        }
+        self.going.push((due, asker))
+        self.count += 1
+        if is_late { self.late += 1 }
+        self.lates.push_last(is_late)
+        if self.lates.len() <= RECENT { return }
+        _ = self.lates.pop_first()
+        var n: usize = 0
+        for l in self.lates { if l { n += 1 } }
+        if n > MOST_LATE and self.pace < SLOWEST {
+            self.pace *= 2
+            self.lates.clear()
+        } else if n == 0 and self.pace > 1 {
+            self.pace /= 2
+            self.lates.clear()
+        }
+    }
+
+    /// Takes in what the keeper says, has the desk answer where it was as it is now, and gives those whose time has come.
+    pub fn turn(mut self, desk: mut Desk) -> List<(u32, Reply)> {
+        for id in self.listen() {
+            var known: Reply? = none
+            if let s = self.slots.find(id) { known = desk.ask(s.what.0, s.what.1, s.what.2, s.what.3, s.what.4, id, s.what.5) }
+            let reply = known else continue
+            // It didn't go in line there, so it's counted here.
+            if let Kept(a) = reply { desk.count(a.value) }
+            self.ready(id, match reply {
+                Kept(a) => Reply.Ready(a.copy()),
+                _ => reply.copy(),
+            })
+        }
+        var out: List<(u32, Reply)> = []
+        while let one = self.take() { out.push(one) }
+        self.had.rest(self.clock())
+        return out
+    }
+
+    // Takes in what the keeper says. Those it gives were as they are now.
+    fn listen(mut self) -> List<u32> {
+        var out: List<u32> = []
+        while let w = self.words.next() {
+            match w {
+                Range(from, to) => self.range = some((from, to)),
+                Then(id, body, raw) => self.ready(id, Reply.Ready(answer_of(body, raw))),
+                AsNow(id) => {
+                    if self.slots.contains(id) { out.push(id) }
+                },
+                Later(id) => self.ready(id, Reply.Later),
+                Failed(id) => self.ready(id, Reply.Failed),
+                Say(text) => self.notes.push(text),
+                Stopped => {},
+            }
+        }
+        return out
+    }
+
+    // The next answer whose time has come.
+    fn take(mut self) -> (u32, Reply)? {
+        let now = self.clock()
+        while let (due, asker) = self.going.peek() {
+            if due > now { return none }
+            _ = self.going.pop()
+            var s = self.slots.remove(asker) else continue
+            let r = s.reply.take() else continue
+            if let a = answer_in(r) { self.had.went(s.browser, s.k, a, now) }
+            return some((asker, r))
+        }
+        return none
+    }
+
+    /// When the next one goes out, by its clock, or never.
+    pub fn wakes_at(self) -> u64 {
+        let (due, _) = self.going.peek() else return u64.MAX
+        return due
+    }
+
+    /// How many milliseconds to wait before calling `turn` again.
+    ///
+    /// A system that saves power ends a long wait late, by more the longer it is. Then an answer that was ready early would
+    /// go out later than one that was ready just in time. So it's a good half of what's left, again and again, and the last
+    /// of it is always as short.
+    pub fn patience(self) -> i64 {
+        let (due, now) = (self.wakes_at(), self.clock())
+        if due <= now { return 0 }
+        return i64.wrap((due - now).min(1000000000) / 8 * 5 / 1000000).max(1)
+    }
+}
+
+// The answer in a reply, if it's one that's worth keeping.
+fn answer_in(reply: Reply) -> Shared<Answer>? {
+    return match reply {
+        Ready(a) => some(a.copy()),
+        Kept(a) => some(a.copy()),
+        _ => none,
+    }
+}
+
+/// The time a request asks for by `at=MS` in its query, in milliseconds, or nothing for now. If that can't be had, the
+/// error is what to answer.
+pub fn time_in(query: String, has_past: bool) -> i64? ! Response {
+    for part in query.split("&") {
+        if not part.starts_with("at=") { continue }
+        let at = i64.parse(part[3..]) else fail Response.error(400, "The time after at= is in milliseconds.")
+        if not has_past { fail Response.error(404) }
+        return some(at)
+    }
+    return none
+}

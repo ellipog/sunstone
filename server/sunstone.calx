@@ -30,9 +30,11 @@ import server.levels.{COARSEST}
 import server.link.{LARGEST, Link, Stage, Step, beside}
 import server.preview.{Previews}
 import server.ready.{make_ready}
+import server.record.{leave_gap}
 import server.mobs.{Pretenders}
 import server.settings.{Settings}
 import server.shapes.{Outfits, Tailor}
+import server.slider.{Slider, time_in}
 import server.start.{PAUSES, find_jar, wait_until_ready, will_fetch}
 import server.states.{States, load_states}
 import server.store.{mark_of}
@@ -54,6 +56,9 @@ const BACK_SOON: f64 = 60.0
 /// client and all of them together may have open.
 const LISTED: usize = 1024
 const AT_ONCE: usize = 16
+/// The same for a list of the past, whose answers go out by a timetable. The more are begun ahead of their time, the
+/// fewer are late.
+const AHEAD_OF_TIME: usize = 48
 const EACH_LISTS: usize = 4
 const ALL_LISTS: usize = 500
 /// After how many seconds without reading anything a client that asked for a list is let go.
@@ -113,6 +118,11 @@ struct Args {
     no_previews: bool
     /// Print how much is kept in memory every ten seconds.
     report: bool
+    /// Keep the past in this folder, which only this user may read, and show it. With --linked the settings say so.
+    history: String?
+    /// For how many days the past is kept, and how many megabytes of it at most. The oldest goes first.
+    history_days: usize = 365
+    history_megabytes: usize = 2048
     /// The folder with blocks.json, `data` unless it's given.
     data: String?
     /// The folder with the built web page, `web/dist` unless it's given.
@@ -158,6 +168,7 @@ struct Peek {
     count: usize
     making: usize
     item: Item
+    at: i64?
     moved_at: Instant
 }
 
@@ -167,6 +178,8 @@ struct Batch {
     client: String
     browser: u64
     items: List<Item>
+    // The time it's asked for as it was at, in milliseconds, if it's the past.
+    at: i64?
     // The next to ask for, and those that are being made: whom the desk answers, and which it is.
     next: usize
     out: List<(u32, usize)>
@@ -222,6 +235,8 @@ struct Site {
     left_at: Instant
     // The game this map belongs to, if it's one's.
     link: Link?
+    // What keeps the past, if it's kept.
+    slider: Slider?
 }
 
 // What's made of the jar and the world before anyone can be served.
@@ -308,6 +323,11 @@ fn begin(args: mut Args, folder: String) -> (Server, Link, Prepared) ! Error {
     args.no_previews = args.no_previews or not s.previews
     args.threads = s.threads
     args.memory = some(s.memory)
+    let history = path.join(folder, "history")
+    if not s.history { leave_gap(history) }
+    args.history = if s.history { some(history) } else { none }
+    args.history_days = s.history_days
+    args.history_megabytes = s.history_megabytes
     // Calcite says who's asking, and nobody else reaches this port from outside.
     args.behind_proxy = true
     if args.data == none { args.data = some(path.join(beside(), "data")) }
@@ -434,10 +454,14 @@ fn main() ! Error {
         server: server, desk: Desk.new(dimensions, finished, room), web: web, name: name, spawn: spawn,
         about: fixed("application/json", []), front: front, previews: previews,
         behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: Map(), going: PriorityQueue(), held_bytes: 0, alarm: times.sender(), rings_at: 0, batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, names: Random.system(), listeners: [], events: Deque(), event_count: 0,
-        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link,
+        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link, slider: none,
     }
     site.desk.readers = threads
     _ = unsafe { Thread.spawn(Alarm { times: times, waker: try site.server.waker(), opened: site.desk.opened }) }
+    // By the desk's clock, so that the alarm can go off for it.
+    if let folder = args.history.copy() {
+        site.slider = some(Slider.begin(folder, args.world, args.history_days, args.history_megabytes, threads, args.memory ?? MEMORY, states, dimensions, try site.server.waker(), site.desk.opened))
+    }
     site.retell()
     println("Sunstone: {site.server.url()}  ({args.world})")
     if not is_file(path.join(site.web, "index.html")) { println("There's no page in {site.web}, so visitors see nothing yet. Build it with `bun run build` in web/, or give its folder with --web.") }
@@ -480,8 +504,10 @@ fn main() ! Error {
         }
         while let p = players.next() { site.send("event: players\ndata: {p}\n\n") }
         while let n = news.next() {
+            if let s = mut site.slider { s.hear(n) }
             site.desk.hear(n)
         }
+        site.slide()
         site.feed()
         site.show_previews()
         if site.desk.has_news {
@@ -522,6 +548,7 @@ fn main() ! Error {
             reported = at
             let (chunks, parts, answers) = site.desk.weights()
             eprintln("kept: {chunks >> 10} KB of chunks, {parts >> 10} KB of parts, {answers >> 10} KB of answers")
+            if let s = site.slider { eprintln("of the past: {s.count} answers, {s.late} of them later than their time, {s.pace} times slower than it might go") }
         }
     }
 }
@@ -592,6 +619,8 @@ impl Site {
             self.give(req, client, res)
         } else if req.path == "/events" {
             self.listen(req, client)
+        } else if req.path == "/history.json" {
+            self.server.respond(req, if let s = self.slider { s.about() } else { Response.error(404) })
         } else if parts.len() > 1 and (parts[1] == "tile" or parts[1] == "overview" or parts[1] == "entities") {
             self.make(req, client, parts)
         } else if parts.len() > 2 and (parts[1] == "at" or parts[1] == "preview") {
@@ -679,11 +708,25 @@ impl Site {
             self.server.respond(req, busy())
             return
         }
+        // Mobs of the past aren't kept.
+        let at = match time_in(req.query, self.slider != none and not mobs) {
+            ok(t) => t,
+            err(res) => {
+                self.server.respond(req, res)
+                return
+            },
+        }
         let id = self.next_id
         self.next_id = self.next_id.wrapping_add(1)
         self.waits.insert(client.copy(), waits + 1)
         self.waiting.insert(id, Asker { who: Waiting.Alone(req, client.copy()), asked: self.desk.clock() })
         let browser = browser_of(self.waiting[id].who)
+        if let ms = at {
+            var had: Reply? = none
+            if let s = mut self.slider { had = s.ask(self.desk, usize.wrap(d), usize.wrap(level), overview, i32.wrap(x), i32.wrap(z), ms, id, client, browser) }
+            if let r = had { self.reply(id, r) }
+            return
+        }
         if let r = self.desk.ask_in_turn(usize.wrap(d), if mobs { usize.wrap(MOBS) } else { usize.wrap(level) }, overview, i32.wrap(x), i32.wrap(z), id, client, browser) { self.reply(id, r) }
     }
 
@@ -715,6 +758,22 @@ impl Site {
         return res.with_header(String("Set-Cookie"), "{VISIT}{self.names.next_u64():016x}{self.names.next_u64():016x}; Path=/; HttpOnly; SameSite=Strict")
     }
 
+    // Goes on with the past, and sends what's been asked of it once it's time.
+    fn slide(mut self) {
+        var due: List<(u32, Reply)> = []
+        if let s = mut self.slider {
+            // What has come is handed on at once: whatever's still here when the program is asked to stop is lost.
+            if let l = mut self.link {
+                s.hello(l.knows_states(), l.started)
+                for b in l.changes { s.changed(b.copy()) }
+                l.changes.clear()
+            }
+            due = s.turn(mut self.desk)
+            while let note = s.notes.pop() { if let l = mut self.link { l.tell(note) } else { eprintln(note) } }
+        }
+        for (id, reply) in due { self.reply(id, reply) }
+    }
+
     // Sends what someone's waited for.
     fn reply(mut self, asker: u32, reply: Reply) {
         let a = self.waiting.remove(asker) else {
@@ -741,6 +800,8 @@ impl Site {
     // Puts what's had its turn by until its beat.
     fn hold(mut self) {
         while let d = self.desk.due.pop() {
+            // One of today's that stands for one of the past goes by the past's own timetable.
+            if let s = mut self.slider { if s.holds(d.asker, d.reply) { continue } }
             // What nobody waits for any more is dropped once its beat comes.
             var asked: u64 = 0
             if let a = self.waiting.find(d.asker) { asked = a.asked }
@@ -758,6 +819,7 @@ impl Site {
     fn patience(mut self) -> i64 {
         var at = self.desk.wakes_at().min(self.previews.wakes_at())
         if let (first, _) = self.going.peek() { at = at.min(first) }
+        if let s = self.slider { at = at.min(s.wakes_at()) }
         let now = self.desk.clock()
         if at <= now { return 0 }
         if at != u64.MAX and (at < self.rings_at or self.rings_at <= now) {
@@ -813,6 +875,13 @@ impl Site {
                 return
             },
         }
+        let at = match time_in(req.query, self.slider != none) {
+            ok(t) => t,
+            err(res) => {
+                self.server.respond(req, res)
+                return
+            },
+        }
         var open: usize = 0
         for (_, b) in self.batches {
             if b.client == client { open += 1 }
@@ -826,14 +895,14 @@ impl Site {
         let stream = self.server.respond_stream(req, res)
         if not self.server.body_open(stream) { return }
         self.batch_count += 1
-        self.batches.insert(self.batch_count, Batch { stream: stream, client: client, browser: browser, items: items, next: 0, out: [], moved_at: unsafe { Instant.now() } })
+        self.batches.insert(self.batch_count, Batch { stream: stream, client: client, browser: browser, items: items, at: at, next: 0, out: [], moved_at: unsafe { Instant.now() } })
     }
 
     // How far a list has come.
     fn peek(self, number: u64) -> Peek? {
         let b = self.batches.find(number) else { return none }
         let item = if b.next < b.items.len() { b.items[b.next].copy() } else { Item { d: 0, level: 0, x: 0, z: 0, tag: String() } }
-        return some(Peek { stream: b.stream, client: b.client.copy(), browser: b.browser, next: b.next, count: b.items.len(), making: b.out.len(), item: item, moved_at: b.moved_at })
+        return some(Peek { stream: b.stream, client: b.client.copy(), browser: b.browser, next: b.next, count: b.items.len(), making: b.out.len(), item: item, at: b.at, moved_at: b.moved_at })
     }
 
     // Goes on with every list, as far as its client reads and its limit allows.
@@ -862,7 +931,7 @@ impl Site {
             let (client, item) = (p.client.copy(), p.item.copy())
             if let mine = mut self.batches.find(number) { mine.moved_at = now }
             let waits = self.waits.get(client) ?? 0
-            if next == count or making >= AT_ONCE or waits >= EACH_WAITS or self.waiting.len() >= ALL_WAIT { return }
+            if next == count or making >= (if p.at == none { AT_ONCE } else { AHEAD_OF_TIME }) or waits >= EACH_WAITS or self.waiting.len() >= ALL_WAIT { return }
             if let mine = mut self.batches.find(number) { mine.next += 1 }
             if item.d < 0 or item.d >= i64.wrap(self.desk.dimensions()) or item.level < 0 or item.level > i64.wrap(COARSEST) + 1 {
                 self.send_record(number, next, 404, 0, [])
@@ -878,7 +947,11 @@ impl Site {
             self.waiting.insert(id, Asker { who: Waiting.Listed(number, next), asked: self.desk.clock() })
             self.waits.insert(client.copy(), waits + 1)
             if let mine = mut self.batches.find(number) { mine.out.push((id, next)) }
-            if let r = self.desk.ask_in_turn(usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), id, client, p.browser, true) { self.reply(id, r) }
+            if let ms = p.at {
+                var had: Reply? = none
+                if let s = mut self.slider { had = s.ask(self.desk, usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), ms, id, client, p.browser) }
+                if let r = had { self.reply(id, r) }
+            } else if let r = self.desk.ask_in_turn(usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), id, client, p.browser, true) { self.reply(id, r) }
         }
     }
 
@@ -927,6 +1000,7 @@ impl Site {
         for (asker, i) in b.out {
             _ = self.waiting.remove(asker)
             self.waits_less(b.client)
+            if let s = mut self.slider { s.forget(asker) }
             let item = b.items[i].copy()
             let (level, overview) = kind_of(item)
             self.desk.forget(usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), asker)
@@ -1041,10 +1115,11 @@ impl Site {
         var is_over = false
         if let l = mut self.link {
             is_over = l.tick()
-            // Whoever writes down the past takes them from here first.
+            // `slide` has taken them, if the past is kept.
             l.changes.clear()
         }
         if not is_over { return }
+        if let s = mut self.slider { s.close() }
         if let l = mut self.link { l.close(self.server.port) }
         exit(0)
     }

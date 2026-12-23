@@ -1,0 +1,140 @@
+/// What the threads that keep and make the past say to each other and to the main thread.
+module server.orders
+
+import server.chunk.{Chunk}
+import server.dimensions.{Dimension}
+import server.ledger.{Book, Change}
+import server.past.{Moment}
+import server.record.{Bound}
+
+/// What the keeper is told and asked.
+pub enum Message {
+    /// Whether the game's numbers for block states are the table's, and when it loaded the world, in milliseconds.
+    Hello(bool, i64)
+    /// The body of a `/link/changes`.
+    Changed(List<u8>)
+    /// Chunks of a region were saved: the dimension's number, the region, and their places in it.
+    Saved(usize, i32, i32, List<u16>)
+    /// There's one more dimension, which goes last.
+    Found(Shared<Dimension>)
+    Ask(Wish)
+    /// Somebody doesn't want it any more.
+    Drop(u32)
+    Made(Fetched)
+    Bound(Bound)
+    /// The program ends.
+    Stop
+}
+
+/// Something of the past that somebody wants.
+pub struct Wish {
+    pub id: u32
+    pub dimension: usize
+    /// Its level, or `OVERVIEW`.
+    pub kind: usize
+    pub x: i32
+    pub z: i32
+    /// The time in milliseconds.
+    pub at: i64
+    /// For a coarser tile or an overview, the parts of today's that are known, in the order it takes them.
+    pub parts: List<Shared<List<u8>>?>
+}
+
+/// The kind of a region's overview. The kinds under it are the levels.
+pub const OVERVIEW: usize = 4
+
+/// What the keeper says.
+pub enum Word {
+    /// The history goes from the start of one minute to the start of another.
+    Range(u32, u32)
+    /// It was so: the answer packed with gzip, and how long it is unpacked.
+    Then(u32, List<u8>, usize)
+    /// It was as it is now.
+    AsNow(u32)
+    Later(u32)
+    Failed(u32)
+    Say(String)
+    /// All of it is written.
+    Stopped
+}
+
+/// What a historian is to make.
+pub enum Want {
+    /// A tile as it was, or as it is now for a moment at the end of time.
+    Tile(Moment)
+    /// The tile of a coarser level, or a region's overview, of parts that are known.
+    Level(usize)
+    Overview
+    /// Nothing: how many places of a tile are as the changes to them left them. What was changed before this minute the
+    /// game had on the disk when it loaded the world.
+    Check(u32)
+}
+
+/// A tile's key in the record, and its changes that aren't in a book yet.
+pub struct Trail {
+    pub key: u64
+    pub recent: List<Change>
+}
+
+/// The changes of one tile that may matter, packed: how many there are, the minute of the first, and where the tile is
+/// from the one in the middle.
+pub struct Sifted {
+    pub dx: i32
+    pub dz: i32
+    pub count: usize
+    pub first: u32
+    pub packed: List<u8>
+    /// How many places they're at, and what each of those covers, packed as well.
+    pub places: usize
+    pub hides: List<u8>
+}
+
+/// All nine of them, and a mark of the chunks they were sifted by. They're of no use with any others: what covers
+/// something now may not have then.
+pub struct Sieve {
+    pub mark: u64
+    pub tiles: List<Sifted>
+}
+
+pub struct Errand {
+    pub id: u32
+    pub want: Want
+    pub dimension: Shared<Dimension>
+    pub x: i32
+    pub z: i32
+    pub chunks: List<Shared<Chunk>?>
+    /// The changes at places that are sent today, of the tile and of the eight around it, if they've been looked for.
+    pub sifted: Shared<Sieve>?
+    /// Otherwise where to look: those nine tiles, row by row from the north-west, and the books that have any of them.
+    pub trails: List<Trail>
+    pub books: List<Shared<Book>>
+    pub parts: List<Shared<List<u8>>?>
+}
+
+/// What came of it.
+pub struct Fetched {
+    pub id: u32
+    /// Whether it's the same as it is now, and the minutes that's so for: from the first up to the second.
+    pub same: bool
+    pub from: u32
+    pub to: u32
+    /// The answer, packed with gzip, if it isn't the same.
+    pub body: List<u8>
+    pub raw: usize
+    /// A tile's summaries for the three levels, and its patch.
+    pub parts: List<Shared<List<u8>>>
+    pub chunks: List<(i32, i32, Shared<Chunk>)>
+    /// The changes it found at places that are sent today, if it looked for them.
+    pub sifted: Shared<Sieve>?
+    /// A book is no longer there, as it's become part of another, or `sifted` was of other chunks. It has to be asked for
+    /// again.
+    pub moved: bool
+    /// For a check, how many places are as they were left, how many aren't, and when the first of those was last changed.
+    pub fits: u32
+    pub odd: u32
+    pub odd_since: u32
+    /// A chunk couldn't be read just now, or a mistake in the server stopped it.
+    pub torn: bool
+    pub failed: bool
+    pub notes: List<String>
+}

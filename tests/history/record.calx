@@ -1,0 +1,471 @@
+/// The record of changes through crashes, full disks, limits, odd clocks and new versions of the game. From the project's
+/// folder:
+///
+///     calx test tests/history/record.calx --release
+module tests.history.record
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le, put_u64_le}
+import std.fs.{copy, exists, is_file, list, make_dir, metadata, read, read_text, remove_dir, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.random.{Random}
+import server.ledger.{Change, Pages, place_in, tile_key}
+import server.record.{Bound, Record, bind_one, leave_gap, minute_of}
+import server.states.{States, load_states, read_states}
+
+const T: i64 = 1800000000000
+const OVER: str = "minecraft:overworld"
+
+fn table() -> Shared<States> {
+    return Shared(load_states("data/blocks.json")!)
+}
+
+fn body(dimension: str, time: i64, all: List<(i32, i32, i32, u32, u32)>) -> List<u8> {
+    var b: List<u8> = [1, u8.wrap(dimension.len())]
+    b.extend(dimension.to_bytes())
+    put_i64_le(mut b, time)
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for (x, y, z, before, after) in all {
+        put_i32_le(mut b, x)
+        put_i32_le(mut b, y)
+        put_i32_le(mut b, z)
+        put_u32_le(mut b, before)
+        put_u32_le(mut b, after)
+    }
+    return b
+}
+
+fn lost(dimension: str, time: i64, count: u64) -> List<u8> {
+    var b: List<u8> = [2, u8.wrap(dimension.len())]
+    b.extend(dimension.to_bytes())
+    put_i64_le(mut b, time)
+    put_u64_le(mut b, count)
+    return b
+}
+
+fn open(folder: String, states: Shared<States>, now: i64 = T) -> Record {
+    return Record.open(folder, states, 365, 100, now)!
+}
+
+// All that's known of a tile, in order, as a reader would put it together.
+fn all_of(r: Record, dimension: str, x: i32, z: i32) -> List<Change> {
+    var out: List<Change> = []
+    let d = r.dimensions.position(|n| n == dimension) else return out
+    let key = tile_key(d, x, z)
+    for b in r.books {
+        if not b.value.has(key) { continue }
+        var p = Pages.open(b.value)!
+        out.extend(p.changes(b.value, key)!)
+        p.close()
+    }
+    out.extend(r.recent(key))
+    out.retain(|c| c.before != c.after)
+    out.sort_by_key(|c| c.place)
+    return out
+}
+
+fn bind_all(r: mut Record, states: States) {
+    let b = r.bind_now() else return
+    assert(r.bound(bind_one(b, states)) == none)
+}
+
+@test
+fn what_is_told_is_found_again() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = open(dir, states)
+    // A block that's put, turned and taken within a minute comes to nothing, and one that's put and replaced to one change.
+    _ = r.take(body(OVER, T, [(1, 64, 1, 0, 1), (1, 64, 1, 1, 14), (1, 64, 1, 14, 0), (2, 64, 1, 0, 1)]), 0)
+    _ = r.take(body(OVER, T + 5000, [(2, 64, 1, 1, 14), (-1, 64, -1, 0, 1)]), 0)
+    _ = r.take(body(OVER, T + 65000, [(2, 64, 1, 14, 0)]), 0)
+    let m = minute_of(T)
+    let want: List<Change> = [Change { place: place_in(2, 64, 1), minute: m, before: 0, after: 14 }, Change { place: place_in(2, 64, 1), minute: m + 1, before: 14, after: 0 }]
+    for round in 0..4 {
+        assert(all_of(r, OVER, 0, 0) == want, "{round}: {all_of(r, OVER, 0, 0)}")
+        assert(all_of(r, OVER, -1, -1).len() == 1)
+        if round == 1 { bind_all(mut r, states.value) }
+        r.close()
+        r = open(dir, states)
+    }
+    r.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn two_programs_never_write_the_same_history() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = open(dir, states)
+    assert(match Record.open(dir, states, 1, 1, T) { ok(_) => false, err(_) => true })
+    r.close()
+    var again = open(dir, states)
+    again.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn bodies_that_are_not_ones_change_nothing() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = open(dir, states)
+    var random = Random.new(3)
+    let good = body(OVER, T, [(1, 64, 1, 0, 1), (2, 64, 1, 0, 1)])
+    for i in 0..good.len() { assert(r.take(good[..i], 0).is_empty()) }
+    for _ in 0..2000 {
+        var b = good.copy()
+        for _ in 0..random.range(1, 5) { b[random.index(22)] = u8.wrap(random.next_u32()) }
+        _ = r.take(b, 0)
+    }
+    r.flush()
+    // Whatever that came to, it still opens.
+    r.close()
+    var again = open(dir, states)
+    again.close()
+    remove_dir_all(dir)!
+}
+
+// Some hours of changes that follow from each other, in bodies of a few.
+struct Day {
+    bodies: List<List<u8>>
+    r: Random
+    now: Map<(i32, i32, i32), u32>
+    time: i64
+}
+
+fn some_day(seed: u64, count: usize) -> Day {
+    var d = Day { bodies: [], r: Random.new(seed), now: Map(), time: T }
+    for _ in 0..count { d.go_on() }
+    return d
+}
+
+impl Day {
+    fn go_on(mut self) {
+        var all: List<(i32, i32, i32, u32, u32)> = []
+        for _ in 0..self.r.range(1, 12) {
+            let at = (i32.wrap(self.r.range(-20, 20)), i32.wrap(self.r.range(60, 66)), i32.wrap(self.r.range(-20, 20)))
+            let was = self.now.get(at) ?? 0
+            let is = u32.wrap(self.r.below(30))
+            self.now.insert(at, is)
+            all.push((at.0, at.1, at.2, was, is))
+        }
+        self.bodies.push(body(OVER, self.time, all))
+        self.time += self.r.range(100, 40000)
+    }
+}
+
+@test
+fn a_crash_at_any_moment_loses_the_last_frame_at_most() {
+    let states = table()
+    let dir = temp_dir()!
+    let day = some_day(5, 60)
+    var r = open(dir, states)
+    // What there is after each flush, and how long the journal is then.
+    var after: List<(u64, List<Change>)> = [(8, [])]
+    for (i, b) in day.bodies.enumerate() {
+        _ = r.take(b, 0)
+        if i % 3 == 0 {
+            r.flush()
+            after.push((metadata("{dir}/journal-000001")!.size, all_of(r, OVER, 0, 0)))
+        }
+    }
+    let whole = read("{dir}/journal-000001")!
+    let crash = temp_dir()!
+    copy("{dir}/about.json", "{crash}/about.json")!
+    // The program stopped while it wrote, at any byte.
+    for cut in 0..whole.len() {
+        if cut % 7 != 0 and not after.any(|a| a.0 == u64(cut) or a.0 == u64(cut) + 1) { continue }
+        write("{crash}/journal-000001", whole[..cut])!
+        for name in list(crash)! {
+            if name.starts_with("journal-") and name != "journal-000001" { remove_file("{crash}/{name}")! }
+        }
+        var c = open(crash, states)
+        var want: List<Change> = []
+        for (size, all) in after { if size <= u64(cut) { want = all.copy() } }
+        assert(all_of(c, OVER, 0, 0) == want, "cut at {cut}")
+        c.close()
+    }
+    r.close()
+    remove_dir_all(dir)!
+    remove_dir_all(crash)!
+}
+
+@test
+fn a_crash_while_a_book_is_bound_loses_nothing() {
+    let states = table()
+    let dir = temp_dir()!
+    var day = some_day(6, 200)
+    var r = open(dir, states)
+    for b in day.bodies { _ = r.take(b, 0) }
+    bind_all(mut r, states.value)
+    let first = list(dir)!.filter(|n| n.starts_with("book-"))
+    for _ in 0..100 { day.go_on() }
+    for b in day.bodies[200..] { _ = r.take(b, 0) }
+    let want = all_of(r, OVER, 0, 0)
+    r.flush()
+    // Every file there is before, and every one there is after. Whichever of the moves had been made, it's all there once.
+    let before = temp_dir()!
+    for n in list(dir)! { copy("{dir}/{n}", "{before}/{n}")! }
+    bind_all(mut r, states.value)
+    let new = list(dir)!.filter(|n| n.starts_with("book-"))
+    assert(first.len() == 1 and new.len() == 1 and first != new)
+    for stage in 0..4 {
+        let at = temp_dir()!
+        for n in list(before)! { copy("{before}/{n}", "{at}/{n}")! }
+        let book = read("{dir}/{new[0]}")!
+        if stage == 0 { write("{at}/{new[0]}.part", book[..book.len() / 2])! } else { copy("{dir}/{new[0]}", "{at}/{new[0]}")! }
+        // The journal is gone and the old book isn't yet, or the other way round.
+        if stage == 2 { remove_file("{at}/{first[0]}")! }
+        if stage == 3 { for n in list(at)! { if n.starts_with("journal-") { remove_file("{at}/{n}")! } } }
+        var c = open(at, states)
+        assert(all_of(c, OVER, 0, 0) == want, "stage {stage}")
+        assert(not list(at)!.any(|n| n.ends_with(".part")))
+        c.close()
+        remove_dir_all(at)!
+    }
+    r.close()
+    remove_dir_all(dir)!
+    remove_dir_all(before)!
+}
+
+@test
+fn what_can_not_be_written_is_kept_until_it_can() {
+    let states = table()
+    let dir = temp_dir()!
+    let day = some_day(7, 90)
+    var r = open(dir, states)
+    for b in day.bodies[..30] { _ = r.take(b, 0) }
+    r.flush()
+    // Nothing can be written where these are.
+    for n in 2..40 { make_dir("{dir}/journal-{n:06}")! }
+    assert(r.take_notes().is_empty())
+    var b = r.bind_now()
+    assert(b != none)
+    for more in day.bodies[30..60] {
+        _ = r.take(more, 0)
+        r.flush()
+    }
+    assert(r.take_notes().any(|n| n.contains("can't be written")))
+    for n in 2..40 { remove_dir("{dir}/journal-{n:06}")! }
+    for more in day.bodies[60..] { _ = r.take(more, 0) }
+    r.flush()
+    assert(r.take_notes().any(|n| n.contains("nothing of it is lost")))
+    if let one = b.take() { assert(r.bound(bind_one(one, states.value)) == none) }
+    let want = all_of(r, OVER, 0, 0)
+    r.close()
+    var again = open(dir, states)
+    assert(all_of(again, OVER, 0, 0) == want)
+    again.close()
+    // And it's what there would have been without any of that.
+    let other = temp_dir()!
+    var o = open(other, states)
+    for one in day.bodies { _ = o.take(one, 0) }
+    assert(all_of(o, OVER, 0, 0) == want)
+    o.close()
+    remove_dir_all(dir)!
+    remove_dir_all(other)!
+}
+
+@test
+fn a_binding_that_fails_is_tried_again() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = open(dir, states)
+    for b in some_day(8, 40).bodies { _ = r.take(b, 0) }
+    let want = all_of(r, OVER, 0, 0)
+    _ = r.bind_now()
+    let again = r.bound(Bound.Failed("no room")) else panic("it isn't tried again")
+    assert(all_of(r, OVER, 0, 0) == want)
+    assert(r.bound(bind_one(again, states.value)) == none)
+    assert(all_of(r, OVER, 0, 0) == want and r.books.len() == 1)
+    r.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn the_oldest_goes_first() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = Record.open(dir, states, 5, 100, T)!
+    let begun = r.from
+    for d in 0i64..12 {
+        _ = r.take(body(OVER, T + d * 86400000, [(1, 64, i32.wrap(d), 0, 1)]), 0)
+        bind_all(mut r, states.value)
+    }
+    assert(r.books.len() == 12 and not r.cut and r.from == begun)
+    let now = T + 12 * 86400000
+    // No more than one in an hour, so that a clock that's wrong for a moment doesn't cost all of it.
+    r.tidy_up(now)
+    r.tidy_up(now)
+    r.tidy_up(now + 60000)
+    assert(r.books.len() == 11 and r.cut and r.from > begun)
+    for h in 1i64..30 { r.tidy_up(now + h * 3700000) }
+    // It's a little over 13 days now, so those of day 9 to 11 are left.
+    assert(r.books.len() == 3, "{r.books.len()} books")
+    let from = r.from
+    r.close()
+    r = Record.open(dir, states, 5, 100, now)!
+    assert(r.from == from and r.cut and r.books.len() == 3)
+    r.close()
+    // By how much there is. The last book always stays.
+    var random = Random.new(1)
+    var small = Record.open(dir, states, 365, 1, now)!
+    for d in 20i64..60 {
+        for _ in 0..12 {
+            var all: List<(i32, i32, i32, u32, u32)> = []
+            for _ in 0..4000 { all.push((i32.wrap(random.below(4000)), i32.wrap(random.below(200)), i32.wrap(random.below(4000)), u32.wrap(random.below(9000)), u32.wrap(random.below(9000)))) }
+            _ = small.take(body(OVER, T + d * 86400000, all), 0)
+        }
+        bind_all(mut small, states.value)
+        assert(small.size() <= 1 << 20 or small.books.len() == 1, "{small.size()} bytes in {small.books.len()} books")
+    }
+    small.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_clock_that_jumps_never_mixes_up_what_came_first() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = open(dir, states)
+    let m = minute_of(T)
+    _ = r.take(body(OVER, T, [(1, 64, 1, 0, 1)]), 0)
+    // A little back counts as now.
+    _ = r.take(body(OVER, T - 100000, [(1, 64, 1, 1, 14)]), 1000)
+    // An hour ahead by mistake, and back again.
+    _ = r.take(body(OVER, T + 3600000, [(1, 64, 1, 14, 5)]), 60000)
+    bind_all(mut r, states.value)
+    _ = r.take(body(OVER, T + 120000, [(1, 64, 1, 5, 6)]), 120000)
+    assert(r.range(T + 120000).1 == m + 60)
+    // It's believed once it's been so for half an hour.
+    _ = r.take(body(OVER, T + 1980000, [(1, 64, 1, 6, 7)]), 1980000)
+    assert(r.last == m + 33, "{r.last - m}")
+    _ = r.take(body(OVER, T + 2100000, [(1, 64, 1, 7, 8)]), 2100000)
+    // In the order they were made, none after the one that follows it, and none later than now.
+    for round in 0..3 {
+        let all = all_of(r, OVER, 0, 0)
+        for k in 1..all.len() { assert(all[k - 1].after == all[k].before and all[k - 1].minute <= all[k].minute, "{all}") }
+        assert(all[all.len() - 1].minute == m + 35 and all[0].before == 0 and all[all.len() - 1].after == 8)
+        if round == 1 { bind_all(mut r, states.value) }
+        r.close()
+        r = open(dir, states)
+    }
+    // Before the record began it can't be, so that's not believed, however long it's said.
+    for k in 0i64..5 { _ = r.take(body(OVER, 1000000 + k, [(1, 64, 1, u32.wrap(8 + k), u32.wrap(9 + k))]), 5000000 + k * 1900000) }
+    assert(r.last == m + 35 and r.from == m)
+    r.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_new_version_of_the_game_changes_no_block() {
+    let dir = temp_dir()!
+    // The same blocks, with other numbers, and one that's gone.
+    let old = Shared(read_states("\{\"blocks\":[[\"minecraft:air\",0,0,[]],[\"minecraft:stone\",1,1,[]],[\"minecraft:oak_log\",2,3,[[\"axis\",1,[\"x\",\"y\",\"z\"]]]],[\"minecraft:gone\",5,5,[]]],\"flags\":[1,4,4,4,4,4]\}")!)
+    let new = Shared(read_states("\{\"blocks\":[[\"minecraft:air\",0,0,[]],[\"minecraft:new\",1,1,[]],[\"minecraft:oak_log\",2,3,[[\"axis\",1,[\"x\",\"y\",\"z\"]]]],[\"minecraft:stone\",5,5,[]]],\"flags\":[1,4,4,4,4,4]\}")!)
+    var r = open(dir, old)
+    _ = r.take(body(OVER, T, [(1, 64, 1, 0, 1), (2, 64, 1, 0, 4), (3, 64, 1, 0, 5)]), 0)
+    bind_all(mut r, old.value)
+    _ = r.take(body(OVER, T + 60000, [(1, 64, 1, 1, 2), (2, 64, 1, 4, 1)]), 0)
+    r.close()
+    for round in 0..3 {
+        var n = open(dir, new)
+        let all = all_of(n, OVER, 0, 0).map(|c| (c.place & 63, c.before, c.after))
+        assert(all == [(1u32, 0u16, 5u16), (1, 5, 2), (2, 0, 4), (2, 4, 5), (3, 0, 65535)], "round {round}: {all}")
+        // Bound anew by the new version, and read by both.
+        if round == 1 {
+            _ = n.take(body(OVER, T + 120000, [(9, 64, 1, 0, 1)]), 0)
+            bind_all(mut n, new.value)
+            _ = n.take(body(OVER, T + 180000, [(9, 64, 1, 1, 0)]), 0)
+        }
+        if round == 2 { assert(n.books.len() == 1) }
+        n.close()
+        if round == 1 {
+            // What the new version doesn't know keeps its name.
+            var o = open(dir, old)
+            assert(all_of(o, OVER, 0, 0).any(|c| c.after == 5 and c.place & 63 == 3))
+            o.close()
+            break
+        }
+    }
+    remove_dir_all(dir)!
+}
+
+@test
+fn numbers_of_another_version_are_a_loss() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = open(dir, states)
+    r.trust(false)
+    assert(r.take(body(OVER, T, [(1, 64, 1, 0, 1)]), 0).is_empty())
+    assert(r.lost_in(0) == [minute_of(T)])
+    r.trust(true)
+    assert(r.take(body(OVER, T + 60000, [(1, 64, 1, 0, 1)]), 0).len() == 1)
+    r.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_loss_is_remembered() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = open(dir, states)
+    _ = r.take(body(OVER, T, [(1, 64, 1, 0, 1)]), 0)
+    _ = r.take(lost(OVER, T + 60000, 500), 0)
+    _ = r.take(lost("minecraft:the_end", T + 120000, 1), 0)
+    for round in 0..4 {
+        let d = r.dimensions.position(|n| n == OVER) ?? 9
+        let e = r.dimensions.position(|n| n == "minecraft:the_end") ?? 9
+        assert(r.lost_in(d) == [minute_of(T) + 1] and r.lost_in(e) == [minute_of(T) + 2], "round {round}: {r.lost_in(d)} {r.lost_in(e)}")
+        if round == 1 { bind_all(mut r, states.value) }
+        r.close()
+        r = open(dir, states)
+    }
+    r.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_time_without_a_history_is_a_loss() {
+    let states = table()
+    let dir = temp_dir()!
+    // Where there's none there's nothing to say.
+    leave_gap("{dir}/none")
+    assert(not exists("{dir}/none"))
+    var r = open(dir, states)
+    _ = r.take(body(OVER, T, [(1, 64, 1, 0, 1)]), 0)
+    r.close()
+    leave_gap(dir)
+    for (round, minutes) in [60, 90].enumerate() {
+        r = open(dir, states, T + i64(minutes) * 60000)
+        let d = r.dimensions.position(|name| name == OVER)!
+        assert(r.lost_in(d) == [minute_of(T) + 60], "{round}: {r.lost_in(d)}")
+        r.close()
+    }
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_book_that_is_broken_is_a_loss_and_said() {
+    let states = table()
+    let dir = temp_dir()!
+    var r = open(dir, states)
+    _ = r.take(body(OVER, T, [(1, 64, 1, 0, 1)]), 0)
+    bind_all(mut r, states.value)
+    _ = r.take(body(OVER, T + 86400000, [(1, 64, 1, 1, 0)]), 0)
+    r.close()
+    for name in list(dir)! {
+        if not name.starts_with("book-") { continue }
+        var b = read("{dir}/{name}")!
+        b[b.len() - 30] = b[b.len() - 30] ^ 1
+        write("{dir}/{name}", b)!
+    }
+    r = open(dir, states)
+    assert(r.take_notes().any(|n| n.contains("isn't whole")) and r.books.is_empty())
+    r.close()
+    // It isn't lost for good: somebody may still make something of it.
+    assert(list(dir)!.any(|n| n.ends_with(".broken")))
+    // A lost list of what's known of the whole only costs that.
+    write_text("{dir}/about.json", "nonsense")!
+    r = open(dir, states)
+    assert(r.from != 0 and is_file("{dir}/about.json") and (read_text("{dir}/about.json")! ?? String()).contains("\"from\""))
+    r.close()
+    remove_dir_all(dir)!
+}
