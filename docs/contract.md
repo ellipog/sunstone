@@ -197,7 +197,7 @@ export interface MapLayer {
   /** Draws what casts a shadow, with the shadow map's own view in `frame.view`. */
   cast?(frame: LayerFrame): void;
   /** What's under a pixel, nearest first, for a click. */
-  find?(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3 } | null;
+  find?(from: Vec3, ray: Vec3): { distance: number; name: string; at: Vec3; player?: number; outline?: () => Outline | null } | null;
   /** The context was lost and made again: everything on the graphics card is gone. */
   restore?(gl: WebGL2RenderingContext): void;
 }
