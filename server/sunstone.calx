@@ -117,6 +117,8 @@ struct Args {
     report: bool
     /// Keep the past in this folder, which only this user may read, and show it. With --linked the settings say so.
     history: String?
+    /// Keep the past, and show none of it.
+    record_only: bool
     /// For how many days the past is kept, and how many megabytes of it at most. The oldest goes first.
     history_days: usize = 365
     history_megabytes: usize = 2048
@@ -321,6 +323,7 @@ fn begin(args: mut Args, folder: String) -> (Server, Link, Prepared) ! Error {
     args.threads = s.threads
     args.memory = some(s.memory)
     args.history = if s.history { some(path.join(folder, "history")) } else { none }
+    args.record_only = not s.show_history
     args.history_days = s.history_days
     args.history_megabytes = s.history_megabytes
     // Calcite says who's asking, and nobody else reaches this port from outside.
@@ -455,7 +458,7 @@ fn main() ! Error {
     _ = unsafe { Thread.spawn(Alarm { times: times, waker: try site.server.waker(), opened: site.desk.opened }) }
     // By the desk's clock, so that the alarm can go off for it.
     if let folder = args.history.copy() {
-        site.slider = some(Slider.begin(folder, args.world, args.history_days, args.history_megabytes, threads, args.memory ?? MEMORY, states, dimensions, try site.server.waker(), site.desk.opened))
+        site.slider = some(Slider.begin(folder, not args.record_only, args.world, args.history_days, args.history_megabytes, threads, args.memory ?? MEMORY, states, dimensions, try site.server.waker(), site.desk.opened))
     }
     site.retell()
     println("Sunstone: {site.server.url()}  ({args.world})")

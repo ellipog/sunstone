@@ -45,7 +45,7 @@ fn main() ! Error {
     // Only for what wakes the main thread.
     let server = try Server.listen(port)
     var desk = Desk.new([], [], 1 << 24)
-    var slider = Slider.begin("{dir}/history", "{dir}/world", 365, 100, 1, 192, states, [], try server.waker(), unsafe { Instant.now() })
+    var slider = Slider.begin("{dir}/history", true, "{dir}/world", 365, 100, 1, 192, states, [], try server.waker(), unsafe { Instant.now() })
     var is_there = false
     for _ in 0..500 { if end_of(mut slider, mut desk) > 0 { is_there = true; break } }
     if not is_there { fail "there's no history" }

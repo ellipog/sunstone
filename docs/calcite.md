@@ -127,6 +127,7 @@ What's after a `#` never reaches a server, so a link that's to have a preview ha
 Calcite keeps every change of a block, with what was there before, for plugins that ask (`world_changes_watch`). The plugin passes them on, and the map's server writes them down. The past is what's there now with the changes since taken back, so no second copy of the world is needed. [history.md](history.md) has the files, the rule in full and what someone can still learn.
 
 - **It starts the first time the plugin runs**, whether or not anyone looks. What was before that can't be had.
+- **It isn't shown unless the owner sets `show-history`.** Without that everything's answered as if there were no history, and `at` gets 404. It's off until looking back gives nothing away on a small server either.
 - **Only in `plugins/sunstone/history`**, never in the world's folder. It holds what's under ground too, as the world does, so it's as private as the world.
 - **Small:** a few bytes for each change. Changes of one block within a minute are one. `history-days` says how long it's kept, and `history-megabytes` how much, the oldest going first.
 - **Never torn:** a crash loses at most the last few seconds, and what's written is found whole.
@@ -161,4 +162,4 @@ What it costs: earth that was moved, such as a valley filled in, looks as it doe
 
 `plugins/sunstone/sunstone.toml` is written the first time, with a line on each:
 
-`download-textures`, `jar`, `packs`, `show-nether`, `threads`, `memory`, `show-players`, `hide-sneaking`, `hide-invisible`, `hide-spectators`, `history`, `history-days`, `history-megabytes`, `previews`.
+`download-textures`, `jar`, `packs`, `show-nether`, `threads`, `memory`, `show-players`, `hide-sneaking`, `hide-invisible`, `hide-spectators`, `history`, `show-history`, `history-days`, `history-megabytes`, `previews`.

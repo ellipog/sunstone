@@ -46,7 +46,7 @@ fn main() ! Error {
     if r.bad > 0 { exit(1) }
 }
 
-const SETTINGS: str = "download-textures = false\npreviews = false\nhistory = true\n"
+const SETTINGS: str = "download-textures = false\npreviews = false\nhistory = true\nshow-history = true\n"
 
 // A level sheet of one block, ten deep and so many wide.
 fn sheet(x: i32, y: i32, z: i32, wide: i32, was: u16, is: u16) -> List<(i32, i32, i32, u16, u16)> {
@@ -309,7 +309,7 @@ impl Run {
 
         // Without a history there's none to ask for, and what's been written stays.
         self.game.stop(dead: false)
-        try write_text("{self.game.folder}/sunstone.toml", SETTINGS.replace("history = true", "history = false"))
+        try write_text("{self.game.folder}/sunstone.toml", SETTINGS.replace("\nhistory = true", "\nhistory = false"))
         try self.game.start()
         for path in [String("/history.json"), "/tile/0/0/{tx}/{tz}?at={base}"] {
             let got = try self.game.status(path)

@@ -18,6 +18,7 @@ pub struct Settings {
     pub hide_invisible: bool
     pub hide_spectators: bool
     pub history: bool
+    pub show_history: bool
     pub history_days: usize
     pub history_megabytes: usize
     pub previews: bool
@@ -48,8 +49,11 @@ hide-sneaking = true
 hide-invisible = true
 hide-spectators = true
 
-# Write down what changes, so that visitors can go back in time.
+# Write down what changes, so that the map can go back in time.
 history = true
+# Let visitors go back in time. It still gives some things away, such as where people dig on a small server, so it's off
+# until that's mended. What's written down meanwhile isn't lost.
+show-history = false
 # How many days of it to keep, and how many megabytes at most.
 history-days = 365
 history-megabytes = 2048
@@ -64,7 +68,7 @@ impl Settings {
     pub fn new() -> Settings {
         return Settings {
             download_textures: true, jar: String(), packs: [], show_nether: false, threads: 2, memory: 192, show_players: true, hide_sneaking: true, hide_invisible: true,
-            hide_spectators: true, history: true, history_days: 365, history_megabytes: 2048, previews: true,
+            hide_spectators: true, history: true, show_history: false, history_days: 365, history_megabytes: 2048, previews: true,
         }
     }
 
@@ -94,6 +98,7 @@ impl Settings {
                 "hide-invisible" => flag(key, v, mut s.hide_invisible, mut wrong),
                 "hide-spectators" => flag(key, v, mut s.hide_spectators, mut wrong),
                 "history" => flag(key, v, mut s.history, mut wrong),
+                "show-history" => flag(key, v, mut s.show_history, mut wrong),
                 "previews" => flag(key, v, mut s.previews, mut wrong),
                 "threads" => number(key, v, 1, 64, mut s.threads, mut wrong),
                 "memory" => number(key, v, 16, 1048576, mut s.memory, mut wrong),

@@ -88,7 +88,10 @@ impl Game {
         try copy(a[3], path.join(folder, "plugins/sunstone.calcite"))
         if foreign != 0 { for name in ["run.json", "start.json"] { try write_text(path.join(folder, "plugins/sunstone/{name}"), "\{\"port\":1,\"pid\":{foreign},\"version\":\"another\",\"folder\":\"/another/server/plugins/sunstone\"\}") } }
         if a.len() > 8 { try copy(a[8], path.join(folder, "plugins/vanish.calcite")) }
-        if begun { try begin_early(path.join(folder, "plugins/sunstone")) }
+        if begun {
+            try begin_early(path.join(folder, "plugins/sunstone"))
+            try write_text(path.join(folder, "plugins/sunstone/sunstone.toml"), "show-history = true\n")
+        }
         if exists(a[4]) { try copy(a[4], path.join(folder, "plugins/sunstone/cache/client-26.4.1.jar")) }
         let server = try Game.run(a, folder)
         let bots = try Command.new(try absolute(a[2])).arg(port.copy()).stdin(Stdio.Pipe).stdout(Stdio.File(path.join(folder, "bots.log"))).stderr(Stdio.Stdout).ends_with_this().spawn()
@@ -1090,7 +1093,15 @@ fn history(a: List<String>) ! Error {
     wait(3000)
     let (second, _) = g.run_json()
     try write_text(path.join(folder, "sunstone.toml"), "history = true\n")
-    c.is("and again with one", waits_for(|| g.run_json().0 != second and g.run_json().0 != 0, 40000) and g.up())
+    c.is("and again with one", waits_for(|| g.run_json().0 != second and g.run_json().0 != 0, 40000) and g.up() and waits_for(|| exists(path.join(folder, "history/prints")), 20000))
+    // Nobody's shown it unless the owner says so, though it's written down.
+    let old = unsafe { Timestamp.now() }.unix_ms - 1200000
+    let single = try ask("GET", "{g.url()}/tile/0/0/{x >> 6}/{z >> 6}?at={old}", [])
+    let many = try ask("POST", "{g.url()}/tiles?at={old}", [("Content-Type", "application/json")], "[[0,0,{x >> 6},{z >> 6}]]")
+    c.is("which nobody can see", (try ask("GET", "{g.url()}/history.json", [])).status == 404 and single.status == 404 and many.status == 404, "{single.status} and {many.status}")
+    let (third, _) = g.run_json()
+    try write_text(path.join(folder, "sunstone.toml"), "show-history = true\n")
+    c.is("until it's to be shown", waits_for(|| g.run_json().0 != third and g.run_json().0 != 0, 40000) and g.up())
     c.is("which began an hour ago", waits_for(|| history_of(g).0 > 0, 10000))
     let from = history_of(g).0
     c.is("the map has read the world there", is_read(g, x, z))

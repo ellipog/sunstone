@@ -114,6 +114,8 @@ impl Now {
 }
 
 pub struct Slider {
+    // Whether anyone may see the past. If not, all's answered as if there were none.
+    shows: bool
     out: Sender<Message>
     words: Receiver<Word>
     slots: Map<u32, Slot>
@@ -148,9 +150,9 @@ pub struct Slider {
 }
 
 impl Slider {
-    /// Begins to keep the past in `folder`. `memory` is how many megabytes the map may use, `world` the world's folder, and
+    /// Begins to keep the past in `folder`, and to show it if it `shows`. `memory` is how many megabytes the map may use, `world` the world's folder, and
     /// `opened` what its clock counts from.
-    pub fn begin(folder: String, world: String, days: usize, megabytes: usize, threads: usize, memory: usize, states: Shared<States>, dimensions: List<Shared<Dimension>>, waker: Waker, opened: Instant) -> Slider {
+    pub fn begin(folder: String, shows: bool, world: String, days: usize, megabytes: usize, threads: usize, memory: usize, states: Shared<States>, dimensions: List<Shared<Dimension>>, waker: Waker, opened: Instant) -> Slider {
         let orders = Receiver<Message>()
         let words = Receiver<Word>()
         // The game writes this file as it loads the world, and never again.
@@ -159,11 +161,11 @@ impl Slider {
             err(_) => 0,
         }
         let keeper = Keeper {
-            orders: orders.share(), back: orders.sender(), out: words.sender(), waker: waker, folder: folder.copy(), states: states.copy(), dimensions: dimensions.copy(), days: days, megabytes: megabytes, threads: threads, room: memory * SHARE / 3 * 2, started: started,
+            orders: orders.share(), back: orders.sender(), out: words.sender(), waker: waker, folder: folder.copy(), states: states.copy(), dimensions: dimensions.copy(), days: days, megabytes: megabytes, threads: threads, room: memory * SHARE / 3 * 2, started: started, shows: shows,
         }
         let out = orders.sender()
         _ = unsafe { Thread.spawn(keeper) }
-        return Slider { out: out, words: words, slots: Map(), checks: 0, had: Had.new(memory * SHARE / 3), line: Line.new(threads), made: Map(), ages: Map(), is_warm: false, slowness: 100, tells_at: 0, going: PriorityQueue(), opened: opened, range: none, told: (true, 0), heard_at: 0, pace: 1, lates: Deque(), count: 0, late: 0, notes: [] }
+        return Slider { shows: shows, out: out, words: words, slots: Map(), checks: 0, had: Had.new(memory * SHARE / 3), line: Line.new(threads), made: Map(), ages: Map(), is_warm: false, slowness: 100, tells_at: 0, going: PriorityQueue(), opened: opened, range: none, told: (true, 0), heard_at: 0, pace: 1, lates: Deque(), count: 0, late: 0, notes: [] }
     }
 
     fn clock(self) -> u64 {
@@ -216,19 +218,19 @@ impl Slider {
 
     /// Whether there's a past to ask for, or may be in a moment.
     pub fn has_past(self) -> bool {
-        return self.told_range() != none or self.clock() < OPENS_IN
+        return self.told_range() != none or (self.shows and self.clock() < OPENS_IN)
     }
 
     /// The answer to `/history.json`.
     pub fn about(self) -> Response {
         if let (from, to) = self.told_range() { return Response.json("\{\"from\":{i64(from) * 60000},\"to\":{i64(to) * 60000}\}").with_header("Cache-Control", "no-cache") }
         // A page that's told there's none doesn't ask again, and it's known in a moment.
-        return if self.clock() < OPENS_IN { Response.error(503).with_header("Retry-After", "1") } else { Response.error(404) }
+        return if self.shows and self.clock() < OPENS_IN { Response.error(503).with_header("Retry-After", "1") } else { Response.error(404) }
     }
 
     // What's told of when the history goes from and to, once it's time to tell.
     fn told_range(self) -> (u32, u32)? {
-        return if self.range != none and self.clock() >= self.tells_at { self.range } else { none }
+        return if self.shows and self.range != none and self.clock() >= self.tells_at { self.range } else { none }
     }
 
     // Asking.

@@ -81,6 +81,8 @@ pub struct Keeper {
     pub room: usize
     /// When the game loaded the world, if it doesn't say, in milliseconds.
     pub started: i64
+    /// Whether anyone may see the past. If not, nothing's done but to write it down and find what's missing.
+    pub shows: bool
 }
 
 // Binds what's been written into books.
@@ -163,6 +165,8 @@ struct Aging {
 }
 
 struct Mind {
+    // Whether anyone may see the past.
+    shows: bool
     record: Record?
     folder: String
     states: Shared<States>
@@ -267,7 +271,7 @@ impl Task for Keeper {
         _ = unsafe { Thread.spawn(Binder { jobs: bindings, out: self.back.copy(), states: self.states.copy() }) }
         var out = self.out
         var mind = Mind {
-            record: none, folder: self.folder.copy(), states: self.states.copy(), days: self.days, megabytes: self.megabytes, dimensions: self.dimensions.copy(), started: self.started, knows: true, early: [], early_bytes: 0, prints: Prints.new(path.join(self.folder, "prints"), self.dimensions.map(|d| d.value.id.copy()), stamps), proofs: [], looking: 0, to_scan: [], first_look: none, is_scanning: false, is_scanned: false, heard: none, odd_chunks: Map(), odd_count: 0, traced: Map(), whole: Map(), doubts: Map(),
+            shows: self.shows, record: none, folder: self.folder.copy(), states: self.states.copy(), days: self.days, megabytes: self.megabytes, dimensions: self.dimensions.copy(), started: self.started, knows: true, early: [], early_bytes: 0, prints: Prints.new(path.join(self.folder, "prints"), self.dimensions.map(|d| d.value.id.copy()), stamps), proofs: [], looking: 0, to_scan: [], first_look: none, is_scanning: false, is_scanned: false, heard: none, odd_chunks: Map(), odd_count: 0, traced: Map(), whole: Map(), doubts: Map(),
             is_starting: true, lost_chunks: Set(), reverted: 0, failed: Set(),
             chunks: Store.new(self.room / 8), sifted: Store.new(self.room / 8 * 5), room: self.room, spans: Map(), weight: 0, clock: 0, needs: Map(), index: Map(), next_need: 0, queues: Map(), turns: Deque(), ages: Map(), fresh: Map(), cold: Set(),
             stale: PriorityQueue(), due: Set(), aging: Map(), aged_at: 0, aged_for: 0, is_warm: false, has_told_ages: false, published: 0, asked_at: -QUIET, speeds: [], slowness: 0, out: Map(), busy: Set(), next_errand: 0, checks: [], is_checked: false, checking: 0, fits: 0, odd: 0, odd_since: u32.MAX,
@@ -889,6 +893,8 @@ impl Mind {
 
     // The next tile whose age is to be found out, if there's time for that.
     fn next_age(mut self, running: i64) -> Errand? {
+        // Nobody asks for one if the past isn't shown. Those that are due are found out once it is.
+        if not self.shows { return none }
         if self.is_doubtful_now() or self.out.len() + self.aging.len() >= self.threads or not self.is_idle() { return none }
         // While nobody looks at the past it takes no more than a quarter of one thread.
         if self.is_warm and running - self.asked_at >= QUIET and (not self.aging.is_empty() or running < self.aged_at + self.aged_for * 3) { return none }

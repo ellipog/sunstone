@@ -6,6 +6,8 @@ This runs beside a world folder, or on a [Calcite](https://github.com/ellipog/ca
 
 ## On a Calcite server
 
+It needs a Calcite whose plugins can have web pages, which is plugin API 1.22. No release has that yet.
+
 1. Put `sunstone.calcite` in the server's `plugins` folder.
 2. Start the server.
 3. Open the address players join by in a browser, with its port: `http://play.example.com:25565`.
@@ -34,6 +36,8 @@ The first start fetches Minecraft's textures from Mojang, about 40 MB. The page 
 [plugins.sunstone]
 grant = ["action_audit"]
 ```
+
+**Going back in time:** the plugin writes down every block that changes, from the first time it runs, in `plugins/sunstone/history`. That's as private as the world itself. Some 50 KB a day is usual with ten players on, and `history = false` turns it off. Visitors can't see any of it yet. Looking back still gives a few things away: on a small server where people dig, and to about 64 blocks where others are looking. `show-history = true` turns it on all the same, for trying it out. What's been written down by then is there from the start.
 
 **To build `sunstone.calcite`** you need Calx, Bun and a checkout of Calcite. It's for the kind of machine it's built on:
 
@@ -108,6 +112,7 @@ Ray traced sends rays through the blocks within about 94 blocks of the middle of
 | `--pretend N` | Makes up N players who walk about near the spawn | None |
 | `--report` | Prints how much is kept in memory every ten seconds | Left out |
 | `--history DIR` | Shows the past that's kept in this folder, as from a Calcite server's `plugins/sunstone/history`. By itself it records nothing, since only a game says what changes | No past |
+| `--record-only` | Keeps that folder in order, and shows none of it | Left out |
 | `--history-days N`, `--history-megabytes N` | How long the past is kept, and how many megabytes of it. The oldest goes first. While someone looks at the past, it takes up to three eighths of `--memory` more, and as many threads again as `--threads` | 365, 2048 |
 | `--data DIR`, `--web DIR` | Where `blocks.json` and the built page are | `data`, `web/dist` |
 
