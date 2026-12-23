@@ -1,0 +1,40 @@
+/// A vanish plugin as small as they come, for tests/calcite/live.calx: `/vanish NAME`, `/unlist NAME` and `/unvanish NAME`
+/// from the console. It shows how a plugin hides someone from the map.
+import calcite.{GlobalCtx, Player}
+import calcite.attrs.{command, plugin, service_fn}
+import calcite.kit.{Source, Text}
+
+@plugin(id: "vanish", name: "Vanish", version: "0.1.0")
+pub struct VanishPlugin {
+    vanish: Vanish
+    unlist: Unlist
+    unvanish: Unvanish
+}
+
+@service_fn(service: "sunstone.hide", version: "1.0.0", index: 0)
+pub struct Hide {
+    pub player: u64
+    pub hidden: bool
+    pub vanished: bool = true
+}
+
+fn tell_the_map(ctx: GlobalCtx, h: Hide) -> Text ! Text {
+    let ok(map) = Hide.lookup(ctx, String("sunstone")) else return Text.plain("There's no map to tell.")
+    if let err(e) = h.call(ctx, map) { fail Text.plain("The map wasn't told: {e.name()}.") }
+    return Text.plain("Done.")
+}
+
+@command("vanish")
+pub fn vanish(ctx: GlobalCtx, _src: Source, who: Player) -> Text ! Text {
+    return try tell_the_map(ctx, Hide { player: who.raw, hidden: true })
+}
+
+@command("unlist")
+pub fn unlist(ctx: GlobalCtx, _src: Source, who: Player) -> Text ! Text {
+    return try tell_the_map(ctx, Hide { player: who.raw, hidden: true, vanished: false })
+}
+
+@command("unvanish")
+pub fn unvanish(ctx: GlobalCtx, _src: Source, who: Player) -> Text ! Text {
+    return try tell_the_map(ctx, Hide { player: who.raw, hidden: false })
+}

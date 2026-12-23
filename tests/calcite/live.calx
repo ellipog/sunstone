@@ -1,0 +1,942 @@
+// The packed plugin on a real Calcite server, with bots. Each part has a server of its own, so several can run at the
+// same time on different ports:
+//
+//     calx run --release tests/calcite/live.calx -- PART CALCITE BOTS sunstone.calcite CLIENT.jar BASE NEW_FOLDER PORT [VANISH.calcite [RECORDER]]
+//
+//     players   what visitors see of someone who joins, walks, sneaks, vanishes, goes under ground, dies and leaves
+//     restarts  loading the plugin again, a hot restart, the map's server killed, and then the game
+//     pause     an empty server that has paused: the map stays, and ends once the game is gone
+//     map       /map, /map signout, and a permission that's taken away
+//     empty     a folder with nothing in it but the plugin: the world is made and the jar fetched
+//     hello     what the plugin says of the game, after a reload and after a hot restart. It takes RECORDER too
+//     page      the page in two browsers: signing in, following someone who hides, a hot restart, and losing a permission. It
+//               takes Chrome, and port 8210 for it
+//     textures  without a client jar: turned off, and then fetched from Mojang, 40 MB
+//     burst     more blocks changed at once than can be passed on in a tick, or than the game keeps. It takes RECORDER too,
+//               which is tests/calcite/recorder.calx, built
+//     show      starts everything with one bot who walks about, and stays up until NEW_FOLDER/stop is there
+//
+// CALCITE is the server's program. BOTS is tests/calcite/bots.calx, built in a Calcite checkout: copy it to
+// src/rig/mapbots.calx there and run `calx build --release src/rig/mapbots.calx -o BOTS`. VANISH.calcite is
+// tests/calcite/vanish packed, for the part that needs it. BASE is a server's folder with a world, its settings and an
+// accepted EULA, which is copied and never changed. The world has to be made around its spawn, 12 chunks each way.
+import std.env.{args}
+import std.fs.{absolute, copy, copy_dir_all, exists, list, make_dir_all, read, read_text, remove_file, rename, write, write_text}
+import std.http.{Header, Response, request}
+import std.http.sse.{EventSource, connect}
+import std.json.{Json, parse}
+import std.path
+import std.process.{Child, Command, Stdio, attach, exit}
+import std.thread
+import std.time.{Instant}
+import std.zip.{Writer, Zip}
+import std.zlib.{Format, decompress}
+import browser.{Browser}
+
+struct Check {
+    good: i32
+    bad: i32
+}
+
+struct Game {
+    folder: String
+    port: String
+    server: Child
+    bots: Child
+}
+
+fn wait(ms: u64) { unsafe { thread.sleep(ms * 1000000) } }
+
+fn ask(method: str, url: String, headers: List<(str, String)>, body: String = "") -> Response ! Error {
+    var all: List<Header> = []
+    for (name, value) in headers { all.push(Header { name: String(name), value: value.copy() }) }
+    var r = request(String(method), url, all, body.to_bytes(), 10000, 1 << 26, redirects: 0)
+    return try r.wait()
+}
+
+fn text(r: Response) -> String { return String.from_utf8(r.body.copy()) ?? String() }
+
+fn log_of(file: String) -> String {
+    if let ok(some(t)) = read_text(file) { return t }
+    return String()
+}
+
+impl Game {
+    // `foreign` is a process that a copied run.json tells of, as if this folder were a copy of a running server's.
+    fn start(a: List<String>, more: List<(String, String)> = [], foreign: u32 = 0) -> Game ! Error {
+        let folder = try absolute(a[6])
+        if exists(folder) { fail "{folder} is there already; name a new folder" }
+        try copy_dir_all(a[5], folder)
+        let port = a[7].copy()
+        // What the copied one said isn't about this one.
+        if exists(path.join(folder, "run.log")) { try remove_file(path.join(folder, "run.log")) }
+        var settings = (try read_text(path.join(folder, "server.properties"))) ?? String()
+        settings = settings.lines().filter(|l| not l.starts_with("server-port=") and not more.any(|m| l.starts_with("{m.0}="))).join("\n")
+        for (key, value) in more { settings.push_str("\n{key}={value}") }
+        try write_text(path.join(folder, "server.properties"), "{settings}\nserver-port={port}\n")
+        try make_dir_all(path.join(folder, "plugins/sunstone/cache"))
+        try copy(a[3], path.join(folder, "plugins/sunstone.calcite"))
+        if foreign != 0 { for name in ["run.json", "start.json"] { try write_text(path.join(folder, "plugins/sunstone/{name}"), "\{\"port\":1,\"pid\":{foreign},\"version\":\"another\",\"folder\":\"/another/server/plugins/sunstone\"\}") } }
+        if a.len() > 8 { try copy(a[8], path.join(folder, "plugins/vanish.calcite")) }
+        if exists(a[4]) { try copy(a[4], path.join(folder, "plugins/sunstone/cache/client-26.4.1.jar")) }
+        let server = try Game.run(a, folder)
+        let bots = try Command.new(try absolute(a[2])).arg(port.copy()).stdin(Stdio.Pipe).stdout(Stdio.File(path.join(folder, "bots.log"))).stderr(Stdio.Stdout).ends_with_this().spawn()
+        return Game { folder: folder, port: port, server: server, bots: bots }
+    }
+
+    fn run(a: List<String>, folder: String) -> Child ! Error {
+        return try Command.new(try absolute(a[1])).arg("--nogui").dir(folder.copy()).stdin(Stdio.Pipe).stdout(Stdio.Append(path.join(folder, "run.log"))).stderr(Stdio.Stdout).own_group().ends_with_this().spawn()
+    }
+
+    fn console(self, line: String) ! Error { try self.server.write_text("{line}\n") }
+
+    fn bot(self, line: String) ! Error { try self.bots.write_text("{line}\n") }
+
+    // Waits for a line in a log that comes after the last one waited for there.
+    fn until(self, file: str, what: String, ms: u64, times: usize = 1) -> bool {
+        let begun = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.nanos_since(begun) / 1000000 < ms {
+            if log_of(path.join(self.folder, file)).split(what).len() > times { return true }
+            wait(50)
+        }
+        return false
+    }
+
+    fn url(self) -> String { return "http://127.0.0.1:{self.port}" }
+
+    fn run_json(self) -> (i64, i64) {
+        let ok(j) = parse(log_of(path.join(self.folder, "plugins/sunstone/run.json"))) else return (0, 0)
+        return ((j.get("pid") ?? Json.Null).as_i64() ?? 0, (j.get("port") ?? Json.Null).as_i64() ?? 0)
+    }
+
+    // Waits until the map is there, at the game's own port.
+    fn up(self, ms: u64 = 20000) -> bool {
+        let begun = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.nanos_since(begun) / 1000000 < ms {
+            if let ok(r) = ask("GET", "{self.url()}/world.json", []) { if r.status == 200 { return true } }
+            wait(100)
+        }
+        return false
+    }
+
+    fn listen(self, cookie: String = "") -> EventSource ! Error {
+        return match connect("{self.url()}/events", if cookie.is_empty() { [] } else { [Header { name: "Cookie", value: cookie.copy() }] }) {
+            ok(s) => s,
+            err(e) => fail "{e}",
+        }
+    }
+
+    // Runs `/map` as someone, and gives the cookie their link is traded for.
+    fn sign_in(self, name: str) -> String ! Error {
+        let before = log_of(path.join(self.folder, "bots.log")).split("#key=").len()
+        try self.bot("say {name} map")
+        if not self.until("bots.log", "#key=", 5000, before) { fail "{name} got no link" }
+        let parts = log_of(path.join(self.folder, "bots.log")).split("#key=")
+        let token = parts[parts.len() - 1].split("\"")[0].copy()
+        let r = try ask("POST", "{self.url()}/signin", [("Content-Type", "application/json"), ("Origin", self.url())], "\{\"key\":\"{token}\"\}")
+        if r.status != 200 { fail "{name} couldn't sign in: {r.status}" }
+        return (r.header("Set-Cookie") ?? String()).split(";")[0].copy()
+    }
+
+    // The map's server outlives the game by a minute, so it's ended here as well.
+    fn end(own self, tally: own Check) {
+        var g = self
+        var c = tally
+        let (map_server, _) = g.run_json()
+        if let err(_) = g.bot("quit") {}
+        g.bots.kill()
+        g.server.kill_tree()
+        _ = g.server.wait()
+        _ = g.bots.wait()
+        if map_server > 1 { if let left = attach(u32.wrap(map_server)) { if let err(_) = left.kill() {} } }
+        let faults = log_of(path.join(g.folder, "run.log")).lines().filter(|l| (l.contains("fault") and not l.contains("Default")) or l.contains("disabled") or l.contains("panic"))
+        c.is("the plugin had no faults", faults.is_empty() and not exists(path.join(g.folder, "crash-reports")), faults.join(" | "))
+        let own_log = log_of(path.join(g.folder, "plugins/sunstone/log.txt"))
+        c.is("the map had no errors", not own_log.contains("error:") and not own_log.contains("mistake"), own_log)
+        println("{c.good} checks held, {c.bad} didn't")
+        if c.bad > 0 { exit(1) }
+    }
+}
+
+// Someone as `/events` last told of them.
+struct Shown {
+    id: i64
+    at: (f64, f64, f64)
+    dimension: i64
+    text: String
+}
+
+// What a visitor sees, kept up to date.
+struct Watch {
+    s: EventSource
+    now: String
+    all: List<String>
+}
+
+impl Watch {
+    fn on(s: own EventSource) -> Watch { return Watch { s: s, now: String(), all: [] } }
+
+    fn catch_up(mut self) {
+        while let ok(true) = self.s.ready() {
+            let ok(some(e)) = self.s.next() else return
+            if e.event == "players" {
+                self.now = e.data.copy()
+                self.all.push(e.data)
+            }
+        }
+    }
+
+    fn find(mut self, name: str) -> Shown? {
+        self.catch_up()
+        let ok(all) = parse(self.now) else return none
+        for i in 0..all.len() {
+            let p = all.at(i) ?? Json.Null
+            if (p.get("name") ?? Json.Null).as_str() != some(String(name)) { continue }
+            let at = p.get("at") ?? Json.Null
+            return some(Shown {
+                id: (p.get("id") ?? Json.Null).as_i64() ?? 0, at: ((at.at(0) ?? Json.Null).as_f64() ?? 0.0, (at.at(1) ?? Json.Null).as_f64() ?? 0.0, (at.at(2) ?? Json.Null).as_f64() ?? 0.0),
+                dimension: (p.get("dimension") ?? Json.Null).as_i64() ?? -1, text: "{p}",
+            })
+        }
+        return none
+    }
+
+    // Waits until someone is shown, or isn't, and says how long it took in milliseconds, or nothing if it didn't happen.
+    fn until(mut self, name: str, shown: bool, ms: u64) -> u64? {
+        let begun = unsafe { Instant.now() }
+        loop {
+            let gone = unsafe { Instant.now() }.nanos_since(begun) / 1000000
+            if (self.find(name) != none) == shown { return some(gone) }
+            if gone > ms { return none }
+            wait(20)
+        }
+    }
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 8 { fail "it takes PART CALCITE BOTS sunstone.calcite CLIENT.jar BASE NEW_FOLDER PORT [VANISH.calcite]" }
+    match a[0] {
+        "players" => try players(a),
+        "restarts" => try restarts(a),
+        "pause" => try pause(a),
+        "map" => try map(a),
+        "show" => try show(a),
+        "burst" => try burst(a),
+        "page" => try pages(a),
+        "textures" => try textures(a),
+        "hello" => try hello(a),
+        "empty" => try empty(a),
+        other => fail "there's no part called {other}",
+    }
+}
+
+fn show(a: List<String>) ! Error {
+    let c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    if not g.up() { fail "the map isn't up" }
+    try g.bot("join Ann")
+    _ = g.until("bots.log", "Ann is in", 10000)
+    println("up at {g.url()}/")
+    var way = 1
+    while not exists(path.join(g.folder, "stop")) {
+        try g.bot("walk Ann {f64(way) * 0.2} 0 40")
+        way = -way
+        wait(2200)
+    }
+    g.end(c)
+}
+
+fn players(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up by itself, on the game's port", g.up())
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    try g.console("op Ann")
+    try g.console("gamerule fall_damage false")
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    // On a floor of stone in the sky, as whatever is beside the spawn may be a hill.
+    let (x, y, z) = (f64.parse(where[0])!, 150.0, f64.parse(where[2])!)
+    let (bx, by, bz) = (i32.saturate(x.floor()), i32.saturate(y.floor()), i32.saturate(z.floor()))
+    try g.console("fill {bx - 20} 149 {bz - 20} {bx + 20} 149 {bz + 20} minecraft:stone")
+    try g.console("tp Ann {x} {y} {z}")
+    wait(1500)
+    var visitor = Watch.on(try g.listen())
+    c.is("visitors see her", visitor.until("Ann", true, 6000) != none)
+    let cookie = try g.sign_in("Ann")
+    var trusted = Watch.on(try g.listen(cookie))
+    c.is("she sees which one she is", trusted.until("Ann", true, 3000) != none and trusted.now.contains("\"you\":true"), trusted.now)
+
+    let home = "{x + 4.0} {y} {z}"
+    try g.bot("join Eve")
+    c.is("Eve joins", g.until("bots.log", "Eve is in", 10000))
+    try g.console("tp Eve {home}")
+    c.is("Eve is shown once she's been on for a moment", visitor.until("Eve", true, 6000) != none)
+    wait(500)
+    var last = visitor.find("Eve")!
+    c.is("where she is", (last.at.0 - x - 4.0).abs() < 0.6 and (last.at.2 - z).abs() < 0.6, last.text)
+    try g.bot("walk Eve 0.2 0 20")
+    wait(1600)
+    let walked = visitor.find("Eve")!
+    c.is("she walks four blocks", (walked.at.0 - last.at.0 - 4.0).abs() < 0.4 and walked.id == last.id, "{last.text} {walked.text}")
+    last = walked
+
+    // Each way of hiding, and back again.
+    let roof = "fill {bx + 1} {by + 3} {bz - 4} {bx + 14} {by + 3} {bz + 4}"
+    let room = "fill {bx + 2} -34 {bz - 2} {bx + 12} -30 {bz + 2}"
+    for (what, hides, shows, why) in [
+        ("sneaking", String("bot sneak Eve on"), String("bot sneak Eve off"), "sneaking"),
+        ("an invisibility potion", "effect give Eve minecraft:invisibility 60 0 true", "effect clear Eve", "invisible"),
+        ("spectator mode", "gamemode spectator Eve", "gamemode survival Eve", "spectator"),
+        ("another plugin's vanish", "vanish Eve", "unvanish Eve", "vanished"),
+        ("another plugin's word that she'd rather not", "unlist Eve", "unvanish Eve", "asked"),
+        ("a cave deep down", "tp Eve {x + 8.0} -33 {z}", "tp Eve {x + 8.0} {y} {z}", ""),
+    ] {
+        if what.starts_with("another plugin") and a.len() < 9 { continue }
+        if what.starts_with("a cave") {
+            try g.console("{room} minecraft:air")
+            wait(1500)
+        }
+        let before = trusted.find("Eve") ?? last.copy()
+        try g.order(hides)
+        let took = visitor.until("Eve", false, 3000)
+        c.is("{what} hides her within a second", took != none and (took ?? 9999) < 1000, "{took}")
+        visitor.all.clear()
+        wait(700)
+        visitor.catch_up()
+        c.is("  and nothing is said about it after that", not visitor.all.any(|t| t.contains("Eve")) and visitor.all.is_empty(), visitor.all.join(" | "))
+        let seen = trusted.find("Eve")
+        c.is("  but Ann sees her, and why", seen != none and (why.is_empty() or seen!.text.contains("\"hidden\":[\"{why}\"]")), "{if let k = seen { k.text } else { String("gone") }}")
+        try g.order(shows)
+        c.is("  and she's back when it ends", visitor.until("Eve", true, 4000) != none)
+        let now = visitor.find("Eve") ?? last.copy()
+        c.is("  under a new number", now.id != last.id)
+        c.is("  which isn't so for Ann", (trusted.find("Eve") ?? last.copy()).id == before.id)
+        last = now
+    }
+
+    // A roof over her, with walls down to the ground. Nothing of it is saved yet.
+    try g.console("fill {bx + 1} {by} {bz - 4} {bx + 14} {by + 3} {bz + 4} minecraft:stone hollow")
+    try g.console("tp Eve {x + 8.0} {y + 1.0} {z}")
+    try g.console("{roof} minecraft:stone")
+    let took = visitor.until("Eve", false, 8000)
+    c.is("a house built around her hides her before it's saved", took != none, "{took}")
+    println("        after {took ?? 0} ms")
+    try g.console("{roof} minecraft:air")
+    c.is("and she's back when the roof is gone", visitor.until("Eve", true, 8000) != none)
+    try g.console("fill {bx + 1} {by} {bz - 4} {bx + 14} {by + 3} {bz + 4} minecraft:air")
+
+    // The Nether isn't on this map, and the way there and back leaves no trail.
+    try g.console("execute in minecraft:the_nether run tp Eve 8 100 8")
+    c.is("in the Nether she's gone", visitor.until("Eve", false, 5000) != none)
+    wait(1500)
+    try g.console("execute in minecraft:overworld run tp Eve {home}")
+    c.is("and back when she is", visitor.until("Eve", true, 8000) != none)
+
+    try g.console("kill Eve")
+    c.is("dead, she's gone", visitor.until("Eve", false, 3000) != none)
+    try g.bot("back Eve")
+    c.is("and alive again she's back", visitor.until("Eve", true, 8000) != none)
+    try g.bot("leave Eve")
+    c.is("once she leaves, she's gone", visitor.until("Eve", false, 3000) != none)
+    c.is("Ann was there all along, under one number", numbers_of(visitor.all, "Ann") <= 1)
+    for word in ["uuid", "hidden", "sneaking", "vanished"] { c.is("visitors were never told {word}", not visitor.now.contains(word) and not visitor.all.any(|t| t.contains(word))) }
+    g.end(c)
+}
+
+fn numbers_of(all: List<String>, name: str) -> usize {
+    var ids = Set<String>()
+    for t in all { for part in t.split("\{\"id\":") { if part.contains("\"name\":\"{name}\"") { ids.insert(part.split(",")[0].copy()) } } }
+    return ids.len()
+}
+
+impl Game {
+    fn order(self, line: String) ! Error {
+        if line.starts_with("bot ") { try self.bot(line[4..].copy()) } else { try self.console(line) }
+    }
+}
+
+fn map(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let other = try Command.new("sleep").arg("300").ends_with_this().spawn()
+    let g = try Game.start(a, foreign: other.id())
+    c.is("the map comes up", g.up())
+    c.is("the map of the server this folder was copied from is left alone", other.try_wait() == none)
+    other.kill()
+    for name in ["Ann", "Bob"] {
+        try g.bot("join {name}")
+        c.is("{name} joins", g.until("bots.log", "{name} is in", 10000))
+    }
+    try g.console("op Ann")
+    wait(1500)
+    let ann = try g.sign_in("Ann")
+    let bob = try g.sign_in("Bob")
+    let link = log_of(path.join(g.folder, "bots.log")).split("\"url\":\"")[1].split("\"")[0].copy()
+    c.is("the link is at the address they joined by, where they stand", link.starts_with("http://localhost:{g.port}/at/") and link.contains("/0/180/0/"), link)
+    let page = try ask("GET", "{g.url()}/", [])
+    c.is("the page is there", page.status == 200 and page.header("Content-Type") == some("text/html; charset=utf-8") and page.body.len() > 1000, "{page.status}, {page.body.len()} bytes")
+    let who = text(try ask("GET", "{g.url()}/signin", [("Cookie", ann.copy())]))
+    c.is("an operator may see more", who.contains("\"name\":\"Ann\"") and who.contains("\"may\":[\"hidden\",\"caves\"]"), who)
+    c.is("and others don't", text(try ask("GET", "{g.url()}/signin", [("Cookie", bob.copy())])).contains("\"may\":[]"))
+    for (what, method, to) in [("the plugin's own paths", "POST", "/link/players"), ("the plugin's own paths, read", "GET", "/link/hello")] {
+        let key = log_of(path.join(g.folder, "plugins/sunstone/link.key")).trim()
+        c.is("{what} aren't there from outside, not even with the key", (try ask(method, "{g.url()}{to}", [("Authorization", "Bearer {key}")], if method == "POST" { "\{\"players\":[]\}" } else { "" })).status == 404)
+    }
+
+    // The permission is taken away.
+    var trusted = Watch.on(try g.listen(ann))
+    _ = trusted.until("Ann", true, 3000)
+    try g.console("deop Ann")
+    let begun = unsafe { Instant.now() }
+    var closed = false
+    while not closed and unsafe { Instant.now() }.secs_since(begun) < 5.0 {
+        if let ok(true) = trusted.s.ready() { match trusted.s.next() { ok(some(_)) => {}, _ => closed = true } } else { wait(20) }
+    }
+    c.is("someone who's no longer an operator has their stream closed", closed)
+    println("        after {unsafe { Instant.now() }.secs_since(begun):.1} s")
+    c.is("and is signed out", (try ask("GET", "{g.url()}/signin", [("Cookie", ann.copy())])).status == 204)
+    c.is("and Bob isn't", (try ask("GET", "{g.url()}/signin", [("Cookie", bob.copy())])).status == 200)
+    let again = try g.sign_in("Ann")
+    c.is("she can sign in again as anyone may", text(try ask("GET", "{g.url()}/signin", [("Cookie", again)])).contains("\"may\":[]"))
+
+    // It's taken away again, and she's quicker with a new link than the plugin is to look.
+    try g.console("op Ann")
+    wait(1500)
+    let more = try g.sign_in("Ann")
+    c.is("an operator again, she may see more again", may_see(g, more))
+    let taken = log_of(path.join(g.folder, "run.log")).split("Made Ann no longer").len()
+    try g.console("deop Ann")
+    c.is("she's no operator any more", g.until("run.log", "Made Ann no longer", 3000, taken))
+    let less = try g.sign_in("Ann")
+    c.is("a link that shows less ends what showed more", waits_for(|| has_ended(g, more), 3000))
+    // Past the time that a link on its way puts anything off.
+    wait(3500)
+    let left = try ask("GET", "{g.url()}/signin", [("Cookie", less)])
+    c.is("and is good itself, for less", text(left).contains("\"may\":[]"), "{left.status} {text(left)}")
+
+    try g.bot("say Bob map signout")
+    c.is("/map signout says so", g.until("bots.log", "signed out of the map", 4000))
+    c.is("and does it", (try ask("GET", "{g.url()}/signin", [("Cookie", bob)])).status == 204)
+    g.end(c)
+}
+
+fn restarts(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up", g.up())
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    try g.console("op Ann")
+    wait(1500)
+    let cookie = try g.sign_in("Ann")
+    let (first, port) = g.run_json()
+    let assets = assets_of(g)
+
+    try g.console("plugin reload sunstone")
+    c.is("the plugin is loaded again", g.until("run.log", "eloaded", 10000))
+    var gaps = 0
+    for _ in 0..40 {
+        if let ok(r) = ask("GET", "{g.url()}/world.json", []) { if r.status != 200 { gaps += 1 } } else { gaps += 1 }
+        wait(50)
+    }
+    c.is("the map goes on all the while", gaps == 0, "{gaps} of 40 asked in vain")
+    c.is("with the same server", g.run_json() == (first, port))
+    var visitor = Watch.on(try g.listen())
+    c.is("and players are told of again", visitor.until("Ann", true, 5000) != none)
+
+    // The map's server is killed.
+    let p = attach(u32.wrap(first))!
+    try p.kill()
+    let begun = unsafe { Instant.now() }
+    c.is("a map's server that's been killed comes back", waits_for(|| g.run_json().0 != first and g.run_json().0 != 0, 15000) and g.up(15000))
+    println("        after {unsafe { Instant.now() }.secs_since(begun):.1} s")
+    let (second, _) = g.run_json()
+    c.is("its owner is told", log_of(path.join(g.folder, "run.log")).contains("stopped and is started again"))
+    c.is("whoever was signed in still is, and may see as much", may_see(g, cookie))
+    c.is("what the page keeps for good has the same addresses", assets_of(g) == assets)
+    visitor = Watch.on(try g.listen())
+    c.is("and players are told of", visitor.until("Ann", true, 8000) != none)
+
+    // The key is lost, so the map's server takes nothing any more. Another one is started.
+    try write_text(path.join(g.folder, "plugins/sunstone/link.key"), "0000000000000000000000000000000000000000000000000000000000000000")
+    c.is("a map's server that takes nothing is replaced", waits_for(|| g.run_json().0 != second and g.run_json().0 != 0, 20000) and g.up(15000))
+    c.is("and the old one is gone", waits_for(|| if let left = attach(u32.wrap(second)) { not left.running() } else { true }, 5000))
+    visitor = Watch.on(try g.listen())
+    c.is("and players are told of", visitor.until("Ann", true, 8000) != none)
+
+    // An update: another build is put in the plugin's place and loaded while the game runs.
+    let (before, _) = g.run_json()
+    try another_build(path.join(g.folder, "plugins/sunstone.calcite"))
+    try g.console("plugin reload sunstone")
+    c.is("an update brings a map's server of its own", waits_for(|| has_newer(g), 25000))
+    c.is("and the old one is gone", waits_for(|| if let left = attach(u32.wrap(before)) { not left.running() } else { true }, 5000))
+    c.is("the older build is kept for now", builds(g) == 2, "{builds(g)}")
+    try g.console("plugin reload sunstone")
+    c.is("and goes the next time", waits_for(|| builds(g) == 1, 15000), "{builds(g)}")
+    c.is("with the map there all the same", has_newer(g) and g.up())
+    visitor = Watch.on(try g.listen())
+    c.is("and players are told of after the update", visitor.until("Ann", true, 10000) != none)
+    let (third, _) = g.run_json()
+
+    // Someone who leaves and comes back, which is when a permission could be looked at too early.
+    try g.bot("leave Ann")
+    wait(1500)
+    let ins = log_of(path.join(g.folder, "bots.log")).split("Ann is in").len()
+    try g.bot("join Ann")
+    c.is("Ann leaves and comes back", g.until("bots.log", "Ann is in", 10000, ins))
+    wait(4000)
+    c.is("and may see as much", may_see(g, cookie))
+
+    // A hot restart, with Ann on.
+    let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+    try g.console("restart")
+    c.is("the game restarts", g.until("run.log", "Done (", 40000, starts))
+    wait(1000)
+    c.is("the map is there after it", g.up(15000))
+    c.is("with the same server as before", g.run_json().0 == third, "{g.run_json().0} and {third}")
+    c.is("and whoever was signed in may see as much", may_see(g, cookie))
+    visitor = Watch.on(try g.listen())
+    c.is("and players are told of after it", visitor.until("Ann", true, 10000) != none)
+
+    // The game is killed, all of it at once, with Ann on.
+    let (pid, _) = g.run_json()
+    g.server.kill_tree()
+    let killed = unsafe { Instant.now() }
+    c.is("the map's server ends once the game is gone", waits_for(|| if let left = attach(u32.wrap(pid)) { not left.running() } else { true }, 75000))
+    println("        after {unsafe { Instant.now() }.secs_since(killed):.0} s")
+    c.is("and leaves no word that it's there", g.run_json() == (0, 0))
+    g.end(c)
+}
+
+fn waits_for<F: Fn() -> bool>(f: F, ms: u64) -> bool {
+    let begun = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(begun) / 1000000 < ms {
+        if f() { return true }
+        wait(100)
+    }
+    return false
+}
+
+fn pause(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a, [("pause-when-empty-seconds", "3")])
+    c.is("the map comes up on an empty server", g.up())
+    c.is("the server pauses", g.until("run.log", "pausing", 15000))
+    let (pid, _) = g.run_json()
+    // Longer than the minute after which a map without a game ends.
+    wait(66000)
+    c.is("the map is there on a paused server", g.up(1000) and g.run_json().0 == pid)
+    try g.bot("join Ann")
+    var visitor = Watch.on(try g.listen())
+    c.is("and shows who joins", g.until("bots.log", "Ann is in", 10000) and visitor.until("Ann", true, 6000) != none)
+    g.end(c)
+}
+
+impl Check {
+    fn is(mut self, what: String, fine: bool, more: String = "") {
+        if fine {
+            self.good += 1
+            println("  ok    {what}")
+        } else {
+            self.bad += 1
+            println("  FAILS {what}{if more.is_empty() { String() } else { ": {more}" }}")
+        }
+    }
+}
+
+// How many blocks the last `/fill` changed, as the game says.
+fn filled(g: Game, times: usize) -> i64 {
+    let parts = log_of(path.join(g.folder, "run.log")).split("Successfully filled ")
+    return if parts.len() > times { i64.parse(parts[times].split(" ")[0]) ?? 0 } else { 0 }
+}
+
+// What the recorder has written down: how many changes have come, how many were lost, and the largest body in bytes.
+fn recorded(g: Game) -> (i64, i64, i64) {
+    var (came, lost, most) = (0i64, 0i64, 0i64)
+    for l in log_of(path.join(g.folder, "plugins/sunstone/changes.txt")).lines() {
+        let w = l.split(" ")
+        if w.len() < 5 or w[1] != "minecraft:overworld" { continue }
+        if w[0] == "lost" { lost += i64.parse(w[2]) ?? 0 } else { came += i64.parse(w[2]) ?? 0 }
+        most = most.max(i64.parse(w[3]) ?? 0)
+    }
+    return (came, lost, most)
+}
+
+fn blocks_line(g: Game, what: String) -> i64 {
+    for l in log_of(path.join(g.folder, "plugins/sunstone/blocks.txt")).lines() { if l.starts_with("{what} ") { return i64.parse(l[what.len() + 1..]) ?? 0 } }
+    return 0
+}
+
+// Waits until nothing more has come for a second.
+fn settle(g: Game, ms: u64) -> (i64, i64, i64) {
+    let begun = unsafe { Instant.now() }
+    var last = recorded(g)
+    var since = begun
+    loop {
+        wait(100)
+        let now = unsafe { Instant.now() }
+        let r = recorded(g)
+        if r != last {
+            last = r
+            since = now
+        }
+        if now.secs_since(since) > 1.0 or now.nanos_since(begun) / 1000000 > ms { return r }
+    }
+}
+
+fn burst(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up", g.up())
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    wait(3000)
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (x, z) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
+    // The recorder takes the place of the map's server.
+    let folder = path.join(g.folder, "plugins/sunstone")
+    for name in try list(folder) { if name.starts_with("app-") { try copy(try absolute(a[9]), path.join(folder, "{name}/sunstone")) } }
+    let (pid, _) = g.run_json()
+    try attach(u32.wrap(pid))!.kill()
+    c.is("the recorder is started", waits_for(|| g.run_json().0 != pid and g.run_json().0 != 0, 15000))
+    try g.console("gamerule max_block_modifications 1000000")
+    try g.console("gamerule random_tick_speed 0")
+    wait(2000)
+    // The first fill is more than the game keeps, so what comes after it can't all fit what was heard before.
+    var fills: usize = 0
+    for (kind, high) in [("stone", 118), ("tuff", 60), ("stone", 60)] {
+        let before = recorded(g)
+        let n = try fill(g, mut fills, x, z, high, kind)
+        arrive(g, before, n)
+    }
+    let at_first = blocks_line(g, "odd")
+
+    var before = recorded(g)
+    let many = try fill(g, mut fills, x, z, 58, "andesite")
+    arrive(g, before, many)
+    var after = recorded(g)
+    c.is("195,112 blocks in one tick: every one comes", many == 195112 and after.0 - before.0 >= many and after.1 == before.1, "{many} blocks, {after.0 - before.0} came, {after.1 - before.1} lost")
+
+    before = after
+    for kind in ["granite", "diorite", "granite"] { try g.console("{box(x, z, 18)} minecraft:{kind}") }
+    var three: i64 = 0
+    for _ in 0..3 {
+        fills += 1
+        _ = waits_for(|| filled(g, fills) > 0, 60000)
+        three += filled(g, fills)
+    }
+    arrive(g, before, three)
+    after = recorded(g)
+    c.is("the same place three times over at once: every change comes", three == 181656 and after.0 - before.0 >= three and after.1 == before.1, "{three} blocks, {after.0 - before.0} came, {after.1 - before.1} lost")
+    let odd = blocks_line(g, "odd")
+    c.is("no change is out of order", odd == at_first, "{odd - at_first} don't fit the one before")
+
+    // The map's server doesn't take them for a while, and then it does.
+    try write_text(path.join(folder, "deaf"), "")
+    wait(500)
+    before = recorded(g)
+    let waited = try fill(g, mut fills, x, z, 30, "stone")
+    wait(4000)
+    c.is("while it takes nothing, nothing comes", recorded(g) == before)
+    try remove_file(path.join(folder, "deaf"))
+    arrive(g, before, waited)
+    after = recorded(g)
+    c.is("what waited comes later, all of it", waited == 100920 and after.0 - before.0 >= waited and after.1 == before.1, "{waited} blocks, {after.0 - before.0} came, {after.1 - before.1} lost")
+
+    // More than the game keeps, in one tick.
+    before = after
+    let all = try fill(g, mut fills, x, z, 118, "tuff")
+    arrive(g, before, all)
+    after = recorded(g)
+    let (came, lost) = (after.0 - before.0, after.1 - before.1)
+    c.is("of more than the game keeps, those that are lost are told of", lost > 0 and came + lost >= all and came + lost < all + 5000, "{all} blocks, {came} came, {lost} lost")
+    println("        {all} blocks, {came} came and {lost} were lost")
+    g.end(c)
+}
+
+// Fills the box with a kind of stone, and gives how many blocks that changed once the game has said so.
+fn fill(g: Game, fills: mut usize, x: i32, z: i32, high: i32, kind: str) -> i64 ! Error {
+    try g.console("{box(x, z, high)} minecraft:{kind}")
+    fills += 1
+    let n = fills
+    if not waits_for(|| filled(g, n) > 0, 60000) { fail "the game didn't fill the box in a minute" }
+    return filled(g, n)
+}
+
+// Waits until as many changes have come or been lost since `before`, half a minute at most, and then until it's quiet.
+fn arrive(g: Game, before: (i64, i64, i64), n: i64) {
+    _ = waits_for(|| {
+        let r = recorded(g)
+        r.0 + r.1 - before.0 - before.1 >= n
+    }, 30000)
+    _ = settle(g, 5000)
+}
+
+// The start of a `/fill` of 58 × 58 blocks around a place, from the bottom of the world up.
+fn box(x: i32, z: i32, high: i32) -> String {
+    return "fill {x - 29} -60 {z - 29} {x + 28} {-61 + high} {z + 28}"
+}
+
+// The client jar: turned off, then fetched from Mojang for real. CLIENT.jar is only what it's compared with.
+fn textures(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    var b = a.copy()
+    b[4] = "none"
+    let g = try Game.start(b)
+    let folder = path.join(g.folder, "plugins/sunstone")
+    try write_text(path.join(folder, "sunstone.toml"), "download-textures = false\n")
+    c.is("without a jar it says that it's stuck", waits_for(|| says(g).contains("\{\"stuck\":\"textures\"\}"), 20000), says(g))
+    let page = try ask("GET", "{g.url()}/", [])
+    c.is("and the page is there all the same", page.status == 200 and page.body.len() > 1000)
+    let at = try ask("GET", "{g.url()}/at/1/64/1/0/0/0/12", [])
+    c.is("at a link to a place too", at.status == 200 and at.body == page.body, "{at.status}")
+    c.is("its owner is told why, and what to do", waits_for(|| log_of(path.join(g.folder, "run.log")).contains("jar has to name a client jar there"), 5000))
+
+    // The owner changes their mind, and does nothing but save the file.
+    let (first, _) = g.run_json()
+    try write_text(path.join(folder, "sunstone.toml"), "download-textures = true\n")
+    let begun = unsafe { Instant.now() }
+    c.is("the map starts again for new settings", waits_for(|| g.run_json().0 != first and g.run_json().0 != 0, 40000))
+    var shares: List<String> = []
+    while unsafe { Instant.now() }.secs_since(begun) < 180.0 {
+        let now = says(g)
+        if now.contains("\"starting\":\"textures\"") and not shares.contains(now) { shares.push(now.copy()) }
+        if now.starts_with("200") { break }
+        wait(50)
+    }
+    c.is("it says how much of the jar has come", shares.len() > 1, shares.join(" "))
+    println("        such as {shares[shares.len() / 2]}, {shares.len()} times in all")
+    c.is("and the map comes up", says(g).starts_with("200"))
+    c.is("the jar is Mojang's", try read(path.join(folder, "cache/client-26.4.1.jar")) == try read(a[4]))
+    c.is("and nothing's left beside it", (try list(path.join(folder, "cache"))) == ["client-26.4.1.jar"], (try list(path.join(folder, "cache"))).join(" "))
+    g.end(c)
+}
+
+// What the map answers to `/world.json`, with its status before it.
+fn says(g: Game) -> String {
+    return if let ok(r) = ask("GET", "{g.url()}/world.json", []) { "{r.status} {text(r)}" } else { String() }
+}
+
+// What `hello` says of the game: when it loaded the world, which stays the same as long as it's the same run of it.
+fn hello(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up", g.up())
+    try record(g, a)
+    let first = said(g)
+    c.is("it says when the game loaded the world", first.0 > 1700000000000, "{first.0}")
+    c.is("and which process it is", attach(u32.wrap(first.1)) != none, "{first.1}")
+    try g.console("plugin reload sunstone")
+    c.is("the plugin is loaded again", g.until("run.log", "eloaded", 10000))
+    c.is("and says hello again", waits_for(|| hellos(g) > 1, 10000), "{hellos(g)}")
+    c.is("with the same time and process", said(g) == first)
+    let (starts, before) = (log_of(path.join(g.folder, "run.log")).split("Done (").len(), hellos(g))
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    try g.console("restart")
+    c.is("the game restarts", g.until("run.log", "Done (", 40000, starts))
+    c.is("and says hello", waits_for(|| hellos(g) > before, 15000))
+    let last = said(g)
+    c.is("with another time and another process", last.0 > first.0 and last.1 != first.1, "{first.0} and {last.0}, {first.1} and {last.1}")
+    g.end(c)
+}
+
+// Puts the recorder in the place of the map's server.
+fn record(g: Game, a: List<String>) ! Error {
+    let folder = path.join(g.folder, "plugins/sunstone")
+    for name in try list(folder) { if name.starts_with("app-") { try copy(try absolute(a[9]), path.join(folder, "{name}/sunstone")) } }
+    let (pid, _) = g.run_json()
+    try attach(u32.wrap(pid))!.kill()
+    if not waits_for(|| hellos(g) > 0, 20000) { fail "the recorder heard no hello" }
+}
+
+fn hellos(g: Game) -> usize {
+    return log_of(path.join(g.folder, "plugins/sunstone/hello.txt")).lines().len()
+}
+
+// When the game started and its process, as the last hello says.
+fn said(g: Game) -> (i64, i64) {
+    let all = log_of(path.join(g.folder, "plugins/sunstone/hello.txt")).lines()
+    if all.is_empty() { return (0, 0) }
+    let ok(j) = parse(all[all.len() - 1]) else return (0, 0)
+    return ((j.get("started") ?? Json.Null).as_i64() ?? 0, (j.pointer("/server/pid") ?? Json.Null).as_i64() ?? 0)
+}
+
+// What a new owner sees first: a folder with nothing in it but the plugin, an accepted EULA and a port. BASE gives the
+// EULA alone. The world is made, the jar is fetched, and somebody joins.
+fn empty(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let folder = try absolute(a[6])
+    if exists(folder) { fail "{folder} is there already; name a new folder" }
+    try make_dir_all(path.join(folder, "plugins"))
+    try copy(path.join(a[5], "eula.txt"), path.join(folder, "eula.txt"))
+    try copy(a[3], path.join(folder, "plugins/sunstone.calcite"))
+    // Bots have no accounts, and a test server isn't for the public list. The rest is as the game writes it.
+    try write_text(path.join(folder, "server.properties"), "server-ip=127.0.0.1\nserver-port={a[7]}\nonline-mode=false\n")
+    try write_text(path.join(folder, "calcite.properties"), "heartbeat=false\nauto-update=off\nprofile-upload=false\n")
+    let begun = unsafe { Instant.now() }
+    let since = |t: Instant| "{unsafe { Instant.now() }.secs_since(t):.1} s"
+    let server = try Game.run(a, folder)
+    let bots = try Command.new(try absolute(a[2])).arg(a[7].copy()).stdin(Stdio.Pipe).stdout(Stdio.File(path.join(folder, "bots.log"))).stderr(Stdio.Stdout).ends_with_this().spawn()
+    let g = Game { folder: folder, port: a[7].copy(), server: server, bots: bots }
+    c.is("the game starts", g.until("run.log", "Done (", 60000))
+    println("        after {since(begun)}")
+    var seen: List<String> = []
+    while unsafe { Instant.now() }.secs_since(begun) < 200.0 {
+        let now = says(g)
+        let (kind, _) = now.split_once(",\"share\"") ?? (now.copy(), String())
+        let what = if kind.starts_with("200") { String("the map") } else { kind }
+        if not what.is_empty() and not seen.contains(what) {
+            println("        {since(begun)}: {what}")
+            seen.push(what)
+        }
+        if now.starts_with("200") { break }
+        wait(50)
+    }
+    c.is("the map comes up", says(g).starts_with("200"))
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 20000))
+    let joined = unsafe { Instant.now() }
+    var visitor = Watch.on(try g.listen())
+    let shown = visitor.until("Ann", true, 100000)
+    c.is("she's shown", shown != none)
+    println("        {shown ?? 0} ms after she joined")
+    c.is("there's land to see", waits_for(|| has_land(g), 60000))
+    println("        {since(joined)} after she joined, {since(begun)} after the start")
+    println("        the console: {log_of(path.join(g.folder, "run.log")).lines().filter(|l| l.contains("[sunstone]")).join(" / ")}")
+    g.end(c)
+}
+
+fn has_land(g: Game) -> bool {
+    let ok(r) = ask("GET", "{g.url()}/world.json", []) else return false
+    let ok(bytes) = decompress(r.body, Format.Gzip, 1 << 24) else return false
+    return (String.from_utf8(bytes) ?? "").contains("\"regions\":[[")
+}
+
+// Makes another build of the packed plugin, which differs by one more file in its page.
+fn another_build(file: String) ! Error {
+    let old = try Zip.open(try read(file))
+    let packed = try Zip.open(try old.read_named("assets/map.zip"))
+    var inner = Writer.new()
+    for (i, e) in packed.entries().enumerate() { if not e.is_dir() { inner.add(e.name, try packed.read(i), mode: e.mode) } }
+    inner.add("web/newer.txt", "a newer build".to_bytes())
+    var out = Writer.new()
+    for (i, e) in old.entries().enumerate() { if e.name != "assets/map.zip" { out.add(e.name, try old.read(i)) } }
+    out.add("assets/map.zip", inner.finish(), level: 0)
+    // Beside it first, as the game may be reading the one that's there.
+    try write("{file}.new", out.finish())
+    try rename("{file}.new", file)
+}
+
+fn has_newer(g: Game) -> bool {
+    return if let ok(r) = ask("GET", "{g.url()}/newer.txt", []) { r.status == 200 and text(r) == "a newer build" } else { false }
+}
+
+// How many builds of the map's server are unpacked.
+fn builds(g: Game) -> usize {
+    let ok(names) = list(path.join(g.folder, "plugins/sunstone")) else return 0
+    return names.count(|n| n.starts_with("app-"))
+}
+
+// The link `/map` gives someone, key and all.
+fn link_of(g: Game, name: str) -> String ! Error {
+    let before = log_of(path.join(g.folder, "bots.log")).split("#key=").len()
+    try g.bot("say {name} map")
+    if not g.until("bots.log", "#key=", 8000, before) { fail "{name} got no link" }
+    let parts = log_of(path.join(g.folder, "bots.log")).split("\"url\":\"")
+    return parts[parts.len() - 1].split("\"")[0].copy()
+}
+
+const LISTED: str = "document.getElementById('people-list').textContent"
+const FOLLOWS: str = "!document.getElementById('follow').hidden && document.getElementById('follow-name').textContent"
+const MAY: str = "fetch('/signin', \{ cache: 'no-store' \}).then(r => r.status === 200 ? r.json() : \{ may: ['nobody'] \}).then(j => j.may.join())"
+
+// Two people with the page open in browsers of their own: Ann, who's an operator and signs in with `/map`, and a visitor.
+fn pages(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up", g.up())
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    try g.console("op Ann")
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (x, z) = (f64.parse(where[0])!, f64.parse(where[2])!)
+    let (bx, bz) = (i32.saturate(x.floor()), i32.saturate(z.floor()))
+    try g.console("fill {bx - 20} 149 {bz - 20} {bx + 20} 149 {bz + 20} minecraft:grass_block")
+    try g.console("tp Ann {x} 150 {z}")
+    try g.bot("join Eve")
+    c.is("Eve joins", g.until("bots.log", "Eve is in", 10000))
+    try g.console("tp Eve {x + 5.0} 150 {z - 6.0}")
+    wait(2500)
+
+    var chrome = try Browser.start(path.join(g.folder, "chrome"), "8210")
+    var visitor = try chrome.open("{g.url()}/#{x}/150/{z}/24/20/30/10.5")
+    var staff = try chrome.open(try link_of(g, "Ann"))
+    let up = "!!window.sunstone && window.sunstone.tally.ready > 0"
+    c.is("the visitor's page comes up", visitor.until(up, 60000), visitor.notes.join(" | "))
+    c.is("the page at the link from /map comes up", staff.until("!!window.sunstone && !!window.mobs", 60000), staff.notes.join(" | "))
+    c.is("the key is out of the address", staff.run("location.href.includes('key')") == "false")
+    c.is("Ann is signed in", staff.until("document.getElementById('account-name').textContent.includes('Ann')", 15000) and staff.run(MAY) == "hidden,caves", staff.run(MAY))
+    for i in 0..2 {
+        let open = "(() => \{ const b = document.getElementById('show-people'); if (b.getAttribute('aria-expanded') !== 'true') b.click(); return true; \})()"
+        _ = if i == 0 { visitor.run(open) } else { staff.run(open) }
+    }
+    c.is("both are told of Ann and Eve", visitor.until("{LISTED}.includes('Eve') && {LISTED}.includes('Ann')", 10000) and staff.until("{LISTED}.includes('Eve') && {LISTED}.includes('Ann')", 10000))
+    let go = "(() => \{ [...document.querySelectorAll('#people-list button')].find(b => b.textContent.includes('Eve')).click(); return true; \})()"
+    _ = visitor.run(go)
+    _ = staff.run(go)
+    c.is("both follow Eve", visitor.until("({FOLLOWS}) === 'Eve'", 5000) and staff.until("({FOLLOWS}) === 'Eve'", 5000))
+
+    try g.bot("sneak Eve on")
+    c.is("she hides, and the visitor loses her", visitor.until("!{LISTED}.includes('Eve') && document.getElementById('follow').hidden", 6000))
+    c.is("Ann follows her still, and sees that she hides", staff.until("({FOLLOWS}) === 'Eve' && !!document.querySelector('#people-list i')", 6000))
+    wait(1500)
+    try visitor.picture(path.join(g.folder, "visitor.png"))
+    try staff.picture(path.join(g.folder, "staff.png"))
+    try g.bot("sneak Eve off")
+    c.is("she's back for both", visitor.until("{LISTED}.includes('Eve')", 6000) and staff.until("{LISTED}.includes('Eve') && !document.querySelector('#people-list i')", 6000))
+    c.is("Ann followed her all the while", staff.run("({FOLLOWS}) === 'Eve'") == "true")
+
+    // A hot restart, with both pages open.
+    let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+    try g.console("restart")
+    c.is("the game restarts", g.until("run.log", "Done (", 60000, starts))
+    c.is("both pages are told of the players again", visitor.until("{LISTED}.includes('Eve') && {LISTED}.includes('Ann')", 30000) and staff.until("{LISTED}.includes('Eve') && {LISTED}.includes('Ann')", 30000))
+    // Long enough for a permission that's looked at too early to do harm.
+    wait(14000)
+    c.is("Ann is signed in as before", staff.run(MAY) == "hidden,caves", staff.run(MAY))
+    c.is("neither page has loaded again", visitor.loads == 1 and staff.loads == 1, "{visitor.loads} and {staff.loads}: {staff.notes.join(" | ")}")
+
+    // Ann is no longer an operator, while the page shows her someone who hides.
+    try g.bot("sneak Eve on")
+    c.is("Ann sees that Eve hides", staff.until("!!document.querySelector('#people-list i') || !!document.querySelector('#people-badge:not([hidden])')", 8000))
+    try g.console("deop Ann")
+    let begun = unsafe { Instant.now() }
+    let is_out = staff.until("!!window.sunstone && document.getElementById('account').hidden && !/\\bEve\\b/.test(document.body.textContent)", 30000)
+    c.is("the page has nothing of her once Ann is no operator", is_out, staff.run("document.getElementById('people').textContent"))
+    println("        after {unsafe { Instant.now() }.secs_since(begun):.1} s")
+    c.is("it loaded once more for that, and the visitor's didn't", staff.loads == 2 and visitor.loads == 1, "{staff.loads} and {visitor.loads}")
+    c.is("Ann is signed out", staff.run(MAY) == "nobody", staff.run(MAY))
+    println("        Ann's page: {staff.notes.join(" | ")}")
+    println("        the visitor's page: {visitor.notes.join(" | ")}")
+    chrome.end()
+    g.end(c)
+}
+
+fn has_ended(g: Game, cookie: String) -> bool {
+    return if let ok(r) = ask("GET", "{g.url()}/signin", [("Cookie", cookie.copy())]) { r.status == 204 } else { false }
+}
+
+fn may_see(g: Game, cookie: String) -> bool {
+    return if let ok(r) = ask("GET", "{g.url()}/signin", [("Cookie", cookie.copy())]) { text(r).contains("\"may\":[\"hidden\",\"caves\"]") } else { false }
+}
+
+// The addresses of what's made from the client jar.
+fn assets_of(g: Game) -> String {
+    let ok(r) = ask("GET", "{g.url()}/world.json", []) else return String()
+    let ok(bytes) = decompress(r.body, Format.Gzip, 1 << 24) else return String()
+    let ok(j) = parse(String.from_utf8(bytes) ?? "") else return String()
+    let all = j.get("assets") ?? Json.Null
+    return ["blocks", "textures", "moving", "models"].map(|k| (all.get(k) ?? Json.Null).as_str() ?? "").join(" ")
+}

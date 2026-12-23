@@ -1,0 +1,178 @@
+/// Minecraft's client jar for the world's version, which the textures come from: fetched from Mojang the first
+/// time, checked, and kept. It never comes from anywhere else, and one that isn't what Mojang says it is, is
+/// thrown away.
+module server.textures
+
+import std.bytes.{hex}
+import std.fs.{FsError, disk_usage, is_file, make_dir_all, metadata, open_read, remove_file, rename}
+import std.hash.{Algorithm, Digest}
+import std.http.{Error as HttpError, Request as Fetch, Response, get, get_to_file}
+import std.json.{Json, parse}
+import std.nbt.{NbtFile, Tag}
+import std.path
+import std.thread.{sleep}
+
+/// Where Mojang says what each version is made of.
+pub const MANIFEST: str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+/// The only places anything's fetched from.
+const META: str = "https://piston-meta.mojang.com/"
+const DATA: str = "https://piston-data.mojang.com/"
+/// How long the lists may take, the jar as a whole, and the longest it may stand still, in milliseconds.
+const LIST_WAIT: u32 = 30000
+const JAR_WAIT: u32 = 3600000
+const STILL: u32 = 30000
+/// The most a list may be, and a jar.
+const LIST_MOST: usize = 16 << 20
+const JAR_MOST: u64 = 1 << 30
+/// How much of a file is read at a time to check it.
+const PIECE: usize = 1 << 20
+/// How much room there has to be on the disk besides the jar's own, in bytes.
+const SPARE: u64 = 200 << 20
+
+/// Where Mojang's lists and files are, which only a test changes.
+pub struct Mojang {
+    pub manifest: String
+    pub meta: String
+    pub data: String
+}
+
+impl Mojang {
+    pub fn real() -> Mojang {
+        return Mojang { manifest: MANIFEST, meta: META, data: DATA }
+    }
+}
+
+/// The version of the game that last saved the world in `world`, such as `26.4.1`, if it says.
+pub fn version_of(world: String) -> String? {
+    let ok(f) = NbtFile.open(path.join(world, "level.dat")) else return none
+    let data = f.root.get("Data") ?? Tag.End
+    let name = ((data.get("Version") ?? Tag.End).get("Name") ?? Tag.End).as_str() else return none
+    return if is_version(name) { some(name) } else { none }
+}
+
+// It goes into the name of a file.
+fn is_version(name: String) -> bool {
+    if name.is_empty() or name.len() > 64 or name.starts_with(".") { return false }
+    for c in name.chars() {
+        if not ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '.' or c == '-' or c == '_') { return false }
+    }
+    return true
+}
+
+/// Where the jar for a version is kept.
+pub fn jar_in(folder: String, version: String) -> String {
+    return path.join(folder, "client-{version}.jar")
+}
+
+/// Fetches the jar for `version` into `folder`, unless it's there, and gives its path. `shares` gets how much of
+/// it has come, from 0 to 1. What it fails with is for the owner to read.
+pub fn fetch_jar(folder: String, version: String, mojang: Mojang, shares: mut Sender<f64>) -> String ! String {
+    let file = jar_in(folder, version)
+    if is_file(file) { return file }
+    if let err(e) = make_dir_all(folder) { fail "{folder} can't be made: {in_words(e)}" }
+    let list = try read_list(mojang.manifest, "the list of versions")
+    var address = String()
+    let versions = list.get("versions") ?? Json.Null
+    for i in 0..versions.len() {
+        let v = versions.at(i) ?? Json.Null
+        if (v.get("id") ?? Json.Null).as_str() == some(version.copy()) { address = (v.get("url") ?? Json.Null).as_str() ?? String() }
+    }
+    if address.is_empty() { fail "Mojang has no version called {version}" }
+    if not address.starts_with(mojang.meta) { fail "Mojang's list names a place that isn't Mojang's" }
+    let about = try read_list(address, "what {version} is made of")
+    let client = about.pointer("/downloads/client") ?? Json.Null
+    let from = (client.get("url") ?? Json.Null).as_str() ?? String()
+    let sum = (client.get("sha1") ?? Json.Null).as_str() ?? String()
+    let size = (client.get("size") ?? Json.Null).as_u64() ?? 0
+    if sum.len() != 40 or size == 0 or size > JAR_MOST { fail "Mojang doesn't say what the jar for {version} is" }
+    if not from.starts_with(mojang.data) { fail "Mojang's list names a place that isn't Mojang's" }
+
+    // What came before the last stop is gone on from, and the check at the end says whether it fits.
+    let part = "{file}.part"
+    if let ok(m) = metadata(part) {
+        if m.size >= size { if let err(_) = remove_file(part) {} }
+    }
+    // The game saves its world here too, and mustn't find the disk full for the sake of a map.
+    if let ok(disk) = unsafe { disk_usage(folder) } {
+        if disk.available < size + SPARE { fail "there's too little room on the disk. It has {disk.available >> 20} MB free, and the map wants {(size + SPARE) >> 20} MB" }
+    }
+    var r = get_to_file(from, [], part, JAR_WAIT, resume: true, redirects: 0, read_timeout_ms: STILL)
+    while not r.done() {
+        shares.send((f64.nearest(r.progress().received) / f64.nearest(size)).min(1.0))
+        unsafe { sleep(100000000) }
+    }
+    match r.wait() {
+        ok(res) => if res.status != 200 and res.status != 206 and res.status != 416 { fail "Mojang answered {res.status} for the jar" },
+        err(e) => {
+            // What there was no room for would only take up more of it.
+            if let File(_) = e { if let err(_) = remove_file(part) {} }
+            fail why(e)
+        },
+    }
+    let got = match sum_of(part) {
+        ok(s) => s,
+        err(e) => fail "the jar can't be read back: {in_words(e)}",
+    }
+    if got != sum {
+        if let err(_) = remove_file(part) {}
+        fail "the jar that came isn't the one Mojang says it is, so it was thrown away"
+    }
+    if let err(e) = rename(part, file) { fail "{file} can't be written: {in_words(e)}" }
+    return file
+}
+
+fn read_list(address: String, what: String) -> Json ! String {
+    var r: Fetch = get(address, [], LIST_WAIT, LIST_MOST, redirects: 0)
+    let res: Response = match r.wait() {
+        ok(res) => res,
+        err(e) => fail why(e),
+    }
+    if res.status != 200 { fail "Mojang answered {res.status} for {what}" }
+    return match parse(String.from_utf8(res.body) ?? String()) {
+        ok(j) => j,
+        err(_) => fail "{what} from Mojang can't be read",
+    }
+}
+
+/// The SHA-1 of a file in hex, read a piece at a time as it's 40 MB.
+pub fn sum_of(file: String) -> String ! FsError {
+    let f = try open_read(file)
+    var digest = Digest.new(Algorithm.Sha1)
+    var at: u64 = 0
+    loop {
+        let piece = match f.read_part(at, PIECE) {
+            ok(p) => p,
+            err(e) => {
+                if let err(_) = f.close() {}
+                fail e
+            },
+        }
+        if piece.is_empty() { break }
+        digest.add(piece)
+        at += u64(piece.len())
+    }
+    try f.close()
+    return hex(digest.finish())
+}
+
+// What kept something from coming, as an owner would say it.
+fn why(e: HttpError) -> String {
+    return match e {
+        Timeout | ConnectTimeout => String("it took too long. Is the connection slow, or is something in its way?"),
+        Connect | Resolve => String("there's no connection to Mojang"),
+        File(code) => if is_full(code) { String("the disk is full") } else { "the file can't be written (system error {code})" },
+        other => "{other}",
+    }
+}
+
+fn in_words(e: FsError) -> String {
+    return match e {
+        Os(code) => if is_full(code) { String("the disk is full") } else { "system error {code}" },
+        other => "{other}",
+    }
+}
+
+// No room on the disk, or in what this user may have of it: on Linux and macOS, and on Windows.
+fn is_full(code: i32) -> bool {
+    return code == 28 or code == 69 or code == 122 or code == 112 or code == 39
+}

@@ -93,6 +93,26 @@ fn cell(volume: Volume, tx: i32, tz: i32, x: i32, y: i32, z: i32) -> usize? {
     return some(usize.wrap(vy) * LAYER + usize.wrap(vz) * WIDE + usize.wrap(vx))
 }
 
+/// Where someone stands, as far as what's sent of them goes.
+pub enum Spot {
+    /// Above the highest section, where there's only sky.
+    Above
+    /// In this cell of the volume, which is open.
+    In(usize)
+    /// Where nothing is sent of anyone.
+    Unseen
+}
+
+/// The rule for whoever stands at a place, mob or player, once `volume` holds the tile, seen.
+pub fn spot_of(volume: Volume, tx: i32, tz: i32, at: [f64; 3]) -> Spot {
+    let y = i32.saturate(at[1].floor())
+    if y >= volume.floor + i32.wrap(volume.high) { return Spot.Above }
+    var i = cell(volume, tx, tz, i32.saturate(at[0].floor()), y, i32.saturate(at[2].floor())) else { return Spot.Unseen }
+    // On soul sand or mud its feet are a little inside the block, and the rest of it stands above.
+    if volume.kinds[i] & SOLID != 0 and at[1] - at[1].floor() >= 0.8 { i += LAYER }
+    return if i >= volume.open.len() or volume.open[i] == 0 { Spot.Unseen } else { Spot.In(i) }
+}
+
 fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, out: mut List<String>) {
     if out.len() >= MOST or depth > DEEPEST { return }
     let Compound(parts) = e else { return }
@@ -107,24 +127,20 @@ fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, out: mut List<Str
     }
     if is_hidden(parts) { return }
 
-    let x = i32.saturate(at[0].floor())
-    let y = i32.saturate(at[1].floor())
-    let z = i32.saturate(at[2].floor())
-    // Above the highest section there's only sky.
     var light: u8 = 0xF0
     var wet = false
-    if y < volume.floor + i32.wrap(volume.high) {
-        var i = cell(volume, tx, tz, x, y, z) else { return }
-        // On soul sand or mud its feet are a little inside the block, and the rest of it stands above.
-        if volume.kinds[i] & SOLID != 0 and at[1] - at[1].floor() >= 0.8 { i += LAYER }
-        if i >= volume.open.len() or volume.open[i] == 0 { return }
-        light = volume.light_at(i)
-        wet = volume.kinds[i] & FLUID != 0
-        // The game takes the light at its eyes.
-        if i + LAYER < volume.open.len() and volume.open[i + LAYER] != 0 {
-            let above = volume.light_at(i + LAYER)
-            light = (light / 16).max(above / 16) * 16 + (light & 15).max(above & 15)
-        }
+    match spot_of(volume, tx, tz, [at[0], at[1], at[2]]) {
+        Unseen => return,
+        Above => {},
+        In(i) => {
+            light = volume.light_at(i)
+            wet = volume.kinds[i] & FLUID != 0
+            // The game takes the light at its eyes.
+            if i + LAYER < volume.open.len() and volume.open[i + LAYER] != 0 {
+                let above = volume.light_at(i + LAYER)
+                light = (light / 16).max(above / 16) * 16 + (light & 15).max(above & 15)
+            }
+        },
     }
 
     let turns = numbers(parts, "Rotation")

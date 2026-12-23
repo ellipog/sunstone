@@ -1,0 +1,562 @@
+/// Whether the place where a player stands may be shown, by the rule for mobs, and worked out on the world as it
+/// is now: what was last saved, with the changes since laid over it.
+///
+/// A thread of its own works it out, tile by tile, for the tiles that players are in or near. The main thread
+/// only looks at what's known. A place that isn't known yet, or that has changed and hasn't been looked at again
+/// in time, counts as closed. So a slow machine shows fewer players and never one too many, and what's worked
+/// out for someone who's hidden holds up nobody's answer.
+module server.places
+
+import std.bytes.{i32_le, i64_le, put_u32_le, u32_le}
+import std.memory.{trim}
+import std.net.{Waker}
+import std.panic.{isolate_owned}
+import std.thread.{Task}
+import std.time.{Timestamp}
+import server.chunk.{Chunk, Span, bits_for, longs_for}
+import server.dimensions.{Dimension}
+import server.mobs.{Spot, spot_of}
+import server.states.{States, UNKNOWN}
+import server.tile.{LAYER, MARGIN, TILE, Volume, WIDE, any_inside}
+import server.work.{chunks_of}
+import server.world.{Reader}
+
+/// How far from a tile's edge a player is when the tile beyond it is looked at ahead, in blocks.
+const AHEAD: f64 = 20.0
+/// The least time between working out a tile twice as it changes, how often one that hasn't changed is looked at,
+/// and how long one that has changed is still gone by, in milliseconds.
+const REST: i64 = 1000
+const LOOK_AGAIN: i64 = 5000
+const GOOD_FOR: i64 = 5000
+/// How long nobody's shown in a dimension after changes to it were lost, in milliseconds. By then the game has
+/// saved it, and the save has them.
+const LOST_FOR: i64 = 600000
+/// How old a change is before it's let go of because the save has it too, in milliseconds. A save that was
+/// begun before the change may still be on its way to the disk.
+const SETTLED: i64 = 30000
+/// How many changes are kept in all.
+const MOST: usize = 400000
+
+/// What to do, for the thread.
+pub enum Ask {
+    /// These tiles are wanted from now on, and no others: the dimension's number, and where each is.
+    Near(List<(usize, i32, i32)>)
+    /// The body of a `/link/changes`.
+    Changed(List<u8>)
+    /// There's one more dimension, which goes last.
+    More(Shared<Dimension>)
+}
+
+/// What it says.
+pub enum Word {
+    /// What may be shown of a tile.
+    Known(usize, i32, i32, Shared<Seen>)
+    /// Something in or beside these tiles has changed.
+    Changed(List<(usize, i32, i32)>)
+    /// Changes to a dimension were lost, and nothing's known of it until this time.
+    Lost(usize, i64)
+}
+
+/// Which places of a tile are open, a bit for each.
+pub struct Seen {
+    floor: i32
+    high: usize
+    // For someone whose feet are at the bottom of a place, and for someone who's sunk into what's there.
+    low: List<u64>
+    tall: List<u64>
+    // Which of its 16 chunks are there at all. Above one that isn't, nobody can be told of.
+    there: u32
+    // Under this height a dimension with a roof shows nobody.
+    roof: i32?
+}
+
+impl Seen {
+    /// What may be shown of the tile that `volume` holds, seen.
+    pub fn of(volume: Volume, tx: i32, tz: i32, roof: i32?) -> Seen {
+        let words = volume.high * 64
+        var s = Seen { floor: volume.floor, high: volume.high, low: [0; words], tall: [0; words], there: 0, roof: roof }
+        for c in 0usize..16 {
+            if volume.is_there((MARGIN + c / 4 * 16) * WIDE + MARGIN + c % 4 * 16) { s.there |= 1u32 << u32.wrap(c) }
+        }
+        for y in 0..volume.high {
+            for z in 0usize..TILE {
+                let row = (y * WIDE + z + MARGIN) * WIDE + MARGIN
+                for x in 0usize..TILE {
+                    // Most of it is deep in rock, and there's no need to ask about that.
+                    if volume.open[row + x] == 0 and (y + 1 == volume.high or volume.open[row + x + LAYER] == 0) { continue }
+                    let at = [f64(tx) * 64.0 + f64(u32.wrap(x)) + 0.5, f64(volume.floor) + f64(u32.wrap(y)), f64(tz) * 64.0 + f64(u32.wrap(z)) + 0.5]
+                    let bit = 1u64 << u32.wrap(x)
+                    let i = y * 64 + z
+                    if is_shown(spot_of(volume, tx, tz, at)) { s.low[i] |= bit }
+                    if is_shown(spot_of(volume, tx, tz, [at[0], at[1] + 0.9, at[2]])) { s.tall[i] |= bit }
+                }
+            }
+        }
+        return s
+    }
+
+    /// Whether someone at a place in the tile may be told of.
+    pub fn is_open(self, at: [f64; 3]) -> bool {
+        let (x, z) = (usize.wrap(i32.saturate(at[0].floor()) & 63), usize.wrap(i32.saturate(at[2].floor()) & 63))
+        if (self.there >> u32.wrap(z / 16 * 4 + x / 16)) & 1 == 0 { return false }
+        if let r = self.roof {
+            if at[1] < f64(r) { return false }
+        }
+        let y = i64(i32.saturate(at[1].floor())) - i64(self.floor)
+        if y < 0 { return false }
+        if y >= i64.wrap(self.high) { return true }
+        let row = usize.wrap(y) * 64 + z
+        let bits = if at[1] - at[1].floor() >= 0.8 { self.tall[row] } else { self.low[row] }
+        return (bits >> u32.wrap(x)) & 1 != 0
+    }
+}
+
+fn is_shown(s: Spot) -> bool {
+    return match s {
+        Unseen => false,
+        _ => true,
+    }
+}
+
+// The changes to a chunk since it was saved, as far as is known: each place's block, and when it was last heard of.
+struct Patch {
+    cells: Map<u32, (u16, i64)>
+}
+
+/// The changes since the last save.
+pub struct Unsaved {
+    chunks: Map<(usize, i32, i32), Patch>
+    count: usize
+}
+
+/// What's in the body of a `/link/changes`.
+pub struct Body {
+    pub dimension: String
+    pub time: i64
+    /// How many changes were lost, for the kind of body that says so.
+    pub lost: u64
+    // Where the changes start, and how many there are.
+    from: usize
+    pub count: usize
+}
+
+/// How long each change is in a body.
+const CHANGE: usize = 20
+
+/// Reads the head of a body, or gives nothing if it isn't one.
+pub fn read_body(b: List<u8>) -> Body? {
+    if b.len() < 2 or (b[0] != 1 and b[0] != 2) { return none }
+    let n = usize(b[1])
+    let at = 2 + n
+    if b.len() < at + 12 { return none }
+    let name = String.from_utf8(b[2..at].copy()) else return none
+    let time = i64_le(b, at)
+    if b[0] == 2 {
+        if b.len() != at + 16 { return none }
+        return some(Body { dimension: name, time: time, lost: u64.wrap(i64_le(b, at + 8)), from: 0, count: 0 })
+    }
+    let count = usize(u32_le(b, at + 8))
+    if b.len() != at + 12 + count * CHANGE { return none }
+    return some(Body { dimension: name, time: time, lost: 0, from: at + 12, count: count })
+}
+
+/// A body without its first `n` changes, or with none if it has no more than that.
+pub fn without_first(b: List<u8>, body: Body, n: usize) -> List<u8> {
+    if body.count == 0 { return b.copy() }
+    let gone = n.min(body.count)
+    var out: List<u8> = b[..body.from - 4].copy()
+    put_u32_le(mut out, u32.wrap(body.count - gone))
+    out.extend(b[body.from + gone * CHANGE..])
+    return out
+}
+
+impl Unsaved {
+    pub fn new() -> Unsaved {
+        return Unsaved { chunks: Map(), count: 0 }
+    }
+
+    /// Takes in a body's changes to dimension `d`, and gives the tiles that may look different for it. If the
+    /// states' numbers aren't the ones the map knows, each block counts as one it doesn't.
+    pub fn take(mut self, d: usize, b: List<u8>, body: Body, knows: bool, now: i64) -> List<(usize, i32, i32)> {
+        var tiles = Set<(usize, i32, i32)>()
+        var last: (i32, i32)? = none
+        for k in 0..body.count {
+            let at = body.from + k * CHANGE
+            let (x, y, z) = (i32_le(b, at), i32_le(b, at + 4), i32_le(b, at + 8))
+            if y < -2048 or y > 2047 { continue }
+            let state = u32_le(b, at + 16)
+            let c = (x >> 4, z >> 4)
+            if last != some(c) {
+                last = some(c)
+                for dz in [-1, 1] {
+                    for dx in [-1, 1] { tiles.insert((d, (c.0 + dx) >> 2, (c.1 + dz) >> 2)) }
+                }
+                if not self.chunks.contains((d, c.0, c.1)) { self.chunks.insert((d, c.0, c.1), Patch { cells: Map() }) }
+            }
+            if let p = mut self.chunks.find((d, c.0, c.1)) {
+                let had = p.cells.len()
+                p.cells.insert(u32.wrap(y + 2048) << 8 | u32.wrap(z & 15) << 4 | u32.wrap(x & 15), (if knows and state < 65535 { u16.wrap(state) } else { UNKNOWN }, now))
+                self.count += p.cells.len() - had
+            }
+        }
+        var out: List<(usize, i32, i32)> = []
+        for t in tiles { out.push(t) }
+        out.sort()
+        return out
+    }
+
+    pub fn is_full(self) -> bool {
+        return self.count > MOST
+    }
+
+    /// Lets go of all that's known of a dimension.
+    pub fn let_go(mut self, d: usize) {
+        var gone: List<(usize, i32, i32)> = []
+        for (at, p) in self.chunks {
+            if at.0 == d {
+                gone.push(at)
+                self.count -= p.cells.len()
+            }
+        }
+        for at in gone { _ = self.chunks.remove(at) }
+    }
+
+    /// The chunk as it is now, or `none` if it's as it was saved. What the save has too is let go of, once it's
+    /// been so for a while.
+    pub fn over(mut self, d: usize, x: i32, z: i32, c: Chunk, now: i64) -> Chunk? {
+        if not c.there { return none }
+        var news: List<(u32, u16)> = []
+        var same: List<u32> = []
+        if let p = self.chunks.find((d, x, z)) {
+            for (cell, (state, at)) in p.cells {
+                if state_in(c, cell) != state { news.push((cell, state)) } else if now - at > SETTLED { same.push(cell) }
+            }
+        } else {
+            return none
+        }
+        var is_empty = false
+        if let p = mut self.chunks.find((d, x, z)) {
+            for cell in same { _ = p.cells.remove(cell) }
+            is_empty = p.cells.is_empty()
+        }
+        self.count -= same.len()
+        if is_empty { _ = self.chunks.remove((d, x, z)) }
+        if news.is_empty() { return none }
+        news.sort()
+        return some(laid_over(c, news))
+    }
+}
+
+fn state_in(c: Chunk, cell: u32) -> u16 {
+    let y = i32.wrap(cell >> 8) - 2048
+    for s in c.sections {
+        if s.y == y >> 4 { return c.block(s, usize(cell & 15), usize.wrap(y & 15), usize((cell >> 4) & 15)) }
+    }
+    return 0
+}
+
+/// A chunk with some of its blocks changed. `news` has each one's place and its new state, in the order of their
+/// heights. A height the chunk has no section for is outside the world.
+fn laid_over(c: Chunk, news: List<(u32, u16)>) -> Chunk {
+    var out = c.copy()
+    for n in 0..out.sections.len() {
+        let s = out.sections[n]
+        var mine: List<(usize, u16)> = []
+        for (cell, state) in news {
+            let y = i32.wrap(cell >> 8) - 2048
+            if y >> 4 == s.y { mine.push((usize.wrap(y & 15) * 256 + usize(cell & 255), state)) }
+        }
+        if mine.is_empty() { continue }
+        var states: List<u16> = []
+        states.reserve(4096)
+        for i in 0usize..4096 { states.push(c.block(s, i % 16, i / 256, i / 16 % 16)) }
+        for (i, state) in mine { states[i] = state }
+        var palette: List<u16> = []
+        var places = Map<u16, usize>()
+        var indexes: List<usize> = []
+        indexes.reserve(4096)
+        for state in states {
+            let known = places.get(state) ?? palette.len()
+            if known == palette.len() {
+                places.insert(state, known)
+                palette.push(state)
+            }
+            indexes.push(known)
+        }
+        let ids_from = out.ids.len()
+        out.ids.extend(palette)
+        out.sections[n].states = Span { from: ids_from, len: palette.len() }
+        out.sections[n].blocks = Span { from: 0, len: 0 }
+        if palette.len() == 1 { continue }
+        let bits = bits_for(palette.len(), 4)
+        let each = 64 / usize(bits)
+        let from = out.longs.len()
+        for _ in 0..longs_for(4096, bits) { out.longs.push(0) }
+        for (i, k) in indexes.enumerate() { out.longs[from + i / each] |= u64(k) << (u32.wrap(i % each) * bits) }
+        out.sections[n].blocks = Span { from: from, len: longs_for(4096, bits) }
+    }
+    return out
+}
+
+/// The main thread's side: what's known, and what may be shown by it.
+pub struct Places {
+    known: Map<(usize, i32, i32), (Shared<Seen>, i64)>
+    lost: Map<usize, i64>
+    near: List<(usize, i32, i32)>
+    out: Sender<Ask>
+}
+
+impl Places {
+    pub fn new(out: own Sender<Ask>) -> Places {
+        return Places { known: Map(), lost: Map(), near: [], out: out }
+    }
+
+    /// Says where everyone is, hidden or not: the number of their dimension, and their place.
+    pub fn follow(mut self, all: List<(usize, [f64; 3])>) {
+        var tiles = Set<(usize, i32, i32)>()
+        for (d, at) in all {
+            for dz in [-AHEAD, AHEAD] {
+                for dx in [-AHEAD, AHEAD] { tiles.insert((d, i32.saturate((at[0] + dx).floor()) >> 6, i32.saturate((at[2] + dz).floor()) >> 6)) }
+            }
+        }
+        var near: List<(usize, i32, i32)> = []
+        for t in tiles { near.push(t) }
+        near.sort()
+        if near == self.near { return }
+        var gone: List<(usize, i32, i32)> = []
+        for (t, _) in self.known {
+            if not tiles.contains(t) { gone.push(t) }
+        }
+        for t in gone { _ = self.known.remove(t) }
+        self.near = near.copy()
+        self.out.send(Ask.Near(near))
+    }
+
+    pub fn changed(mut self, body: own List<u8>) {
+        self.out.send(Ask.Changed(body))
+    }
+
+    pub fn more(mut self, d: Shared<Dimension>) {
+        self.out.send(Ask.More(d.copy()))
+    }
+
+    pub fn hear(mut self, word: Word, now: i64) {
+        match word {
+            Known(d, x, z, seen) => {
+                if self.near.contains((d, x, z)) { self.known.insert((d, x, z), (seen.copy(), 0)) }
+            },
+            Changed(tiles) => {
+                for t in tiles {
+                    if let k = mut self.known.find(t) {
+                        if k.1 == 0 { k.1 = now }
+                    }
+                }
+            },
+            Lost(d, until) => self.lost.insert(d, until),
+        }
+    }
+
+    /// Whether someone who stands there may be told of, or `none` if that isn't known for sure just now. They're left out
+    /// then, and it's asked again with the next word of where everyone is.
+    pub fn open_now(self, d: usize, at: [f64; 3], now: i64) -> bool? {
+        if now < (self.lost.get(d) ?? 0) { return none }
+        let k = self.known.find((d, i32.saturate(at[0].floor()) >> 6, i32.saturate(at[2].floor()) >> 6)) else return none
+        if k.1 != 0 and now - k.1 > GOOD_FOR { return none }
+        return some(k.0.value.is_open(at))
+    }
+}
+
+// A tile that's wanted.
+struct Wanted {
+    // When it was last worked out and last looked at, or 0, and since when something in it has changed.
+    made: i64
+    looked: i64
+    changed: i64
+    // Where each of its chunks was in its file, and when it was saved, when the tile was worked out.
+    marks: List<(u32, u32)>
+}
+
+/// The thread's side.
+pub struct Scout {
+    pub asks: Receiver<Ask>
+    pub out: Sender<Word>
+    pub waker: Waker
+    pub states: Shared<States>
+    pub dimensions: List<Shared<Dimension>>
+    /// Whether the game's numbers for block states are the ones `states` has.
+    pub knows: bool
+}
+
+struct Desk {
+    states: Shared<States>
+    dimensions: List<Shared<Dimension>>
+    knows: bool
+    reader: Reader
+    volume: Volume
+    unsaved: Unsaved
+    wanted: Map<(usize, i32, i32), Wanted>
+    chunks: Map<(usize, i32, i32), Shared<Chunk>>
+    words: List<Word>
+}
+
+impl Task for Scout {
+    fn run(own self) {
+        var out = self.out
+        var desk = Desk.new(self.states, self.dimensions, self.knows)
+        loop {
+            var asks: List<Ask> = []
+            let pause = desk.pause(now_ms())
+            var next = if pause < 0 { self.asks.wait() } else { unsafe { self.asks.wait_for(u64.wrap(pause) * 1000000) } }
+            // The main thread is gone, or there's nothing new.
+            if next == none and pause < 0 { return }
+            while let a = next {
+                asks.push(a)
+                next = self.asks.next()
+            }
+            let dimensions = desk.dimensions.copy()
+            match isolate_owned((desk, asks), work) {
+                ok(back) => desk = back,
+                err(p) => {
+                    eprintln("A mistake in the server stopped a look at where players are, at {p.location}: {p.message}. Nobody is shown for ten minutes.")
+                    desk = Desk.new(self.states, dimensions, self.knows)
+                    // The changes went with it.
+                    for d in 0..dimensions.len() { desk.words.push(Word.Lost(d, now_ms() + LOST_FOR)) }
+                },
+            }
+            var told = false
+            for w in desk.words {
+                out.send(w.copy())
+                told = true
+            }
+            desk.words.clear()
+            if told { self.waker.wake() }
+        }
+    }
+}
+
+fn work(given: own (Desk, List<Ask>)) -> Desk {
+    var desk = given.0
+    for a in given.1 { desk.take(a, now_ms()) }
+    desk.make_one(now_ms())
+    return desk
+}
+
+fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+impl Desk {
+    fn new(states: Shared<States>, dimensions: List<Shared<Dimension>>, knows: bool) -> Desk {
+        return Desk { states: states.copy(), dimensions: dimensions.copy(), knows: knows, reader: Reader.new(states), volume: Volume.new(), unsaved: Unsaved.new(), wanted: Map(), chunks: Map(), words: [] }
+    }
+
+    // The tile that's up next, and when it is.
+    fn next(self, now: i64) -> ((usize, i32, i32), i64)? {
+        var best: ((usize, i32, i32), i64)? = none
+        for (at, w) in self.wanted {
+            let due: i64 = if w.made == 0 { 0 } else if w.changed != 0 { (w.made + REST).max(1) } else { w.looked + LOOK_AGAIN }
+            if let b = best {
+                if (b.1.max(now), b.1, b.0) <= (due.max(now), due, at) { continue }
+            }
+            best = some((at, due))
+        }
+        return best
+    }
+
+    // How long there's nothing to do unless someone asks, in milliseconds, or -1 for as long as nobody does.
+    fn pause(self, now: i64) -> i64 {
+        let (_, due) = self.next(now) else return -1
+        return (due - now).max(0)
+    }
+
+    fn take(mut self, ask: Ask, now: i64) {
+        match ask {
+            More(d) => self.dimensions.push(d.copy()),
+            Near(tiles) => {
+                var next = Map<(usize, i32, i32), Wanted>()
+                for t in tiles {
+                    let had = self.wanted.remove(t) ?? Wanted { made: 0, looked: 0, changed: 0, marks: [] }
+                    if t.0 < self.dimensions.len() { next.insert(t, had) }
+                }
+                self.wanted = next
+                self.drop_chunks()
+                if self.wanted.is_empty() {
+                    // It's some 10 MB, which the game may have a use for while nobody's on.
+                    self.volume = Volume.new()
+                    trim()
+                }
+            },
+            Changed(b) => {
+                let body = read_body(b) else return
+                let d = self.dimensions.position(|d| d.value.id == body.dimension) else return
+                if body.lost > 0 {
+                    self.lose(d, now)
+                    return
+                }
+                let tiles = self.unsaved.take(d, b, body, self.knows, now)
+                for t in tiles {
+                    if let w = mut self.wanted.find(t) {
+                        if w.changed == 0 { w.changed = now }
+                    }
+                }
+                self.words.push(Word.Changed(tiles))
+                if self.unsaved.is_full() { self.lose(d, now) }
+            },
+        }
+    }
+
+    // Nothing's known of a dimension until the game has saved it.
+    fn lose(mut self, d: usize, now: i64) {
+        self.unsaved.let_go(d)
+        self.words.push(Word.Lost(d, now + LOST_FOR))
+    }
+
+    // Lets go of the chunks no tile that's wanted is made of.
+    fn drop_chunks(mut self) {
+        var used = Set<(usize, i32, i32)>()
+        for (t, _) in self.wanted {
+            for (x, z) in chunks_of(t.1, t.2) { used.insert((t.0, x, z)) }
+        }
+        var gone: List<(usize, i32, i32)> = []
+        for (at, _) in self.chunks {
+            if not used.contains(at) { gone.push(at) }
+        }
+        for at in gone { _ = self.chunks.remove(at) }
+    }
+
+    fn make_one(mut self, now: i64) {
+        let (at, due) = self.next(now) else return
+        if due > now { return }
+        let (d, tx, tz) = at
+        let dimension = self.dimensions[d].copy()
+        let wanted = chunks_of(tx, tz)
+        var held: List<Shared<Chunk>?> = []
+        for (x, z) in wanted { held.push(if let c = self.chunks.find((d, x, z)) { some(c.copy()) } else { none }) }
+        let got = self.reader.chunks(dimension.value.folder, wanted, held)
+        _ = self.reader.take_notes()
+        for i in got.read { self.chunks.insert((d, wanted[i].0, wanted[i].1), got.chunks[i].copy()) }
+        let marks = got.chunks.map(|c| (c.value.place, c.value.saved))
+        if let w = mut self.wanted.find(at) {
+            w.looked = now
+            // A chunk that's just being written is looked at again in a moment, and until then what's known holds.
+            if got.torn { return }
+            if w.made != 0 and w.changed == 0 and w.marks == marks { return }
+            w.made = now
+            w.changed = 0
+            w.marks = marks
+        }
+        var chunks: List<Shared<Chunk>> = []
+        for (i, c) in got.chunks.enumerate() {
+            chunks.push(if let new = self.unsaved.over(d, wanted[i].0, wanted[i].1, c.value, now) { Shared(new) } else { c.copy() })
+        }
+        let shape = dimension.value.shape
+        let roof: i32? = if shape.sky { none } else { some(shape.roof) }
+        if any_inside(chunks) {
+            self.volume.fill(chunks, self.states.value, shape)
+            self.volume.see(self.states.value, shape)
+            self.words.push(Word.Known(d, tx, tz, Shared(Seen.of(self.volume, tx, tz, roof))))
+        } else {
+            self.words.push(Word.Known(d, tx, tz, Shared(Seen { floor: 0, high: 0, low: [], tall: [], there: 0, roof: roof })))
+        }
+    }
+}

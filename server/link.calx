@@ -1,0 +1,593 @@
+/// The map's side of a Calcite server: what the plugin says, who's signed in, and who each visitor is told of.
+/// docs/calcite.md is what this and the plugin agree on.
+///
+/// The main thread has one, and hands it each request first. It answers those that are its own.
+module server.link
+
+import std.c.{CLibrary}
+import std.env.{os}
+import std.fs.{is_dir, make_dir_all, read_text, real_path, remove_file}
+import std.hash.{sha256}
+import std.http.server.{Request, Response, Server}
+import std.io.{flush}
+import std.json.{Json, parse}
+import std.net.{Ip, Waker}
+import std.path
+import std.process.{Process, attach, current_exe}
+import std.time.{Instant, Timestamp}
+import server.dimensions.{Dimension}
+import server.people.{People, Rules, is_picture, read_people}
+import server.places.{Ask, Body, Places, Scout, Word, read_body, without_first}
+import server.sessions.{May, Player, Session, Sessions, write_private}
+import server.settings.{Settings, settings_text}
+import server.skins.{Skins}
+import server.states.{States}
+import server.textures.{version_of}
+
+/// The longest body the plugin may send: 65,536 changes, and their head. Whoever comes from outside may send
+/// `OTHERS_MOST` at most.
+pub const LARGEST: usize = 1400000
+const OTHERS_MOST: usize = 65536
+/// How long the plugin may be quiet before this ends, if there's no sign of the game, in seconds.
+const QUIET: f64 = 60.0
+/// After how many seconds without a list of players nobody is shown.
+const SILENT: f64 = 10.0
+/// How long after the plugin's word visitors are told of it, in microseconds. More players take longer to go through,
+/// and how long it took would say how many there are who aren't told of.
+const BEAT: u64 = 5000
+/// How many lines wait for the game's console, and how many requests wait for skins.
+const LINES: usize = 50
+const WAITING: usize = 500
+
+/// How far it's come since it was started.
+pub enum Stage {
+    /// The client jar is on its way, and this much of it is here.
+    Textures(f64)
+    /// The client jar can't be had for now.
+    Stuck
+    World
+    Ready
+}
+
+/// What the thread that gets everything ready says.
+pub enum Step<T: Send> {
+    At(Stage)
+    /// Something the owner should know.
+    Tell(String)
+    Done(T)
+}
+
+struct Waiting {
+    picture: String
+    trusted: bool
+    req: Request
+}
+
+pub struct Link {
+    folder: String
+    key: List<u8>
+    pub settings: Settings
+    text: String
+    sessions: Sessions
+    people: People
+    places: Places?
+    words: Receiver<Word>
+    // The number of each dimension that's on the map, by its name.
+    numbers: Map<String, usize>
+    skins: Skins
+    waiting: List<Waiting>
+    waker: Waker
+    stage: Stage
+    // When the plugin was last heard, the game, and whether anyone was on then.
+    heard_at: Instant
+    game: Process?
+    had_people: bool
+    // When the last list of players came, and the time it says it's from.
+    listed_at: Instant
+    listed_for: i64
+    // The game's version, and when it loaded the world, as `hello` has them.
+    pub version: String
+    pub started: i64
+    // Lines for the game's console, and those that have been said.
+    lines: List<String>
+    said: Set<String>
+    // Sessions that have ended or changed, whose streams have to be closed.
+    closing: List<String>
+    // For each dimension, which run of the game its last changes were from, and the number of the one after them.
+    heard: Map<String, (i64, i64)>
+    /// The bodies of `/link/changes` that have come since this was last emptied, for whoever writes down the past.
+    pub changes: List<List<u8>>
+    // Whether there's something new to tell of who's on.
+    has_news: bool
+    // Whether this program should end, so that the plugin starts it anew.
+    is_over: bool
+}
+
+fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+/// This program's process ID, which Calx has no call for yet.
+pub fn own_pid() -> u32 {
+    let (library, symbol) = match os() {
+        "windows" => ("kernel32.dll", "GetCurrentProcessId"),
+        "macos" => ("libSystem.dylib", "getpid"),
+        _ => ("libc.so.6", "getpid"),
+    }
+    let ok(c) = unsafe { CLibrary.open(String(library)) } else return 0
+    var pid: u32 = 0
+    if c.has(String(symbol)) {
+        let ask = unsafe { c.symbol(String(symbol)).to_fn<extern "C" fn() -> u32>() }
+        pid = unsafe { ask() }
+    }
+    unsafe { c.close() }
+    return pid
+}
+
+/// Which build this is, from the file that's packed along with it.
+pub fn build() -> String {
+    let file = path.join(beside(), "version")
+    if let ok(some(text)) = read_text(file) { return text.trim() }
+    return String("unpacked")
+}
+
+/// The folder this program is in, where its page and its table are too.
+pub fn beside() -> String {
+    return path.parent_dir(current_exe()) ?? String(".")
+}
+
+impl Link {
+    /// Takes over the folder the plugin named: its key, the owner's settings and the sessions.
+    pub fn open(folder: String, waker: Waker) -> Link ! Error {
+        if not is_dir(folder) { try make_dir_all(folder) }
+        let file = path.join(folder, "link.key")
+        let key = ((try read_text(file)) ?? String()).trim()
+        if key.len() < 64 { fail "{file} has no key in it. The plugin writes one as it starts the map" }
+        let text = settings_text(folder)
+        let (settings, wrong) = Settings.read(text)
+        let skins = if settings.download_textures { path.join(path.join(folder, "cache"), "skins") } else { String() }
+        var link = Link {
+            folder: folder.copy(), key: sha256(key.to_bytes()), settings: settings, text: text, sessions: Sessions.open(path.join(folder, "sessions.json"), now_ms()),
+            people: People.new(), places: none, words: Receiver(), numbers: Map(), skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
+            heard_at: unsafe { Instant.now() }, game: none, had_people: false, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, lines: [], said: Set(), closing: [], heard: Map(), changes: [], has_news: false, is_over: false,
+        }
+        for w in wrong { link.tell(w) }
+        return link
+    }
+
+    /// Says where it listens, for the plugin to find.
+    pub fn listens(self, port: u16) ! String {
+        // With the folder it's for: whoever copies a server's folder copies this file too.
+        let folder = if let ok(at) = real_path(self.folder) { at } else { String() }
+        try write_private(path.join(self.folder, "run.json"), "\{\"port\":{port},\"pid\":{own_pid()},\"version\":{quoted(build())},\"folder\":{quoted(folder)}\}\n")
+    }
+
+    /// Says something to the owner, once: in the log, and in the game's console.
+    pub fn tell(mut self, line: String) {
+        if self.said.contains(line) { return }
+        if self.said.len() > 1000 { self.said.clear() }
+        self.said.insert(line.copy())
+        println(line)
+        flush()
+        if self.lines.len() < LINES { self.lines.push(line.copy()) }
+    }
+
+    pub fn reach(mut self, stage: Stage) {
+        self.stage = stage
+    }
+
+    /// Starts looking at where players are, once the world's known.
+    pub fn follow(mut self, states: Shared<States>, table: String, dimensions: List<Shared<Dimension>>, world: String) {
+        for d in dimensions { self.numbers.insert(d.value.id.copy(), self.numbers.len()) }
+        let asks = Receiver<Ask>()
+        self.places = some(Places.new(asks.sender()))
+        // The game's numbers for block states are the table's if both are of one version. If the game hasn't said which
+        // it is, the world has. If neither has, the numbers aren't relied on.
+        let ours = version_in(table)
+        let theirs = if self.version.is_empty() { version_of(world) ?? String() } else { self.version.copy() }
+        let knows = not ours.is_empty() and theirs == ours
+        let runs = if theirs.is_empty() { String("a version it doesn't say") } else { theirs }
+        if not knows { self.tell("The map was made for Minecraft {ours}, and the game runs {runs}. Players near blocks that have just changed are left out until the next save.") }
+        _ = unsafe { Thread.spawn(Scout { asks: asks, out: self.words.sender(), waker: self.waker, states: states.copy(), dimensions: dimensions.copy(), knows: knows }) }
+        self.stage = Stage.Ready
+    }
+
+    /// Takes in a dimension that's new, which has the number after the last.
+    pub fn found(mut self, d: Shared<Dimension>) {
+        if self.numbers.contains(d.value.id) { return }
+        self.numbers.insert(d.value.id.copy(), self.numbers.len())
+        if let p = mut self.places { p.more(d) }
+    }
+
+    // Requests.
+
+    /// Answers a request if it's one of its own, and gives it back if it isn't.
+    pub fn take(mut self, server: mut Server, req: own Request, viewers: usize) -> Request? {
+        if req.path.starts_with("/link/") {
+            // To anyone but the plugin, there's nothing here.
+            let res = if self.is_plugin(req) and req.method == "POST" { self.hear_plugin(req, viewers) } else { nothing_there() }
+            server.respond(req, res)
+            return none
+        }
+        if req.body.len() > OTHERS_MOST {
+            server.respond(req, Response.error(413))
+            return none
+        }
+        if req.path == "/signin" or req.path == "/signout" {
+            server.respond(req, self.sign(req))
+            return none
+        }
+        if req.path.starts_with("/skin/") {
+            self.give_skin(mut server, req)
+            return none
+        }
+        if req.path == "/world.json" {
+            if let text = self.starting() {
+                server.respond(req, Response.new(503, String("application/json"), text.to_bytes()).with_header(String("Retry-After"), String("1")).with_header(String("Cache-Control"), String("no-store")))
+                return none
+            }
+        }
+        return some(req)
+    }
+
+    /// How far it's come, as `/world.json` says it until it's ready.
+    pub fn starting(self) -> String? {
+        return match self.stage {
+            Textures(share) => some("\{\"starting\":\"textures\",\"share\":{share.max(0.0).min(1.0):.2}\}"),
+            Stuck => some(String("\{\"stuck\":\"textures\"\}")),
+            World => some(String("\{\"starting\":\"world\"\}")),
+            Ready => none,
+        }
+    }
+
+    // Whether it's the plugin that asks: it has the key, it's on this machine, and Calcite hasn't said that it's
+    // someone from outside.
+    fn is_plugin(self, req: Request) -> bool {
+        if req.header("X-Forwarded-For") != none { return false }
+        let ip = Ip.parse(req.client) else return false
+        if not ip.is_loopback() { return false }
+        let said = req.header("Authorization") ?? String()
+        if not said.starts_with("Bearer ") { return false }
+        // Hashes are compared, so how long it takes says nothing of the key.
+        return sha256(said[7..].to_bytes()) == self.key
+    }
+
+    fn hear_plugin(mut self, req: Request, viewers: usize) -> Response {
+        self.heard_at = unsafe { Instant.now() }
+        let now = now_ms()
+        if req.path == "/link/changes" {
+            let body = read_body(req.body) else return Response.error(400)
+            // Whatever hasn't been taken in is kept by the game, and comes again.
+            if self.places == none { return Response.error(503) }
+            if body.lost > 0 { println("The game had no room for {body.lost} changes to {body.dimension}, so they're missing.") }
+            let new = self.not_heard_yet(req, body)
+            if let p = mut self.places { p.changed(new.copy()) }
+            self.changes.push(new)
+            return self.answer(viewers, String())
+        }
+        let ok(root) = parse(req.text() ?? String()) else return Response.error(400)
+        match req.path {
+            "/link/hello" => self.hear_hello(root),
+            "/link/players" => self.hear_players(root, now),
+            "/link/signin" => {
+                let player = Player { uuid: word(root, "uuid"), name: word(root, "name") }
+                let token = word(root, "token")
+                if player.uuid.is_empty() or token.len() < 32 { return Response.error(400) }
+                let may = May.read(root.get("may") ?? Json.Null)
+                let gone = self.sessions.expect(token, player, may, now)
+                for mark in gone { self.closing.push(mark.copy()) }
+                if not gone.is_empty() { self.save(now) }
+                // The plugin remembers nothing from one call to the next, so it's told whose link it was, and for what.
+                return self.answer(viewers, ",\"uuid\":{quoted(player.uuid)},\"token\":{quoted(token)},\"may\":{may.told()}")
+            },
+            "/link/signout" => {
+                let uuid = word(root, "uuid")
+                for mark in self.sessions.end_all(uuid) { self.closing.push(mark.copy()) }
+                // Kept at once: a crash right after mustn't bring back what was taken away.
+                self.save(now)
+                return self.answer(viewers, ",\"uuid\":{quoted(uuid)}")
+            },
+            _ => return nothing_there(),
+        }
+        return self.answer(viewers, String())
+    }
+
+    // A body without the changes that came before. The game numbers them, and says from which to which it sends. One
+    // whose answer got lost comes twice, and a change that's taken back twice would spoil the past.
+    fn not_heard_yet(mut self, req: Request, body: Body) -> List<u8> {
+        var numbers = Map<String, i64>()
+        for part in req.query.split("&") { if let (name, value) = part.split_once("=") { if let n = i64.parse(value) { numbers.insert(name, n) } } }
+        let from = numbers.get("from") else return req.body.copy()
+        let to = numbers.get("to") else return req.body.copy()
+        let run = numbers.get("run") ?? 0
+        let (last_run, last) = self.heard.get(body.dimension) ?? (0i64, 0i64)
+        self.heard.insert(body.dimension.copy(), (run, if run == last_run { to.max(last) } else { to }))
+        if run != last_run or from >= last { return req.body.copy() }
+        return without_first(req.body, body, usize.wrap(last - from))
+    }
+
+    fn answer(mut self, viewers: usize, more: String) -> Response {
+        let say = if self.lines.is_empty() { String() } else { ",\"say\":[{self.lines.map(|l| quoted(l)).join(",")}]" }
+        self.lines.clear()
+        return Response.json("\{\"viewers\":{viewers}{say}{more}\}")
+    }
+
+    fn hear_hello(mut self, root: Json) {
+        self.version = word(root, "version")
+        let server = root.get("server") ?? Json.Null
+        self.started = (server.get("started") ?? root.get("started") ?? Json.Null).as_i64() ?? 0
+        // Held by its start time too, so another program that gets its number later isn't taken for it.
+        if let pid = (server.get("pid") ?? Json.Null).as_i64() {
+            if pid > 0 and pid <= i64(u32.MAX) { self.game = attach(u32.wrap(pid)) }
+        }
+        let text = (root.get("settings") ?? Json.Null).as_str() else return
+        if text == self.text { return }
+        let (settings, wrong) = Settings.read(text)
+        self.text = text
+        for w in wrong { self.tell(w) }
+        if self.settings.needs_start(settings) {
+            self.tell("The settings have changed, so the map starts again.")
+            self.is_over = true
+        } else if settings != self.settings {
+            self.tell("The settings have changed, and hold from now on.")
+        }
+        self.settings = settings
+    }
+
+    // Which reasons to hide someone count, as the owner has it.
+    fn rules(self) -> Rules {
+        let s = self.settings.copy()
+        return Rules { show: s.show_players, sneaking: s.hide_sneaking, invisible: s.hide_invisible, spectators: s.hide_spectators }
+    }
+
+    fn hear_players(mut self, root: Json, now: i64) {
+        // One that was held up on the way is older than what's known, and could show someone who has hidden since. A clock
+        // that has been set back by more than a minute is another matter.
+        let at = (root.get("at") ?? Json.Null).as_i64() ?? 0
+        if at < self.listed_for and self.listed_for - at < 60000 { return }
+        self.listed_for = at
+        self.listed_at = unsafe { Instant.now() }
+        let all = read_people(root)
+        self.has_news = true
+        self.had_people = not all.is_empty()
+        var on = Set<String>()
+        for p in all { on.insert(p.uuid.copy()) }
+        self.sessions.see(on, now)
+        var where: List<(usize, [f64; 3])> = []
+        var place: List<(usize, bool)?> = []
+        for p in all {
+            let d = self.numbers.get(p.dimension)
+            if let n = d {
+                where.push((n, p.at))
+                var is_open = false
+                if let known = self.places { is_open = known.open_now(n, p.at, now) ?? false }
+                place.push(some((n, is_open)))
+            } else {
+                place.push(none)
+            }
+        }
+        if let known = mut self.places { known.follow(where) }
+        let rules = self.rules()
+        self.people.take(all, rules, self.settings.download_textures, now, place)
+    }
+
+    // Who's asking.
+
+    /// The mark of the session a request comes from, or nothing for an ordinary visitor.
+    pub fn who(self, req: Request) -> String {
+        let now = now_ms()
+        for h in req.headers {
+            if h.name.to_lower_root() != "cookie" { continue }
+            for pair in h.value.split(";") {
+                let (name, value) = pair.trim().split_once("=") else continue
+                if name != self.sessions.cookie { continue }
+                if let mark = self.sessions.mark(value, now) { return mark }
+            }
+        }
+        return String()
+    }
+
+    fn is_trusted(self, who: String) -> bool {
+        let s = self.sessions.find(who) else return false
+        return s.may(now_ms()).hidden
+    }
+
+    /// What `/events` sends as `players` to someone.
+    pub fn players(self, who: String) -> String {
+        let s = self.sessions.find(who) else return self.people.told(false, String())
+        return self.people.told(s.may(now_ms()).hidden, s.player.uuid)
+    }
+
+    /// In how many milliseconds there's something to tell of who's on, or nothing if there isn't.
+    pub fn news_in(self) -> i64? {
+        if not self.has_news { return none }
+        let gone = unsafe { Instant.now() }.nanos_since(self.heard_at) / 1000
+        return some(if gone >= BEAT { 0 } else { i64.wrap((BEAT - gone + 999) / 1000) })
+    }
+
+    /// Whether who's on may have changed since this was last asked, and it's time to say so.
+    pub fn take_news(mut self) -> bool {
+        let out = self.news_in() == some(0)
+        if out { self.has_news = false }
+        return out
+    }
+
+    /// The sessions that have ended or changed since this was last asked.
+    pub fn take_closing(mut self) -> List<String> {
+        let out = self.closing.copy()
+        self.closing.clear()
+        return out
+    }
+
+    fn sign(mut self, req: Request) -> Response {
+        let now = now_ms()
+        if req.method == "GET" or req.method == "HEAD" {
+            if req.path != "/signin" { return private(Response.error(405).with_header(String("Allow"), String("POST"))) }
+            let s = self.sessions.find(self.who(req)) else return private(Response.new(204, String("application/json"), []))
+            return private(Response.json(about(s, now)))
+        }
+        if req.method != "POST" { return private(Response.error(405).with_header(String("Allow"), String(if req.path == "/signin" { "GET, POST" } else { "POST" }))) }
+        // A form on another site can send a cookie's worth of trouble, but not JSON, and not from this address.
+        if not is_own_page(req) { return private(Response.error(403)) }
+        let had = self.who(req)
+        if req.path == "/signout" {
+            self.end(had)
+            return private(Response.new(204, String("application/json"), [])).with_header(String("Set-Cookie"), "{self.sessions.cookie}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure(req)}")
+        }
+        let token = if let ok(j) = parse(req.text() ?? String()) { word(j, "key") } else { String() }
+        // Used up, too old or never there: it's all the same to whoever asks.
+        let secret = self.sessions.trade(token, now) else return private(Response.error(403))
+        self.end(had)
+        self.save(now)
+        let s = self.sessions.find(self.sessions.mark(secret, now) ?? String()) else return private(Response.error(403))
+        return private(Response.json(about(s, now))).with_header(String("Set-Cookie"), "{self.sessions.cookie}={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{secure(req)}")
+    }
+
+    fn end(mut self, who: String) {
+        if who.is_empty() { return }
+        self.sessions.end(who)
+        self.closing.push(who.copy())
+    }
+
+    fn save(mut self, now: i64) {
+        if let err(e) = self.sessions.save(now) { self.tell("Who's signed in can't be kept, so everyone has to use /map again after a restart: {e}.") }
+    }
+
+    // Skins.
+
+    fn give_skin(mut self, server: mut Server, req: own Request) {
+        let name = req.path[6..].trim_suffix(".png")
+        let trusted = self.is_trusted(self.who(req))
+        // One of a player this visitor hasn't been told of, and one that there never was, end here alike.
+        if (req.method != "GET" and req.method != "HEAD") or not req.path.ends_with(".png") or not is_picture(name) or not self.people.may_have(trusted, name) {
+            server.respond(req, nothing_there())
+            return
+        }
+        match self.skins.ask(name, trusted, now_ms()) {
+            Here(bytes) => server.respond(req, picture(bytes, trusted)),
+            Missing => server.respond(req, nothing_there()),
+            Coming => {
+                if self.waiting.len() >= WAITING {
+                    server.respond(req, Response.error(503).with_header(String("Retry-After"), String("2")))
+                    return
+                }
+                self.waiting.push(Waiting { picture: name, trusted: trusted, req: req })
+            },
+        }
+    }
+
+    // From one moment to the next.
+
+    /// Takes in what has come from elsewhere. Call it each time round the loop.
+    pub fn listen(mut self, server: mut Server) {
+        let now = now_ms()
+        while let w = self.words.next() {
+            if let p = mut self.places { p.hear(w, now) }
+        }
+        for (name, trusted, bytes) in self.skins.take(self.waker, now) {
+            var i: usize = 0
+            while i < self.waiting.len() {
+                if self.waiting[i].picture != name or self.waiting[i].trusted != trusted {
+                    i += 1
+                    continue
+                }
+                let w = self.waiting.remove(i)
+                server.respond(w.req, if bytes.is_empty() { nothing_there() } else { picture(bytes, trusted) })
+            }
+        }
+    }
+
+    /// Looks after the sessions, and says whether it's time to end. Call it a few times a second.
+    pub fn tick(mut self) -> bool {
+        let now = now_ms()
+        for mark in self.sessions.changed(now) { self.closing.push(mark.copy()) }
+        self.save(now)
+        // The game hangs, or it's gone. Nobody knows where anyone is any more.
+        if not self.people.is_empty() and unsafe { Instant.now() }.secs_since(self.listed_at) > SILENT {
+            let rules = self.rules()
+            self.people.take([], rules, self.settings.download_textures, now, [])
+            self.has_news = true
+        }
+        if self.is_over and self.lines.is_empty() { return true }
+        if unsafe { Instant.now() }.secs_since(self.heard_at) < QUIET { return false }
+        if self.is_over { return true }
+        // An empty server calls no plugins, so there silence means nothing as long as the game runs.
+        if let g = self.game {
+            if g.running() and not self.had_people { return false }
+        }
+        println("The game hasn't been heard for a minute, so the map ends.")
+        return true
+    }
+
+    /// Leaves nothing behind that says it's still here.
+    pub fn close(mut self, port: u16) {
+        self.save(now_ms())
+        let file = path.join(self.folder, "run.json")
+        // Another may have taken its place already.
+        let ok(some(text)) = read_text(file) else return
+        let ok(j) = parse(text) else return
+        if (j.get("port") ?? Json.Null).as_i64() == some(i64(port)) and (j.get("pid") ?? Json.Null).as_i64() == some(i64(own_pid())) {
+            if let err(_) = remove_file(file) {}
+        }
+    }
+}
+
+// What a page that isn't there gets, whatever it is.
+fn nothing_there() -> Response {
+    return Response.error(404)
+}
+
+fn private(res: own Response) -> Response {
+    return res.with_header(String("Cache-Control"), String("no-store")).with_header(String("X-Content-Type-Options"), String("nosniff"))
+}
+
+fn picture(bytes: List<u8>, trusted: bool) -> Response {
+    return Response.new(200, String("image/png"), bytes.copy()).with_header(String("Cache-Control"), String(if trusted { "no-store" } else { "private, max-age=86400" })).with_header(String("X-Content-Type-Options"), String("nosniff"))
+}
+
+fn about(s: Session, now: i64) -> String {
+    return "\{\"name\":{quoted(s.player.name)},\"uuid\":{quoted(s.player.uuid)},\"may\":{s.may(now).told()}\}"
+}
+
+// Whether a request was sent by the map's own page: a browser always says where a POST comes from, and only a page
+// of the same address may send this kind.
+fn is_own_page(req: Request) -> bool {
+    let kind = (req.header("Content-Type") ?? String()).to_lower_root()
+    let (first, _) = kind.split_once(";") ?? (kind.copy(), String())
+    if first.trim() != "application/json" { return false }
+    if let site = req.header("Sec-Fetch-Site") {
+        if site != "same-origin" { return false }
+    }
+    let origin = req.header("Origin") ?? String()
+    let host = origin.trim_prefix("https://").trim_prefix("http://").to_lower_root()
+    if host.is_empty() or host == origin { return false }
+    for name in ["Host", "X-Forwarded-Host"] {
+        if let h = req.header(name) {
+            if h.to_lower_root() == host { return true }
+        }
+    }
+    return false
+}
+
+// A cookie that came by HTTPS never goes out without it.
+fn secure(req: Request) -> str {
+    let by = req.header("X-Forwarded-Proto") ?? String()
+    let from = req.header("Origin") ?? String()
+    return if by == "https" or from.starts_with("https://") { "; Secure" } else { "" }
+}
+
+// The version a table of blocks was made from, which it says first.
+fn version_in(table: String) -> String {
+    let head = table[..table.len().min(64)]
+    let (_, rest) = head.split_once("\"version\":\"") else return String()
+    let (version, _) = rest.split_once("\"") else return String()
+    return version
+}
+
+fn word(j: Json, key: str) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? String()
+}
+
+fn quoted(s: String) -> String {
+    return "{Json.Str(s.copy())}"
+}

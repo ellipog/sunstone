@@ -1,0 +1,378 @@
+// Tries to find hidden players from what the map tells an ordinary visitor: by what's in `/events`, how many there
+// are, their numbers and their order, when something is sent, where someone comes back, skins, and what a visitor
+// who may see more was sent. Then it tries to get in: with the plugin's paths, with links that are used up, and
+// from another site.
+//
+//     calx run --release tests/hidden/players.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER
+//
+// It plays the game's plugin, and the server picks its own port. WORLD is only read. Everyone is in the air over its spawn,
+// or deep in the rock under it. It takes about half a minute, and the last part times answers,
+// so that part needs a machine that isn't too busy.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all, read_text, write_text}
+import std.http.{Header, Response, request}
+import std.http.sse.{EventSource, connect}
+import std.json.{Json, parse}
+import std.path
+import std.process.{Child, Command, Stdio, exit}
+import std.thread
+import std.time.{Instant}
+import std.zlib.{Format, decompress}
+
+const KEY: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+const HASH: str = "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999"
+// Those who hide while answers are timed.
+const EIGHT: [str; 8] = ["Eve 1", "Eve 2", "Eve 3", "Eve 4", "Eve 5", "Eve 6", "Eve 7", "Eve 8"]
+const NO_HASH: str = "0000bbbbccccddddeeeeffff0000111122223333444455556666777788889999"
+
+// The map, as the plugin and as visitors reach it.
+struct Site {
+    url: String
+}
+
+struct Check {
+    bad: i32
+    good: i32
+}
+
+struct Person {
+    name: str
+    at: (f64, f64, f64)
+    hidden: str
+}
+
+fn person(p: Person) -> String {
+    return "\{\"uuid\":\"uuid-of-{p.name}\",\"name\":\"{p.name}\",\"dimension\":\"minecraft:overworld\",\"at\":[{p.at.0},{p.at.1},{p.at.2}],\"turn\":0,\"head\":0,\"tilt\":0,\"skin\":\"wide/{if p.name == "Eve" { HASH } else { "steve" }}\",\"pose\":\"standing\",\"hidden\":[{if p.hidden.is_empty() { String() } else { "\"{p.hidden}\"" }}]\}"
+}
+
+fn ask(method: str, url: String, headers: List<(str, String)>, body: String = "") -> Response ! Error {
+    var all: List<Header> = []
+    for (name, value) in headers { all.push(Header { name: String(name), value: value.copy() }) }
+    var r = request(String(method), url, all, body.to_bytes(), 10000, 1 << 26, redirects: 0)
+    return try r.wait()
+}
+
+fn text(r: Response) -> String { return String.from_utf8(r.body.copy()) ?? String() }
+
+// What two answers would have to share for nobody to tell them apart.
+fn face(r: Response) -> String {
+    var heads: List<String> = []
+    for h in r.headers { if h.name.to_lower_root() != "date" { heads.push("{h.name}: {h.value}") } }
+    return "{r.status}\n{heads.join("\n")}\n{text(r)}"
+}
+
+impl Check {
+    fn is(mut self, what: String, fine: bool, more: String = "") {
+        if fine { self.good += 1 } else {
+            self.bad += 1
+            println("  FAILS {what}{if more.is_empty() { String() } else { ": {more}" }}")
+        }
+    }
+}
+
+impl Site {
+    fn plugin(self, to: str, body: String) -> Response ! Error {
+        return try ask("POST", "{self.url}/link/{to}", [("Authorization", "Bearer {KEY}")], body)
+    }
+
+    fn players(self, all: List<Person>) ! Error {
+        let r = try self.plugin("players", "\{\"players\":[{all.map(|p| person(p)).join(",")}]\}")
+        if r.status != 200 { fail "the server took no players: {r.status}" }
+    }
+
+    fn trade(self, token: String, origin: String, kind: String = "application/json") -> Response ! Error {
+        return try ask("POST", "{self.url}/signin", [("Content-Type", kind.copy()), ("Origin", origin.copy())], "\{\"key\":\"{token}\"\}")
+    }
+
+    fn listen(self, cookie: String = "") -> EventSource ! Error {
+        return match connect("{self.url}/events", if cookie.is_empty() { [] } else { [Header { name: "Cookie", value: cookie.copy() }] }) {
+            ok(s) => s,
+            err(e) => fail "{e}",
+        }
+    }
+}
+
+fn sign_in(c: mut Check, m: Site, token: String, name: str, may: str) -> String ! Error {
+    _ = try m.plugin("signin", "\{\"token\":\"{token}\",\"uuid\":\"uuid-of-{name}\",\"name\":\"{name}\",\"may\":[{may}]\}")
+    let r = try m.trade(token, "http://{m.url[7..]}")
+    c.is("{name} can sign in", r.status == 200, "{r.status}")
+    let set = r.header("Set-Cookie") ?? String()
+    for part in ["; HttpOnly", "; SameSite=Strict", "; Path=/", "; Max-Age=604800"] { c.is("the cookie has {part}", set.contains(part), set) }
+    c.is("the cookie isn't for HTTPS alone when the page came without", not set.contains("Secure"))
+    c.is("an answer about a session is never kept", r.header("Cache-Control") == some("no-store"))
+    return set.split(";")[0].copy()
+}
+
+// The next `players` a stream has within so many milliseconds, or nothing.
+fn next(s: mut EventSource, ms: u64) -> String? {
+    let begun = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.nanos_since(begun) / 1000000 < ms {
+        let ok(is_ready) = s.ready() else return none
+        if not is_ready {
+            // Short, as the last part goes by when each comes.
+            unsafe { thread.sleep(100000) }
+            continue
+        }
+        let ok(some(e)) = s.next() else return none
+        if e.event == "players" { return some(e.data) }
+    }
+    return none
+}
+
+// All that comes until it's been quiet for so long.
+fn last(s: mut EventSource, ms: u64) -> List<String> {
+    var out: List<String> = []
+    while let t = next(mut s, ms) { out.push(t) }
+    return out
+}
+
+fn ids(t: String) -> List<i64> {
+    var out: List<i64> = []
+    if let ok(all) = parse(t) { for i in 0..all.len() { out.push(((all.at(i) ?? Json.Null).get("id") ?? Json.Null).as_i64() ?? 0) } }
+    return out
+}
+
+fn start(server: String, jar: String, world: String, folder: String) -> (Child, String) ! Error {
+    try make_dir_all(folder)
+    try write_text(path.join(folder, "link.key"), KEY)
+    let log = path.join(folder, "log.txt")
+    let child = try Command.new(server).args([world.copy(), "--linked", folder.copy(), "--jar", jar.copy(), "--data", "data", "--web", folder.copy()]).stdout(Stdio.File(log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()
+    for _ in 0..1000 {
+        unsafe { thread.sleep(20000000) }
+        let ok(some(run)) = read_text(path.join(folder, "run.json")) else continue
+        let ok(j) = parse(run) else continue
+        let url = "http://127.0.0.1:{(j.get("port") ?? Json.Null).as_i64() ?? 0}"
+        if let ok(r) = ask("GET", "{url}/world.json", []) { if r.status == 200 { return (child, url) } }
+    }
+    fail "the server isn't up; see {log}"
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 4 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER" }
+    let folder = try absolute(a[3])
+    if exists(folder) { fail "{folder} is there already; name a new folder" }
+    let (running, url) = try start(try absolute(a[0]), try absolute(a[1]), try absolute(a[2]), folder)
+    let m = Site { url: url }
+    var c = Check { bad: 0, good: 0 }
+    let about = try ask("GET", "{m.url}/world.json", [])
+    let spawn = (try parse(String.from_utf8(try decompress(about.body, Format.Gzip, 1 << 24)) ?? "")).get("spawn") ?? Json.Null
+    let (x, y, z) = (((spawn.at(0) ?? Json.Null).as_f64() ?? 0.0) + 0.5, 200.0, ((spawn.at(2) ?? Json.Null).as_f64() ?? 0.0) + 0.5)
+    try look(mut c, m, (x, y, z))
+    try get_in(mut c, m, (x, y, z))
+    try time(mut c, m, (x, y, z))
+    var child = running
+    child.kill()
+    _ = child.wait()
+    println("{c.good} checks held, {c.bad} didn't")
+    if c.bad > 0 { exit(1) }
+}
+
+// What an ordinary visitor is sent while others hide in every way there is.
+fn look(c: mut Check, m: Site, here: (f64, f64, f64)) ! Error {
+    _ = try m.plugin("hello", "\{\"version\":\"26.4.1\",\"server\":\{\"pid\":1\},\"started\":1\}")
+    var s = try m.listen()
+    // The page shows nothing until it has heard once, so an empty list is said as well.
+    c.is("a stream starts with who is on, also when nobody is", next(mut s, 1000) == some("[]"))
+    let there = (here.0 + 3.0, here.1, here.2)
+    let ann = Person { name: "Ann", at: here, hidden: "" }
+    // Nobody shows before it's known that the place is open, so it's said a few times.
+    var before = String()
+    for _ in 0..40 {
+        try m.players([ann])
+        if let t = next(mut s, 100) { before = t }
+        if before.contains("Ann") { break }
+    }
+    c.is("someone in the open is shown", before.contains("\"name\":\"Ann\""), before)
+    let deep = (here.0, -58.0, here.2)
+    // Each hides in another way, first in the list and last, and comes and goes.
+    for (why, at) in [("sneaking", there), ("invisible", there), ("spectator", there), ("vanished", there), ("asked", there), ("something new", there), ("", deep)] {
+        let eve = Person { name: "Eve", at: at, hidden: why }
+        for k in 0..8 {
+            try m.players(if k % 4 == 0 { [eve, ann] } else if k % 4 == 1 { [ann, eve] } else if k % 4 == 2 { [ann] } else { [Person { name: "Eve", at: (at.0 + f64(k) * 70.0, at.1, at.2), hidden: why }, ann] })
+            unsafe { thread.sleep(20000000) }
+        }
+    }
+    let said = last(mut s, 400)
+    c.is("nothing is sent while others hide", said.is_empty(), said.join(" | "))
+    // One who comes to the page now gets the same as one who was there before Eve.
+    let eve = Person { name: "Eve", at: there, hidden: "sneaking" }
+    try m.players([eve, ann])
+    var fresh = try m.listen()
+    let first = next(mut fresh, 1000) ?? String()
+    c.is("someone who's new is told the same", first == before, first)
+    var resumed = match connect("{m.url}/events", [Header { name: "Last-Event-ID", value: "0-0" }]) {
+        ok(r) => r,
+        err(e) => fail "{e}",
+    }
+    c.is("someone who says they were here before is told the same", next(mut resumed, 1000) == some(before.copy()))
+    resumed.close()
+
+    // Eve stops hiding: she's where she is now, as if she had just come, and then hides and comes back.
+    var numbers: List<i64> = []
+    for k in 0..6 {
+        let at = (there.0 + f64(k), there.1, there.2)
+        try m.players([Person { name: "Eve", at: (at.0 - 0.5, at.1, at.2), hidden: "sneaking" }, ann])
+        _ = last(mut s, 60)
+        try m.players([Person { name: "Eve", at: at, hidden: "" }, ann])
+        let t = next(mut s, 1000) ?? String()
+        c.is("someone who's back is where they are now", t.contains("\"at\":[{at.0},") and not t.contains("{at.0 - 0.5}"), t)
+        let all = ids(t)
+        var sorted = all.copy()
+        sorted.sort()
+        c.is("the order is that of the numbers", all == sorted and all.len() == 2, t)
+        for id in all { if not ids(before).contains(id) { numbers.push(id) } }
+        c.is("Ann keeps her number", all.contains(ids(before)[0]))
+    }
+    var different = Set<i64>()
+    for n in numbers { different.insert(n) }
+    c.is("someone who's back has a new number each time", numbers.len() == 6 and different.len() == 6, "{numbers}")
+    c.is("the numbers don't count anyone", numbers.all(|n| n > 1000), "{numbers}")
+
+    // What someone who may see more is sent, and what's left of that for others.
+    try m.players([eve, ann])
+    _ = last(mut s, 100)
+    let cookie = try sign_in(mut c, m, "a-token-that-is-long-enough-to-be-one-1", "Oz", "\"hidden\",\"caves\"")
+    var trusted = try m.listen(cookie)
+    let all = next(mut trusted, 1000) ?? String()
+    c.is("someone who may is told of those who hide, and why", all.contains("Eve") and all.contains("\"hidden\":[\"sneaking\"]"), all)
+    c.is("nobody is told a UUID", not all.contains("uuid"), all)
+    c.is("the two have different numbers for Ann", not ids(all).contains(ids(before)[0]))
+    var after = try m.listen()
+    c.is("what they were sent is kept from others", next(mut after, 1000) == some(before.copy()))
+    after.close()
+    let stream = try ask("GET", "{m.url}/skin/{HASH}.png", [("Cookie", cookie.copy())])
+    c.is("a skin that Mojang doesn't have isn't there for them either", stream.status == 404, "{stream.status}")
+    let hers = try ask("GET", "{m.url}/skin/{HASH}.png", [])
+    let none_such = try ask("GET", "{m.url}/skin/{NO_HASH}.png", [])
+    let page = try ask("GET", "{m.url}/no-such-page", [])
+    c.is("a hidden player's skin is as gone as one that never was", face(hers) == face(none_such) and face(hers) == face(page) and hers.status == 404, "{face(hers)}\n{face(page)}")
+    for bad in [String("/skin/"), "/skin/..%2f..%2flink.key", "/skin/steve.png", "/skin/{HASH.to_upper_root()}.png", "/skin/{HASH}", "/skin/{HASH}.png/"] { c.is("{bad} isn't there", (try ask("GET", "{m.url}{bad}", [])).status == 404) }
+
+    // Nothing else says so either.
+    for at in [String("/world.json"), "/entities/0/{i64.saturate(here.0.floor()) >> 6}/{i64.saturate(here.2.floor()) >> 6}", "/signin", "/players", "/link/players", "/sessions.json", "/link.key", "/run.json"] {
+        let r = try ask("GET", "{m.url}{at}", [("Accept-Encoding", "identity")])
+        c.is("{at} doesn't name her", not text(r).contains("Eve") and not text(r).contains("Ann"))
+    }
+
+    // A list that was held up on the way, from before she hid.
+    let she_shows = Person { name: "Eve", at: there, hidden: "" }
+    _ = last(mut s, 100)
+    _ = try m.plugin("players", "\{\"at\":2000000001000,\"players\":[{person(eve)},{person(ann)}]\}")
+    _ = try m.plugin("players", "\{\"at\":2000000000000,\"players\":[{person(she_shows)},{person(ann)}]\}")
+    c.is("a list that comes late shows nobody who has hidden since", last(mut s, 300).is_empty())
+
+    // The game takes the permission away: the stream ends at once.
+    _ = try m.plugin("signout", "\{\"uuid\":\"uuid-of-Oz\"\}")
+    c.is("a session that has ended has its stream closed", ends(mut trusted))
+    let was = try ask("GET", "{m.url}/signin", [("Cookie", cookie.copy())])
+    c.is("its cookie is worth nothing", was.status == 204 and was.body.is_empty(), "{was.status}")
+    var again = try m.listen(cookie)
+    c.is("and tells of nobody who hides", next(mut again, 1000) == some(before.copy()))
+    again.close()
+    // The game falls silent, as one that hangs or has crashed. Nobody is left standing about on the map.
+    let silent = next(mut s, 13000)
+    c.is("nobody is shown once the game is silent", silent == some("[]"), silent ?? "nothing came")
+    fresh.close()
+    s.close()
+}
+
+// Ways in that aren't.
+fn get_in(c: mut Check, m: Site, here: (f64, f64, f64)) ! Error {
+    let nowhere = face(try ask("GET", "{m.url}/no-such-page", []))
+    let body = "\{\"players\":[]\}"
+    for (what, headers) in [
+        ("no key", List<(str, String)>()), ("a wrong key", [("Authorization", "Bearer {NO_HASH}")]), ("an empty key", [("Authorization", "Bearer ")]), ("the key without its word", [("Authorization", String(KEY))]),
+        ("the key from outside", [("Authorization", "Bearer {KEY}"), ("X-Forwarded-For", "203.0.113.5")]), ("the key from outside, by way of here", [("Authorization", "Bearer {KEY}"), ("X-Forwarded-For", "127.0.0.1")]),
+    ] {
+        for to in ["hello", "players", "changes", "signin", "signout", "nothing"] {
+            let r = try ask("POST", "{m.url}/link/{to}", headers, body)
+            c.is("{what} at /link/{to} finds nothing there", face(r) == nowhere, face(r))
+        }
+    }
+    c.is("reading the plugin's paths finds nothing there", face(try ask("GET", "{m.url}/link/players", [("Authorization", "Bearer {KEY}")])) == nowhere)
+
+    let home = "http://{m.url[7..]}"
+    let token = "a-token-that-is-long-enough-to-be-one-2"
+    _ = try m.plugin("signin", "\{\"token\":\"{token}\",\"uuid\":\"uuid-of-Oz\",\"name\":\"Oz\",\"may\":[\"hidden\"]\}")
+    let never = face(try m.trade("a-token-that-never-was-one-at-all-000000", home))
+    for (what, origin, kind) in [("another site", String("http://evil.example"), String("application/json")), ("no site", "", "application/json"), ("a file", "null", "application/json"), ("a site that looks like this one", "{home}.evil.example", "application/json"), ("a form", home.copy(), "text/plain")] {
+        let r = try m.trade(token, origin, kind)
+        c.is("{what} can't sign anyone in", r.status == 403 and r.header("Set-Cookie") == none, "{r.status}")
+    }
+    let cross = try ask("POST", "{m.url}/signin", [("Content-Type", "application/json"), ("Origin", home.copy()), ("Sec-Fetch-Site", "cross-site")], "\{\"key\":\"{token}\"\}")
+    c.is("a browser that says it's another site's page can't", cross.status == 403)
+    // None of those used it up.
+    let good = try m.trade(token, home)
+    c.is("the link still works for its owner", good.status == 200 and text(good).contains("\"may\":[\"hidden\"]"), text(good))
+    c.is("it works once", face(try m.trade(token, home)) == never)
+    let https = "a-token-that-is-long-enough-to-be-one-3"
+    _ = try m.plugin("signin", "\{\"token\":\"{https}\",\"uuid\":\"uuid-of-Oz\",\"name\":\"Oz\",\"may\":[\"hidden\"]\}")
+    let safe = try ask("POST", "{m.url}/signin", [("Content-Type", "application/json"), ("Origin", "https://{m.url[7..]}"), ("X-Forwarded-Proto", "https")], "\{\"key\":\"{https}\"\}")
+    c.is("a page that came by HTTPS gets a cookie for that alone", (safe.header("Set-Cookie") ?? String()).contains("; Secure"))
+
+    let cookie = (good.header("Set-Cookie") ?? String()).split(";")[0].copy()
+    let (name, value) = cookie.split_once("=")!
+    for forged in ["{name}=", "{name}={value}x", "{name}={value[1..]}", "{name}={NO_HASH}", "other={value}"] { c.is("a cookie that's made up is worth nothing", (try ask("GET", "{m.url}/signin", [("Cookie", forged.copy())])).status == 204, forged) }
+    // Another site can't sign Oz out, and he can himself.
+    c.is("another site can't sign anyone out", (try ask("POST", "{m.url}/signout", [("Content-Type", "application/json"), ("Origin", "http://evil.example"), ("Cookie", cookie.copy())], "\{\}")).status == 403)
+    c.is("he's still signed in", (try ask("GET", "{m.url}/signin", [("Cookie", cookie.copy())])).status == 200)
+    try m.players([Person { name: "Oz", at: here, hidden: "" }])
+    unsafe { thread.sleep(300000000) }
+    try m.players([Person { name: "Oz", at: here, hidden: "" }])
+    var s = try m.listen(cookie)
+    let t = next(mut s, 1000) ?? String()
+    c.is("he's told which one he is", t.contains("\"you\":true"), t)
+    c.is("signing out works", (try ask("POST", "{m.url}/signout", [("Content-Type", "application/json"), ("Origin", home.copy()), ("Cookie", cookie.copy())], "\{\}")).status == 204)
+    c.is("and closes his stream", ends(mut s))
+    c.is("and is for good", (try ask("GET", "{m.url}/signin", [("Cookie", cookie.copy())])).status == 204)
+}
+
+// Whether how long an event takes says that someone's hidden. Those who hide walk into new country all the time,
+// which is the most work the server can have with them.
+fn time(c: mut Check, m: Site, here: (f64, f64, f64)) ! Error {
+    var s = try m.listen()
+    _ = last(mut s, 300)
+    var alone: List<f64> = []
+    var beside: List<f64> = []
+    for k in 0..240 {
+        let step = f64(k % 2) * 0.25
+        let ann = Person { name: "Ann", at: (here.0 + step, here.1, here.2), hidden: "" }
+        var all: List<Person> = [ann]
+        // In turns of twelve, so that whatever else the machine does falls on both alike.
+        let hides = k / 12 % 2 == 1
+        if hides { for n in 0usize..8 { all.push(Person { name: EIGHT[n], at: (here.0 + f64((k * 8 + i32.wrap(n)) % 60 - 30) * 4.0, here.1, here.2 + f64(k % 40 - 20) * 6.0), hidden: "sneaking" }) } }
+        let begun = unsafe { Instant.now() }
+        try m.players(all)
+        let there = next(mut s, 1000)
+        let took = unsafe { Instant.now() }.secs_since(begun) * 1000.0
+        // The first few of each turn still have the last one's work beside them.
+        if there != none and k % 12 >= 2 { if hides { beside.push(took) } else { alone.push(took) } }
+        unsafe { thread.sleep(15000000) }
+    }
+    s.close()
+    alone.sort_by(|a, b| a.total_cmp(b))
+    beside.sort_by(|a, b| a.total_cmp(b))
+    c.is("enough events came to compare", alone.len() > 60 and beside.len() > 60, "{alone.len()} and {beside.len()}")
+    if alone.is_empty() or beside.is_empty() { return }
+    let (m1, m2) = (alone[alone.len() / 2], beside[beside.len() / 2])
+    let (l1, l2) = (alone[alone.len() * 9 / 10], beside[beside.len() * 9 / 10])
+    println("  an event takes {m1:.2} ms with nobody hidden and {m2:.2} with eight, and nine in ten {l1:.2} and {l2:.2} at most")
+    c.is("half of the events come as soon with someone hidden", (m2 - m1).abs() < 0.5 + m1 * 0.25)
+}
+
+// Whether a stream comes to its end within two seconds.
+fn ends(s: mut EventSource) -> bool {
+    let begun = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(begun) < 2.0 {
+        match s.ready() {
+            ok(true) => match s.next() {
+                ok(some(_)) => {},
+                _ => return true,
+            },
+            ok(_) => unsafe { thread.sleep(5000000) },
+            err(_) => return true,
+        }
+    }
+    return false
+}

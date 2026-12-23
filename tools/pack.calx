@@ -1,0 +1,92 @@
+// Makes `sunstone.calcite`, the one file an owner puts in `plugins/`. From the project's folder:
+//
+//     calx run --release tools/pack.calx -- PATH/TO/calcite/plugins/sdk [OUT_FOLDER]
+//
+// It builds the page, the map's server and the plugin for this machine, and packs them. The file is then
+// OUT_FOLDER/sunstone.calcite, or `out/sunstone.calcite`. OUT_FOLDER/package has the same laid out in folders, for
+// `calcite --pack-plugin`, which the plugin store wants its files from.
+//
+// `CALX` names another compiler than the one on PATH, and with `SKIP_PAGE=1` the page isn't built again.
+import std.env.{arch, args, os, variable}
+import std.fs.{absolute, is_dir, is_file, list, make_dir_all, read, read_text, remove_dir_all, write, write_text}
+import std.path
+import std.process.{Command}
+import std.zip.{Writer, Zip}
+
+fn main() ! Error {
+    let a = args()
+    if a.is_empty() or not is_file(path.join(a[0], "kit.calx")) { fail "give the folder of Calcite's plugin SDK, as in: calx run --release tools/pack.calx -- ../calcite/plugins/sdk" }
+    if not is_file("server/sunstone.calx") { fail "run it from the project's folder" }
+    let sdk = try absolute(a[0])
+    let out = try absolute(if a.len() > 1 { a[1].copy() } else { String("out") })
+    let calx = variable("CALX") ?? String("calx")
+    let windows = os() == "windows"
+    let platform = "{os()}-{if arch() == "x86_64" or arch() == "x64" { "x64" } else { "arm64" }}"
+    let program = if windows { "sunstone.exe" } else { "sunstone" }
+    let library = if windows { "dll" } else if os() == "macos" { "dylib" } else { "so" }
+    let work = path.join(out, "work")
+    try make_dir_all(work)
+
+    if variable("SKIP_PAGE") == none {
+        println("Building the page")
+        try Command.new("bun").args(["install", "--frozen-lockfile"]).dir("web").run()
+        try Command.new("bun").args(["run", "build"]).dir("web").run()
+    }
+    if not is_file("web/dist/index.html") { fail "there's no page in web/dist" }
+
+    println("Building the map's server")
+    let server = path.join(work, program)
+    try Command.new(calx.copy()).args(["build", "--release", "server/sunstone.calx", "-o", server.copy()]).run()
+
+    println("Building the plugin")
+    // A copy, so that the path of the SDK never ends up in the project.
+    let source = path.join(work, "plugin")
+    try make_dir_all(source)
+    for name in try list("plugin") {
+        if name.ends_with(".calx") { try write(path.join(source, name), try read(path.join("plugin", name))) }
+    }
+    try write_text(path.join(source, "calx.toml"), "[package]\nname = \"sunstone\"\nversion = \"0.1.0\"\nallow_unsafe_modules = [\"calcite.abi\"]\n\n[dependencies]\ncalcite = \{ path = \"{sdk.replace("\\", "/")}\" \}\n")
+    let lib = path.join(work, "sunstone.{library}")
+    // Without LTO: with it, some linkers leave out the C part of the SDK.
+    try Command.new(calx).args(["build", "--plugin", "--release", "--allow-unsafe-module", "care", "sunstone.calx", "-o", lib.copy()]).dir(source).env("CALX_LTO", "0").run()
+
+    println("Packing")
+    var map = Writer.new()
+    map.add("data/blocks.json", try read("data/blocks.json"), level: 9)
+    try add_all(mut map, "web/dist", "web")
+    map.add("bin/{platform}/{program}", try read(server), level: 9, mode: 0o755)
+    map.add("LICENSE", try read("LICENSE"))
+    map.add("web/familjen-grotesk.LICENSE", try read("web/familjen-grotesk.LICENSE"))
+    let packed = map.finish()
+
+    let package = path.join(out, "package")
+    // Made here by an earlier run, and by nothing else.
+    if is_dir(package) and is_file(path.join(package, "assets/map.zip")) { try remove_dir_all(package) }
+    for f in ["native", "assets"] { try make_dir_all(path.join(package, f)) }
+    let about = (try read_text("plugin/plugin.toml")) ?? String()
+    try write_text(path.join(package, "plugin.toml"), about)
+    try write(path.join(package, "native/{platform}.{library}"), try read(lib))
+    try write(path.join(package, "assets/map.zip"), packed)
+
+    var all = Writer.new()
+    all.add("plugin.toml", about.to_bytes())
+    all.add("native/{platform}.{library}", try read(lib), level: 9)
+    // It's packed already.
+    all.add("assets/map.zip", packed, level: 0)
+    let bytes = all.finish()
+    let file = path.join(out, "sunstone.calcite")
+    try write(file, bytes)
+    // Read back, as a file that can't be is found out only on someone's server otherwise.
+    _ = try Zip.open(try (try Zip.open(try read(file))).read_named("assets/map.zip"))
+    println("{file} is {bytes.len() / 1024} KB, for {platform} alone. Put it in a Calcite server's plugins folder and start the server.")
+}
+
+// The page's files, without what only helps while it's being made.
+fn add_all(to: mut Writer, folder: String, name: String) ! Error {
+    var names = try list(folder)
+    names.sort()
+    for n in names {
+        let at = path.join(folder, n)
+        if is_dir(at) { try add_all(mut to, at, "{name}/{n}") } else if not n.ends_with(".map") and not n.starts_with(".") { to.add("{name}/{n}", try read(at), level: 9) }
+    }
+}

@@ -1,0 +1,433 @@
+/// The parts between the map and a game: who's signed in, who's shown, and whether a place is open. From the
+/// project's folder:
+///
+///     calx test tests/link.calx
+module tests.link
+
+import std.bytes.{put_i32_le, put_u32_le, put_u64_le}
+import std.fs.{metadata, read_text, remove_dir_all, separator, temp_dir, write_text}
+import std.json.{Json, parse}
+import server.mobs.{spot_of}
+import server.people.{People, Person, Rules, is_picture, picture_of, plain_skin, read_people}
+import server.places.{Seen, Unsaved, read_body, without_first}
+import server.sessions.{MORE_FOR, May, Player, SESSION_FOR, Sessions, TOKEN_FOR}
+import server.settings.{FIRST, Settings}
+import server.skins.{is_skin}
+import server.tile.{Volume}
+import tests.ground.{GROUND, Ground, SKY, table}
+
+const NOW: i64 = 1800000000000
+const TOKEN: str = "abcdefghijklmnopqrstuvwxyzABCDEFGH"
+const ALL: May = May { hidden: true, caves: true }
+
+fn ann() -> Player { return Player { uuid: "11111111-0000-4000-8000-000000000001", name: "Ann" } }
+
+fn ben() -> Player { return Player { uuid: "22222222-0000-4000-8000-000000000002", name: "Ben" } }
+
+// Signing in.
+
+@test
+fn a_token_works_once_and_not_for_long() {
+    let dir = temp_dir()!
+    var s = Sessions.open("{dir}/sessions.json", NOW)
+    _ = s.expect(TOKEN, ann(), ALL, NOW)
+    assert(s.trade("{TOKEN}x", NOW) == none and s.trade("", NOW) == none)
+    let secret = s.trade(TOKEN, NOW + 1000) else panic("it didn't work")
+    assert(s.trade(TOKEN, NOW + 1001) == none, "it worked twice")
+    assert(secret.len() == 43 and secret != TOKEN)
+    _ = s.expect(TOKEN, ann(), ALL, NOW)
+    assert(s.trade(TOKEN, NOW + TOKEN_FOR) == none, "it worked after five minutes")
+    // Being too late used it up.
+    assert(s.trade(TOKEN, NOW) == none)
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_cookie_is_good_for_its_own_session_alone() {
+    let dir = temp_dir()!
+    var s = Sessions.open("{dir}/sessions.json", NOW)
+    _ = s.expect(TOKEN, ann(), May.nothing(), NOW)
+    _ = s.expect("{TOKEN}2", ben(), ALL, NOW)
+    let a = s.trade(TOKEN, NOW)!
+    let b = s.trade("{TOKEN}2", NOW)!
+    let who = s.find(s.mark(a, NOW)!)!
+    assert(who.player.name == "Ann" and not who.may(NOW).any())
+    assert(s.find(s.mark(b, NOW)!)!.may(NOW).hidden)
+    // The mark is what's kept, and it opens nothing.
+    assert(s.mark(s.mark(a, NOW)!, NOW) == none and s.mark(TOKEN, NOW) == none and s.mark("", NOW) == none)
+    assert(s.mark(a, NOW + SESSION_FOR) == none)
+    assert(s.end_all(ann().uuid).len() == 1 and s.mark(a, NOW) == none and s.mark(b, NOW) != none)
+    // A link that hasn't been used goes with it.
+    _ = s.expect(TOKEN, ann(), ALL, NOW)
+    _ = s.end_all(ann().uuid)
+    assert(s.trade(TOKEN, NOW) == none)
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_link_that_shows_less_ends_what_showed_more() {
+    let dir = temp_dir()!
+    var s = Sessions.open("{dir}/sessions.json", NOW)
+    let some_of_it = May { hidden: false, caves: true }
+    _ = s.expect("{TOKEN}a", ann(), ALL, NOW)
+    let all = s.trade("{TOKEN}a", NOW)!
+    _ = s.expect("{TOKEN}b", ben(), ALL, NOW)
+    let bens = s.trade("{TOKEN}b", NOW)!
+    // One that shows as much, or more, ends nothing.
+    assert(s.expect("{TOKEN}c", ann(), ALL, NOW).is_empty() and s.mark(all, NOW) != none)
+    // Ann no longer sees who hides. Her session goes, and so does her link that hasn't been used.
+    let mark = s.mark(all, NOW)!
+    assert(s.expect("{TOKEN}d", ann(), some_of_it, NOW) == [mark] and s.mark(all, NOW) == none and s.trade("{TOKEN}c", NOW) == none)
+    let less = s.trade("{TOKEN}d", NOW)!
+    assert(s.find(s.mark(less, NOW)!)!.may(NOW).told() == "[\"caves\"]")
+    // It holds even if there's nothing to make a new one of.
+    assert(s.expect("short", ann(), May.nothing(), NOW).len() == 1 and s.mark(less, NOW) == none)
+    assert(s.mark(bens, NOW) != none, "someone else's went too")
+    // Nor does it come back with the file.
+    s.save(NOW)!
+    assert(Sessions.open("{dir}/sessions.json", NOW).mark(all, NOW) == none)
+    remove_dir_all(dir)!
+}
+
+@test
+fn seeing_more_ends_a_day_after_they_were_last_on() {
+    let dir = temp_dir()!
+    var s = Sessions.open("{dir}/sessions.json", NOW)
+    _ = s.expect(TOKEN, ann(), ALL, NOW)
+    let mark = s.mark(s.trade(TOKEN, NOW)!, NOW)!
+    var on = Set<String>()
+    on.insert(ann().uuid)
+    s.see(on, NOW + 5000)
+    assert(s.changed(NOW + 5000).is_empty())
+    let late = NOW + 5000 + MORE_FOR
+    assert(s.find(mark)!.may(late - 1).hidden and not s.find(mark)!.may(late).any())
+    s.see(Set(), late)
+    assert(s.changed(late) == [mark.copy()] and s.changed(late).is_empty(), "its streams have to be closed, once")
+    // Back on, but not until they've been on for long enough that a lost permission would have been told of.
+    s.see(on, late + 1000)
+    assert(not s.find(mark)!.may(late + 1000).any())
+    s.see(on, late + 14000)
+    assert(not s.find(mark)!.may(late + 14000).any())
+    s.see(on, late + 17000)
+    assert(s.find(mark)!.may(late + 17000).hidden and s.changed(late + 17000) == [mark])
+    remove_dir_all(dir)!
+}
+
+@test
+fn sessions_are_kept_and_their_secrets_are_not() {
+    let dir = temp_dir()!
+    let file = "{dir}/sessions.json"
+    var s = Sessions.open(file, NOW)
+    _ = s.expect(TOKEN, ann(), ALL, NOW)
+    let secret = s.trade(TOKEN, NOW)!
+    s.save(NOW)!
+    let text = read_text(file)! ?? ""
+    assert(not text.contains(secret) and not text.contains(TOKEN) and text.contains("Ann"))
+    if separator() == "/" { assert(metadata(file)!.mode & 0o777 == 0o600, "others may read it") }
+    let again = Sessions.open(file, NOW + 1000)
+    assert(again.cookie == s.cookie and again.find(again.mark(secret, NOW + 1000)!)!.may(NOW + 1000).hidden)
+    // Nothing in the file can make a session last longer than it may.
+    write_text(file, text.replace("\"until\":{NOW + SESSION_FOR}", "\"until\":{NOW + SESSION_FOR * 9}"))!
+    assert(Sessions.open(file, NOW).mark(secret, NOW) == none)
+    for spoiled in ["", "nonsense", "\{\"sessions\":[1,null,\{\}]\}"] {
+        write_text(file, spoiled)!
+        assert(Sessions.open(file, NOW).mark(secret, NOW) == none)
+    }
+    remove_dir_all(dir)!
+}
+
+@test
+fn one_player_has_ten_sessions_at_most() {
+    let dir = temp_dir()!
+    var s = Sessions.open("{dir}/sessions.json", NOW)
+    var secrets: List<String> = []
+    for i in 0..12 {
+        _ = s.expect("{TOKEN}{i}", ann(), ALL, NOW + i64(i))
+        secrets.push(s.trade("{TOKEN}{i}", NOW + i64(i))!)
+    }
+    assert(secrets.count(|k| s.mark(k, NOW) != none) == 10 and s.mark(secrets[0], NOW) == none and s.mark(secrets[11], NOW) != none)
+    remove_dir_all(dir)!
+}
+
+// Who's shown.
+
+const RULES: Rules = Rules { show: true, sneaking: true, invisible: true, spectators: true }
+
+fn person(name: str, hidden: List<String> = []) -> Person {
+    return Person { uuid: "id-of-{name}", name: String(name), dimension: "minecraft:overworld", at: [1.0, 64.0, 2.5], turn: 0.0, head: 10.0, tilt: 0.0, skin: "wide/steve", pose: "standing", hidden: hidden.copy() }
+}
+
+fn ids(text: String) -> List<i64> {
+    var out: List<i64> = []
+    let all = parse(text)!
+    for i in 0..all.len() { out.push((all.at(i)!.get("id") ?? Json.Null).as_i64() ?? 0) }
+    return out
+}
+
+@test
+fn every_reason_hides_someone() {
+    for why in ["sneaking", "invisible", "spectator", "vanished", "asked", "something new", ""] {
+        assert(not People.is_for_anyone(person("Ann", [String(why)]), RULES, true), "{why} didn't")
+    }
+    assert(People.is_for_anyone(person("Ann"), RULES, true) and not People.is_for_anyone(person("Ann"), RULES, false))
+    let lax = Rules { show: true, sneaking: false, invisible: false, spectators: false }
+    assert(People.is_for_anyone(person("Ann", ["sneaking", "invisible", "spectator"]), lax, true))
+    // Those aren't the owner's to turn off, and one reason is enough.
+    for why in ["vanished", "asked", "something new"] { assert(not People.is_for_anyone(person("Ann", ["sneaking", String(why)]), lax, true)) }
+    assert(not People.is_for_anyone(person("Ann"), Rules { show: false, sneaking: false, invisible: false, spectators: false }, true))
+}
+
+@test
+fn what_anyone_is_told_is_the_same_with_and_without_someone_hidden() {
+    var p = People.new()
+    let open: (usize, bool)? = some((0usize, true))
+    p.take([person("Ann"), person("Ben")], RULES, true, NOW, [open, open])
+    let before = p.told(false, "")
+    p.take([person("Eve", ["sneaking"]), person("Ann"), person("Mal", ["vanished"]), person("Ben"), person("Cave")], RULES, true, NOW, [open, open, open, open, some((0usize, false))])
+    assert(p.told(false, "") == before, "{before}\n{p.told(false, "")}")
+    for word in ["Eve", "Mal", "Cave", "hidden", "id-of", "uuid"] { assert(not p.told(false, "").contains(word), "{word}") }
+    // Not even the one who's hidden sees themself there.
+    assert(p.told(false, "id-of-Eve") == before)
+    let all = p.told(true, "id-of-Ann")
+    assert(ids(all).len() == 5 and all.contains("\"hidden\":[\"sneaking\"]") and all.contains("\"you\":true") and not all.contains("id-of"))
+}
+
+@test
+fn someone_who_is_back_has_a_new_number_and_no_old_place() {
+    var p = People.new()
+    let open: (usize, bool)? = some((0usize, true))
+    p.take([person("Ann")], RULES, true, NOW, [open])
+    let first = ids(p.told(false, ""))
+    let seen = ids(p.told(true, ""))
+    assert(first != seen, "the two crowds share a number")
+    p.take([person("Ann", ["sneaking"])], RULES, true, NOW, [open])
+    assert(p.told(false, "") == "[]" and ids(p.told(true, "")) == seen)
+    p.take([person("Ann")], RULES, true, NOW, [open])
+    assert(ids(p.told(false, "")) != first and ids(p.told(true, "")) == seen)
+    // The order is that of the numbers, whoever joined first.
+    for _ in 0..20 {
+        p.take([], RULES, true, NOW, [])
+        p.take([person("Ann"), person("Ben"), person("Cat")], RULES, true, NOW, [open, open, open])
+        let now = ids(p.told(false, ""))
+        var sorted = now.copy()
+        sorted.sort()
+        assert(now == sorted and now[0] > 0)
+    }
+}
+
+@test
+fn a_skin_is_for_those_who_have_been_told_of_its_player() {
+    let mine = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    var p = People.new()
+    let open: (usize, bool)? = some((0usize, true))
+    var ann_now = person("Ann", ["sneaking"])
+    ann_now.skin = "slim/{mine}"
+    p.take([ann_now.copy()], RULES, true, NOW, [open])
+    assert(not p.may_have(false, mine) and p.may_have(true, mine))
+    ann_now.hidden = []
+    p.take([ann_now.copy()], RULES, true, NOW, [open])
+    assert(p.may_have(false, mine) and p.told(false, "").contains("slim/{mine}"))
+    // Without Mojang everyone has one of the jar's.
+    p.take([ann_now], RULES, false, NOW + 100000, [open])
+    assert(not p.told(false, "").contains(mine) and not p.may_have(false, mine))
+}
+
+@test
+fn only_plain_hex_is_a_picture() {
+    assert(is_picture("0123456789abcdef0123456789abcdef"))
+    for bad in ["", "abc", "0123456789ABCDEF0123456789abcdef", "0123456789abcdef0123456789abcde/", "../../../../../../../../etc/passwd", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0", "0123456789abcdef0123456789abcdeg"] { assert(not is_picture(bad), bad) }
+    assert(picture_of("wide/steve") == none and picture_of("wide") == none)
+    // As the game gives them, by Java's hash of the UUID.
+    assert(plain_skin("00000000-0000-0000-0000-000000000000") == "slim/alex" and plain_skin("00000000-0000-0000-0000-00000000000f") == "wide/steve")
+    assert(not is_skin([]) and not is_skin([0u8; 100]))
+}
+
+@test
+fn what_the_plugin_says_is_checked() {
+    let text = "\{\"players\":[\{\"uuid\":\"a\",\"name\":\"Ann\",\"dimension\":\"d\",\"at\":[1,2,3],\"skin\":\"wide/../x\",\"pose\":\"<b>\",\"hidden\":[7]\},\{\"name\":\"no id\"\},\{\"uuid\":\"b\",\"name\":\"Far\",\"dimension\":\"d\",\"at\":[1e300,2,3]\},5]\}"
+    let all = read_people(parse(text)!)
+    assert(all.len() == 1 and all[0].skin == plain_skin("a") and all[0].pose == "standing" and all[0].hidden == ["asked"], "{all.len()}")
+    assert(read_people(Json.Null).is_empty())
+}
+
+// Whether a place is open.
+
+fn put(b: mut List<u8>, at: (i32, i32, i32), before: u32, after: u32) {
+    for v in [at.0, at.1, at.2] { put_i32_le(mut b, v) }
+    put_u32_le(mut b, before)
+    put_u32_le(mut b, after)
+}
+
+fn body(changes: List<((i32, i32, i32), u32)>) -> List<u8> {
+    var b: List<u8> = [1, 19]
+    b.extend("minecraft:overworld".to_bytes())
+    put_u64_le(mut b, u64.wrap(NOW))
+    put_u32_le(mut b, u32.wrap(changes.len()))
+    for (at, after) in changes { put(mut b, at, 0, after) }
+    return b
+}
+
+fn seen_with(g: Ground, changes: List<((i32, i32, i32), u32)>, knows: bool = true) -> Seen {
+    let states = table()
+    var u = Unsaved.new()
+    let b = body(changes)
+    _ = u.take(0, b, read_body(b)!, knows, NOW)
+    var chunks = g.chunks(states, 0, 0)
+    for i in 0usize..36 {
+        if let new = u.over(0, i32.wrap(i % 6) - 1, i32.wrap(i / 6) - 1, chunks[i].value, NOW) { chunks[i] = Shared(new) }
+    }
+    var v = Volume.new()
+    v.fill(chunks, states, SKY)
+    v.see(states, SKY)
+    return Seen.of(v, 0, 0, none)
+}
+
+fn state(name: str) -> u32 {
+    return table().by_name["minecraft:{name}"].default
+}
+
+@test
+fn a_place_is_open_as_it_is_for_a_mob() {
+    let states = table()
+    var g = Ground.new()
+    for x in 20..24 {
+        for z in 20..24 { g.put(x, 40, z, "air") }
+    }
+    let v = g.volume(states)
+    let s = Seen.of(v, 0, 0, none)
+    for y in 30..75 {
+        for (x, z) in [(30, 30), (21, 21), (0, 63), (63, 0)] {
+            for part in [0.0, 0.3, 0.9] {
+                let at = [f64(x) + 0.5, f64(y) + part, f64(z) + 0.5]
+                let mob = match spot_of(v, 0, 0, at) {
+                    Unseen => false,
+                    _ => true,
+                }
+                assert(s.is_open(at) == mob, "{at}")
+            }
+        }
+    }
+    let y = f64(GROUND) + 1.0
+    assert(s.is_open([30.5, y, 30.5]) and s.is_open([30.5, 5000.0, 30.5]) and not s.is_open([21.5, 40.0, 21.5]) and not s.is_open([30.5, -500.0, 30.5]))
+    // Sunk into what's under them, as on soul sand.
+    assert(s.is_open([30.5, y - 0.1, 30.5]) and not s.is_open([30.5, y - 0.9, 30.5]))
+}
+
+@test
+fn a_roof_that_is_not_saved_yet_hides_who_is_under_it() {
+    let g = Ground.new()
+    let y = GROUND + 1
+    let stone = state("stone")
+    var hut: List<((i32, i32, i32), u32)> = []
+    for x in 28..33 {
+        for z in 28..33 {
+            hut.push(((x, y + 3, z), stone))
+            if x == 28 or x == 32 or z == 28 or z == 32 {
+                for up in 0..3 { hut.push(((x, y + up, z), stone)) }
+            }
+        }
+    }
+    let at = [30.5, f64(y), 30.5]
+    assert(seen_with(g, []).is_open(at) and not seen_with(g, hut).is_open(at) and seen_with(g, hut).is_open([30.5, f64(y + 4), 30.5]))
+    // And with a wall broken open again, they show.
+    hut.push(((28, y, 30), 0))
+    hut.push(((28, y + 1, 30), 0))
+    assert(seen_with(g, hut).is_open(at))
+    // Whoever doesn't know what the numbers mean takes each for a wall.
+    assert(not seen_with(g, [((30, y, 30), 0)], false).is_open(at) and not seen_with(g, hut, false).is_open(at))
+}
+
+@test
+fn a_shaft_that_is_not_saved_yet_shows_who_is_in_it_and_a_tunnel_does_not() {
+    let g = Ground.new()
+    var dug: List<((i32, i32, i32), u32)> = []
+    for y in 30..GROUND + 1 { dug.push(((30, y, 30), 0)) }
+    for x in 31..60 {
+        dug.push(((x, 30, 30), 0))
+        dug.push(((x, 31, 30), 0))
+    }
+    let s = seen_with(g, dug)
+    assert(s.is_open([30.5, 30.0, 30.5]) and s.is_open([35.5, 30.0, 30.5]) and not s.is_open([50.5, 30.0, 30.5]))
+    assert(not seen_with(g, []).is_open([30.5, 30.0, 30.5]))
+}
+
+@test
+fn a_chunk_that_is_not_there_shows_nobody() {
+    let states = table()
+    let v = Ground.new().volume(states, gone: [(1, 1)])
+    let s = Seen.of(v, 0, 0, none)
+    assert(not s.is_open([20.5, 500.0, 20.5]) and not s.is_open([20.5, f64(GROUND) + 1.0, 20.5]) and s.is_open([40.5, 500.0, 40.5]))
+    // Under a roof nobody is shown, however much room there is.
+    let roofed = Seen.of(v, 0, 0, some(128))
+    assert(not roofed.is_open([40.5, 100.0, 40.5]) and roofed.is_open([40.5, 200.0, 40.5]))
+}
+
+@test
+fn changes_are_let_go_of_once_the_save_has_them() {
+    let states = table()
+    let g = Ground.new()
+    let y = GROUND + 1
+    let b = body([((5, y, 5), state("stone")), ((6, y, 6), 0)])
+    var u = Unsaved.new()
+    let tiles = u.take(0, b, read_body(b)!, true, NOW)
+    // The chunk's edge is in the tiles beside it.
+    assert(tiles == [(0usize, -1, -1), (0, -1, 0), (0, 0, -1), (0, 0, 0)], "{tiles}")
+    let c = g.chunks(states, 0, 0)[7].value.copy()
+    let new = u.over(0, 0, 0, c, NOW)!
+    let s = new.sections[usize.wrap(y >> 4)]
+    assert(new.block(s, 5, usize.wrap(y & 15), 5) == u16.wrap(state("stone")) and new.block(s, 6, usize.wrap(y & 15), 6) == 0)
+    // Saved with the stone in it, some time later.
+    var saved = Ground.new()
+    saved.put(5, y, 5, "stone")
+    let after = saved.chunks(states, 0, 0)[7].value.copy()
+    assert(u.over(0, 0, 0, after, NOW + 40000) == none and u.over(0, 0, 0, c, NOW + 40000) == none, "it's still kept")
+}
+
+@test
+fn a_body_that_is_not_whole_is_not_read() {
+    let good = body([((1, 2, 3), 4)])
+    assert(read_body(good)!.count == 1)
+    for n in 0..good.len() { assert(read_body(good[..n].copy()) == none, "{n} bytes") }
+    var long = good.copy()
+    long.push(0)
+    assert(read_body(long) == none and read_body([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == none)
+    var lost: List<u8> = [2, 1, 65]
+    put_u64_le(mut lost, 5)
+    put_u64_le(mut lost, 77)
+    let l = read_body(lost)!
+    assert(l.lost == 77 and l.count == 0 and l.dimension == "A")
+}
+
+// Settings.
+
+@test
+fn the_first_settings_are_the_usual_ones() {
+    let (s, wrong) = Settings.read(FIRST)
+    assert(s == Settings.new() and wrong.is_empty(), "{wrong}")
+}
+
+@test
+fn a_mistake_costs_one_setting() {
+    let (s, wrong) = Settings.read("threads = 900\nmemory = 64\nhide-sneaking = \"no\"\nshow-players = \"of course not\"\ncolour = 1\npacks = [\"a.zip\", 5]")
+    assert(s.threads == 2 and s.memory == 64 and s.hide_sneaking and not s.show_players and s.packs.is_empty() and wrong.len() == 5, "{wrong}")
+    let (usual, why) = Settings.read("threads = = 3")
+    assert(usual == Settings.new() and why.len() == 1)
+}
+
+@test
+fn only_who_is_shown_changes_without_a_new_start() {
+    let usual = Settings.new()
+    let (lax, _) = Settings.read("hide-sneaking = false\nhide-invisible = false\nhide-spectators = false\nshow-players = false")
+    let (small, _) = Settings.read("memory = 64")
+    assert(not usual.needs_start(lax) and usual.needs_start(small) and lax != usual)
+}
+
+@test
+fn changes_that_come_twice_count_once() {
+    let b = body([((1, 2, 3), 4), ((5, 6, 7), 8), ((9, 10, 11), 12)])
+    let all = read_body(b)!
+    assert(without_first(b, all, 0) == b)
+    assert(without_first(b, all, 2) == body([((9, 10, 11), 12)]))
+    let none_left = without_first(b, all, 9)
+    assert(read_body(none_left)!.count == 0 and none_left == body([]))
+}

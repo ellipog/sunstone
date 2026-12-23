@@ -1,0 +1,291 @@
+/// Who's on, and the one place that decides who each visitor is told of.
+///
+/// There are two crowds: what anyone may see, and what someone with the permission may. Each has its own numbers
+/// for the players and its own list of skins, and nothing made for one is ever used for the other. A player who
+/// isn't told of leaves no trace in a crowd: no number, no gap, no place in the order and no word on the wire.
+module server.people
+
+import std.bytes.{u32_le}
+import std.crypto.{random_bytes}
+import std.json.{Json}
+
+/// Why a player shouldn't show, as the plugin says it.
+const REASONS: [str; 5] = ["sneaking", "invisible", "spectator", "vanished", "asked"]
+/// The most players taken in at once, and the longest a name may be.
+const MOST: usize = 5000
+const LONGEST: usize = 64
+/// How long a skin can still be fetched after its player was last told of, in milliseconds, for a page that's
+/// just being drawn.
+const SKIN_FOR: i64 = 60000
+const POSES: [str; 6] = ["standing", "crouching", "swimming", "fall_flying", "sleeping", "sitting"]
+
+/// A player, as the plugin tells of them.
+pub struct Person {
+    pub uuid: String
+    pub name: String
+    /// The name of their dimension, such as `minecraft:overworld`.
+    pub dimension: String
+    pub at: [f64; 3]
+    pub turn: f64
+    pub head: f64
+    pub tilt: f64
+    pub skin: String
+    pub pose: String
+    pub hidden: List<String>
+}
+
+/// Which reasons count, as the owner has it.
+pub struct Rules {
+    pub show: bool
+    pub sneaking: bool
+    pub invisible: bool
+    pub spectators: bool
+}
+
+/// The players in the body of `/link/players`. One that isn't whole is left out, and one with a reason nobody
+/// knows is hidden, as whoever gave it meant that.
+pub fn read_people(root: Json) -> List<Person> {
+    var out: List<Person> = []
+    let list = root.get("players") ?? Json.Null
+    for i in 0..list.len().min(MOST) {
+        if let p = read_person(list.at(i) ?? Json.Null) { out.push(p) }
+    }
+    return out
+}
+
+fn read_person(j: Json) -> Person? {
+    let uuid = word(j, "uuid")
+    let name = word(j, "name")
+    let dimension = word(j, "dimension")
+    if uuid.is_empty() or name.is_empty() or name.len() > LONGEST or dimension.is_empty() { return none }
+    var at: [f64; 3] = [0.0; 3]
+    let place = j.get("at") ?? Json.Null
+    for k in 0usize..3 {
+        let v = (place.at(k) ?? Json.Null).as_f64() else return none
+        if not (v.abs() < 30000000.0) { return none }
+        at[k] = v
+    }
+    var hidden: List<String> = []
+    let why = j.get("hidden") ?? Json.Null
+    for k in 0..why.len() { hidden.push((why.at(k) ?? Json.Null).as_str() ?? String("asked")) }
+    let said = word(j, "pose")
+    let skin = word(j, "skin")
+    return some(Person {
+        uuid: uuid.copy(), name: name, dimension: dimension, at: at, turn: angle(j, "turn"), head: angle(j, "head"), tilt: angle(j, "tilt"),
+        skin: if is_skin(skin) { skin } else { plain_skin(uuid) }, pose: if POSES.any(|p| p == said) { said } else { String("standing") }, hidden: hidden,
+    })
+}
+
+fn word(j: Json, key: str) -> String {
+    return (j.get(key) ?? Json.Null).as_str() ?? String()
+}
+
+fn angle(j: Json, key: str) -> f64 {
+    let v = (j.get(key) ?? Json.Null).as_f64() ?? 0.0
+    return if v.abs() < 1000000.0 { v } else { 0.0 }
+}
+
+// `wide/NAME` or `slim/NAME` for one of the jar's, or the same with the hex name of a picture.
+fn is_skin(s: String) -> bool {
+    let (model, name) = s.split_once("/") ?? (String(), String())
+    if (model != "wide" and model != "slim") or name.is_empty() or name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte_at(i)
+        if not ((c >= b'a' and c <= b'z') or (c >= b'0' and c <= b'9') or c == b'_') { return false }
+    }
+    return true
+}
+
+/// The hex name of the picture in a skin such as `wide/0a1b…`, or nothing for one of the jar's own.
+pub fn picture_of(skin: String) -> String? {
+    let (_, name) = skin.split_once("/") else return none
+    return if is_picture(name) { some(name) } else { none }
+}
+
+/// Whether a name is one Mojang's server could have given a picture: plain lowercase hex, and as long as those
+/// are. Nothing else is ever put in an address.
+pub fn is_picture(name: String) -> bool {
+    if name.len() < 32 or name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte_at(i)
+        if not ((c >= b'a' and c <= b'f') or (c >= b'0' and c <= b'9')) { return false }
+    }
+    return true
+}
+
+/// One of the jar's skins for a player whose own isn't used, the one the game would give them.
+pub fn plain_skin(uuid: String) -> String {
+    let names = ["alex", "ari", "efe", "kai", "makena", "noor", "steve", "sunny", "zuri"]
+    // As Java hashes a UUID: its four numbers of 32 bits, one over the other.
+    var hash: u32 = 0
+    var eight: u32 = 0
+    var n: usize = 0
+    for i in 0..uuid.len() {
+        let c = uuid.byte_at(i)
+        let digit: u32 = if c >= b'0' and c <= b'9' { u32(c - b'0') } else if c >= b'a' and c <= b'f' { u32(c - b'a') + 10 } else if c >= b'A' and c <= b'F' { u32(c - b'A') + 10 } else { continue }
+        eight = eight << 4 | digit
+        n += 1
+        if n % 8 == 0 {
+            hash ^= eight
+            eight = 0
+        }
+    }
+    let k = usize.wrap(i32.wrap(hash).floor_mod(18))
+    return if k < 9 { "slim/{names[k]}" } else { "wide/{names[k - 9]}" }
+}
+
+// What one crowd knows.
+struct Crowd {
+    // The number each player it's told of has, as long as they're told of.
+    ids: Map<String, i64>
+    // The players' parts of the event as they are now, by their numbers, each with whose it is and what goes
+    // before its end for that player alone.
+    told: List<(i64, String, String)>
+    // When each skin was last told of.
+    skins: Map<String, i64>
+}
+
+impl Crowd {
+    fn new() -> Crowd {
+        return Crowd { ids: Map(), told: [], skins: Map() }
+    }
+
+    // A number that says nothing: not how many there are, nor who came when, nor that someone was here before.
+    fn new_id(self) -> i64 {
+        loop {
+            let id = i64(u32_le(random_bytes(4), 0) >> 1)
+            var is_used = id == 0
+            for (_, other) in self.ids { is_used = is_used or other == id }
+            if not is_used { return id }
+        }
+    }
+
+    fn take(mut self, all: List<(Person, usize)>, with_reasons: bool, own_skins: bool, now: i64) {
+        var here = Set<String>()
+        for (p, _) in all { here.insert(p.uuid.copy()) }
+        var gone: List<String> = []
+        for (uuid, _) in self.ids {
+            if not here.contains(uuid) { gone.push(uuid.copy()) }
+        }
+        // Someone who's told of again later gets a new number, as anyone would who had just joined.
+        for uuid in gone { _ = self.ids.remove(uuid) }
+        self.told.clear()
+        for (p, dimension) in all {
+            var id = self.ids.get(p.uuid) ?? 0
+            if id == 0 {
+                id = self.new_id()
+                self.ids.insert(p.uuid.copy(), id)
+            }
+            var skin = p.skin.copy()
+            if let picture = picture_of(skin) {
+                if own_skins { self.skins.insert(picture, now) } else { skin = plain_skin(p.uuid) }
+            }
+            let why = if with_reasons and not p.hidden.is_empty() { ",\"hidden\":[{p.hidden.map(|r| quoted(r)).join(",")}]" } else { String() }
+            let part = "\{\"id\":{id},\"name\":{quoted(p.name)},\"dimension\":{dimension},\"at\":[{round(p.at[0])},{round(p.at[1])},{round(p.at[2])}],\"turn\":{round(p.turn)},\"head\":{round(p.head)},\"tilt\":{round(p.tilt)},\"skin\":{quoted(skin)},\"pose\":\"{p.pose}\"{why}"
+            self.told.push((id, p.uuid.copy(), part))
+        }
+        // In the order of numbers that mean nothing. In the order they joined, someone who's back in an old place
+        // would say that they never left.
+        self.told.sort_by(|a, b| a.0.cmp(b.0))
+        var old: List<String> = []
+        for (picture, at) in self.skins {
+            if now - at > SKIN_FOR { old.push(picture.copy()) }
+        }
+        for picture in old { _ = self.skins.remove(picture) }
+    }
+
+    fn text(self, you: String) -> String {
+        let each = self.told.map(|t| if not you.is_empty() and t.1 == you { "{t.2},\"you\":true\}" } else { "{t.2}\}" })
+        return "[{each.join(",")}]"
+    }
+}
+
+/// Everyone who's on, and what's told of them.
+pub struct People {
+    all: List<Person>
+    // What anyone is told, and what someone who may see those who are hidden is.
+    anyone: Crowd
+    trusted: Crowd
+}
+
+impl People {
+    pub fn new() -> People {
+        return People { all: [], anyone: Crowd.new(), trusted: Crowd.new() }
+    }
+
+    /// Everyone who's on, whoever may be told.
+    pub fn everyone(self) -> List<Person> {
+        return self.all.copy()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.all.is_empty()
+    }
+
+    /// Whether anyone at all may be told of this player. `is_open` says whether they stand where a mob would
+    /// be sent. This is the only place that decides it.
+    pub fn is_for_anyone(p: Person, rules: Rules, is_open: bool) -> bool {
+        if not rules.show or not is_open { return false }
+        for why in p.hidden {
+            let counts = match why {
+                "sneaking" => rules.sneaking,
+                "invisible" => rules.invisible,
+                "spectator" => rules.spectators,
+                // `vanished` and `asked` always do, and so does whatever else someone may come up with.
+                _ => true,
+            }
+            if counts { return false }
+        }
+        return true
+    }
+
+    /// Takes in who's on. `place` gives the number of a player's dimension, or `none` for one that isn't on the
+    /// map, and whether where they stand may be shown.
+    pub fn take(mut self, all: own List<Person>, rules: Rules, own_skins: bool, now: i64, place: List<(usize, bool)?>) {
+        self.all = all
+        self.sort_out(rules, own_skins, now, place)
+    }
+
+    /// Decides anew for those who are on, once more is known of where they stand.
+    pub fn sort_out(mut self, rules: Rules, own_skins: bool, now: i64, place: List<(usize, bool)?>) {
+        var open: List<(Person, usize)> = []
+        var every: List<(Person, usize)> = []
+        for (i, p) in self.all.enumerate() {
+            let (dimension, is_open) = place[i] else continue
+            if People.is_for_anyone(p, rules, is_open) { open.push((p.copy(), dimension)) }
+            if rules.show { every.push((p.copy(), dimension)) }
+        }
+        self.anyone.take(open, false, own_skins, now)
+        self.trusted.take(every, true, own_skins, now)
+    }
+
+    /// What `/events` sends as `players`: to someone who may see those who are hidden if `trusted`, and with the
+    /// player `you` marked, if that's one of them.
+    pub fn told(self, trusted: bool, you: String) -> String {
+        return if trusted { self.trusted.text(you) } else { self.anyone.text(you) }
+    }
+
+    /// Whether someone has been told of a player with this picture just now.
+    pub fn may_have(self, trusted: bool, picture: String) -> bool {
+        return if trusted { self.trusted.skins.contains(picture) } else { self.anyone.skins.contains(picture) }
+    }
+}
+
+/// Whether the plugin's word for why someone is hidden is one of those there are.
+pub fn is_reason(why: String) -> bool {
+    return REASONS.any(|r| r == why)
+}
+
+fn quoted(s: String) -> String {
+    return "{Json.Str(s.copy())}"
+}
+
+// Three decimals are finer than a pixel.
+fn round(v: f64) -> String {
+    let n = i64.round(v * 1000.0)
+    if n % 1000 == 0 { return "{n / 1000}" }
+    var s = "{(n % 1000).abs() + 1000}"
+    s = s[1..]
+    while s.ends_with("0") { s.truncate(s.len() - 1) }
+    return "{if n < 0 { "-" } else { "" }}{(n / 1000).abs()}.{s}"
+}

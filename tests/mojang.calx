@@ -1,0 +1,255 @@
+/// The client jar and players' skins, from a stand-in for Mojang's servers that does all that can go wrong. Nothing here
+/// reaches the internet. From the project's folder:
+///
+///     calx test tests/mojang.calx
+module tests.mojang
+
+import std.bytes.{hex, put_u32_be}
+import std.fs.{exists, list, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.hash.{sha1}
+import std.http.{get}
+import std.http.server.{Response, Server}
+import std.net.{Waker}
+import std.thread
+import std.thread.{Task}
+import server.skins.{Skins}
+import server.textures.{Mojang, fetch_jar, jar_in, sum_of}
+
+// What the stand-in does with each path. It ends when it's asked for /stop.
+struct Fake {
+    server: Server
+    jar: List<u8>
+}
+
+fn a_jar() -> List<u8> {
+    var out: List<u8> = []
+    for i in 0..300000 { out.push(u8.wrap(i * 7 + i / 251)) }
+    return out
+}
+
+fn a_skin(high: u32) -> List<u8> {
+    var b: List<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]
+    put_u32_be(mut b, 64)
+    put_u32_be(mut b, high)
+    for i in 0..200 { b.push(u8.wrap(i)) }
+    return b
+}
+
+const GOOD: str = "aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000"
+const OLD: str = "bbbb0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000"
+const PAGE: str = "cccc0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000"
+const HUGE: str = "dddd0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000"
+const AWAY: str = "eeee0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000"
+const GONE: str = "ffff0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000"
+
+impl Task for Fake {
+    fn run(own self) {
+        var s = self.server
+        let base = "http://127.0.0.1:{s.port}"
+        let sum = hex(sha1(self.jar))
+        loop {
+            let req = s.next() else continue
+            let about = |address: String, sha: String, size: usize| Response.json("\{\"downloads\":\{\"client\":\{\"sha1\":\"{sha}\",\"size\":{size},\"url\":\"{address}\"\}\}\}")
+            let res = match req.path {
+                "/stop" => {
+                    s.respond(req, Response.text("bye"))
+                    s.shutdown(500)
+                    return
+                },
+                "/meta/versions.json" => {
+                    let each = ["good", "wrong", "elsewhere", "missing", "nonsense"].map(|v| "\{\"id\":\"{v}\",\"url\":\"{base}/meta/{v}.json\"\}")
+                    Response.json("\{\"versions\":[{each.join(",")},\{\"id\":\"foreign\",\"url\":\"http://evil.example/x.json\"\}]\}")
+                },
+                "/meta/good.json" => about("{base}/data/client.jar", sum.copy(), self.jar.len()),
+                "/meta/wrong.json" => about("{base}/data/client.jar", "00{sum[2..]}", self.jar.len()),
+                "/meta/elsewhere.json" => about("{base}/other/client.jar", sum.copy(), self.jar.len()),
+                "/meta/missing.json" => about("{base}/data/nothing.jar", sum.copy(), self.jar.len()),
+                "/meta/nonsense.json" => Response.text("<html>"),
+                "/data/client.jar" => {
+                    var from: usize = 0
+                    if let range = req.header("Range") { from = usize.parse(range.trim_prefix("bytes=").trim_suffix("-")) ?? 0 }
+                    if from == 0 { Response.new(200, "application/java-archive", self.jar.copy()) } else {
+                        Response.new(206, "application/java-archive", self.jar[from..].copy()).with_header("Content-Range", "bytes {from}-{self.jar.len() - 1}/{self.jar.len()}")
+                    }
+                },
+                "/skins/aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000" => Response.new(200, "image/png", a_skin(64)),
+                "/skins/bbbb0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000" => Response.new(200, "image/png", a_skin(32)),
+                "/skins/cccc0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000" => Response.new(200, "image/png", "<html>not a picture, whatever it says it is, and long enough to be one</html>".to_bytes()),
+                "/skins/dddd0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000" => Response.new(200, "image/png", [7u8; 200000]),
+                "/skins/eeee0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa0000" => Response.redirect("{base}/skins/{GOOD}"),
+                _ => Response.error(404),
+            }
+            s.respond(req, res)
+        }
+    }
+}
+
+// The stand-in as a test has it. Each one stops its own.
+struct Stand {
+    base: String
+    thread: Thread
+}
+
+impl Stand {
+    fn stop(own self) {
+        var r = get("{self.base}/stop", [], 5000, 1024)
+        _ = r.wait()!
+        self.thread.join()
+    }
+}
+
+// Starts it.
+fn mojang() -> Stand {
+    let s = Server.listen(0)!
+    let base = "http://127.0.0.1:{s.port}"
+    let t = unsafe { Thread.spawn(Fake { server: s, jar: a_jar() }) }
+    return Stand { base: base, thread: t }
+}
+
+fn there(base: String) -> Mojang {
+    return Mojang { manifest: "{base}/meta/versions.json", meta: "{base}/meta/", data: "{base}/data/" }
+}
+
+fn fetched(dir: String, version: String, m: Mojang) -> (String, String) {
+    var shares = Receiver<f64>()
+    var out = shares.sender()
+    let r = match fetch_jar(dir, version, m, mut out) {
+        ok(file) => (file, String()),
+        err(e) => (String(), e),
+    }
+    while let share = shares.next() { assert(share >= 0.0 and share <= 1.0) }
+    return r
+}
+
+@test
+fn the_jar_comes_once_and_whole() {
+    let stand = mojang()
+    let base = stand.base.copy()
+    let dir = temp_dir()!
+    let (file, why) = fetched("{dir}/cache", "good", there(base))
+    assert(why.is_empty() and file == jar_in("{dir}/cache", "good") and read(file)! == a_jar(), why)
+    // It isn't asked for again, so nothing has to be there any more.
+    let (again, _) = fetched("{dir}/cache", "good", Mojang { manifest: "http://127.0.0.1:1/", meta: "", data: "" })
+    assert(again == file and list("{dir}/cache")!.len() == 1)
+    remove_dir_all(dir)!
+    stand.stop()
+}
+
+@test
+fn a_jar_that_was_cut_off_is_gone_on_from() {
+    let stand = mojang()
+    let base = stand.base.copy()
+    let dir = temp_dir()!
+    write("{jar_in(dir, "good")}.part", a_jar()[..100000].copy())!
+    let (file, why) = fetched(dir, "good", there(base))
+    assert(why.is_empty() and read(file)! == a_jar(), why)
+    // Half of another one doesn't fit, which the check finds. The next time starts anew.
+    let other = temp_dir()!
+    write("{jar_in(other, "good")}.part", [9u8; 100000])!
+    let (_, first) = fetched(other, "good", there(base))
+    assert(first.contains("isn't the one Mojang says it is") and list(other)!.is_empty(), first)
+    let (second, _) = fetched(other, "good", there(base))
+    assert(read(second)! == a_jar())
+    for d in [dir, other] { remove_dir_all(d)! }
+    stand.stop()
+}
+
+@test
+fn what_is_not_mojangs_is_not_used() {
+    let stand = mojang()
+    let base = stand.base.copy()
+    let dir = temp_dir()!
+    for (version, says) in [
+        ("wrong", "isn't the one Mojang says it is"), ("elsewhere", "a place that isn't Mojang's"), ("foreign", "a place that isn't Mojang's"), ("missing", "answered 404"), ("nonsense", "can't be read"), ("unheard-of", "no version called unheard-of"),
+    ] {
+        let (_, why) = fetched(dir, version, there(base))
+        assert(why.contains(says), "{version}: {why}")
+        assert(not exists(jar_in(dir, version)), version)
+    }
+    remove_dir_all(dir)!
+    stand.stop()
+}
+
+@test
+fn no_connection_says_so() {
+    let dir = temp_dir()!
+    let (_, why) = fetched(dir, "good", there("http://127.0.0.1:1"))
+    assert(why == "there's no connection to Mojang", why)
+    remove_dir_all(dir)!
+}
+
+@test
+fn sums_are_those_of_the_whole_file() {
+    let dir = temp_dir()!
+    var big: List<u8> = []
+    for i in 0..2500000 { big.push(u8.wrap(i / 3)) }
+    write("{dir}/big", big)!
+    assert(sum_of("{dir}/big")! == hex(sha1(big)))
+    remove_dir_all(dir)!
+}
+
+// Asks for a skin and waits for what comes of it, five seconds at most.
+fn skin(s: mut Skins, waker: Waker, picture: String, trusted: bool, now: i64) -> List<u8>? {
+    match s.ask(picture, trusted, now) {
+        Here(b) => return some(b),
+        Missing => return none,
+        Coming => {},
+    }
+    for _ in 0..500 {
+        for (name, crowd, bytes) in s.take(waker, now) { if name == picture and crowd == trusted { return if bytes.is_empty() { none } else { some(bytes.copy()) } } }
+        unsafe { thread.sleep(10000000) }
+    }
+    panic("nothing came of {picture}")
+}
+
+@test
+fn only_a_skin_is_taken_for_one() {
+    let stand = mojang()
+    let base = stand.base.copy()
+    let dir = temp_dir()!
+    let waker = Server.listen(0)!.waker()!
+    var s = Skins.new("{dir}/skins", "{base}/skins/")
+    assert(skin(mut s, waker, GOOD, false, 1) == some(a_skin(64)) and skin(mut s, waker, OLD, false, 1) == some(a_skin(32)))
+    // A page, something huge, another address and nothing at all.
+    for bad in [PAGE, HUGE, AWAY, GONE, "../../secret", ""] { assert(skin(mut s, waker, bad, false, 1) == none, bad) }
+    assert(list("{dir}/skins")!.len() == 2)
+    remove_dir_all(dir)!
+    stand.stop()
+}
+
+@test
+fn skins_are_kept_and_those_of_the_hidden_are_kept_apart() {
+    let stand = mojang()
+    let base = stand.base.copy()
+    let dir = temp_dir()!
+    make_dir_all("{dir}/skins")!
+    let waker = Server.listen(0)!.waker()!
+    var s = Skins.new("{dir}/skins", "{base}/skins/")
+    assert(skin(mut s, waker, GOOD, true, 1) != none)
+    // What was fetched for someone who may see the hidden is no help to anyone else, and isn't on the disk.
+    assert(list("{dir}/skins")!.is_empty())
+    match s.ask(GOOD, false, 1) {
+        Coming => {},
+        _ => panic("it was at hand for everyone"),
+    }
+    for _ in 0..500 {
+        if not s.take(waker, 1).is_empty() { break }
+        unsafe { thread.sleep(10000000) }
+    }
+    // The next start finds it without Mojang.
+    var later = Skins.new("{dir}/skins", "http://127.0.0.1:1/")
+    assert(skin(mut later, waker, GOOD, false, 1) == some(a_skin(64)))
+    // One that couldn't be had is asked for again only after a while.
+    assert(skin(mut later, waker, OLD, false, 1000) == none)
+    match later.ask(OLD, false, 2000) {
+        Missing => {},
+        _ => panic("it was asked for again at once"),
+    }
+    match later.ask(OLD, false, 400000) {
+        Coming => {},
+        _ => panic("it's never asked for again"),
+    }
+    remove_dir_all(dir)!
+    stand.stop()
+}
+

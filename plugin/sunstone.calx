@@ -1,0 +1,1014 @@
+/// Sunstone's plugin for Calcite. It starts the map's server, tells it who's where and which blocks change, and
+/// has `/map`. docs/calcite.md is what the two agree on.
+///
+/// A plugin remembers nothing from one call to the next and has 10 ms a tick for all it does. So what has to be
+/// remembered is in records the game keeps, and whatever could take long happens in the map's server.
+import calcite.abi
+import calcite.{AbiError, AsyncOp, CALL_KIND_ASYNC, CAP_ACTION_AUDIT, CAP_NET_HTTP, CAP_WEB, FEATURE_WEB, GAME_MODE_SPECTATOR, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Player, RegionCtx, STATUS_CONFLICT, STATUS_NOT_FOUND, Uuid, World}
+import calcite.attrs.{Access, Owner, every, export_fn, export_service, io, nbt, on, permission, plugin, save, service_fn, session}
+import calcite.kit.{CommandInput, Event, IoResult, Part, PartTargets, Text, TickCtx, command_spec, from_bytes, is_command, log, reply, result, tell, to_bytes, u64_le}
+import care.{PAUSES, STEADY, Stopwatch, end, has_world, is_alive, key, last_words, let_go, now_ms, own_pid, running, settings, start, starting, world_folder}
+import std.bytes.{base64_url, from_base64, i32_le, i64_le, put_u16_be, put_u32_be, put_u32_le, put_u64_le}
+import std.crypto.{random_bytes}
+import std.fs.{is_dir, list}
+import std.json.{Json, parse}
+import std.nbt.{Tag}
+import std.path
+import unpack.{unpacked}
+
+/// How many beats go by between two words of who's where, and between two looks at everything else. A beat is a
+/// tick.
+const TELL: i64 = 5
+const LOOK: i64 = 20
+/// How long players are still told of often after the last one left, and how often when nobody's on, in
+/// milliseconds.
+const A_MOMENT: i64 = 3000
+const SELDOM: i64 = 20000
+/// How long someone has to have been on before they're told of, in beats, so that a plugin that hides them has
+/// the time to say so.
+const NEW: i64 = 20
+/// How many times in a row the map's server may refuse what it's sent, or not answer, before it's started again.
+const REFUSALS: i32 = 8
+/// How long someone who has just come on may be without a permission they signed in with, in milliseconds. One that they've
+/// been seen to have since then is gone the moment it is.
+const PATIENCE: i64 = 10000
+/// How long a link that's on its way may put off the end of its player's sessions, in milliseconds.
+const COMING: i64 = 2000
+/// How old what's known of someone may be, in beats. Past that they aren't told of.
+const STALE: i64 = 12
+/// How often a player's skin is looked at again, in beats.
+const SKIN: i64 = 600
+/// How many changes are read at a time at most, how many go in one body, and for how long a tick may be spent on passing
+/// them on, in nanoseconds.
+const PAGE: i32 = 16384
+const MOST: usize = 65536
+const READING: u64 = 6000000
+/// How long one page may take before the next is made smaller, in nanoseconds.
+const SLOW: u64 = 2500000
+/// How many ticks the changes in one body may span. They all get one time.
+const SPAN: i64 = 400
+
+@plugin(id: "sunstone", name: "Sunstone", version: "0.1.0")
+pub struct Sunstone {
+    see_hidden: SeeHidden
+    see_caves: SeeCaves
+    use_map: UseMap
+    beats: Beats
+    state: State
+    owed: Owed
+    look: Look
+    worn: Worn
+    hiding: Hiding
+    asked: Asked
+    signed: Signed
+    sure: Sure
+    arrive: Arrive
+    beat: Beat
+    look_round: LookRound
+    mail: Mail
+    delivered: Delivered
+    linked: Linked
+    signed_out: SignedOut
+    map_command: MapCommand
+    hide: HideService
+}
+
+/// See players who are left out for others: those who sneak, are invisible, or are underground.
+@permission("sunstone.see.hidden", default: Access.Op, level: 2)
+pub struct SeeHidden {}
+
+/// See what's under ground.
+@permission("sunstone.see.caves", default: Access.Op, level: 2)
+pub struct SeeCaves {}
+
+/// Use `/map`.
+@permission("sunstone.map")
+pub struct UseMap {}
+
+// What's remembered.
+
+/// The number of the beat, apart from the rest as every region reads it each tick.
+@session(per: Owner.Global)
+pub struct Beats {
+    pub n: i64 = 0
+}
+
+/// How passing on the changes to one world goes.
+@nbt
+pub struct Watched {
+    pub name: String = ""
+    pub world: i64 = 0
+    /// The first change that hasn't been passed on for sure.
+    pub from: i64 = 0
+    /// What's on its way, or 0, and where to go on from once it has arrived.
+    pub op: i64 = 0
+    pub then: i64 = 0
+    /// If it doesn't arrive, where to go on from, and how many changes before that are gone.
+    pub kept: i64 = 0
+    pub gone: i64 = 0
+    /// How many are gone that the map hasn't been told of, and how many of those it's being told of now.
+    pub lost: i64 = 0
+    pub telling: i64 = 0
+    /// Whether more are waiting than fit in the last body, and when to try again after something went wrong.
+    pub more: bool = false
+    pub wait: i64 = 0
+    /// Whether the last body arrived, and how many changes this machine reads at a time without hurrying.
+    pub sure: bool = false
+    pub page: i32 = 16384
+}
+
+@session(per: Owner.Global)
+pub struct State {
+    /// The game's process, and when it loaded the world.
+    pub game: i64 = 0
+    pub started: i64 = 0
+    pub world: String = ""
+    pub app: String = ""
+    /// The map's server, since when it runs, and how often it has stopped too soon.
+    pub pid: i64 = 0
+    pub port: i32 = 0
+    pub since: i64 = 0
+    pub tries: i32 = 0
+    pub next_start: i64 = 0
+    /// Whether it knows who we are, what it's being told, and which port the web pages go to.
+    pub greeted: bool = false
+    pub hello: i64 = 0
+    /// How many times in a row it hasn't taken what it was sent.
+    pub refused: i32 = 0
+    pub routed: i32 = 0
+    pub settings: String = ""
+    /// The last word of who's on, when it was sent, and when anyone was last on.
+    pub told: i64 = 0
+    pub told_at: i64 = 0
+    pub last_on: i64 = 0
+    /// The word that someone's sessions have to end, while it's on its way.
+    pub owing: i64 = 0
+    pub worlds: List<Watched> = []
+    /// What the owner has been told, so that it's said once.
+    pub said: List<String> = []
+}
+
+/// Players whose sessions have to end, and the map's server hasn't said that they have. Kept on disk, since a
+/// permission that's been taken away stays so.
+@save(per: Owner.Global)
+pub struct Owed {
+    pub uuids: List<String> = []
+}
+
+/// What a region last saw of a player.
+@session(per: Owner.Player)
+pub struct Look {
+    pub n: i64 = 0
+    pub since: i64 = 0
+    pub world: i64 = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub flags: i32 = 0
+}
+
+@session(per: Owner.Player)
+pub struct Worn {
+    pub skin: String = ""
+    pub n: i64 = 0
+}
+
+/// The plugins that hide a player, each with whether they've vanished for them.
+@session(per: Owner.Player)
+pub struct Hiding {
+    pub by: SortedMap<String, bool> = SortedMap<String, bool>()
+}
+
+/// When a player asked for a link that hasn't come yet.
+@session(per: Owner.Player)
+pub struct Asked {
+    pub at: i64 = 0
+}
+
+/// What a player's sessions may see, or more than that, to notice when they no longer may. It stays when they sign out,
+/// since the answer to that can come after a newer link, and one sign-out too many does no harm.
+@save(per: Owner.Player)
+pub struct Signed {
+    pub hidden: bool = false
+    pub caves: bool = false
+}
+
+/// Whether a player has been seen to have what they signed in with, in this run of the game and since they came on.
+@session(per: Owner.Player)
+pub struct Sure {
+    pub run: i64 = 0
+    pub since: i64 = 0
+    pub seen: bool = false
+}
+
+// Loading.
+
+/// Unpacks the map's server, and notices a new game or a new version of the plugin.
+pub struct Arrive {}
+
+impl Part for Arrive {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        var s = try State.of(ctx)
+        let me = own_pid()
+        if s.game != me {
+            // Another process, so the world was loaded just now. A hot restart saves all of it first, and what was
+            // on its way when the old one stopped isn't ours to wait for.
+            s = State { game: me, started: now_ms() }
+        }
+        // Whatever was said to the last version may be otherwise in this one.
+        s.greeted = false
+        s.hello = 0
+        s.told = 0
+        s.routed = 0
+        s.said = []
+        // An update can have brought another build of the map's server, so it's looked for anew, by its version.
+        s.pid = 0
+        s.port = 0
+        s.refused = 0
+        s.world = world_folder()
+        match unpacked() {
+            ok(app) => s.app = app,
+            err(e) => {
+                s.app = ""
+                try log(ctx, LOG_LEVEL_WARN, "The map can't be unpacked: {e}.")
+            },
+        }
+        for w in mut s.worlds { fell_short(mut w) }
+        // There are seconds for this here, and only milliseconds later.
+        if not s.app.is_empty() and (try ctx.has_capability(CAP_NET_HTTP)) { _ = find_or_start(ctx, mut s, now_ms()) }
+        // A route ends with the version of the plugin that set it. If the map's server is there already, its pages go
+        // on without a gap.
+        if let r = running() {
+            if s.app.ends_with("/app-{r.version}") and is_alive(r.pid) and (try ctx.has_feature(FEATURE_WEB)) and (try ctx.has_capability(CAP_WEB)) {
+                // Whatever's wrong with that is said once it's been greeted.
+                if let ok = ctx.web_route(String("/"), "127.0.0.1:{r.port}") { s.routed = r.port }
+            }
+        }
+        try s.put(ctx)
+    }
+}
+
+// The beat.
+
+@every(ticks: 1)
+pub fn beat(ctx: GlobalCtx) ! AbiError {
+    var b = try Beats.of(ctx)
+    b.n += 1
+    try b.put(ctx)
+    var s = try State.of(ctx)
+    let now = now_ms()
+    var mail = try Mail.of(ctx)
+    let letters = mail.all.len()
+    // One thing that goes wrong doesn't keep the rest from going on, nor count as a fault of the plugin's.
+    if b.n % LOOK == 1 { if let err(e) = look_after(ctx, mut s, now) { tell_once(ctx, mut s, "Something went wrong while looking after the map's server: {e.name()}.") } }
+    if s.port != 0 {
+        if let err(e) = hear(ctx, mut s, mut mail) { tell_once(ctx, mut s, "The map's server can't be heard: {e.name()}.") }
+        if s.greeted {
+            if b.n % TELL == 2 { if let err(e) = tell_players(ctx, mut s, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the players: {e.name()}.") } }
+            if let err(e) = pass_on(ctx, mut s, mut mail, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the blocks that change: {e.name()}.") }
+        }
+    }
+    if mail.all.len() != letters { try mail.put(ctx) }
+    try s.put(ctx)
+}
+
+fn tell_once(ctx: GlobalCtx, s: mut State, line: String) {
+    if s.said.contains(line) { return }
+    if s.said.len() > 100 { s.said.clear() }
+    s.said.push(line.copy())
+    if let err(_) = log(ctx, LOG_LEVEL_WARN, line) {}
+}
+
+/// Sends something to the map's server. What comes of it is asked for with `result`, or comes to `callback`.
+fn post<C: TickCtx>(c: C, port: i32, to: String, kind: str, body: List<u8>, callback: u32) -> AsyncOp ! AbiError {
+    // The request as the host reads it, written straight down. The SDK's own way goes over each byte of the body more
+    // than once, and a body can have more than a million of them.
+    var b: List<u8> = [10]
+    b.reserve(body.len() + 400)
+    put_named(mut b, 8, "method")
+    put_text(mut b, "POST")
+    put_named(mut b, 8, "url")
+    put_text(mut b, "http://127.0.0.1:{port}/link/{to}")
+    put_named(mut b, 9, "headers")
+    b.push(10)
+    put_u32_be(mut b, 2)
+    for (name, value) in [("Authorization", "Bearer {key()}"), ("Content-Type", String(kind))] {
+        put_named(mut b, 8, "name")
+        put_text(mut b, name)
+        put_named(mut b, 8, "value")
+        put_text(mut b, value)
+        b.push(0)
+    }
+    put_named(mut b, 7, "body")
+    put_u32_be(mut b, u32.wrap(body.len()))
+    b.extend(body)
+    b.push(0)
+    var op: u64 = 0
+    let status = abi.async_http(c.tick_token(), b, callback, mut op)
+    if status < 0 { fail AbiError { code: status } }
+    return AsyncOp { raw: op }
+}
+
+// A field of an NBT compound: its kind and its name.
+fn put_named(b: mut List<u8>, kind: u8, name: String) {
+    b.push(kind)
+    put_text(mut b, name)
+}
+
+fn put_text(b: mut List<u8>, text: String) {
+    put_u16_be(mut b, u16.wrap(text.len()))
+    b.extend(text.to_bytes())
+}
+
+fn post_json<C: TickCtx>(c: C, port: i32, to: String, body: String, callback: u32) -> AsyncOp ! AbiError {
+    return try post(c, port, to, "application/json", body.to_bytes(), callback)
+}
+
+/// What came of something that was sent to the map's server.
+@nbt
+pub struct Arrived {
+    pub op: i64 = 0
+    pub ok: bool = false
+    pub said: String = ""
+}
+
+/// What has come and hasn't been looked at. The game hands a result out once, at the start of a tick, and not every
+/// tick gets as far as the beat, so it's noted down the moment it comes.
+@session(per: Owner.Global)
+pub struct Mail {
+    pub all: List<Arrived> = []
+}
+
+const DELIVERED: u32 = 0x53554E53
+
+pub struct Delivered {}
+
+impl Part for Delivered {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_ASYNC or target != u64(DELIVERED) { return none }
+        let ctx = GlobalCtx { token: token }
+        let op = u64_le(data)
+        var one = Arrived { op: i64.wrap(op) }
+        if let ok(r) = result(ctx, AsyncOp { raw: op }) {
+            one.ok = r.ok and r.status == 200
+            one.said = r.text() ?? String()
+        }
+        var mail = match Mail.of(ctx) {
+            ok(m) => m,
+            err(e) => return some(e.code),
+        }
+        mail.all.push(one)
+        // Nothing waits for one this old any more.
+        if mail.all.len() > 32 { _ = mail.all.remove(0) }
+        return match mail.put(ctx) {
+            ok => some(0),
+            err(e) => some(e.code),
+        }
+    }
+}
+
+// What became of something that was sent: whether it arrived, or nothing while it's on its way.
+fn outcome(mail: mut Mail, op: i64) -> (bool, Json)? {
+    let i = mail.all.position(|m| m.op == op) else return none
+    let one = mail.all.remove(i)
+    return some((one.ok, if let ok(j) = parse(one.said) { j } else { Json.Null }))
+}
+
+// Passes on what an owner must know.
+fn say(ctx: GlobalCtx, said: Json) {
+    let lines = said.get("say") ?? Json.Null
+    for i in 0..lines.len() {
+        if let line = (lines.at(i) ?? Json.Null).as_str() { if let err(_) = log(ctx, LOG_LEVEL_INFO, line) {} }
+    }
+}
+
+fn hear(ctx: GlobalCtx, s: mut State, mail: mut Mail) ! AbiError {
+    if s.hello != 0 {
+        if let (arrived, said) = outcome(mut mail, s.hello) {
+            s.hello = 0
+            s.greeted = arrived
+            s.refused = if arrived { 0 } else { s.refused + 1 }
+            say(ctx, said)
+            if arrived { try open_door(ctx, mut s) }
+        }
+    }
+    if s.told != 0 {
+        if let (arrived, said) = outcome(mut mail, s.told) {
+            s.refused = if arrived { 0 } else { s.refused + 1 }
+            s.told = 0
+            say(ctx, said)
+        }
+    }
+    if s.owing != 0 {
+        if let (arrived, said) = outcome(mut mail, s.owing) {
+            s.owing = 0
+            say(ctx, said)
+            if arrived {
+                // Only now is it sure that the sessions have ended.
+                var owed = try Owed.of(ctx)
+                let uuid = (said.get("uuid") ?? Json.Null).as_str() ?? String()
+                owed.uuids.retain(|u| u != uuid)
+                try owed.put(ctx)
+            }
+        }
+    }
+}
+
+// Puts the map at the address players join by.
+fn open_door(ctx: GlobalCtx, s: mut State) ! AbiError {
+    if s.routed == s.port { return }
+    let has_web = try ctx.has_feature(FEATURE_WEB)
+    if not has_web or not (try ctx.has_capability(CAP_WEB)) {
+        s.routed = s.port
+        let why = if has_web { "the plugin isn't allowed to show web pages. Give it web in plugins/capabilities.toml" } else { "this Calcite can't show web pages, or plugin-web is off" }
+        let port = s.port
+        tell_once(ctx, mut s, "The map is only at http://127.0.0.1:{port} on this machine: {why}.")
+        return
+    }
+    if let err(e) = ctx.web_route(String("/"), "127.0.0.1:{s.port}") {
+        s.routed = s.port
+        tell_once(ctx, mut s, if e.code == STATUS_CONFLICT { String("Another plugin has this server's web address, so the map can't be reached from outside.") } else { "The map can't be put on the game's port: {e.name()}." })
+        return
+    }
+    if s.routed == 0 { try log(ctx, LOG_LEVEL_INFO, String("The map is at the address players join by, in a browser.")) }
+    s.routed = s.port
+}
+
+// The map's server.
+
+// Finds the map's server, or starts it. Whether that's all there is to do for now.
+fn find_or_start(ctx: GlobalCtx, s: mut State, now: i64) -> bool {
+    if s.pid != 0 { return false }
+    if not has_world(s.world) { return true }
+    if let r = running() {
+        if is_alive(r.pid) {
+            if not s.app.ends_with("/app-{r.version}") and not s.app.ends_with("/app") {
+                end(r.pid)
+                return true
+            }
+            // One from before a reload or a restart goes on.
+            s.pid = r.pid
+            s.port = r.port
+            s.since = now
+            s.greeted = false
+            return false
+        }
+        let_go(r.pid)
+    }
+    // The game takes back what a call has noted if it ran too long, and starting a program can. So one that has been
+    // started is known from a file as well, or there'd soon be two.
+    let begun = starting()
+    if begun != 0 {
+        s.pid = begun
+        s.port = 0
+        s.since = now
+        s.greeted = false
+        return true
+    }
+    if now < s.next_start { return true }
+    match start(s.app, s.world) {
+        ok(pid) => {
+            s.pid = pid
+            s.port = 0
+            s.since = now
+            s.greeted = false
+        },
+        err(e) => {
+            tell_once(ctx, mut s, "The map's server can't be started: {e}.")
+            put_off(mut s, now)
+        },
+    }
+    return true
+}
+
+fn look_after(ctx: GlobalCtx, s: mut State, now: i64) ! AbiError {
+    if s.app.is_empty() { return }
+    if not (try ctx.has_capability(CAP_NET_HTTP)) {
+        tell_once(ctx, mut s, String("The map can't be shown, as the plugin isn't allowed to talk to it. Give it net_http in plugins/capabilities.toml."))
+        return
+    }
+    if s.pid != 0 and not is_alive(s.pid) { stopped(ctx, mut s, now) }
+    if s.pid != 0 and s.refused >= REFUSALS {
+        // It has another key, or it hangs. A new one is of more use.
+        tell_once(ctx, mut s, String("The map's server doesn't answer, so it's started again."))
+        end(s.pid)
+        s.refused = 0
+        return
+    }
+    if find_or_start(ctx, mut s, now) { return }
+    if s.port == 0 {
+        if let r = running() { if r.pid == s.pid { s.port = r.port } }
+        if s.port == 0 {
+            // It says where it listens before it does anything else, so one that hasn't by now never will.
+            if now - s.since > 30000 { end(s.pid) }
+            return
+        }
+    }
+    if now - s.since > STEADY { s.tries = 0 }
+    let text = settings()
+    if text != s.settings {
+        s.settings = text
+        s.greeted = false
+    }
+    if not s.greeted and s.hello == 0 {
+        // The game doesn't say its version to plugins yet. The world does, and the map's server reads that.
+        let version = if let ok(v) = ctx.server_game_version() { v } else { String() }
+        let body = "\{\"version\":{quoted(version)},\"server\":\{\"pid\":{s.game}\},\"started\":{s.started},\"settings\":{quoted(s.settings)}\}"
+        s.hello = i64.wrap((try post_json(ctx, s.port, "hello", body, DELIVERED)).raw)
+    }
+    try watch_worlds(ctx, mut s)
+    try watch_permissions(ctx, mut s, now)
+}
+
+fn stopped(ctx: GlobalCtx, s: mut State, now: i64) {
+    let_go(s.pid)
+    let said = last_words()
+    let soon = now - s.since < STEADY
+    s.pid = 0
+    s.port = 0
+    s.greeted = false
+    s.hello = 0
+    s.told = 0
+    for w in mut s.worlds { fell_short(mut w) }
+    if soon { put_off(mut s, now) } else { s.next_start = now }
+    // It ends by itself for new settings, and says so.
+    if soon and not said.starts_with("The settings have changed") { tell_once(ctx, mut s, "The map's server stopped and is started again. The last it said: {said}") }
+}
+
+fn put_off(s: mut State, now: i64) {
+    s.next_start = now + PAUSES[usize.wrap(s.tries.max(0)).min(PAUSES.len() - 1)]
+    s.tries += 1
+}
+
+// Who's where.
+
+/// Notes what each region sees of the players in it: only it can tell who sneaks or can't be seen, and which way
+/// they look.
+@on("tick_end")
+pub fn look_round(ctx: RegionCtx, _e: Event) ! AbiError {
+    let n = (try Beats.of(ctx)).n
+    if n % TELL != 1 { return }
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        // One in another region is that one's to look at, and one who's dead or on the way isn't anywhere.
+        let ok(at) = ctx.player_location(p) else continue
+        let ok(body) = ctx.player_entity(p) else continue
+        let ok(e) = ctx.entity_snapshot(body) else continue
+        if not (e.health > 0.0) { continue }
+        var look = try Look.of(ctx, p)
+        if look.since == 0 { look.since = n }
+        look.n = n
+        look.world = i64.wrap(at.world)
+        look.x = at.x
+        look.y = at.y
+        look.z = at.z
+        look.yaw = f64(at.yaw)
+        look.pitch = f64(at.pitch)
+        look.flags = i32.wrap(e.flags)
+        try look.put(ctx, p)
+    }
+}
+
+const SNEAKS: i32 = 2
+const UNSEEN: i32 = 16
+
+fn tell_players(ctx: GlobalCtx, s: mut State, n: i64, now: i64) ! AbiError {
+    let all = try ctx.server_players()
+    if not all.is_empty() { s.last_on = now }
+    if now - s.last_on > A_MOMENT and now - s.told_at < SELDOM { return }
+    // It hasn't answered the last one yet. The next has newer places anyway.
+    if s.told != 0 and now - s.told_at < 2000 { return }
+    var out: List<String> = []
+    var names = Map<u64, String>()
+    for info in all {
+        let p = Player { raw: info.player }
+        let look = try Look.of(ctx, p)
+        // Without a fresh look nobody knows whether they're hiding, so they're left out.
+        if look.since == 0 or n - look.n > STALE or n - look.since < NEW or look.world != i64.wrap(info.world) { continue }
+        if not names.contains(info.world) {
+            let ok(name) = ctx.world_name(World { raw: info.world }) else continue
+            names.insert(info.world, name)
+        }
+        var why: List<String> = []
+        if look.flags & SNEAKS != 0 { why.push("\"sneaking\"") }
+        // Everyone in spectator mode is unseen, so that says no more than the mode does.
+        if look.flags & UNSEEN != 0 and info.game_mode != GAME_MODE_SPECTATOR { why.push("\"invisible\"") }
+        if info.game_mode == GAME_MODE_SPECTATOR { why.push("\"spectator\"") }
+        for (_, vanished) in (try Hiding.of(ctx, p)).by { why.push(if vanished { "\"vanished\"" } else { "\"asked\"" }) }
+        let name = try ctx.player_name(p)
+        let yaw = look.yaw
+        out.push("\{\"uuid\":\"{dashed(Uuid { most: info.uuid_most, least: info.uuid_least })}\",\"name\":{quoted(name)},\"dimension\":{quoted(names[info.world])},\"at\":[{look.x:.3},{look.y:.3},{look.z:.3}],\"turn\":{yaw:.1},\"head\":{yaw:.1},\"tilt\":{look.pitch:.1},\"skin\":{quoted(try skin_of(ctx, p, n))},\"pose\":\"{if look.flags & SNEAKS != 0 { "crouching" } else { "standing" }}\",\"hidden\":[{why.join(",")}]\}")
+    }
+    s.told_at = now
+    s.told = i64.wrap((try post_json(ctx, s.port, "players", "\{\"at\":{now},\"players\":[{out.join(",")}]\}", DELIVERED)).raw)
+}
+
+/// A player's skin as `wide/HASH` or `slim/HASH`, or nothing for one who has none of their own.
+fn skin_of(ctx: GlobalCtx, p: Player, n: i64) -> String ! AbiError {
+    var worn = try Worn.of(ctx, p)
+    if worn.n != 0 and n - worn.n < SKIN { return worn.skin }
+    worn.n = n
+    worn.skin = if let ok(bytes) = ctx.player_skin(p) { read_skin(bytes) } else { String() }
+    try worn.put(ctx, p)
+    return worn.skin
+}
+
+fn read_skin(bytes: List<u8>) -> String {
+    let ok(tag) = from_bytes(bytes) else return String()
+    let value = (tag.get("value") ?? Tag.End).as_str() else return String()
+    let packed = from_base64(value) else return String()
+    let ok(j) = parse(String.from_utf8(packed) ?? String()) else return String()
+    let skin = j.pointer("/textures/SKIN") ?? Json.Null
+    let url = (skin.get("url") ?? Json.Null).as_str() ?? String()
+    // Only the name is taken from it, and the map's server checks that too before it puts it in an address.
+    let name = url.trim_prefix("https://").trim_prefix("http://").trim_prefix("textures.minecraft.net/texture/")
+    if name.is_empty() or name.contains("/") or name.contains(":") { return String() }
+    let slim = (skin.pointer("/metadata/model") ?? Json.Null).as_str() == some(String("slim"))
+    return "{if slim { "slim" } else { "wide" }}/{name}"
+}
+
+// Which blocks change.
+
+fn watch_worlds(ctx: GlobalCtx, s: mut State) ! AbiError {
+    if not (try ctx.has_capability(CAP_ACTION_AUDIT)) {
+        tell_once(ctx, mut s, String("The map can't see which blocks change, so it has no past, and players under a new roof may show until the next save. Give the plugin action_audit in plugins/capabilities.toml."))
+        return
+    }
+    var names: List<String> = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
+    for info in try ctx.server_players() {
+        if let ok(name) = ctx.world_name(World { raw: info.world }) { if not names.contains(name) { names.push(name.copy()) } }
+    }
+    for name in made_up(s.world) { if not names.contains(name) { names.push(name.copy()) } }
+    for name in names {
+        let ok(world) = ctx.world_by_name(name) else continue
+        let raw = i64.wrap(world.raw)
+        if s.worlds.any(|w| w.name == name and w.world == raw) { continue }
+        try ctx.world_changes_watch(world, 1)
+        s.worlds.retain(|w| w.name != name)
+        s.worlds.push(Watched { name: name.copy(), world: raw })
+    }
+}
+
+/// The dimensions data packs and plugins have made, by their folders in the world.
+fn made_up(world: String) -> List<String> {
+    var out: List<String> = []
+    let root = path.join(world, "dimensions")
+    let ok(spaces) = list(root) else return out
+    for space in spaces {
+        if space == "minecraft" { continue }
+        look_in(path.join(root, space), "{space}:", 0, mut out)
+    }
+    return out
+}
+
+fn look_in(folder: String, id: String, depth: usize, out: mut List<String>) {
+    if depth > 4 or out.len() > 100 { return }
+    let ok(names) = list(folder) else return
+    for name in names {
+        let at = path.join(folder, name)
+        if name.starts_with(".") or not is_dir(at) { continue }
+        if is_dir(path.join(at, "region")) { out.push("{id}{name}") } else { look_in(at, "{id}{name}/", depth + 1, mut out) }
+    }
+}
+
+// What was on its way didn't arrive. The last page of it is still there to be read again, and those before it aren't.
+fn fell_short(w: mut Watched) {
+    if w.op == 0 { return }
+    w.op = 0
+    w.from = w.kept
+    w.sure = false
+    w.lost += w.gone
+    w.gone = 0
+    w.telling = 0
+}
+
+fn pass_on(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64, now: i64) ! AbiError {
+    let begun = Stopwatch.start()
+    for i in 0..s.worlds.len() {
+        var w = s.worlds[i].copy()
+        if w.op != 0 {
+            if let (arrived, said) = outcome(mut mail, w.op) {
+                say(ctx, said)
+                if arrived {
+                    w.op = 0
+                    w.from = w.then
+                    // Only while there's more of the same burst. The next one starts with a single page again.
+                    w.sure = w.more
+                    w.gone = 0
+                    w.lost -= w.telling
+                    w.telling = 0
+                } else {
+                    fell_short(mut w)
+                    w.wait = now + 1000
+                }
+            }
+        }
+        // A few times a second is often enough, unless many are waiting.
+        if w.op == 0 and now >= w.wait and (w.more or w.lost > 0 or n % TELL == 3) and begun.gone() < READING {
+            if let err(e) = send_changes(ctx, s.port, s.started, mut w, now, begun) {
+                w.wait = now + 5000
+                s.worlds[i] = w
+                fail e
+            }
+        }
+        s.worlds[i] = w
+    }
+}
+
+fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, now: i64, begun: Stopwatch) ! AbiError {
+    let name = w.name.to_bytes()
+    let kind = "application/octet-stream"
+    if w.lost > 0 {
+        var body: List<u8> = [2, u8.wrap(name.len())]
+        body.extend(name)
+        put_u64_le(mut body, u64.wrap(now))
+        put_u64_le(mut body, u64.wrap(w.lost))
+        w.op = i64.wrap((try post(ctx, port, "changes", kind, body, DELIVERED)).raw)
+        w.telling = w.lost
+        w.then = w.from
+        w.kept = w.from
+        w.gone = 0
+        return
+    }
+    var changes: List<u8> = []
+    var at = w.from
+    var kept = w.from
+    var gone: i64 = 0
+    var first: i64? = none
+    var last: i64 = 0
+    var waiting: i64 = 0
+    var pages: u64 = 0
+    var begins: i64 = 0
+    loop {
+        let turn = Stopwatch.start()
+        let p = try ctx.world_changes_read(World { raw: u64.wrap(w.world) }, at, w.page)
+        if p.len() < 40 { break }
+        // The page starts with where to go on from, its first change's number, how many were dropped before that, and
+        // how many are waiting after it. Then come its changes, 56 bytes each.
+        let (next, start_at, count) = (i64_le(p, 0), i64_le(p, 8), usize.wrap(i32_le(p, 32)))
+        if at > 0 and start_at > at { w.lost += start_at - at }
+        waiting = i64_le(p, 24)
+        kept = at.max(start_at)
+        gone = i64.wrap(changes.len() / 20)
+        if count == 0 {
+            at = next
+            break
+        }
+        let since = first ?? i64_le(p, 40)
+        first = some(since)
+        if pages == 0 { begins = start_at }
+        var taken: usize = 0
+        for k in 0..count {
+            let r = 40 + k * 56
+            let time = i64_le(p, r)
+            if time - since > SPAN { break }
+            last = time
+            taken += 1
+            // Where it is and its states before and after stand side by side there, as they do in the body.
+            if i32_le(p, r + 32) == 0 { changes.extend(p[r + 8..r + 28]) }
+        }
+        if taken < count {
+            at = start_at + i64.wrap(taken)
+            waiting += i64.wrap(count - taken)
+            break
+        }
+        at = next
+        let took = turn.gone()
+        if took > SLOW { w.page = (w.page / 2).max(1024) } else if took < SLOW / 4 { w.page = (w.page * 2).min(PAGE) }
+        pages += 1
+        // The game lets go of a page once the next is asked for. So as long as it isn't sure that what's sent arrives, one
+        // page goes at a time. Sending takes about half as long as reading, and there has to be time left for that.
+        if waiting == 0 or not w.sure or changes.len() / 20 + usize.wrap(PAGE) > MOST or begun.gone() / pages * (pages + 1) * 3 / 2 > READING { break }
+    }
+    w.more = waiting > 0
+    if changes.is_empty() {
+        w.from = at
+        return
+    }
+    let tick = try ctx.server_tick()
+    var body: List<u8> = [1, u8.wrap(name.len())]
+    body.extend(name)
+    put_u64_le(mut body, u64.wrap(now - (tick - last).max(0) * 50))
+    put_u32_le(mut body, u32.wrap(changes.len() / 20))
+    body.extend(changes)
+    w.op = i64.wrap((try post(ctx, port, "changes?from={begins}&to={at}&run={run}", kind, body, DELIVERED)).raw)
+    w.then = at
+    w.kept = kept
+    w.gone = gone
+}
+
+// Signing in.
+
+/// `/map` and `/map signout`.
+pub struct MapCommand {}
+
+impl Part for MapCommand {
+    // A call says only the first word of the command, so the second one is known by its handle.
+    fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+        _ = try ctx.command_register(command_spec(["map"], [], -1, String("sunstone.map"), "region"))
+        targets.insert("map signout", (try ctx.command_register(command_spec(["map", "signout"], [], -1, String("sunstone.map"), "region"))).raw)
+    }
+
+    fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+        if not is_command(kind) { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        let p = cmd.sender.player() else return none
+        let ctx = RegionCtx { token: token }
+        if let err(text) = map(ctx, p, part_targets.matches(String("map signout"), target)) { if let err(e) = reply(ctx, text, true) { return some(e.code) } }
+        return some(0)
+    }
+}
+
+fn map(ctx: RegionCtx, p: Player, signs_out: bool) ! Text {
+    let s = try State.of(ctx)
+    if not s.greeted or s.port == 0 { fail Text.plain("The map isn't up yet. Try again in a moment.") }
+    let uuid = dashed(try ctx.player_uuid(p))
+    try (Asked { at: now_ms() }).put(ctx, p)
+    if signs_out {
+        _ = try post_json(ctx, s.port, "signout", "\{\"uuid\":\"{uuid}\"\}", SignedOut.callback())
+        return
+    }
+    let signed = Signed { hidden: try SeeHidden.check(ctx, p), caves: try SeeCaves.check(ctx, p) }
+    var may: List<String> = []
+    if signed.hidden { may.push("\"hidden\"") }
+    if signed.caves { may.push("\"caves\"") }
+    // What they had before is only forgotten once the map's server has ended the sessions that go with it, which its
+    // answer says. If that never comes, it's still noticed that they've lost something.
+    let had = try Signed.of(ctx, p)
+    try (Signed { hidden: had.hidden or signed.hidden, caves: had.caves or signed.caves }).put(ctx, p)
+    // They've just been seen to have it, so there's nothing to wait for once it's taken away.
+    if signed.hidden or signed.caves { try (Sure { run: s.started, since: now_ms(), seen: true }).put(ctx, p) }
+    // From the system's own source: the game's random numbers can be worked out from its seed.
+    let secret = base64_url(random_bytes(32))
+    let name = try ctx.player_name(p)
+    _ = try post_json(ctx, s.port, "signin", "\{\"token\":\"{secret}\",\"uuid\":\"{uuid}\",\"name\":{quoted(name)},\"may\":[{may.join(",")}]\}", Linked.callback())
+}
+
+// Whose answer this is, from what the map's server says, if they're still here.
+fn whose(ctx: RegionCtx, r: IoResult) -> (Player, Json)? {
+    if not r.ok or r.status != 200 { return none }
+    let ok(said) = parse(r.text() ?? String()) else return none
+    let id = undashed((said.get("uuid") ?? Json.Null).as_str() ?? String()) else return none
+    let ok(p) = ctx.player_by_uuid(id) else return none
+    return some((p, said))
+}
+
+// Tells whoever asked and has no answer that there won't be one.
+fn no_answer(ctx: RegionCtx) ! AbiError {
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        if (try Asked.of(ctx, p)).at == 0 { continue }
+        if let err(_) = ctx.player_location(p) { continue }
+        try Asked.clear(ctx, p)
+        try tell(ctx, p, Text.plain("The map didn't answer. Try again in a moment."))
+    }
+}
+
+@io
+pub fn linked(ctx: RegionCtx, r: IoResult) ! AbiError {
+    let (p, said) = whose(ctx, r) else {
+        try no_answer(ctx)
+        return
+    }
+    try Asked.clear(ctx, p)
+    // Nothing of theirs sees more than this any longer. What they have now is kept in mind as well, as the answer to a
+    // newer link may have come first.
+    let may = said.get("may") ?? Json.Null
+    var signed = Signed { hidden: try SeeHidden.check(ctx, p), caves: try SeeCaves.check(ctx, p) }
+    for i in 0..may.len() {
+        let word = (may.at(i) ?? Json.Null).as_str() ?? String()
+        if word == "hidden" { signed.hidden = true }
+        if word == "caves" { signed.caves = true }
+    }
+    try signed.put(ctx, p)
+    let secret = (said.get("token") ?? Json.Null).as_str() ?? String()
+    let s = try State.of(ctx)
+    var base = "http://127.0.0.1:{s.port}/"
+    if try ctx.has_feature(FEATURE_WEB) {
+        match ctx.web_url(try ctx.player_connection(p), String("/")) {
+            ok(url) => base = url,
+            err(e) => {
+                try tell(ctx, p, Text.plain(if e.code == STATUS_NOT_FOUND { "The map can't be reached from outside just now. The server's console says why." } else { "This server doesn't know the web address you'd reach it by. Its owner can write it in calcite.properties, as plugin-web-url=http://play.example.com:25565/" }))
+                return
+            },
+        }
+    }
+    let at = try ctx.player_location(p)
+    let world = try ctx.world_name(World { raw: at.world })
+    // A distance of 0 is someone standing there, with the height of their eyes. The map's turn is from the north,
+    // and the game's from the south.
+    let turn = ((f64(at.yaw) + 180.0) % 360.0 + 360.0) % 360.0
+    let where = if world == "minecraft:overworld" { String() } else { "/{world.trim_prefix("minecraft:")}" }
+    let url = "{base}at/{at.x:.1}/{at.y + 1.62:.1}/{at.z:.1}/0/{turn:.0}/{at.pitch:.0}/12.0{where}#key={secret}"
+    try ctx.player_send(p, to_bytes(Tag.List([Tag.String("Your map: "), link("Open it here", url, "This link signs you in. It works once, within 5 minutes, so don't share it.")])), false)
+}
+
+@io
+pub fn signed_out(ctx: RegionCtx, r: IoResult) ! AbiError {
+    let (p, _) = whose(ctx, r) else {
+        try no_answer(ctx)
+        return
+    }
+    try Asked.clear(ctx, p)
+    try tell(ctx, p, Text.plain("You're signed out of the map everywhere."))
+}
+
+fn link(label: str, url: String, hover: str) -> Tag {
+    var click = LinkedMap<String, Tag>()
+    click.insert("action", Tag.String("open_url"))
+    click.insert("url", Tag.String(url.copy()))
+    var says = LinkedMap<String, Tag>()
+    says.insert("action", Tag.String("show_text"))
+    says.insert("value", Tag.String(String(hover)))
+    var fields = LinkedMap<String, Tag>()
+    fields.insert("text", Tag.String(String(label)))
+    fields.insert("color", Tag.String("gold"))
+    fields.insert("underlined", Tag.Byte(1))
+    fields.insert("click_event", Tag.Compound(click))
+    fields.insert("hover_event", Tag.Compound(says))
+    return Tag.Compound(fields)
+}
+
+// Ends the sessions of those who've lost a permission they signed in with, and goes on asking until it's done.
+fn watch_permissions(ctx: GlobalCtx, s: mut State, now: i64) ! AbiError {
+    var owed = try Owed.of(ctx)
+    var changed = false
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        let had = try Signed.of(ctx, p)
+        if not had.hidden and not had.caves { continue }
+        var sure = try Sure.of(ctx, p)
+        if sure.run != s.started {
+            sure = Sure { run: s.started, since: now }
+            try sure.put(ctx, p)
+        }
+        if (not had.hidden or (try SeeHidden.check(ctx, p))) and (not had.caves or (try SeeCaves.check(ctx, p))) {
+            if not sure.seen {
+                sure.seen = true
+                try sure.put(ctx, p)
+            }
+            continue
+        }
+        // A plugin that hands out permissions may still be fetching this player's.
+        if not sure.seen and now - sure.since < PATIENCE { continue }
+        // A link that's on its way ends whatever shows more than it does. All of theirs would end here, and the new one
+        // with it.
+        let asked = try Asked.of(ctx, p)
+        if asked.at != 0 and now - asked.at < COMING { continue }
+        try Signed {}.put(ctx, p)
+        let uuid = dashed(Uuid { most: info.uuid_most, least: info.uuid_least })
+        if not owed.uuids.contains(uuid) { owed.uuids.push(uuid) }
+        changed = true
+    }
+    if changed { try owed.put(ctx) }
+    if s.greeted and s.owing == 0 and not owed.uuids.is_empty() {
+        s.owing = i64.wrap((try post_json(ctx, s.port, "signout", "\{\"uuid\":\"{owed.uuids[0]}\"\}", DELIVERED)).raw)
+    }
+}
+
+// For other plugins.
+
+/// Hides a player from the map, or shows them again as far as this plugin goes. `player` is their handle. It holds
+/// until they leave, so a plugin says it each time someone joins, in its handler for that.
+@service_fn(service: "sunstone.hide", version: "1.0.0", index: 0)
+pub struct Hide {
+    pub player: u64
+    pub hidden: bool
+    /// Whether they've vanished in the game too, rather than only asked not to be on the map.
+    pub vanished: bool = true
+}
+
+@export_service("sunstone.hide", version: "1.0.0")
+pub struct HideService {
+    hide: ServeHide
+}
+
+// Works in whichever scope it's called from, since all it does is keep a record.
+@export_fn
+pub fn serve_hide(ctx: RegionCtx, caller: String, h: Hide) ! AbiError {
+    let p = Player { raw: h.player }
+    var hiding = try Hiding.of(ctx, p)
+    if h.hidden { hiding.by.insert(caller.copy(), h.vanished) } else { _ = hiding.by.remove(caller) }
+    try hiding.put(ctx, p)
+}
+
+// Small things.
+
+fn quoted(s: String) -> String {
+    return "{Json.Str(s.copy())}"
+}
+
+fn dashed(u: Uuid) -> String {
+    let all = "{u.most:016x}{u.least:016x}"
+    return "{all[..8]}-{all[8..12]}-{all[12..16]}-{all[16..20]}-{all[20..]}"
+}
+
+fn undashed(text: String) -> Uuid? {
+    let all = text.replace("-", "")
+    if all.len() != 32 { return none }
+    let most = u64.parse_radix(all[..16], 16) else return none
+    let least = u64.parse_radix(all[16..], 16) else return none
+    return some(Uuid { most: most, least: least })
+}

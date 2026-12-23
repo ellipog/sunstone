@@ -1,0 +1,101 @@
+/// Unpacks the map's server, its page and its table of blocks from the plugin's own file, into a folder of
+/// their own for each build. A folder is either whole or not there: it's filled under another name and renamed
+/// as the last thing.
+import std.bytes.{hex}
+import std.env.{arch, os}
+import std.fs.{is_dir, is_file, list, make_dir_all, read, remove_dir_all, rename, set_mode, write, write_text}
+import std.hash.{sha256}
+import std.path
+import std.toml
+import std.zip.{Zip}
+
+/// The plugin's folder, beside the file it came in.
+pub const FOLDER: str = "plugins/sunstone"
+/// What's packed inside the plugin's file. It's one file with no folder of its own in `assets`, as Calcite sends
+/// what's in folders there to players, as a resource pack.
+const PACKED: str = "assets/map.zip"
+
+/// The name of the map's program on this system.
+pub fn program() -> str {
+    return if os() == "windows" { "sunstone.exe" } else { "sunstone" }
+}
+
+/// What this system is called in the packed file, as Calcite names a plugin's libraries.
+pub fn platform() -> String {
+    return "{os()}-{if arch() == "x86_64" or arch() == "x64" { "x64" } else { "arm64" }}"
+}
+
+/// Whether this is the name of a folder a build was unpacked to, or was about to be. Nothing else is ever removed.
+pub fn is_build(name: String) -> bool {
+    let mark = name.trim_suffix(".part").trim_prefix("app-")
+    if not name.starts_with("app-") or mark.len() != 16 { return false }
+    for i in 0..mark.len() {
+        let c = mark.byte_at(i)
+        if not ((c >= b'0' and c <= b'9') or (c >= b'a' and c <= b'f')) { return false }
+    }
+    return true
+}
+
+// The plugin's own file: the one in `plugins` that says it's this plugin's.
+fn own_file() -> Zip? {
+    let ok(names) = list("plugins") else return none
+    for name in names {
+        if not name.ends_with(".calcite") { continue }
+        let ok(bytes) = read(path.join("plugins", name)) else continue
+        let ok(zip) = Zip.open(bytes) else continue
+        let ok(about) = zip.read_named("plugin.toml") else continue
+        let ok(said) = toml.parse(String.from_utf8(about) ?? String()) else continue
+        if (said.get("id") ?? toml.Toml.Bool(false)).as_str() == some(String("sunstone")) { return some(zip) }
+    }
+    return none
+}
+
+/// The folder with this build of the map's server in it, unpacked if it isn't yet. A plugin that wasn't packed,
+/// as while it's being made, has one called `app`.
+pub fn unpacked() -> String ! String {
+    let zip = own_file() else {
+        let plain = path.join(FOLDER, "app")
+        if is_file(path.join(plain, program())) { return plain }
+        fail "there's no sunstone.calcite in plugins to unpack the map from"
+    }
+    let bytes = try zip.read_named(PACKED)
+    let mark = hex(sha256(bytes))[..16].copy()
+    let to = path.join(FOLDER, "app-{mark}")
+    if is_file(path.join(to, "version")) {
+        clear_older(mark)
+        return to
+    }
+    let inner = try Zip.open(bytes)
+    let part = "{to}.part"
+    // What's left of one that was stopped halfway.
+    if is_dir(part) and is_build("app-{mark}.part") { if let err(e) = remove_dir_all(part) { fail "{part} is in the way: {e}" } }
+    let mine = "bin/{platform()}/"
+    var has_program = false
+    for (i, e) in inner.entries().enumerate() {
+        if e.is_dir() { continue }
+        var name = e.name.copy()
+        if name.starts_with("bin/") {
+            if not name.starts_with(mine) { continue }
+            name = name[mine.len()..].copy()
+            has_program = true
+        }
+        if name.starts_with("/") or name.contains("..") or name.contains("\\") { fail "the plugin's file is spoiled" }
+        let file = path.join(part, name)
+        if let err(e2) = make_dir_all(path.parent_dir(file) ?? part.copy()) { fail "{part} can't be made: {e2}" }
+        if let err(e2) = write(file, try inner.read(i)) { fail "{file} can't be written: {e2}" }
+        if name == program() { if let err(e2) = set_mode(file, 0o755) { fail "{file} can't be made a program: {e2}" } }
+    }
+    if not has_program { fail "this plugin has no map server for {platform()}" }
+    if let err(e) = write_text(path.join(part, "version"), "{mark}\n") { fail "{part} can't be written: {e}" }
+    if let err(e) = rename(part, to) { fail "{to} can't be made: {e}" }
+    return to
+}
+
+// Older builds go once a newer one is started again, and not as it's unpacked: if a restart into an update fails, the
+// game goes on as it was, with the older one. One that's in use on Windows stays until the next time.
+fn clear_older(mark: String) {
+    let ok(names) = list(FOLDER) else return
+    for name in names {
+        if is_build(name) and name != "app-{mark}" { if let err(_) = remove_dir_all(path.join(FOLDER, name)) {} }
+    }
+}

@@ -1,0 +1,134 @@
+// Pages in a real browser, for the `page` part of live.calx: a headless Chrome of its own, in which each page has its
+// own cookies. Every time a page loads is counted, and what it says in its console is kept, both with the time.
+import std.bytes.{from_base64}
+import std.env.{os, variable}
+import std.fs.{write}
+import std.http.{get}
+import std.http.websocket.{Message, WebSocket, connect}
+import std.json.{Json, parse}
+import std.process.{Child, Command, Stdio}
+import std.thread
+import std.time.{Instant}
+
+pub struct Browser {
+    child: Child
+    port: String
+    main: Tab
+    begun: Instant
+}
+
+pub struct Tab {
+    ws: WebSocket
+    next: i64
+    begun: Instant
+    /// How many times a page has been loaded in it.
+    pub loads: i32
+    /// What the pages said, and when they loaded, in seconds since the browser started.
+    pub notes: List<String>
+}
+
+fn chrome() -> String {
+    if let named = variable("CHROME") { return named }
+    return match os() {
+        "macos" => String("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        "windows" => String("C:/Program Files/Google/Chrome/Application/chrome.exe"),
+        _ => String("google-chrome"),
+    }
+}
+
+impl Browser {
+    pub fn start(folder: String, port: String) -> Browser ! Error {
+        let begun = unsafe { Instant.now() }
+        let options: List<String> = ["--headless=new", "--remote-debugging-port={port}", "--user-data-dir={folder}", "--no-first-run", "--mute-audio", "--use-angle={if os() == "macos" { "metal" } else { "default" }}", "about:blank"]
+        let child = try Command.new(chrome()).args(options).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).own_group().ends_with_this().spawn()
+        for _ in 0..300 {
+            unsafe { thread.sleep(100000000) }
+            var r = get("http://127.0.0.1:{port}/json/version", [], 2000, 1 << 20)
+            let ok(res) = r.wait() else continue
+            let ok(about) = parse(String.from_utf8(res.body) ?? "") else continue
+            let ws = try connect((about.get("webSocketDebuggerUrl") ?? Json.Null).as_str() ?? "")
+            return Browser { child: child, port: port.copy(), main: Tab { ws: ws, next: 0, begun: begun, loads: 0, notes: [] }, begun: begun }
+        }
+        fail "the browser didn't start"
+    }
+
+    /// A page with cookies of its own.
+    pub fn open(mut self, address: String) -> Tab ! Error {
+        let context = try self.main.call("Target.createBrowserContext", "\{\}")
+        let made = try self.main.call("Target.createTarget", "\{\"url\":\"about:blank\",\"browserContextId\":{context.get("browserContextId") ?? Json.Null}\}")
+        let id = (made.get("targetId") ?? Json.Null).as_str() ?? ""
+        var tab = Tab { ws: try connect("ws://127.0.0.1:{self.port}/devtools/page/{id}"), next: 0, begun: self.begun, loads: 0, notes: [] }
+        for part in ["Page", "Runtime", "Log"] { _ = try tab.call("{part}.enable", "\{\}") }
+        // The map rests while its window isn't in front, and only one of them can be.
+        _ = try tab.call("Emulation.setFocusEmulationEnabled", "\{\"enabled\":true\}")
+        _ = try tab.call("Emulation.setDeviceMetricsOverride", "\{\"width\":900,\"height\":600,\"deviceScaleFactor\":1,\"mobile\":false\}")
+        _ = try tab.call("Page.navigate", "\{\"url\":{Json.Str(address.copy())}\}")
+        return tab
+    }
+
+    pub fn end(own self) {
+        var b = self
+        b.child.kill_tree()
+        _ = b.child.wait()
+    }
+}
+
+impl Tab {
+    fn call(mut self, method: String, params: String) -> Json ! Error {
+        self.next += 1
+        let id = self.next
+        try self.ws.send_text("\{\"id\":{id},\"method\":\"{method}\",\"params\":{params}\}")
+        let begun = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(begun) < 60.0 {
+            let Message.Text(text) = try self.ws.receive(1000) else continue
+            let m = try parse(text)
+            if (m.get("id") ?? Json.Null).as_i64() == some(id) {
+                if let e = m.get("error") { fail "{method}: {e}" }
+                return m.get("result") ?? Json.Null
+            }
+            self.note(m)
+        }
+        fail "{method} took over a minute"
+    }
+
+    fn note(mut self, m: Json) {
+        let at = "{unsafe { Instant.now() }.secs_since(self.begun):.1} s"
+        let kind = (m.get("method") ?? Json.Null).as_str() ?? ""
+        if kind == "Page.frameNavigated" and m.pointer("/params/frame/parentId") == none {
+            let url = (m.pointer("/params/frame/url") ?? Json.Null).as_str() ?? ""
+            if not url.starts_with("http") { return }
+            self.loads += 1
+            // A key is nobody's business, not even a test's log's.
+            self.notes.push("{at}: loads {url.split("#")[0]}")
+        } else if kind == "Runtime.exceptionThrown" {
+            self.notes.push("{at}: throws {m.pointer("/params/exceptionDetails/exception/description") ?? Json.Null}")
+        } else if kind == "Log.entryAdded" {
+            self.notes.push("{at}: {m.pointer("/params/entry/text") ?? Json.Null} {m.pointer("/params/entry/url") ?? Json.Null}")
+        } else if kind == "Runtime.consoleAPICalled" {
+            self.notes.push("{at}: {m.pointer("/params/type") ?? Json.Null} {m.pointer("/params/args") ?? Json.Null}")
+        }
+    }
+
+    /// What a script in the page gives, as text. One that fails, as while the page is loading, gives nothing.
+    pub fn run(mut self, script: String) -> String {
+        let ok(r) = self.call("Runtime.evaluate", "\{\"expression\":{Json.Str(script.copy())},\"returnByValue\":true,\"awaitPromise\":true\}") else return String()
+        if r.get("exceptionDetails") != none { return String() }
+        let v = r.pointer("/result/value") ?? Json.Null
+        return v.as_str() ?? "{v}"
+    }
+
+    /// Waits until a script in the page gives `true`.
+    pub fn until(mut self, script: String, ms: u64) -> bool {
+        let begun = unsafe { Instant.now() }
+        loop {
+            if self.run(script) == "true" { return true }
+            if unsafe { Instant.now() }.nanos_since(begun) / 1000000 > ms { return false }
+            unsafe { thread.sleep(150000000) }
+        }
+    }
+
+    pub fn picture(mut self, file: String) ! Error {
+        let shot = try self.call("Page.captureScreenshot", "\{\"format\":\"png\"\}")
+        try write(file, from_base64((shot.get("data") ?? Json.Null).as_str() ?? "") ?? [])
+    }
+}

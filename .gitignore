@@ -3,3 +3,4 @@ web/dist*/
 *.dSYM/
 .DS_Store
 /sunstone
+/out/

@@ -6,15 +6,17 @@ module server.sunstone
 
 import std.bytes.{put_u32_le, put_u64_le}
 import std.cli.{cli}
-import std.fs.{is_dir, is_file, read_text, real_path, separator}
-import std.http.server.{BodyStream, Request, Response, Server, from_dir}
+import std.fs.{is_dir, is_file, read_text, real_path}
+import std.http.server.{BodyStream, Request, Response, Server}
 import std.io.{flush}
 import std.json.{Json, parse}
 import std.memory.{trim}
 import std.nbt.{NbtFile, Tag}
+import std.net.{Waker}
 import std.panic.{Panic, isolate}
 import std.path
-import std.thread.{Task}
+import std.process.{exit}
+import std.thread.{Task, sleep}
 import std.time.{Instant, Timestamp}
 import std.zlib.{Format, compress}
 import server.assets.{gather}
@@ -23,11 +25,14 @@ import server.dimensions.{Dimension, find_dimensions, open_packs, regions_in}
 import server.front.{Front}
 import server.jar.{Jar}
 import server.levels.{COARSEST}
+import server.link.{LARGEST, Link, Stage, Step, beside}
 import server.preview.{Previews}
 import server.ready.{make_ready}
 import server.mobs.{Pretenders}
+import server.settings.{Settings}
 import server.shapes.{Outfits, Tailor}
-import server.states.{load_states}
+import server.start.{PAUSES, find_jar, wait_until_ready, will_fetch}
+import server.states.{States, load_states}
 import server.store.{mark_of}
 import server.watch.{News, Watcher, finished_regions}
 import server.work.{Done, Job, Worker}
@@ -74,8 +79,8 @@ struct Args {
     /// The world's folder, the one with level.dat in it.
     @positional
     world: String
-    /// Minecraft's client jar, which the textures and models come from.
-    jar: String
+    /// Minecraft's client jar, which the textures and models come from. Only with --linked can it be left out.
+    jar: String?
     /// A resource pack or a mod's jar whose look goes over the game's. May be given again.
     pack: List<String>
     /// The port to serve the map on, on this machine only.
@@ -108,6 +113,8 @@ struct Args {
     data: String?
     /// The folder with the built web page, `web/dist` unless it's given.
     web: String?
+    /// Belong to a Calcite server whose plugin has this folder, with the settings in it. The plugin starts it so.
+    linked: String?
 }
 
 // Something that's the same for everyone and seldom changes.
@@ -169,6 +176,9 @@ struct Batch {
 struct Listener {
     stream: BodyStream
     client: String
+    // The session it's open for, or nothing for an ordinary visitor, and a mark of the players it was last told of.
+    who: String
+    told: u64
 }
 
 struct Site {
@@ -201,31 +211,47 @@ struct Site {
     run: String
     heard_at: Instant
     left_at: Instant
+    // The game this map belongs to, if it's one's.
+    link: Link?
 }
 
-fn main() ! Error {
-    let args = Args.parse()
+// What's made of the jar and the world before anyone can be served.
+struct Prepared {
+    states: Shared<States>
+    jars: List<String>
+    table: String
+    dimensions: List<Shared<Dimension>>
+    finished: List<List<(i32, i32)>>
+    front: Front
+    // What the person running it should know.
+    notes: List<String>
+}
+
+fn prepare(args: Args) -> Prepared ! Error {
     let data = args.data.copy() ?? String("data")
     if not is_dir(args.world) { fail "there's no folder at {args.world}" }
-    if not is_file(args.jar) { fail "there's no file at {args.jar}. The map takes its textures from Minecraft's client jar, so give the path of one with --jar" }
+    let jar = args.jar.copy() ?? String()
+    if not is_file(jar) { fail "there's no file at {jar}. The map takes its textures from Minecraft's client jar, so give the path of one with --jar" }
     let blocks = path.join(data, "blocks.json")
     let states = Shared(try load_states(blocks))
-    var jars: List<String> = [args.jar.copy()]
+    var jars: List<String> = [jar]
     jars.extend(args.pack)
     let table = (try read_text(blocks)) ?? String()
+    var notes: List<String> = []
     var dimensions: List<Shared<Dimension>> = []
     let front = {
         // The jar is only held for as long as it takes to start.
         let packs = try open_packs(jars, args.world)
         for d in find_dimensions(args.world, packs) { dimensions.push(Shared(d.copy())) }
-        try make_front(packs.zips, jars.len(), table)
+        try make_front(packs.zips, jars.len(), table, mut notes)
     }
     // Making those took many times what they are, and the mobs' looks come next.
     trim()
-    if dimensions.is_empty() { fail "{args.world} has no region files, so it isn't a world's folder" }
+    // A game that's just made its world saves the first of it some minutes later.
+    if dimensions.is_empty() and args.linked == none { fail "{args.world} has no region files, so it isn't a world's folder" }
     if args.show_nether {
         for d in dimensions {
-            if not d.value.shape.sky { println("The {d.value.name} is shown. It has no open sky, so a closed hall there may show too.") }
+            if not d.value.shape.sky { notes.push("The {d.value.name} is shown. It has no open sky, so a closed hall there may show too.") }
         }
     } else {
         dimensions.retain(|d| d.value.shape.sky)
@@ -246,15 +272,114 @@ fn main() ! Error {
             _ = finished.remove(last)
         }
     }
-    if is_old { println(OLD) } else if dimensions.is_empty() { println("There's nothing in this world to show yet. Each part of it comes once the game has made it.") }
+    if is_old { notes.push(String(OLD)) } else if dimensions.is_empty() { notes.push("There's nothing in this world to show yet. Each part of it comes once the game has made it.") }
+    return Prepared { states: states, jars: jars, table: table, dimensions: dimensions, finished: finished, front: front, notes: notes }
+}
 
-    var server = match Server.listen(args.port) {
+fn listen_on(port: u16) -> Server ! Error {
+    var server = match Server.listen(port) {
         ok(s) => s,
-        err(e) => fail "the map can't be served on port {args.port}: {e}. If something else is using it, give another with --port",
+        err(e) => fail "the map can't be served on port {port}: {e}. If something else is using it, give another with --port",
     }
     server.log = false
     // Only a list of tiles has a body, and that's a short one.
     server.max_body = 65536
+    return server
+}
+
+// Starts a map that belongs to a game. It listens before it's ready, and what takes long is done beside that.
+fn begin(args: mut Args, folder: String) -> (Server, Link, Prepared) ! Error {
+    var server = try listen_on(0)
+    server.max_body = LARGEST
+    var link = try Link.open(folder, try server.waker())
+    let s = link.settings.copy()
+    if args.jar == none and not s.jar.is_empty() { args.jar = some(s.jar.copy()) }
+    args.pack.extend(s.packs)
+    args.show_nether = args.show_nether or s.show_nether
+    args.no_previews = args.no_previews or not s.previews
+    args.threads = s.threads
+    args.memory = some(s.memory)
+    // Calcite says who's asking, and nobody else reaches this port from outside.
+    args.behind_proxy = true
+    if args.data == none { args.data = some(path.join(beside(), "data")) }
+    if args.web == none { args.web = some(path.join(beside(), "web")) }
+    if let err(e) = link.listens(server.port) { fail "{e}" }
+    var steps = Receiver<Step<Prepared>>()
+    var shares = Receiver<f64>()
+    _ = unsafe { Thread.spawn(Starter { args: args.copy(), settings: s, folder: folder.copy(), out: steps.sender(), shares: shares.sender(), waker: try server.waker() }) }
+    let p = wait_until_ready(mut server, mut link, mut steps, mut shares, args.web.copy() ?? String())
+    link.follow(p.states, p.table, p.dimensions, args.world)
+    return (server, link, p)
+}
+
+// Finds the client jar and gets everything ready, however often it has to try.
+struct Starter {
+    args: Args
+    settings: Settings
+    folder: String
+    out: Sender<Step<Prepared>>
+    shares: Sender<f64>
+    waker: Waker
+}
+
+impl Task for Starter {
+    fn run(own self) {
+        var (args, out, shares) = (self.args, self.out, self.shares)
+        var tries: usize = 0
+        let named = args.jar.copy() ?? String()
+        loop {
+            var why = String()
+            if tries == 0 and will_fetch(named, self.settings, self.folder, args.world) { out.send(Step.Tell("The map fetches Minecraft's textures from Mojang first, about 40 MB. That's only this once.")) }
+            match find_jar(named, self.settings, self.folder, args.world, mut shares) {
+                ok(jar) => {
+                    args.jar = some(jar)
+                    out.send(Step.At(Stage.World))
+                    self.waker.wake()
+                    match prepare(args) {
+                        ok(p) => {
+                            out.send(Step.Done(p))
+                            self.waker.wake()
+                            return
+                        },
+                        err(e) => out.send(Step.Tell("The map can't start: {e}.")),
+                    }
+                },
+                err(NotYet) => {
+                    unsafe { sleep(2000000000) }
+                    continue
+                },
+                err(Because(e)) => why = e,
+            }
+            let pause = PAUSES[tries.min(PAUSES.len() - 1)]
+            tries += 1
+            if not why.is_empty() {
+                out.send(Step.At(Stage.Stuck))
+                out.send(Step.Tell("The map has no textures: {why}. It tries again every few minutes. A client jar of your own works too: name it under jar in {self.folder}/sunstone.toml."))
+            }
+            self.waker.wake()
+            unsafe { sleep(pause * 1000000000) }
+        }
+    }
+}
+
+// Tells the person running the map something: in the log, and with a game in its console too.
+fn tell_owner(link: mut Link?, line: String) {
+    if let l = mut link { l.tell(line) } else { println(line) }
+}
+
+fn main() ! Error {
+    var args = Args.parse()
+    var link: Link? = none
+    let (server, ready) = if let folder = args.linked.copy() {
+        let (s, l, p) = try begin(mut args, folder)
+        link = some(l)
+        (s, p)
+    } else {
+        let p = try prepare(args)
+        (try listen_on(args.port), p)
+    }
+    for note in ready.notes { tell_owner(mut link, note) }
+    let (states, jars, dimensions, finished, front) = (ready.states, ready.jars, ready.dimensions, ready.finished, ready.front)
     let jobs = Receiver<Job>()
     var to_readers = jobs.sender()
     var results = Receiver<Done>()
@@ -285,8 +410,11 @@ fn main() ! Error {
     }
     let now = unsafe { Instant.now() }
     let room = to_keep(args.memory ?? MEMORY, threads) << 20
-    let previews = Previews.start(not args.no_previews, front.paints, room, try server.waker())
-    if previews.lacks_room() { println("Links to a place have no picture, as there's too little memory for drawing them. Give more with --memory, or use fewer --threads.") }
+    let previews = Previews.start(not args.no_previews, front.paints!, room, try server.waker())
+    if previews.lacks_room() {
+        let more = if link != none { "Give more under memory in sunstone.toml, or use fewer threads" } else { "Give more with --memory, or use fewer --threads" }
+        tell_owner(mut link, "Links to a place have no picture, as there's too little memory for drawing them. {more}.")
+    }
     let web = args.web.copy() ?? String("web/dist")
     let web_at = match real_path(web) {
         ok(at) => at,
@@ -296,7 +424,7 @@ fn main() ! Error {
         server: server, desk: Desk.new(dimensions, finished, room), web: web, name: name, spawn: spawn,
         about: fixed("application/json", []), front: front, previews: previews,
         behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: [], batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, listeners: [], events: Deque(), event_count: 0,
-        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now,
+        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link,
     }
     site.desk.readers = threads
     site.retell()
@@ -351,7 +479,9 @@ fn main() ! Error {
             ticked = at
             site.desk.tick()
             site.tell(at)
+            site.mind_link()
         }
+        site.tell_players()
         // Each of the two takes a lot of room, so the far view waits until the mobs' looks are made, or can't be.
         if not args.on_demand and not site.desk.makes_ahead and (is_dressed or at.secs_since(now) > DRESSED_BY) {
             site.desk.makes_ahead = true
@@ -364,7 +494,7 @@ fn main() ! Error {
         for note in site.desk.notes {
             if said.len() < 1000 and not said.contains(note) {
                 said.insert(note.copy())
-                eprintln(note)
+                if let l = mut site.link { l.tell(note) } else { eprintln(note) }
             }
         }
         site.desk.notes.clear()
@@ -396,7 +526,7 @@ impl Task for Sweeper {
 
 // What blocks are drawn with, from the first `count` archives. A pack that can't be used leaves the game's own
 // looks, as a map that starts is better than one that doesn't.
-fn make_front(zips: List<Jar>, count: usize, table: String) -> Front ! Error {
+fn make_front(zips: List<Jar>, count: usize, table: String, notes: mut List<String>) -> Front ! Error {
     var n = count
     loop {
         let (front, why) = match isolate(|| front_or_why(zips, n, table)) {
@@ -405,7 +535,7 @@ fn make_front(zips: List<Jar>, count: usize, table: String) -> Front ! Error {
         }
         if let f = front { return f }
         if n == 1 { fail "the jar's textures couldn't be made ready: {why}" }
-        eprintln("The packs' looks can't be used, so the map has the game's own: {why}")
+        notes.push("The packs' looks can't be used, so the map has the game's own: {why}")
         n = 1
     }
 }
@@ -422,8 +552,14 @@ fn front_or_why(zips: List<Jar>, count: usize, table: String) -> (Front?, String
 }
 
 impl Site {
-    // Answers a request now, or takes it down for later.
-    fn take(mut self, req: own Request) {
+    // Answers a request now, or takes it down for later. With a game, what's between the two of them comes first.
+    fn take(mut self, asked: own Request) {
+        var left: Request? = some(asked)
+        let viewers = self.listeners.len()
+        if let l = mut self.link {
+            if let first = left.take() { left = l.take(mut self.server, first, viewers) }
+        }
+        let req = left else return
         if req.path == "/tiles" {
             self.take_list(req)
             return
@@ -481,7 +617,7 @@ impl Site {
     fn show_previews(mut self) {
         self.previews.step(mut self.desk, mut self.next_id)
         while let s = self.previews.next_ready() { self.give(s.req, s.client, s.res) }
-        while let note = self.previews.notes.pop() { eprintln(note) }
+        while let note = self.previews.notes.pop() { if let l = mut self.link { l.tell(note) } else { eprintln(note) } }
     }
 
     // /tile/X/Z, /tile/D/X/Z or /tile/D/L/X/Z, or the first two for an overview.
@@ -589,6 +725,7 @@ impl Site {
     // How many milliseconds to wait for a request before looking at the rest.
     fn patience(self) -> i64 {
         var most: i64 = (if self.listeners.is_empty() { 1000i64 } else { 250 }).min(self.previews.patience())
+        if let l = self.link { if let ms = l.news_in() { most = most.min(ms) } }
         let now = unsafe { Instant.now() }
         for h in self.held {
             let gone = now.nanos_since(h.asked)
@@ -760,21 +897,9 @@ impl Site {
         }
     }
 
-    // A file of the page. Folders aren't listed, and nothing hidden is given.
+    // A file of the page.
     fn page(self, req: Request) -> (Response, (u64, List<u8>)?) {
-        let parts = req.path.split("/")
-        for (i, p) in parts.enumerate() {
-            if p.starts_with(".") or (p.is_empty() and i > 0 and req.path != "/") { return (Response.error(404), none) }
-        }
-        // A link may not lead out of the folder.
-        if let ok(at) = real_path("{self.web}{req.path}") {
-            if at != self.web_at and not at.starts_with("{self.web_at}{separator()}") { return (Response.error(404), none) }
-        } else {
-            return (Response.error(404), none)
-        }
-        let res = from_dir(self.web, req)
-        if res.status != 200 or res.body.is_empty() { return (res, none) }
-        return self.front.page(req, res)
+        return self.front.file(self.web, self.web_at, req)
     }
 
     // What handles a visitor's own words is kept apart, so that a mistake there costs one answer and not the
@@ -804,6 +929,7 @@ impl Site {
         var overworld = String()
         for d in 0..self.desk.dimensions() {
             let about = self.desk.dimension(d)
+            if let l = mut self.link { l.found(about) }
             let regions = self.desk.regions(d).map(|r| "[{r.0},{r.1}]").join(",")
             if about.value.id == "minecraft:overworld" { overworld = regions.copy() }
             all.push("\{\"id\":{quoted(about.value.id)},\"name\":{quoted(about.value.name)},\"sky\":{about.value.shape.sky},\"regions\":[{regions}]\}")
@@ -819,7 +945,8 @@ impl Site {
             self.server.respond(req, Response.error(429, "There are too many streams open.").with_header(String("Retry-After"), String("30")))
             return
         }
-        let res = Response.new(200, String("text/event-stream"), []).with_header(String("Cache-Control"), String("no-cache")).with_header(String("X-Accel-Buffering"), String("no"))
+        let who = if let l = self.link { l.who(req) } else { String() }
+        let res = Response.new(200, String("text/event-stream"), []).with_header(String("Cache-Control"), String(if who.is_empty() { "no-cache" } else { "no-store" })).with_header(String("X-Accel-Buffering"), String("no"))
         let stream = self.server.respond_stream(req, res)
         if not self.server.body_open(stream) { return }
         // A comment, so that the answer's head goes out at once.
@@ -832,8 +959,14 @@ impl Site {
                 }
             }
         }
+        var told: u64 = 0
+        if let l = self.link {
+            let text = l.players(who)
+            told = mark_of(text.to_bytes())
+            missed.push_str("event: players\ndata: {text}\n\n")
+        }
         _ = self.server.write_body(stream, missed.to_bytes())
-        self.listeners.push(Listener { stream: stream, client: client.copy() })
+        self.listeners.push(Listener { stream: stream, client: client.copy(), who: who, told: told })
         if not self.desk.listening { self.desk.listen() }
     }
 
@@ -865,6 +998,53 @@ impl Site {
         if text.is_empty() { return }
         self.heard_at = now
         self.send(text)
+    }
+
+    // With a game: takes in what has come for the link, and ends if it's time to.
+    fn mind_link(mut self) {
+        var is_over = false
+        if let l = mut self.link {
+            is_over = l.tick()
+            // Whoever writes down the past takes them from here first.
+            l.changes.clear()
+        }
+        if not is_over { return }
+        if let l = mut self.link { l.close(self.server.port) }
+        exit(0)
+    }
+
+    // Tells everyone who listens of the players, each what they may know, and only if that has changed. When it's
+    // sent, and whether, goes by that alone, so nothing about it says that there's someone else.
+    fn tell_players(mut self) {
+        var closing: List<String> = []
+        if let l = mut self.link {
+            l.listen(mut self.server)
+            closing = l.take_closing()
+            if not l.take_news() and closing.is_empty() { return }
+        } else {
+            return
+        }
+        var gone: List<BodyStream> = []
+        for l in self.listeners {
+            if closing.contains(l.who) { gone.push(l.stream) }
+        }
+        var texts = Map<String, (u64, List<u8>)>()
+        for i in 0..self.listeners.len() {
+            let l = self.listeners[i].copy()
+            if gone.contains(l.stream) { continue }
+            if not texts.contains(l.who) {
+                let text = if let k = self.link { k.players(l.who) } else { String() }
+                texts.insert(l.who.copy(), (mark_of(text.to_bytes()), "event: players\ndata: {text}\n\n".to_bytes()))
+            }
+            let t = texts.find(l.who) else continue
+            if t.0 == l.told { continue }
+            self.listeners[i].told = t.0
+            if not self.server.can_write(l.stream) or not self.server.write_body(l.stream, t.1) { gone.push(l.stream) }
+        }
+        for s in gone {
+            self.server.end_body(s)
+            self.leave(s)
+        }
     }
 
     // Sends an event to everyone who listens.

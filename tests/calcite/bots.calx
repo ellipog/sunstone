@@ -1,0 +1,241 @@
+/// Players for tests/calcite/live.calx, who do what they're told on standard input, a line each:
+///
+///     join NAME          leave NAME         sneak NAME on|off     say NAME COMMAND
+///     walk NAME DX DZ N  back NAME          where NAME            quit
+///
+/// `walk` takes N steps of DX and DZ blocks, one each tick, `say` runs a command without its `/`, and `back` comes
+/// back to life. It prints what each is told in chat, with the address of a link in it, and says when they're in.
+///
+/// It's made of Calcite's own protocol code, so it's built inside a Calcite checkout: live.calx says how.
+module rig.mapbots
+
+import java.uuid.{Uuid}
+import pack.resources.{KnownPack}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.codec.{Codec}
+import protocol.common.{ChatVisibility, ClientInformation, HumanoidArm, ParticleStatus, ServerboundClientInformation, ServerboundKeepAlive}
+import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelectKnownPacks}
+import protocol.handshake.{ClientIntent, ClientIntention}
+import protocol.ids.{PROTOCOL_VERSION, packet_names}
+import protocol.login.{ClientboundApplyOptions, ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
+import protocol.play.{ClientboundSystemChat, ON_GROUND, PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerInput, ServerboundPlayerLoaded}
+import protocol.state.{Bound, State}
+import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
+import std.env.{args}
+import std.io.{Lines, flush}
+import std.net.{Conn, Event, Net, Waker}
+import std.thread.{Task}
+import std.time.{Instant}
+
+const SNEAK: u8 = 32
+
+struct Ear {
+    out: Sender<String>
+    waker: Waker
+}
+
+impl Task for Ear {
+    fn run(own self) {
+        var out = self.out
+        var lines = Lines {}
+        while let line = lines.next() {
+            out.send(line)
+            self.waker.wake()
+        }
+        out.send("quit")
+        self.waker.wake()
+    }
+}
+
+struct Bot {
+    name: String
+    conn: Conn
+    codec: Codec
+    state: State
+    closed: bool = false
+    placed: bool = false
+    compression: i32 = -1
+    at: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    step: (f64, f64) = (0.0, 0.0)
+    steps: i32 = 0
+    replies: List<List<u8>> = []
+    has_chunks: bool = false
+}
+
+fn packet<T: Wire + Packet>(p: T, state: State) -> List<u8> {
+    var w = Writer.new()
+    write_packet(p, state, mut w)
+    return w.into_bytes()
+}
+
+fn tell(text: String) {
+    println(text)
+    flush()
+}
+
+impl Bot {
+    fn send(mut self, net: Net, p: own List<u8>) {
+        if not self.closed { net.write(self.conn, self.codec.encode(p)!) }
+    }
+
+    fn play<T: Wire + Packet>(mut self, net: Net, p: T) {
+        if self.state == State.Play { self.send(net, packet(p, State.Play)) }
+    }
+
+    fn handle(mut self, net: Net) {
+        loop {
+            let body = match self.codec.next() {
+                ok(some(b)) => b,
+                ok(none) => return,
+                err(_) => {
+                    tell("{self.name} got something that can't be read")
+                    self.closed = true
+                    return
+                },
+            }
+            var r = Reader.new(body)
+            let name = packet_names(self.state, Bound.Clientbound)[usize.wrap(r.varint()!)].copy()
+            match self.state {
+                State.Login => match name {
+                    "apply_options" => {
+                        _ = ClientboundApplyOptions.read(mut r)!
+                        self.send(net, packet(ServerboundOptionsApplied {}, State.Login))
+                    },
+                    "setup_compression" => self.compression = r.varint()!,
+                    "login_finished" => {
+                        let done = ClientboundLoginFinished.read(mut r)!
+                        self.send(net, packet(ServerboundLoginAcknowledged {}, State.Login))
+                        if (done.options & FLAG_COMPRESSION) != 0 and self.compression >= 0 { self.codec.start_compression(self.compression) }
+                        self.state = State.Configuration
+                        let info = ClientInformation {
+                            language: "en_us", view_distance: 4, chat_visibility: ChatVisibility.Full, chat_colors: true, model_customisation: 127, main_hand: HumanoidArm.Right, text_filtering_enabled: false,
+                            allows_listing: true, particle_status: ParticleStatus.All,
+                        }
+                        self.send(net, packet(ServerboundClientInformation { information: info }, State.Configuration))
+                        self.send(net, packet(ServerboundSelectKnownPacks { packs: [KnownPack { namespace: "minecraft", id: "core", version: "26.4.1" }] }, State.Configuration))
+                    },
+                    "login_disconnect" => tell("{self.name} was turned away"),
+                    _ => {},
+                },
+                State.Configuration => match name {
+                    "finish_configuration" => {
+                        self.send(net, packet(ServerboundFinishConfiguration {}, State.Configuration))
+                        self.state = State.Play
+                    },
+                    "keep_alive" => self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Configuration)),
+                    "disconnect" => tell("{self.name} was sent away"),
+                    _ => {},
+                },
+                State.Play => self.hear(net, name, mut r),
+                _ => {},
+            }
+        }
+    }
+
+    fn hear(mut self, net: Net, name: String, r: mut Reader) {
+        match name {
+            "keep_alive" => self.send(net, packet(ServerboundKeepAlive { challenge: r.i64()! }, State.Play)),
+            "player_position" => {
+                let id = r.varint()!
+                self.at = (r.f64()!, r.f64()!, r.f64()!)
+                let accept = packet(ServerboundAcceptTeleportation { teleport_id: id, x: self.at.0, y: self.at.1, z: self.at.2, y_rot: 0.0, x_rot: 0.0 }, State.Play)
+                if self.has_chunks { self.send(net, accept) } else { self.replies.push(accept) }
+            },
+            "chunk_batch_finished" => {
+                self.has_chunks = true
+                for reply in self.replies.copy() { self.send(net, reply.copy()) }
+                self.replies.clear()
+                self.play(net, ServerboundChunkBatchReceived { desired_chunks_per_tick: 25.0 })
+                if not self.placed {
+                    self.placed = true
+                    self.play(net, ServerboundPlayerLoaded {})
+                    tell("{self.name} is in at {self.at.0} {self.at.1} {self.at.2}")
+                }
+            },
+            // Another dimension, or another life.
+            "respawn" => self.placed = false,
+            "system_chat" => {
+                let said = ClientboundSystemChat.read(mut r)!.content.to_json()
+                tell("{self.name} hears {said}")
+            },
+            "disconnect" => tell("{self.name} was sent away"),
+            _ => {},
+        }
+    }
+
+    fn tick(mut self, net: Net) {
+        if not self.placed or self.closed { return }
+        if self.steps > 0 {
+            self.steps -= 1
+            self.at.0 += self.step.0
+            self.at.2 += self.step.1
+        }
+        let (x, y, z) = self.at
+        self.play(net, ServerboundMovePlayerPos { x: x, y: y, z: z, flags: ON_GROUND })
+        self.play(net, ServerboundClientTickEnd {})
+    }
+}
+
+pub fn main() {
+    let port = u16.parse(args()[0])!
+    let net = Net.new()!
+    var bots: List<Bot> = []
+    var orders = Receiver<String>()
+    _ = unsafe { Thread.spawn(Ear { out: orders.sender(), waker: net.waker()! }) }
+    var ticked = unsafe { Instant.now() }
+    loop {
+        var events: List<Event> = []
+        net.poll(10, mut events)
+        for e in events {
+            match e {
+                Event.Received(c) => {
+                    for i in 0..bots.len() { if c == bots[i].conn { _ = bots[i].codec.read_from(net, c) } }
+                },
+                Event.Closed(c) => {
+                    for i in 0..bots.len() {
+                        if c != bots[i].conn { continue }
+                        bots[i].closed = true
+                        tell("{bots[i].name} is gone")
+                    }
+                },
+                _ => {},
+            }
+        }
+        for i in 0..bots.len() { bots[i].handle(net) }
+        while let line = orders.next() {
+            let w = line.split(" ")
+            if w[0] == "quit" { return }
+            if w.len() < 2 { continue }
+            if w[0] == "join" {
+                bots.retain(|b| b.name != w[1])
+                let conn = net.connect("127.0.0.1", port)!
+                var b = Bot { name: w[1].copy(), conn: conn, codec: Codec.new(), state: State.Login }
+                b.send(net, packet(ClientIntention { protocol_version: PROTOCOL_VERSION, host_name: "localhost", port: port, intention: ClientIntent.Login }, State.Handshake))
+                b.send(net, packet(ServerboundHello { name: w[1].copy(), profile_id: Uuid.new(0, 0) }, State.Login))
+                bots.push(b)
+                continue
+            }
+            let i = bots.position(|b| b.name == w[1]) else continue
+            match w[0] {
+                "leave" => {
+                    net.close(bots[i].conn)
+                    _ = bots.remove(i)
+                },
+                "sneak" => bots[i].play(net, ServerboundPlayerInput { flags: if w[2] == "on" { SNEAK } else { 0 } }),
+                "say" => bots[i].play(net, ServerboundChatCommand { command: w[2..].join(" ") }),
+                "back" => bots[i].play(net, ServerboundClientCommand { action: PERFORM_RESPAWN }),
+                "walk" => {
+                    bots[i].step = (f64.parse(w[2])!, f64.parse(w[3])!)
+                    bots[i].steps = i32.parse(w[4])!
+                },
+                "where" => tell("{bots[i].name} is at {bots[i].at.0} {bots[i].at.1} {bots[i].at.2}"),
+                _ => tell("what's {line}?"),
+            }
+        }
+        let now = unsafe { Instant.now() }
+        if now.secs_since(ticked) >= 0.05 {
+            ticked = now
+            for i in 0..bots.len() { bots[i].tick(net) }
+        }
+    }
+}

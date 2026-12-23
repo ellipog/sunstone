@@ -13,7 +13,7 @@ import std.process.{Command, Output, Stdio, exit, output_all}
 import std.thread
 import tiles.{ask}
 
-const PARTS: [str; 23] = ["farm", "kept", "again", "drawn", "sides", "traps", "heights", "pockets", "halls", "nether", "events", "entities", "scramble", "live", "world", "levels", "paths", "ready", "timing", "ahead", "lists", "waits", "drift"]
+const PARTS: [str; 24] = ["farm", "kept", "again", "drawn", "sides", "traps", "heights", "pockets", "halls", "nether", "events", "entities", "scramble", "live", "world", "levels", "paths", "ready", "timing", "ahead", "lists", "waits", "drift", "players"]
 // The four regions around 0, 0.
 const CORNERS: [(i32, i32); 4] = [(0, 0), (-32, -32), (0, -32), (-32, 0)]
 
@@ -92,6 +92,8 @@ fn main() ! Error {
     for p in ["ready", "ahead", "lists", "waits", "drift"] {
         try t.note(p, try Command.new("{bin}/{p}").args([server.copy(), jar.copy(), blocks.copy(), world.copy(), "{out}/{p}", port.copy()]).output())
     }
+
+    try t.note("players", try Command.new("{bin}/players").args([server.copy(), jar.copy(), world.copy(), "{out}/players"]).output())
 
     if not t.waiting.is_empty() { println("Not checked yet: {t.waiting.join("; ")}.") }
     println("{t.found.len()} checks found something{if t.found.is_empty() { String() } else { ": {t.found.join(", ")}" }}. What each said is in {out}.")

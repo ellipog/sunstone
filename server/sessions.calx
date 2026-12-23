@@ -1,0 +1,303 @@
+/// Who's signed in, and what they may see. It knows nothing of HTTP and has no clock of its own: the time is
+/// always given, in milliseconds since 1970.
+///
+/// A link has a token that works once. It's traded for a cookie, and of both only a hash is kept, so neither
+/// this program's memory nor its file has anything that would let someone in.
+module server.sessions
+
+import std.bytes.{base64_url, hex}
+import std.crypto.{random_bytes}
+import std.fs.{create_new, read_text, remove_file, rename}
+import std.hash.{sha256}
+import std.json.{Json, parse}
+
+/// How long a link's token is good for, and a session.
+pub const TOKEN_FOR: i64 = 300000
+pub const SESSION_FOR: i64 = 604800000
+/// How long someone may see more after they were last on with the permission, since it can't be checked before
+/// they're on again.
+pub const MORE_FOR: i64 = 86400000
+/// How long someone who's past that has to be on before they may again. A permission that was taken away while
+/// they were gone is told of sooner than this.
+const BACK_FOR: i64 = 15000
+/// How many sessions one player may have, and how many tokens and sessions there may be in all.
+const EACH: usize = 10
+const MOST: usize = 10000
+/// How long it may be before the file says when someone was last on.
+const SAVE_EVERY: i64 = 600000
+
+/// What a player may see that others don't.
+pub struct May {
+    pub hidden: bool
+    pub caves: bool
+}
+
+impl May {
+    pub fn nothing() -> May {
+        return May { hidden: false, caves: false }
+    }
+
+    pub fn any(self) -> bool {
+        return self.hidden or self.caves
+    }
+
+    // Whether something that was given this ends, now that its player may see `now` alone. Without that, all of it does.
+    fn goes(self, now: May?) -> bool {
+        let left = now else return true
+        return (self.hidden and not left.hidden) or (self.caves and not left.caves)
+    }
+
+    /// As JSON: `["hidden","caves"]`.
+    pub fn told(self) -> String {
+        var all: List<String> = []
+        if self.hidden { all.push("\"hidden\"") }
+        if self.caves { all.push("\"caves\"") }
+        return "[{all.join(",")}]"
+    }
+
+    pub fn read(list: Json) -> May {
+        var may = May.nothing()
+        for i in 0..list.len() {
+            let word = (list.at(i) ?? Json.Null).as_str() ?? String()
+            if word == "hidden" { may.hidden = true }
+            if word == "caves" { may.caves = true }
+        }
+        return may
+    }
+}
+
+pub struct Player {
+    pub uuid: String
+    pub name: String
+}
+
+struct Token {
+    player: Player
+    may: May
+    until: i64
+}
+
+pub struct Session {
+    pub player: Player
+    // What was given when they signed in, and until when that counts.
+    given: May
+    until: i64
+    more_until: i64
+    // Since when they've been on, as far as is known, or 0.
+    on_since: i64
+    // What they were last seen to have, to tell when that changes.
+    had: May
+}
+
+impl Session {
+    /// What they may see at this moment.
+    pub fn may(self, now: i64) -> May {
+        return if now < self.more_until { self.given } else { May.nothing() }
+    }
+}
+
+pub struct Sessions {
+    file: String
+    /// The cookie's name. Browsers send a cookie to every port of a host, so two servers on one machine need
+    /// names of their own.
+    pub cookie: String
+    tokens: Map<String, Token>
+    all: Map<String, Session>
+    // Whether the file is behind, and when it was last written.
+    is_behind: bool
+    saved_at: i64
+}
+
+fn mark_of(secret: String) -> String {
+    return hex(sha256(secret.to_bytes()))
+}
+
+impl Sessions {
+    /// The sessions kept in `file`, less those that have run out.
+    pub fn open(file: String, now: i64) -> Sessions {
+        var s = Sessions { file: file.copy(), cookie: "sunstone_{hex(random_bytes(4))}", tokens: Map(), all: Map(), is_behind: true, saved_at: 0 }
+        let ok(some(text)) = read_text(file) else return s
+        // One that's spoiled signs everyone out, and nothing worse.
+        let ok(root) = parse(text) else return s
+        if let name = (root.get("cookie") ?? Json.Null).as_str() {
+            if name.starts_with("sunstone_") and name.len() == 17 { s.cookie = name }
+        }
+        let list = root.get("sessions") ?? Json.Null
+        for i in 0..list.len() {
+            let one = list.at(i) ?? Json.Null
+            let mark = (one.get("mark") ?? Json.Null).as_str() ?? String()
+            let until = (one.get("until") ?? Json.Null).as_i64() ?? 0
+            let uuid = (one.get("uuid") ?? Json.Null).as_str() ?? String()
+            if mark.len() != 64 or uuid.is_empty() or until <= now or until > now + SESSION_FOR { continue }
+            let may = May.read(one.get("may") ?? Json.Null)
+            let more_until = ((one.get("more_until") ?? Json.Null).as_i64() ?? 0).min(now + MORE_FOR)
+            s.all.insert(mark, Session {
+                player: Player { uuid: uuid, name: (one.get("name") ?? Json.Null).as_str() ?? String() }, given: may, until: until, more_until: more_until, on_since: 0,
+                had: if now < more_until { may } else { May.nothing() },
+            })
+        }
+        return s
+    }
+
+    /// Takes in a link's token, from the plugin. `may` is the newest word on what they may see, so whatever of theirs
+    /// was given more ends with it. Gives the marks of the sessions that did.
+    pub fn expect(mut self, token: String, player: Player, may: May, now: i64) -> List<String> {
+        self.forget_old_tokens(now)
+        let gone = self.end_beyond(player.uuid, some(may))
+        if token.len() < 32 or self.tokens.len() >= MOST { return gone }
+        self.tokens.insert(mark_of(token), Token { player: player.copy(), may: may, until: now + TOKEN_FOR })
+        return gone
+    }
+
+    fn forget_old_tokens(mut self, now: i64) {
+        var gone: List<String> = []
+        for (mark, t) in self.tokens {
+            if now >= t.until { gone.push(mark.copy()) }
+        }
+        for mark in gone { _ = self.tokens.remove(mark) }
+    }
+
+    /// Trades a token for a new session, and gives its cookie's value. The token is used up whatever comes of it.
+    pub fn trade(mut self, token: String, now: i64) -> String? {
+        let t = self.tokens.remove(mark_of(token)) else return none
+        if now >= t.until { return none }
+        // The one that runs out first makes room.
+        while self.count_of(t.player.uuid) >= EACH { self.drop_oldest(some(t.player.uuid.copy())) }
+        while self.all.len() >= MOST { self.drop_oldest(none) }
+        let secret = base64_url(random_bytes(32))
+        self.all.insert(mark_of(secret), Session { player: t.player.copy(), given: t.may, until: now + SESSION_FOR, more_until: now + MORE_FOR, on_since: 0, had: t.may })
+        self.is_behind = true
+        return some(secret)
+    }
+
+    fn count_of(self, uuid: String) -> usize {
+        var n: usize = 0
+        for (_, s) in self.all {
+            if s.player.uuid == uuid { n += 1 }
+        }
+        return n
+    }
+
+    fn drop_oldest(mut self, uuid: String?) {
+        var first = String()
+        var least = i64.MAX
+        for (mark, s) in self.all {
+            if let u = uuid {
+                if s.player.uuid != u { continue }
+            }
+            if s.until < least {
+                least = s.until
+                first = mark.copy()
+            }
+        }
+        _ = self.all.remove(first)
+    }
+
+    /// The mark of the session a cookie's value is for, if it's still good.
+    pub fn mark(self, secret: String, now: i64) -> String? {
+        if secret.is_empty() or secret.len() > 100 { return none }
+        let mark = mark_of(secret)
+        let s = self.all.find(mark) else return none
+        return if now < s.until { some(mark) } else { none }
+    }
+
+    pub fn find(self, mark: String) -> Session? {
+        if let s = self.all.find(mark) { return some(s.copy()) }
+        return none
+    }
+
+    /// Ends one session.
+    pub fn end(mut self, mark: String) {
+        if self.all.remove(mark) != none { self.is_behind = true }
+    }
+
+    /// Ends all of a player's, and their links that haven't been used. Gives the marks of the sessions.
+    pub fn end_all(mut self, uuid: String) -> List<String> {
+        return self.end_beyond(uuid, none)
+    }
+
+    // Those of a player's that were given more than `may`, or all of them without it.
+    fn end_beyond(mut self, uuid: String, may: May?) -> List<String> {
+        var gone: List<String> = []
+        for (mark, s) in self.all {
+            if s.player.uuid == uuid and s.given.goes(may) { gone.push(mark.copy()) }
+        }
+        for mark in gone { _ = self.all.remove(mark) }
+        var unused: List<String> = []
+        for (mark, t) in self.tokens {
+            if t.player.uuid == uuid and t.may.goes(may) { unused.push(mark.copy()) }
+        }
+        for mark in unused { _ = self.tokens.remove(mark) }
+        if not gone.is_empty() { self.is_behind = true }
+        return gone
+    }
+
+    /// Takes in who's on. Whoever was given more keeps it from now on, for as long as `MORE_FOR`.
+    pub fn see(mut self, on: Set<String>, now: i64) {
+        for s in mut self.all.values() {
+            if not on.contains(s.player.uuid) {
+                s.on_since = 0
+                continue
+            }
+            if s.on_since == 0 { s.on_since = now }
+            if not s.given.any() { continue }
+            if now < s.more_until or now - s.on_since >= BACK_FOR { s.more_until = now + MORE_FOR }
+        }
+    }
+
+    /// The marks of the sessions that have ended or changed since this was last asked. Whatever is open for one
+    /// of them has to be closed.
+    pub fn changed(mut self, now: i64) -> List<String> {
+        var out: List<String> = []
+        var gone: List<String> = []
+        for (mark, s) in self.all {
+            if now >= s.until { gone.push(mark.copy()) } else if s.may(now) != s.had { out.push(mark.copy()) }
+        }
+        for mark in out {
+            if let s = mut self.all.find(mark) { s.had = s.may(now) }
+        }
+        for mark in gone {
+            _ = self.all.remove(mark)
+            self.is_behind = true
+            out.push(mark.copy())
+        }
+        return out
+    }
+
+    /// Writes the file again if it's behind. Only this user may read it.
+    pub fn save(mut self, now: i64) ! String {
+        if not self.is_behind and now - self.saved_at < SAVE_EVERY { return }
+        var list: List<String> = []
+        for (mark, s) in self.all {
+            list.push("\{\"mark\":\"{mark}\",\"uuid\":{quoted(s.player.uuid)},\"name\":{quoted(s.player.name)},\"may\":{s.given.told()},\"until\":{s.until},\"more_until\":{s.more_until}\}")
+        }
+        list.sort()
+        // Not tried again at once if it fails, as on a full disk.
+        self.is_behind = false
+        self.saved_at = now
+        try write_private(self.file, "\{\"cookie\":\"{self.cookie}\",\"sessions\":[{list.join(",")}]\}\n")
+    }
+}
+
+fn quoted(s: String) -> String {
+    return "{Json.Str(s.copy())}"
+}
+
+/// Writes a file that only this user may read, whole or not at all.
+pub fn write_private(file: String, text: String) ! String {
+    let part = "{file}.part"
+    // One that's left from a crash would be in the way, and may be anyone's to read.
+    if let err(_) = remove_file(part) {}
+    let f = match create_new(part, 0o600) {
+        ok(f) => f,
+        err(e) => fail "{file} can't be written: {e}",
+    }
+    var why = String()
+    if let err(e) = f.write_parts([(0, text.to_bytes())], true) { why = "{e}" }
+    if let err(e) = f.close() { why = "{e}" }
+    if not why.is_empty() {
+        if let err(_) = remove_file(part) {}
+        fail "{file} can't be written: {why}"
+    }
+    if let err(e) = rename(part, file) { fail "{file} can't be written: {e}" }
+}

@@ -1,0 +1,8 @@
+# tools/pack.calx builds the plugin, and puts the path of the SDK it was given in the place of this one.
+[package]
+name = "sunstone"
+version = "0.1.0"
+allow_unsafe_modules = ["calcite.abi"]
+
+[dependencies]
+calcite = { path = "../../calcite/plugins/sdk" }

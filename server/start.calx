@@ -1,0 +1,110 @@
+/// What a map with a game does before it's ready: it listens from the first moment, gives the page, and says how
+/// far it's come, while a thread of its own finds the textures and reads the world.
+module server.start
+
+import std.fs.{is_file, real_path}
+import std.http.server.{Request, Response, Server}
+import std.panic.{isolate}
+import std.path
+import std.process.{exit}
+import std.time.{Instant}
+import server.front.{Front}
+import server.link.{Link, Stage, Step}
+import server.settings.{Settings}
+import server.textures.{Mojang, fetch_jar, jar_in, version_of}
+
+/// How long to wait before the client jar is looked for again, in seconds, each time longer than the last.
+pub const PAUSES: [u64; 6] = [30, 60, 120, 300, 600, 900]
+
+/// Why there's no client jar.
+pub enum NoJar {
+    /// The game hasn't saved the world yet, so nobody knows which version it is.
+    NotYet
+    /// In words for the owner.
+    Because(String)
+}
+
+/// The client jar to take the textures from: the one the owner named, or Mojang's for the world's version.
+pub fn find_jar(named: String, settings: Settings, folder: String, world: String, shares: mut Sender<f64>) -> String ! NoJar {
+    if not named.is_empty() {
+        if is_file(named) { return named.copy() }
+        fail NoJar.Because("there's no client jar at {named}, which sunstone.toml names under jar")
+    }
+    if not settings.download_textures { fail NoJar.Because(String("download-textures is off in sunstone.toml, so jar has to name a client jar there")) }
+    let version = version_of(world) else fail NoJar.NotYet
+    return match fetch_jar(path.join(folder, "cache"), version, Mojang.real(), mut shares) {
+        ok(file) => file,
+        err(e) => fail NoJar.Because(e),
+    }
+}
+
+/// Serves the page, and says how far it's come, until everything's ready. Ends the program if the game goes
+/// before that.
+pub fn wait_until_ready<T: Send>(server: mut Server, link: mut Link, steps: mut Receiver<Step<T>>, shares: mut Receiver<f64>, web: String) -> T {
+    var front = Front.bare()
+    let web_at = match real_path(web) {
+        ok(at) => at,
+        err(_) => web.copy(),
+    }
+    var ticked = unsafe { Instant.now() }
+    loop {
+        if let Request(req) = server.next_event(250) {
+            if let mine = link.take(mut server, req, 0) { give_page(mut server, mut front, web, web_at, mine) }
+        }
+        link.listen(mut server)
+        while let share = shares.next() { link.reach(Stage.Textures(share)) }
+        while let s = steps.next() {
+            match s {
+                At(stage) => link.reach(stage),
+                Tell(line) => link.tell(line),
+                Done(all) => return all,
+            }
+        }
+        let now = unsafe { Instant.now() }
+        if now.secs_since(ticked) < 0.25 { continue }
+        ticked = now
+        // Nobody has a stream open yet.
+        _ = link.take_closing()
+        if link.tick() {
+            link.close(server.port)
+            exit(0)
+        }
+    }
+}
+
+fn give_page(server: mut Server, front: mut Front, web: String, web_at: String, req: own Request) {
+    if req.method != "GET" and req.method != "HEAD" {
+        server.respond(req, Response.error(405).with_header(String("Allow"), String("GET, HEAD")))
+        return
+    }
+    for part in ["/events", "/tile", "/overview", "/entities", "/preview", "/history", "/assets"] {
+        if req.path == part or req.path.starts_with("{part}/") or req.path.starts_with("{part}.") {
+            server.respond(req, Response.error(503, "The map is still starting.").with_header(String("Retry-After"), String("2")))
+            return
+        }
+    }
+    // A link to a place opens the page as well.
+    var asked = req.copy()
+    if asked.path.starts_with("/at/") {
+        asked.path = String("/")
+        asked.target = String("/")
+        asked.query = String()
+    }
+    front.look(web)
+    let (res, packed) = match isolate(|| front.file(web, web_at, asked)) {
+        ok(r) => r,
+        err(p) => {
+            eprintln("A mistake in the server stopped an answer, at {p.location}: {p.message}.")
+            (Response.error(500), none)
+        },
+    }
+    if let one = packed { front.keep(one) }
+    server.respond(req, res)
+}
+
+/// Whether the client jar has to be fetched first, which an owner should know of.
+pub fn will_fetch(named: String, settings: Settings, folder: String, world: String) -> bool {
+    if not named.is_empty() or not settings.download_textures { return false }
+    let version = version_of(world) else return false
+    return not is_file(jar_in(path.join(folder, "cache"), version))
+}

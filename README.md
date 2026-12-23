@@ -2,9 +2,46 @@
 
 A 3D map of a Minecraft world in the browser, read straight from the world's own files. It makes no second copy of the world, and never writes to it.
 
-This is a demo that runs beside a world folder. It isn't a server plugin yet, so it has no live players.
+This runs beside a world folder, or on a [Calcite](https://github.com/ellipog/calcite) server as a plugin, with the players who are on.
 
-## Running it
+## On a Calcite server
+
+1. Put `sunstone.calcite` in the server's `plugins` folder.
+2. Start the server.
+3. Open the address players join by in a browser, with its port: `http://play.example.com:25565`.
+
+The first start fetches Minecraft's textures from Mojang, about 40 MB. The page says how far it's come, and the console says so if something's in the way.
+
+| | |
+| --- | --- |
+| `/map` | Gives a link that opens the map where you stand and signs you in. It works once, within 5 minutes |
+| `/map signout` | Signs you out everywhere |
+| `plugins/sunstone/sunstone.toml` | The settings, with a line on each. Save the file, and the map takes them in within half a minute |
+
+| Permission | Lets someone | Who has it |
+| --- | --- | --- |
+| `sunstone.map` | Use `/map` | Everyone |
+| `sunstone.see.hidden` | See players others aren't told of, and why they aren't | Operators |
+| `sunstone.see.caves` | See what's under ground. The map can't show that yet | Operators |
+
+**Who's shown:** everyone but those who sneak, are invisible, are in spectator mode, are hidden by another plugin, or stand where the map shows nothing, as in a cave or a closed house. A vanish plugin hides someone through the service `sunstone.hide`, as `tests/calcite/vanish/` does.
+
+**Without HTTPS, anyone on the same network, or on the way between, can read the cookie `/map` gives you**, and see what you may see until you sign out. To have HTTPS, put a web server such as Caddy in front, have it pass on the `Host` it's asked for, and write its address in `calcite.properties` as `plugin-web-url`. That hasn't been tried yet.
+
+**With `require-trusted-plugins=true`**, put `sunstone` in `trusted-plugins`, and this in `plugins/capabilities.toml`, which lets it see which blocks change:
+
+```toml
+[plugins.sunstone]
+grant = ["action_audit"]
+```
+
+**To build `sunstone.calcite`** you need Calx, Bun and a checkout of Calcite. It's for the kind of machine it's built on:
+
+```sh
+calx run --release tools/pack.calx -- ../calcite/plugins/sdk
+```
+
+## On a world folder
 
 You need [Calx](https://calxlang.com), [Bun](https://bun.sh) and Minecraft's client jar for the world's version, which the textures come from.
 
@@ -119,11 +156,12 @@ On the machine:
 ## The parts
 
 - `server/`: reads chunks and serves tiles, in Calx.
+- `plugin/`: the plugin for Calcite, which starts the map's server and tells it of players and blocks, in Calx.
 - `web/`: the page, in TypeScript and WebGL 2, with no libraries. `web/src/walk.ts` is how someone walks, `web/src/looks.ts` the shaders to choose from, and `web/src/rays/` the ray traced one. `bun test` in it tests the walking.
 - `data/blocks.json`: the game's block states, and which sides of each are closed, written from Calcite's own tables by `tools/blocktable/`.
 - `tools/`: measuring, checking and taking pictures.
 - `tests/`: the server's own tests, and those for what's hidden. `tests/preview.calx` is for links with a picture, and `tools/preview_load.calx` measures what they cost everyone else.
-- `docs/contract.md`: what the parts agree on.
+- `docs/contract.md`: what the parts agree on, and `docs/calcite.md` the same for a Calcite server.
 
 ## License
 

@@ -1,0 +1,156 @@
+/// What the owner of a server has chosen, in `sunstone.toml`. It's written the first time with a line on each,
+/// and a mistake in it costs that one setting and never the map.
+module server.settings
+
+import std.fs.{is_file, read_text, write_text}
+import std.path
+import std.toml.{Toml, parse}
+
+pub struct Settings {
+    pub download_textures: bool
+    pub jar: String
+    pub packs: List<String>
+    pub show_nether: bool
+    pub threads: usize
+    pub memory: usize
+    pub show_players: bool
+    pub hide_sneaking: bool
+    pub hide_invisible: bool
+    pub hide_spectators: bool
+    pub history: bool
+    pub history_days: usize
+    pub history_megabytes: usize
+    pub previews: bool
+}
+
+/// The file as it's written the first time.
+pub const FIRST: str = ##"
+# Sunstone's settings. Save this file and the map takes it in within half a minute.
+
+# Fetch Minecraft's textures and players' skins from Mojang. Without it, name a client jar under "jar".
+download-textures = true
+# A client jar of your own, for the version your world is in. Empty means the one Mojang has.
+jar = ""
+# Resource packs or mods' jars whose look goes over the game's, the topmost last: ["packs/faithful.zip"]
+packs = []
+
+# Show the Nether, and any other dimension with a roof. Closed halls there may show too.
+show-nether = false
+# Threads that read the world. More make new places come faster, and leave less for the game.
+threads = 2
+# About how many megabytes the map may use, besides the 30 to 50 it needs for itself.
+memory = 192
+
+# Show who's on. Nobody in a cave or a closed room is shown to visitors, whatever is chosen here.
+show-players = true
+# Leave out those who sneak, who are invisible, and who are in spectator mode.
+hide-sneaking = true
+hide-invisible = true
+hide-spectators = true
+
+# Write down what changes, so that visitors can go back in time.
+history = true
+# How many days of it to keep, and how many megabytes at most.
+history-days = 365
+history-megabytes = 2048
+
+# Pictures of the place in links to the map, as Discord shows them. They need memory = 128 or more with 2 threads, and
+# 160 with 4.
+previews = true
+
+"##
+
+impl Settings {
+    pub fn new() -> Settings {
+        return Settings {
+            download_textures: true, jar: String(), packs: [], show_nether: false, threads: 2, memory: 192, show_players: true, hide_sneaking: true, hide_invisible: true,
+            hide_spectators: true, history: true, history_days: 365, history_megabytes: 2048, previews: true,
+        }
+    }
+
+    /// The settings in `text`, and what's wrong with them in words for the owner. What can't be read is as it
+    /// would be without it, but a reason to hide someone counts as on if there's any doubt.
+    pub fn read(text: String) -> (Settings, List<String>) {
+        var s = Settings.new()
+        var wrong: List<String> = []
+        let doc = match parse(text) {
+            ok(d) => d,
+            err(e) => {
+                wrong.push("sunstone.toml can't be read, so the map goes by its usual settings: {e}.")
+                return (s, wrong)
+            },
+        }
+        for key in doc.keys() {
+            let v = doc.get(key) ?? Toml.Bool(false)
+            match key {
+                "download-textures" => flag(key, v, mut s.download_textures, mut wrong),
+                "show-nether" => flag(key, v, mut s.show_nether, mut wrong),
+                "show-players" => {
+                    // Whoever wrote something here that can't be read may have wanted them gone.
+                    if v.as_bool() == none { s.show_players = false }
+                    flag(key, v, mut s.show_players, mut wrong)
+                },
+                "hide-sneaking" => flag(key, v, mut s.hide_sneaking, mut wrong),
+                "hide-invisible" => flag(key, v, mut s.hide_invisible, mut wrong),
+                "hide-spectators" => flag(key, v, mut s.hide_spectators, mut wrong),
+                "history" => flag(key, v, mut s.history, mut wrong),
+                "previews" => flag(key, v, mut s.previews, mut wrong),
+                "threads" => number(key, v, 1, 64, mut s.threads, mut wrong),
+                "memory" => number(key, v, 16, 1048576, mut s.memory, mut wrong),
+                "history-days" => number(key, v, 1, 36500, mut s.history_days, mut wrong),
+                "history-megabytes" => number(key, v, 1, 1048576, mut s.history_megabytes, mut wrong),
+                "jar" => {
+                    if let text_of = v.as_str() { s.jar = text_of } else { wrong.push("jar in sunstone.toml must be a path in quotes.") }
+                },
+                "packs" => {
+                    var all: List<String> = []
+                    var fine = v.kind() == "an array"
+                    for i in 0..v.len() {
+                        if let p = (v.at(i) ?? Toml.Bool(false)).as_str() { all.push(p) } else { fine = false }
+                    }
+                    if fine { s.packs = all } else { wrong.push("packs in sunstone.toml must be a list of paths, as [\"packs/one.zip\"].") }
+                },
+                _ => wrong.push("sunstone.toml has {key}, which isn't a setting."),
+            }
+        }
+        return (s, wrong)
+    }
+
+    /// Whether going from these to `other` takes a new start. What doesn't is only about who's shown.
+    pub fn needs_start(self, other: Settings) -> bool {
+        var same = other.copy()
+        same.show_players = self.show_players
+        same.hide_sneaking = self.hide_sneaking
+        same.hide_invisible = self.hide_invisible
+        same.hide_spectators = self.hide_spectators
+        return same != self
+    }
+}
+
+fn flag(key: String, v: Toml, to: mut bool, wrong: mut List<String>) {
+    if let b = v.as_bool() { to = b } else { wrong.push("{key} in sunstone.toml must be true or false.") }
+}
+
+fn number(key: String, v: Toml, least: i64, most: i64, to: mut usize, wrong: mut List<String>) {
+    if let n = v.as_i64() {
+        if n >= least and n <= most {
+            to = usize.wrap(n)
+            return
+        }
+    }
+    wrong.push("{key} in sunstone.toml must be a whole number from {least} to {most}.")
+}
+
+/// The text of `sunstone.toml` in `folder`, which is written first if it isn't there.
+pub fn settings_text(folder: String) -> String {
+    let file = path.join(folder, "sunstone.toml")
+    if not is_file(file) {
+        // A folder that can't be written to is told of elsewhere, and the map goes by the usual ones.
+        if let err(_) = write_text(file, FIRST) {}
+        return String(FIRST)
+    }
+    return match read_text(file) {
+        ok(t) => t ?? String(),
+        err(_) => String(FIRST),
+    }
+}

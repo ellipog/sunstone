@@ -1,0 +1,71 @@
+// Stands in for the map's server and writes down what the plugin says of blocks that change, for the `burst` part of
+// live.calx. It takes the same arguments, listens on a free port, writes the same run.json, and answers as the real one
+// does. In its folder, `changes.txt` has a line for each body: its kind, its dimension, how many changes it has or how
+// many were lost, how many bytes it is, and the time in milliseconds when it came. `blocks.txt` has how many blocks ended
+// up as each state, going by the changes alone, and how many changes didn't fit what was there before.
+// `hello.txt` has each `/link/hello`.
+//
+// With a file called `deaf` in the folder it answers 503, and with one called `slow` it takes 300 ms for each answer.
+module tests.calcite.recorder
+
+import std.bytes.{i32_le, u32_le, u64_le}
+import std.env.{args}
+import std.fs.{append_text, exists, read_text, write_text}
+import std.http.server.{Response, Server}
+import std.path
+import std.process.{current_exe}
+import std.thread
+import std.time.{Timestamp}
+import server.link.{own_pid}
+
+fn main() ! Error {
+    let a = args()
+    let folder = a[2].copy()
+    var server = try Server.listen(0)
+    server.log = false
+    server.max_body = 1 << 24
+    let version = ((try read_text(path.join(path.parent_dir(current_exe()) ?? ".", "version"))) ?? "").trim()
+    try write_text(path.join(folder, "run.json"), "\{\"port\":{server.port},\"pid\":{own_pid()},\"version\":\"{version}\"\}")
+    var lines: List<String> = []
+    var blocks = Map<(i32, i32, i32), u32>()
+    var odd: usize = 0
+    loop {
+        // The real one ends too when it hasn't heard the game for a minute.
+        let req = server.next(60000) else return
+        if req.path == "/link/hello" { try append_text(path.join(folder, "hello.txt"), "{req.text() ?? ""}\n") }
+        if req.path != "/link/changes" {
+            server.respond(req, Response.json("\{\"viewers\":0\}"))
+            continue
+        }
+        if exists(path.join(folder, "slow")) { unsafe { thread.sleep(300000000) } }
+        if exists(path.join(folder, "deaf")) {
+            server.respond(req, Response.error(503))
+            continue
+        }
+        let b = req.body.copy()
+        let at = 2 + usize(b[1])
+        let name = String.from_utf8(b[2..at].copy()) ?? "?"
+        let now = unsafe { Timestamp.now() }.unix_ms
+        if b[0] == 2 {
+            lines.push("lost {name} {u64_le(b, at + 8)} {b.len()} {now}")
+        } else {
+            let count = usize(u32_le(b, at + 8))
+            assert(b.len() == at + 12 + count * 20, "a body of {b.len()} bytes says it has {count} changes")
+            for k in 0..count {
+                let r = at + 12 + k * 20
+                let place = (i32_le(b, r), i32_le(b, r + 4), i32_le(b, r + 8))
+                if let was = blocks.get(place) { if was != u32_le(b, r + 12) { odd += 1 } }
+                blocks.insert(place, u32_le(b, r + 16))
+            }
+            lines.push("changes {name} {count} {b.len()} {now}")
+        }
+        server.respond(req, Response.json("\{\"viewers\":0\}"))
+        var states = SortedMap<u32, usize>()
+        for (_, s) in blocks { states.insert(s, (states.get(s) ?? 0) + 1) }
+        var all: List<String> = ["odd {odd}"]
+        for (s, n) in states { all.push("{s} {n}") }
+        try write_text(path.join(folder, "blocks.txt"), all.join("\n"))
+        try write_text(path.join(folder, "changes.txt"), lines.join("\n"))
+    }
+}
+

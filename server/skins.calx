@@ -1,0 +1,152 @@
+/// Players' own skins, fetched from Mojang when someone who has been told of a player asks for theirs, and kept.
+///
+/// Whether someone may have one is decided before this is asked. What was fetched for those who may see hidden
+/// players is kept apart, in memory alone: if it were at hand for everyone, how fast a skin comes would say that
+/// its player had been on, hidden.
+module server.skins
+
+import std.bytes.{u32_be}
+import std.fs.{is_file, make_dir_all, read, rename, write}
+import std.http.{Request as Fetch, get}
+import std.net.{Waker}
+import std.path
+import server.people.{is_picture}
+
+/// Where skins come from, and nowhere else.
+const HOME: str = "https://textures.minecraft.net/texture/"
+/// The most bytes a skin may have. One is 64 × 64 pixels, so it's a few thousand at most.
+const LARGEST: usize = 65536
+/// How long a skin may take to come, in milliseconds, how many are fetched at once, and how many may wait.
+const WAIT: u32 = 10000
+const AT_ONCE: usize = 4
+const LINE: usize = 1000
+/// How many are kept in memory for each crowd, and for how long one that couldn't be had isn't tried again.
+const KEPT: usize = 500
+const AGAIN: i64 = 300000
+
+struct Coming {
+    picture: String
+    trusted: bool
+    fetch: Fetch
+}
+
+pub struct Skins {
+    // Where they're kept on disk, or empty for nowhere.
+    folder: String
+    anyone: Map<String, List<u8>>
+    trusted: Map<String, List<u8>>
+    failed: Map<(String, bool), i64>
+    line: Deque<(String, bool)>
+    coming: List<Coming>
+    // Where they come from, which only a test changes.
+    home: String
+}
+
+/// What became of a skin that was asked for.
+pub enum Skin {
+    Here(List<u8>)
+    /// It's on its way. `take` says when it's come.
+    Coming
+    /// It can't be had for now.
+    Missing
+}
+
+impl Skins {
+    pub fn new(folder: String, home: String = HOME) -> Skins {
+        return Skins { folder: folder.copy(), anyone: Map(), trusted: Map(), failed: Map(), line: Deque(), coming: [], home: home.copy() }
+    }
+
+    pub fn ask(mut self, picture: String, trusted: bool, now: i64) -> Skin {
+        if not is_picture(picture) { return Skin.Missing }
+        if trusted {
+            if let bytes = self.trusted.find(picture) { return Skin.Here(bytes.copy()) }
+        } else if let bytes = self.anyone.find(picture) {
+            return Skin.Here(bytes.copy())
+        }
+        if not trusted and not self.folder.is_empty() {
+            let file = path.join(self.folder, "{picture}.png")
+            if is_file(file) {
+                if let ok(bytes) = read(file) {
+                    if is_skin(bytes) {
+                        self.keep(picture, false, bytes)
+                        return Skin.Here(bytes)
+                    }
+                }
+            }
+        }
+        if let at = self.failed.get((picture.copy(), trusted)) {
+            if now - at < AGAIN { return Skin.Missing }
+            _ = self.failed.remove((picture.copy(), trusted))
+        }
+        if self.coming.any(|c| c.picture == picture and c.trusted == trusted) { return Skin.Coming }
+        for (p, t) in self.line {
+            if p == picture and t == trusted { return Skin.Coming }
+        }
+        if self.line.len() >= LINE { return Skin.Missing }
+        self.line.push_last((picture.copy(), trusted))
+        return Skin.Coming
+    }
+
+    fn keep(mut self, picture: String, trusted: bool, bytes: List<u8>) {
+        if trusted {
+            if self.trusted.len() >= KEPT { self.trusted.clear() }
+            self.trusted.insert(picture.copy(), bytes.copy())
+        } else {
+            if self.anyone.len() >= KEPT { self.anyone.clear() }
+            self.anyone.insert(picture.copy(), bytes.copy())
+        }
+    }
+
+    /// Starts what's next in line, and gives those that have come, or have turned out not to. Each has its picture,
+    /// which crowd it's for, and its bytes, which are empty for one that can't be had.
+    pub fn take(mut self, waker: Waker, now: i64) -> List<(String, bool, List<u8>)> {
+        var out: List<(String, bool, List<u8>)> = []
+        var i: usize = 0
+        while i < self.coming.len() {
+            if not self.coming[i].fetch.done() {
+                i += 1
+                continue
+            }
+            var c = self.coming.remove(i)
+            var bytes: List<u8> = []
+            if let ok(res) = c.fetch.wait() {
+                if res.status == 200 and is_skin(res.body) { bytes = res.body.copy() }
+            }
+            if bytes.is_empty() {
+                if self.failed.len() >= LINE { self.failed.clear() }
+                self.failed.insert((c.picture.copy(), c.trusted), now)
+            } else {
+                self.keep(c.picture, c.trusted, bytes)
+                if not c.trusted { self.write_down(c.picture, bytes) }
+            }
+            out.push((c.picture.copy(), c.trusted, bytes))
+        }
+        while self.coming.len() < AT_ONCE {
+            let (picture, trusted) = self.line.pop_first() else break
+            // Made of what's been checked to be plain hex, and never followed anywhere else.
+            let fetch = get("{self.home}{picture}", [], WAIT, LARGEST, redirects: 0)
+            fetch.wake_on(waker)
+            self.coming.push(Coming { picture: picture, trusted: trusted, fetch: fetch })
+        }
+        return out
+    }
+
+    // A skin that can't be written is fetched again after the next start, and that's all.
+    fn write_down(self, picture: String, bytes: List<u8>) {
+        if self.folder.is_empty() { return }
+        let part = path.join(self.folder, "{picture}.part")
+        if let err(_) = make_dir_all(self.folder) { return }
+        if let err(_) = write(part, bytes) { return }
+        if let err(_) = rename(part, path.join(self.folder, "{picture}.png")) {}
+    }
+}
+
+/// Whether these bytes are a PNG as large as a skin, and no more than that.
+pub fn is_skin(b: List<u8>) -> bool {
+    if b.len() < 57 or b.len() > LARGEST { return false }
+    for (i, v) in [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52].enumerate() {
+        if b[i] != v { return false }
+    }
+    let (wide, high) = (u32_be(b, 16), u32_be(b, 20))
+    return wide == 64 and (high == 64 or high == 32)
+}

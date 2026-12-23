@@ -1,0 +1,208 @@
+/// Starting the map's server, finding it again, and telling whether it's still there. Nothing here knows of the
+/// game: it's all files and processes. It's the only part of the plugin with `unsafe` in it, for the clock and two calls of
+/// the system's that Calx doesn't have.
+import std.bytes.{hex}
+import std.c.{CLibrary}
+import std.crypto.{random_bytes}
+import std.env.{args, os}
+import std.fs.{create_new, is_file, make_dir_all, metadata, read_part, read_text, real_path, remove_file, rename, write_text}
+import std.json.{Json, parse}
+import std.path
+import std.process.{Command, Process, Stdio, attach}
+import std.time.{Instant, Timestamp}
+import unpack.{FOLDER, program}
+
+/// How long to wait before the map's server is started again, in milliseconds, each time longer than the last.
+pub const PAUSES: [i64; 6] = [0, 2000, 5000, 15000, 30000, 60000]
+/// How long it has to have run for the next stop to count as the first, in milliseconds.
+pub const STEADY: i64 = 60000
+/// How long the log may get before it's put aside as the map's server starts, in bytes.
+const LOG_MOST: u64 = 4194304
+
+/// The map's server, as `run.json` tells of it.
+pub struct Running {
+    pub pid: i64
+    pub port: i32
+    pub version: String
+}
+
+pub fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+/// The game's own process ID, which Calx has no call for yet.
+pub fn own_pid() -> i64 {
+    let (library, symbol) = match os() {
+        "windows" => ("kernel32.dll", "GetCurrentProcessId"),
+        "macos" => ("libSystem.dylib", "getpid"),
+        _ => ("libc.so.6", "getpid"),
+    }
+    let ok(c) = unsafe { CLibrary.open(String(library)) } else return 0
+    var pid: u32 = 0
+    if c.has(String(symbol)) {
+        let ask = unsafe { c.symbol(String(symbol)).to_fn<extern "C" fn() -> u32>() }
+        pid = unsafe { ask() }
+    }
+    unsafe { c.close() }
+    return i64(pid)
+}
+
+/// Lets the system forget a server that has ended, which it keeps a record of until whoever started it asks.
+pub fn let_go(pid: i64) {
+    if os() == "windows" or pid <= 1 { return }
+    let ok(c) = unsafe { CLibrary.open(String(if os() == "macos" { "libSystem.dylib" } else { "libc.so.6" })) } else return
+    if c.has("waitpid") {
+        let wait = unsafe { c.symbol("waitpid").to_fn<extern "C" fn(i32, *i32, i32) -> i32>() }
+        var status: List<i32> = [0]
+        // 1 is WNOHANG: it never waits.
+        _ = unsafe { wait(i32.wrap(pid), status.as_mut_ptr(), 1) }
+    }
+    unsafe { c.close() }
+}
+
+/// The folder of the world the game runs, from its options and its settings.
+pub fn world_folder() -> String {
+    var name = String("world")
+    if let ok(some(text)) = read_text("server.properties") {
+        // The rest of the file is the owner's own, and some of it's secret, so nothing else in it is looked at.
+        for line in text.lines() {
+            if line.starts_with("level-name=") { name = line[11..].trim() }
+        }
+    }
+    var universe = String(".")
+    let all = args()
+    for i in 0..all.len() {
+        for (option, is_world) in [("--world", true), ("--universe", false)] {
+            var value = String()
+            if all[i] == option and i + 1 < all.len() { value = all[i + 1].copy() } else if all[i].starts_with("{option}=") { value = all[i][option.len() + 1..].copy() }
+            if value.is_empty() { continue }
+            if is_world { name = value } else { universe = value }
+        }
+    }
+    if name.is_empty() { name = "world" }
+    return if universe == "." { name } else { path.join(universe, name) }
+}
+
+// Whether what a file tells of belongs to this folder. A copy of a server's folder has the original's files in it, and that
+// one's map is none of its business.
+fn is_here(j: Json) -> bool {
+    let said = (j.get("folder") ?? Json.Null).as_str() else return true
+    let ok(here) = real_path(FOLDER) else return false
+    return said == here
+}
+
+/// The server `run.json` tells of, if there's one.
+pub fn running() -> Running? {
+    let ok(some(text)) = read_text(path.join(FOLDER, "run.json")) else return none
+    let ok(j) = parse(text) else return none
+    let pid = (j.get("pid") ?? Json.Null).as_i64() else return none
+    let port = (j.get("port") ?? Json.Null).as_i64() else return none
+    if pid <= 1 or port < 1 or port > 65535 or not is_here(j) { return none }
+    return some(Running { pid: pid, port: i32.wrap(port), version: (j.get("version") ?? Json.Null).as_str() ?? String() })
+}
+
+/// Whether a process is still there.
+pub fn is_alive(pid: i64) -> bool {
+    if pid <= 1 or pid > i64(u32.MAX) { return false }
+    let p = attach(u32.wrap(pid)) else return false
+    return p.running()
+}
+
+/// Ends a map's server. It's only ever one that `run.json` or `start.json` tells of, and that began before they were
+/// written: a process ID can be used again by another program.
+pub fn end(pid: i64) {
+    let p = attach(u32.wrap(pid)) else return
+    if not is_of(p, "run.json", i64.MAX) and not is_of(p, STARTED, i64.MAX) { return }
+    if os() == "windows" { if let err(_) = p.kill() {} } else if let err(_) = p.signal(15) {}
+}
+
+/// The key the map's server takes requests with, or nothing before there's one.
+pub fn key() -> String {
+    if let ok(some(text)) = read_text(path.join(FOLDER, "link.key")) { return text.trim() }
+    return String()
+}
+
+/// Starts the map's server from `app` for the world in `world`, with a new key, and gives its process ID.
+pub fn start(app: String, world: String) -> i64 ! String {
+    if let err(e) = make_dir_all(FOLDER) { fail "{FOLDER} can't be made: {e}" }
+    let key_file = path.join(FOLDER, "link.key")
+    if let err(_) = remove_file(path.join(FOLDER, "run.json")) {}
+    if let err(_) = remove_file(key_file) {}
+    // From the moment it's made, only this user may read it.
+    let f = match create_new(key_file, 0o600) {
+        ok(f) => f,
+        err(e) => fail "{key_file} can't be written: {e}",
+    }
+    var why = String()
+    if let err(e) = f.write_parts([(0, "{hex(random_bytes(32))}\n".to_bytes())], false) { why = "{e}" }
+    if let err(e) = f.close() { why = "{e}" }
+    if not why.is_empty() { fail "{key_file} can't be written: {why}" }
+    let log = path.join(FOLDER, "log.txt")
+    if let ok(m) = metadata(log) {
+        if m.size > LOG_MOST { if let err(_) = rename(log, path.join(FOLDER, "log-before.txt")) {} }
+    }
+    return match Command.new("./{path.join(app, program())}").args([world.copy(), "--linked", FOLDER]).stdin(Stdio.Null).stdout(Stdio.Append(log)).stderr(Stdio.Stdout).outlives_this().spawn() {
+        ok(child) => {
+            let here = if let ok(at) = real_path(FOLDER) { at } else { String() }
+            if let err(_) = write_text(path.join(FOLDER, STARTED), "\{\"pid\":{child.id()},\"folder\":{Json.Str(here)}\}\n") {}
+            i64(child.id())
+        },
+        err(e) => fail "{e}",
+    }
+}
+
+/// The last thing the map's server said, for when it has stopped.
+pub fn last_words() -> String {
+    let log = path.join(FOLDER, "log.txt")
+    let ok(m) = metadata(log) else return String()
+    let ok(bytes) = read_part(log, if m.size > 2000 { m.size - 2000 } else { 0 }, 2000) else return String()
+    var last = String()
+    for line in (String.from_utf8(bytes) ?? String()).lines() { if not line.trim().is_empty() { last = line.trim() } }
+    return last
+}
+
+/// The owner's settings as they're written, or nothing before the map's server has written them.
+pub fn settings() -> String {
+    if let ok(some(text)) = read_text(path.join(FOLDER, "sunstone.toml")) { return text }
+    return String()
+}
+
+/// Whether the game has saved the world at least once.
+pub fn has_world(world: String) -> bool {
+    return is_file(path.join(world, "level.dat"))
+}
+
+/// How long something takes, for what mustn't take a whole tick.
+pub struct Stopwatch {
+    begun: Instant
+}
+
+impl Stopwatch {
+    pub fn start() -> Stopwatch {
+        return Stopwatch { begun: unsafe { Instant.now() } }
+    }
+
+    /// Nanoseconds since it was started.
+    pub fn gone(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.begun)
+    }
+}
+
+const STARTED: str = "start.json"
+
+/// Whether a process began no later than a file was written, and so is the one the file tells of.
+fn is_of(p: Process, file: String, before: i64) -> bool {
+    let ok(m) = metadata(path.join(FOLDER, file)) else return false
+    let begun = p.started().unix_ms
+    return begun <= m.modified.unix_ms + 3000 and m.modified.unix_ms - begun <= before
+}
+
+/// The process ID of a server that was started a moment ago and hasn't said where it listens yet, or 0.
+pub fn starting() -> i64 {
+    let ok(some(text)) = read_text(path.join(FOLDER, STARTED)) else return 0
+    let ok(j) = parse(text) else return 0
+    let pid = (j.get("pid") ?? Json.Null).as_i64() ?? 0
+    if pid <= 1 or pid > i64(u32.MAX) or not is_here(j) { return 0 }
+    let p = attach(u32.wrap(pid)) else return 0
+    return if p.running() and is_of(p, STARTED, 10000) { pid } else { 0 }
+}

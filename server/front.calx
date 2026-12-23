@@ -3,8 +3,8 @@
 /// kept for good. So may the page's own files, which the page names with their version.
 module server.front
 
-import std.fs.{metadata, read}
-import std.http.server.{Request, Response}
+import std.fs.{metadata, read, real_path, separator}
+import std.http.server.{Request, Response, from_dir}
 import std.path
 import std.zlib.{Format, compress}
 import server.paintbox.{Paintbox}
@@ -25,8 +25,8 @@ pub struct Front {
     models: Lasting
     // What mobs are drawn with, a second or two after the start.
     outfits: List<Lasting>
-    /// What pictures drawn here are painted with.
-    pub paints: Shared<Paintbox>
+    /// What pictures drawn here are painted with. Only one that's `bare` has none.
+    pub paints: Shared<Paintbox>?
     // The page's files packed, by their marks.
     packed: Map<u64, List<u8>>
     // What tells this build of the page from another, and the times and sizes of the files it was made from.
@@ -49,8 +49,14 @@ impl Front {
         return Front {
             tables: lasting("blocks", "bin", "application/octet-stream", r.tables), pixels: lasting("textures", "bin", "application/octet-stream", r.pixels),
             moving: lasting("moving", "bin", "application/octet-stream", r.moving),
-            models: lasting("models", "json", "application/json", r.models), outfits: [], paints: Shared(Paintbox.new(r)), packed: Map(), version: String(), stamps: [(0, 0); 4],
+            models: lasting("models", "json", "application/json", r.models), outfits: [], paints: some(Shared(Paintbox.new(r))), packed: Map(), version: String(), stamps: [(0, 0); 4],
         }
+    }
+
+    /// One that has the page alone, for as long as there's nothing to draw with.
+    pub fn bare() -> Front {
+        let nothing = Lasting { path: String(), kind: "", body: [] }
+        return Front { tables: nothing.copy(), pixels: nothing.copy(), moving: nothing.copy(), models: nothing, outfits: [], paints: none, packed: Map(), version: String(), stamps: [(0, 0); 4] }
     }
 
     /// Takes in what mobs are drawn with, both packed with gzip.
@@ -93,6 +99,24 @@ impl Front {
         self.packed.insert(made.0, made.1.copy())
     }
 
+    /// A file of the page, from the folder `web`, which is really at `web_at`. Folders aren't listed, and nothing
+    /// hidden is given.
+    pub fn file(self, web: String, web_at: String, req: Request) -> (Response, (u64, List<u8>)?) {
+        let parts = req.path.split("/")
+        for (i, p) in parts.enumerate() {
+            if p.starts_with(".") or (p.is_empty() and i > 0 and req.path != "/") { return (Response.error(404), none) }
+        }
+        // A link may not lead out of the folder.
+        if let ok(at) = real_path("{web}{req.path}") {
+            if at != web_at and not at.starts_with("{web_at}{separator()}") { return (Response.error(404), none) }
+        } else {
+            return (Response.error(404), none)
+        }
+        let res = from_dir(web, req)
+        if res.status != 200 or res.body.is_empty() { return (res, none) }
+        return self.page(req, res)
+    }
+
     /// One of the page's files, given as `res`, packed and with its version, and the packed file for `keep`
     /// if it's new. It changes nothing by itself, so it can be stopped halfway.
     pub fn page(self, req: Request, res: own Response) -> (Response, (u64, List<u8>)?) {
@@ -115,7 +139,7 @@ impl Front {
             if given.contains(tag) { out.status = 304 }
         }
         out = out.with_header(String("Cache-Control"), cache).with_header(String("ETag"), tag).with_header(String("X-Content-Type-Options"), String("nosniff"))
-        if is_page {
+        if is_page and not self.tables.path.is_empty() {
             // What the page asks for first, whatever it shows, asked for before it's even read.
             let first = [String("/world.json"), self.tables.path.copy()].map(|p| "<{p}>; rel=preload; as=fetch; crossorigin")
             out = out.with_header(String("Link"), "{first[0]}, {first[1]}, <{self.pixels.path}>; rel=preload; as=fetch; crossorigin; fetchpriority=low")
