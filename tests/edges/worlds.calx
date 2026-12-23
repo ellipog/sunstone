@@ -428,17 +428,11 @@ impl Check {
         self.want(site.ask("/tile/5/5").status == 200, "once it can be read again it answers {site.ask("/tile/5/5").status}")
         try rename(file, "{file}.away")
         unsafe { thread.sleep(2500000000) }
-        // Nobody listens to `/events` here, so the first to ask after a change gets what there was before it. How long
-        // the new one takes would tell of changes under ground.
-        _ = site.ask("/tile/6/6")
-        unsafe { thread.sleep(500000000) }
-        self.want(site.ask("/tile/6/6").status == 204, "once its file is gone a tile answers {site.ask("/tile/6/6").status}")
+        self.want(comes_to(site, "/tile/6/6", 204), "once its file is gone a tile goes on answering {site.ask("/tile/6/6").status}")
         self.want(not site.text("/world.json").contains("[0,0]"), "a region that's gone is still told of")
         try rename("{file}.away", file)
         unsafe { thread.sleep(2500000000) }
-        _ = site.ask("/tile/6/6")
-        unsafe { thread.sleep(500000000) }
-        self.want(site.ask("/tile/6/6").status == 200, "once its file is back a tile answers {site.ask("/tile/6/6").status}")
+        self.want(comes_to(site, "/tile/6/6", 200), "once its file is back a tile goes on answering {site.ask("/tile/6/6").status}")
         // The big ones land in odd places when they're saved to.
         try put(folder, land().square(-32, 0, 2))
         var region = try RegionFile.open("{folder}/r.2147483647.2147483647.mca")
@@ -456,6 +450,16 @@ impl Check {
         try remove_file("{folder}/r.2147483647.2147483647.mca")
         self.done(site)
     }
+}
+
+// Whether a path answers with a status within 3 seconds. Nobody listens to `/events` here, so the first to ask after a change
+// gets what there was before it, and the new one is made behind that. How long that takes would tell of changes under ground.
+fn comes_to(site: Site, path: String, status: i32) -> bool {
+    for _ in 0..30 {
+        if site.ask(path).status == status { return true }
+        unsafe { thread.sleep(100000000) }
+    }
+    return false
 }
 
 // A chunk that's odd in one way, by its number.
