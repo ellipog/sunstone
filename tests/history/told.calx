@@ -1,0 +1,378 @@
+/// What the past tells of what's hidden, by ways that go around the rule: through what stood on a cover, through a hatch
+/// before it was first opened, through what a book leaves out, and through what nobody wrote down. From the project's
+/// folder:
+///
+///     calx test tests/history/told.calx --release
+module tests.history.told
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
+import std.fs.{read, remove_dir_all, temp_dir, write}
+import server.chunk.{Chunk}
+import server.dimensions.{Dimension}
+import server.ledger.{Change, Pages, tidy, tile_key}
+import server.orders.{Errand, Trail, Want}
+import server.past.{Kin, Moment, Near, Turner}
+import server.record.{Record, bind_one, minute_of}
+import server.rewind.{Rewinder}
+import server.states.{States}
+import server.tile.{Volume}
+import std.zlib.{Format, decompress}
+import tests.ground.{GROUND, Sent, SKY, entry, sent, table}
+import tests.history.story.{START, Story, Teller}
+
+const OVER: str = "minecraft:overworld"
+
+// Where the pasts of two worlds that look the same today differ, at the first minute they do, or nothing.
+fn difference(plain: Story, secret: Story, states: States) -> String {
+    var one = Teller.new(plain, states)
+    var two = Teller.new(secret, states)
+    assert(one.now(states) == two.now(states), "they aren't the same now, so this checks nothing")
+    var minutes = plain.minutes()
+    minutes.extend(secret.minutes())
+    minutes.sort()
+    for m in minutes {
+        let (a, b) = (one.at(m, states), two.at(m, states))
+        if a.bytes == b.bytes {
+            if a.parts != b.parts { return "at minute {m - START} a coarser tile or the overview differs, and the tile doesn't" }
+            continue
+        }
+        let (p, q) = (sent(a.bytes, states), sent(b.bytes, states))
+        var all: List<String> = []
+        var (low, high) = (i32.MAX, i32.MIN)
+        for (at, block) in q.blocks {
+            if p.at(at.0, at.1, at.2) == block.0 { continue }
+            all.push("{block.0} at {at}")
+            low = low.min(at.1)
+            high = high.max(at.1)
+        }
+        all.sort()
+        return "at minute {m - START} {all.len()} blocks show only with the secret, from {low} to {high} up: {all[..all.len().min(6)].join(", ")}"
+    }
+    return String()
+}
+
+// A meadow with grass standing on every third place of it. Without the secret there has never been any in the middle.
+fn meadow(on: bool, plant: str) -> Story {
+    var s = Story.new()
+    for z in 4..60 {
+        for x in 4..60 {
+            let is_over = x >= 24 and x < 30 and z >= 24 and z < 30
+            if (x * 7 + z * 5) % 3 == 0 and (on or not is_over) { s.had(x, 64, z, plant) }
+        }
+    }
+    s.wait(30)
+    if on {
+        s.fill((24, 29), (64, 64), (24, 29), "air")
+        s.fill((24, 29), (55, GROUND), (24, 29), "air")
+        s.put(26, 55, 26, "diamond_block")
+        s.wait(25)
+        s.fill((24, 29), (GROUND, GROUND), (24, 29), "grass_block")
+    }
+    s.wait(60)
+    return s
+}
+
+@test
+fn plants_that_stood_on_a_cellar() {
+    let states = table()
+    var all: List<String> = []
+    for plant in ["short_grass", "poppy", "snow layers=1"] {
+        let found = difference(meadow(false, plant), meadow(true, plant), states)
+        if not found.is_empty() { all.push("{plant}: {found}") }
+    }
+    assert(all.is_empty(), "what stood on it tells where a cellar was dug, and when: {all.join("; ")}")
+}
+
+// A house with a floor, walls and a roof, all of it there from the start.
+fn house() -> Story {
+    var s = Story.new()
+    s.had_all((20, 28), (64, 67), (20, 28), "stone_bricks")
+    s.had_all((21, 27), (64, 67), (21, 27), "air")
+    s.had_all((20, 28), (68, 68), (20, 28), "oak_planks")
+    return s
+}
+
+@test
+fn a_hatch_that_was_put_in_before_it_was_first_opened() {
+    let states = table()
+    let shut = "oak_trapdoor half=bottom,open=false"
+    let open = "oak_trapdoor half=bottom,open=true"
+    var s = house()
+    s.wait(30)
+    s.put(24, 68, 24, shut)
+    s.wait(2)
+    s.put(24, 68, 24, open)
+    s.wait(1)
+    s.put(24, 68, 24, shut)
+    s.wait(40)
+    // And then nobody is to know that there ever was one.
+    s.put(24, 68, 24, "oak_planks")
+    s.wait(10)
+    var plain = house()
+    plain.wait(83)
+    let found = difference(plain, s, states)
+    assert(found.is_empty(), "a hatch that's gone shows: {found}")
+}
+
+// What a story's tile looks like at a minute, with its changes as they are, or as a book keeps them.
+fn told(s: Story, minute: u32, in_book: bool, states: States) -> Sent {
+    var near: List<Near> = []
+    for n in s.near(states, 0, 0) {
+        var all: List<Change> = n.all.value.copy()
+        if in_book { tidy(mut all) }
+        near.push(Near { dx: n.dx, dz: n.dz, all: Shared(all), hides: [] })
+    }
+    let chunks = s.world_at(u32.MAX).chunks(states, 0, 0)
+    var v = Volume.new()
+    v.fill(chunks, states, SKY)
+    v.see(states, SKY)
+    var turner = Turner.new(Shared(Kin.new(states)))
+    var moment = s.moment.copy()
+    moment.minute = minute
+    _ = turner.turn(mut v, chunks, near, moment, states)
+    v.look(states)
+    return sent(v.shown.bytes(), states)
+}
+
+@test
+fn a_door_that_is_used_all_day_is_not_open_all_day() {
+    let states = table()
+    var s = house()
+    s.wait(30)
+    // It stands open for a minute, ten times, and the treasure comes and goes while it's shut.
+    for k in 0..10 {
+        s.put(24, 65, 20, "air")
+        s.wait(1)
+        s.put(24, 65, 20, "stone_bricks")
+        s.wait(20)
+        if k == 4 { s.put(24, 64, 24, "diamond_block") }
+        s.wait(20)
+        if k == 4 { s.put(24, 64, 24, "air") }
+        s.wait(19)
+    }
+    let shut_at = START + 30 + 4 * 60 + 30
+    s.fill((20, 28), (64, 68), (20, 28), "air")
+    s.wait(5)
+    assert(not told(s, shut_at, false, states).has("diamond_block"), "it shows before it's in a book as well")
+    assert(not told(s, shut_at, true, states).has("diamond_block"), "once it's in a book, what was behind a shut door shows")
+}
+
+// A shed that stood before anything was written down, with a treasure in it. The roof goes, and then the rest.
+fn old_shed(is_lost: bool, is_known: bool) -> Story {
+    var s = Story.new()
+    s.had_all((20, 24), (64, 67), (20, 24), "bricks")
+    s.had_all((21, 23), (64, 66), (21, 23), "air")
+    s.had(22, 64, 22, "diamond_block")
+    s.wait(600)
+    let from = s.minute
+    s.fill((20, 24), (67, 67), (20, 24), "air")
+    s.wait(5)
+    if is_lost {
+        s.changes.retain(|c| c.1 != from)
+        if is_known { s.moment.losses = [s.minute] }
+    }
+    s.fill((20, 24), (64, 66), (20, 24), "air")
+    s.wait(30)
+    return s
+}
+
+@test
+fn an_old_shed_whose_roof_came_off_unseen() {
+    let states = table()
+    let hidden_at = START + 300
+    assert(not told(old_shed(false, false), hidden_at, false, states).has("diamond_block"))
+    // Only that it went is lost. That it came was never written down, as it was there before.
+    let known = told(old_shed(true, true), hidden_at, false, states).has("diamond_block")
+    let unknown = told(old_shed(true, false), hidden_at, false, states).has("diamond_block")
+    assert(not known and not unknown, "what was in it shows with one thing lost: {known} if that's known, {unknown} if it isn't")
+}
+
+// The record, and what's in it as a tile's past is made.
+
+fn body(time: i64, all: List<(i32, i32, i32, u16, u16)>) -> List<u8> {
+    var b: List<u8> = [1, u8.wrap(OVER.len())]
+    b.extend(OVER.to_bytes())
+    put_i64_le(mut b, time)
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for (x, y, z, before, after) in all {
+        put_i32_le(mut b, x)
+        put_i32_le(mut b, y)
+        put_i32_le(mut b, z)
+        put_u32_le(mut b, u32(before))
+        put_u32_le(mut b, u32(after))
+    }
+    return b
+}
+
+const T: i64 = 1800000000000
+
+// All that's known of the changes in the tile at 0, 0.
+fn all_known(r: Record) -> List<Change> {
+    var out: List<Change> = []
+    let d = r.dimensions.position(|n| n == OVER) else return out
+    let key = tile_key(d, 0, 0)
+    for b in r.books {
+        if not b.value.has(key) { continue }
+        var p = Pages.open(b.value)!
+        out.extend(p.changes(b.value, key)!)
+        p.close()
+    }
+    out.extend(r.recent(key))
+    out.sort_by_key(|c| c.place)
+    return out
+}
+
+@test
+fn what_a_lamp_did_does_not_tell_how_much_was_dug() {
+    let states = Shared(table())
+    let stone = states.value.of(entry("stone"))
+    let bricks = states.value.of(entry("bricks"))
+    var seen: List<List<Change>> = []
+    for is_dug in [false, true] {
+        let dir = temp_dir()!
+        var r = Record.open(dir, states, 365, 100, T)!
+        // Something that anyone can see comes and goes, and far away under ground somebody digs, or doesn't.
+        for k in 0i64..24 {
+            let time = T + k * 60000
+            _ = r.take(body(time, [(8, 70, 8, if k % 2 == 0 { 0 } else { bricks }, if k % 2 == 0 { bricks } else { 0 })]), 0)
+            if is_dug {
+                var all: List<(i32, i32, i32, u16, u16)> = []
+                for i in 0..3000 { all.push((6400 + i % 64, -40 + i32.wrap(k), 6400 + i / 64, stone, 0)) }
+                _ = r.take(body(time + 1000, all), 0)
+            }
+            // As the keeper does.
+            if let b = r.to_bind() { _ = r.bound(bind_one(b, states.value)) }
+        }
+        seen.push(all_known(r))
+        r.close()
+        remove_dir_all(dir)!
+    }
+    assert(seen[0] == seen[1], "a lamp has {seen[0].len()} changes to show, and {seen[1].len()} if somebody digs far away")
+}
+
+@test
+fn the_last_minute_does_not_tell_that_something_changed() {
+    let states = Shared(table())
+    let stone = states.value.of(entry("stone"))
+    var ends: List<u32> = []
+    for is_dug in [false, true] {
+        let dir = temp_dir()!
+        var r = Record.open(dir, states, 365, 100, T)!
+        _ = r.take(body(T, [(8, 70, 8, 0, stone)]), 0)
+        // Ten minutes later, 4 seconds into the minute, somebody digs up one block deep under ground.
+        let time = T + 600000 + 4000
+        if is_dug { _ = r.take(body(time, [(6400, -40, 6400, stone, 0)]), 0) }
+        ends.push(r.range(time + 1000).1 - minute_of(T))
+        r.close()
+        remove_dir_all(dir)!
+    }
+    assert(ends[0] == ends[1], "/history.json ends at minute {ends[0]}, and at {ends[1]} once somebody has dug up a block")
+}
+
+@test
+fn a_part_of_a_book_that_is_broken_counts_as_lost() {
+    let states = Shared(table())
+    let (bricks, gold) = (states.value.of(entry("bricks")), states.value.of(entry("diamond_block")))
+    let dir = temp_dir()!
+    let day: i64 = 86400000
+    var r = Record.open(dir, states, 365, 100, T)!
+    // A treasure in the open on the first day, a shed around it for the second alone, and none of it left on the third.
+    _ = r.take(body(T, [(22, 64, 22, 0, gold)]), 0)
+    if let b = r.bind_now() { _ = r.bound(bind_one(b, states.value)) }
+    var walls: List<(i32, i32, i32)> = []
+    for y in 64..68 {
+        for z in 20..25 {
+            for x in 20..25 {
+                if y == 67 or x == 20 or x == 24 or z == 20 or z == 24 { walls.push((x, y, z)) }
+            }
+        }
+    }
+    _ = r.take(body(T + day, walls.map(|w| (w.0, w.1, w.2, 0u16, bricks))), 0)
+    _ = r.take(body(T + day + 7200000, walls.map(|w| (w.0, w.1, w.2, bricks, 0u16))), 0)
+    if let b = r.bind_now() { _ = r.bound(bind_one(b, states.value)) }
+    _ = r.take(body(T + 2 * day, [(22, 64, 22, gold, 0)]), 0)
+    if let b = r.bind_now() { _ = r.bound(bind_one(b, states.value)) }
+    assert(r.books.len() == 3, "{r.books.len()} books")
+
+    let world = Story.new().world_at(u32.MAX).world()
+    var shows: List<bool> = []
+    for is_broken in [false, true] {
+        if is_broken {
+            // One byte of the changes themselves, not of the contents at the end.
+            let file = r.books[1].value.path.copy()
+            var b = read(file)!
+            b[20] = b[20] ^ 255
+            write(file, b)!
+        }
+        let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+        var trails: List<Trail> = []
+        for i in 0..9 { trails.push(Trail { key: tile_key(0, i % 3 - 1, i / 3 - 1), recent: [] }) }
+        let moment = Moment { minute: minute_of(T + day + 3600000), from: r.from, cut: false, started: u32.MAX, losses: r.lost_in(0) }
+        var chunks: List<Shared<Chunk>?> = []
+        for _ in 0..36 { chunks.push(none) }
+        var maker = Rewinder.new(states, Shared(Kin.new(states.value)))
+        let made = maker.make(Errand { id: 1, want: Want.Tile(moment), dimension: d, x: 0, z: 0, chunks: chunks, sifted: none, trails: trails, books: r.books.copy(), parts: [] })
+        shows.push(not made.same and sent(decompress(made.body, Format.Gzip, 1 << 26)!, states.value).has("diamond_block"))
+    }
+    r.close()
+    remove_dir_all(dir)!
+    remove_dir_all(world)!
+    assert(not shows[0], "it shows with the book whole")
+    assert(not shows[1], "with a byte of a book gone wrong, what was in a shed shows, and nothing counts as lost")
+}
+
+// Not a check of a promise: how far off ground level can be where a floor is laid at the edge of a cliff.
+
+@test
+fn a_hollow_at_the_edge_of_a_cliff() {
+    let states = table()
+    let make = |on: bool| {
+        var s = Story.new()
+        s.had_all((0, 63), (GROUND, 82), (0, 40), "stone")
+        s.had_all((-16, 79), (83, 83), (-16, 40), "grass_block")
+        s.had_all((-16, 79), (GROUND, 82), (-16, 40), "stone")
+        // A natural hole at the edge that was there before anything was written down.
+        if on { s.had_all((30, 34), (70, 83), (35, 39), "air") }
+        s.wait(300)
+        // A floor flush with the ground, over it or over nothing.
+        s.fill((28, 36), (83, 83), (33, 40), "oak_planks")
+        s.wait(20)
+        s
+    }
+    let found = difference(make(false), make(true), states)
+    assert(found.is_empty(), "a hollow under a floor shows at a cliff: {found}")
+}
+
+@test
+fn a_tower_that_is_gone_does_not_depend_on_who_asked_before() {
+    let states = table()
+    var s = Story.new()
+    s.wait(20)
+    // Higher than anything there is today.
+    s.fill((30, 30), (64, 150), (30, 30), "bricks")
+    s.wait(20)
+    s.fill((30, 30), (64, 150), (30, 30), "air")
+    s.wait(20)
+    var t = Teller.new(s, states)
+    assert(sent(t.at(START + 30, states).bytes, states).at(30, 150, 30) == "bricks")
+    // An answer is kept for as long as it says it's good, for whoever asks next.
+    let before = t.at(START + 5, states).turned
+    let after = t.at(START + 50, states).turned
+    assert(before.to <= START + 21 and after.from >= START + 41, "before the tower it's good from {before.from} to {before.to}, and after it from {after.from} to {after.to}")
+}
+
+@test
+fn a_block_high_up_that_is_gone_does_not_depend_on_who_asked_before() {
+    let states = table()
+    var s = Story.new()
+    s.wait(20)
+    s.put(30, 150, 30, "bricks")
+    s.wait(20)
+    s.put(30, 150, 30, "air")
+    s.wait(20)
+    var t = Teller.new(s, states)
+    assert(sent(t.at(START + 30, states).bytes, states).at(30, 150, 30) == "bricks")
+    let before = t.at(START + 5, states).turned
+    let after = t.at(START + 50, states).turned
+    assert(before.to <= START + 21 and after.from >= START + 41, "before it's there it's good from {before.from} to {before.to}, and after it from {after.from} to {after.to}")
+}

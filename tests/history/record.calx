@@ -5,11 +5,11 @@
 module tests.history.record
 
 import std.bytes.{put_i32_le, put_i64_le, put_u32_le, put_u64_le}
-import std.fs.{copy, exists, is_file, list, make_dir, metadata, read, read_text, remove_dir, remove_dir_all, remove_file, temp_dir, write, write_text}
+import std.fs.{copy, is_file, list, make_dir, metadata, read, read_text, remove_dir, remove_dir_all, remove_file, temp_dir, write, write_text}
 import std.random.{Random}
-import server.ledger.{Change, Pages, place_in, tile_key}
-import server.record.{Bound, Record, bind_one, leave_gap, minute_of}
-import server.states.{States, load_states, read_states}
+import server.ledger.{Change, FIRST_MARK, Pages, mark_in, place_in, tile_key}
+import server.record.{Bound, Record, bind_one, minute_of}
+import server.states.{States, UNKNOWN, load_states, read_states}
 
 const T: i64 = 1800000000000
 const OVER: str = "minecraft:overworld"
@@ -99,14 +99,15 @@ fn what_comes_again_after_a_crash_is_there_once() {
     for next in [two.copy(), more] {
         var want: List<Change> = []
         for was_written in [false, true] {
-            // It comes in the same minute, or in a later one.
-            for later in [0i64, 1] {
+            // It comes in the same minute, or in a later one, and by then what's there may have been bound.
+            for (later, is_bound) in [(0i64, false), (1, false), (0, true), (1, true)] {
                 let dir = temp_dir()!
                 var r = open(dir, states)
                 _ = r.take(one, 0)
                 if was_written { _ = r.take(two, 0) }
                 r.close()
                 r = open(dir, states)
+                if is_bound { bind_all(mut r, states.value) }
                 var again = next.copy()
                 let time = T + 60000 + later * 60000
                 for i in 0u32..8 { again[21 + usize(i)] = u8.wrap(u64.wrap(time) >> (i * 8)) }
@@ -360,12 +361,13 @@ fn the_oldest_goes_first() {
     r.tidy_up(now + 60000)
     assert(r.books.len() == 11 and r.cut and r.from > begun)
     for h in 1i64..30 { r.tidy_up(now + h * 3700000) }
-    // It's a little over 13 days now, so those of day 9 to 11 are left.
-    assert(r.books.len() == 3, "{r.books.len()} books")
+    // It's a little over 13 days now, so those of day 9 to 11 are left, and that of day 8, as it began less than five whole days
+    // before today.
+    assert(r.books.len() == 4, "{r.books.len()} books")
     let from = r.from
     r.close()
     r = Record.open(dir, states, 5, 100, now)!
-    assert(r.from == from and r.cut and r.books.len() == 3)
+    assert(r.from == from and r.cut and r.books.len() == 4 and r.from % 1440 == 0)
     r.close()
     // By how much there is. The last book always stays.
     var random = Random.new(1)
@@ -380,6 +382,38 @@ fn the_oldest_goes_first() {
         assert(small.size() <= 1 << 20 or small.books.len() == 1, "{small.size()} bytes in {small.books.len()} books")
     }
     small.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn the_first_ten_minutes_are_never_offered() {
+    let states = table()
+    let dir = temp_dir()!
+    let m = minute_of(T)
+    var seen: List<List<(u32, u32)?>> = []
+    for is_busy in [false, true] {
+        var r = open("{dir}/{is_busy}", states)
+        var mine: List<(u32, u32)?> = []
+        for k in 0i64..90 {
+            let now = T + k * 10000
+            // What's written meanwhile makes no difference to what's said.
+            if is_busy { _ = r.take(body(OVER, now, [(1, 64, i32.wrap(k), 0, 1)]), k * 10000) }
+            mine.push(r.offered(now))
+        }
+        assert(mine[0] == none and mine[60] == none)
+        let (from, to) = mine[89] else panic("nothing's offered after a quarter of an hour")
+        assert(from == m + 10 and to >= from, "{from - m} to {to - m}")
+        // It's been kept from the start. What's missing in a save from before what's offered is nobody's loss.
+        assert(r.from == m)
+        assert(r.is_too_early(u32.wrap(T / 1000) + 500) and not r.is_too_early((m + 10) * 60))
+        r.close()
+        // The same after another start.
+        var again = open("{dir}/{is_busy}", states)
+        assert(again.offered(T + 890000) == mine[89])
+        again.close()
+        seen.push(mine)
+    }
+    assert(seen[0] == seen[1], "what's offered tells that something changed")
     remove_dir_all(dir)!
 }
 
@@ -486,20 +520,65 @@ fn a_loss_is_remembered() {
 }
 
 @test
-fn a_time_without_a_history_is_a_loss() {
+fn what_was_found_missing_is_remembered() {
     let states = table()
     let dir = temp_dir()!
-    // Where there's none there's nothing to say.
-    leave_gap("{dir}/none")
-    assert(not exists("{dir}/none"))
     var r = open(dir, states)
+    let m = minute_of(T)
     _ = r.take(body(OVER, T, [(1, 64, 1, 0, 1)]), 0)
+    _ = r.mark(OVER, 5, -1, some(3), m + 60)
+    _ = r.mend(OVER, (2, 64, 1), 14, m + 60)
+    // Another time in the same section, and all of a chunk.
+    _ = r.mark(OVER, 5, -1, some(3), m + 90)
+    _ = r.mark(OVER, 7, -1, none, m + 90)
+    for round in 0..3 {
+        let all = all_of(r, OVER, 1, -1)
+        assert(all.len() == 3 and all.all(|c| c.place >= FIRST_MARK and c.before == UNKNOWN), "{round}: {all}")
+        assert(all.map(|c| (mark_in(c.place), c.minute)) == [((3usize, 3usize, none), m + 90), ((1usize, 3usize, some(3)), m + 60), ((1usize, 3usize, some(3)), m + 90)], "{round}: {all}")
+        assert(all_of(r, OVER, 0, 0)[1] == Change { place: place_in(2, 64, 1), minute: m + 60, before: UNKNOWN, after: 14 })
+        if round == 1 { bind_all(mut r, states.value) }
+        r.close()
+        r = open(dir, states)
+    }
     r.close()
-    leave_gap(dir)
-    for (round, minutes) in [60, 90].enumerate() {
-        r = open(dir, states, T + i64(minutes) * 60000)
-        let d = r.dimensions.position(|name| name == OVER)!
-        assert(r.lost_in(d) == [minute_of(T) + 60], "{round}: {r.lost_in(d)}")
+    remove_dir_all(dir)!
+}
+
+@test
+fn all_that_was_told_is_passed_on_once_after_a_new_start() {
+    let states = table()
+    let dir = temp_dir()!
+    var random = Random.new(4)
+    // What each place is by what was told, and by what's been passed on up to some moment and read from the journals after.
+    var told = Map<(i32, i32, i32), i64>()
+    var sums = Map<(i32, i32, i32), i64>()
+    var kept = Map<(i32, i32, i32), i64>()
+    var kept_at: (u32, u64) = (0, 0)
+    var now = T
+    for round in 0..6 {
+        var r = Record.open(dir, states, 365, 100, now, tells: true)!
+        // From where it was last written down.
+        sums = kept.copy()
+        for m in r.take_moves() { if m.from! >= kept_at { sums.insert(m.at, (sums.get(m.at) ?? 0) + i64(m.is) - i64(m.was)) } }
+        assert(sums == told, "after start {round}")
+        for k in 0..random.range(3, 30) {
+            var all: List<(i32, i32, i32, u32, u32)> = []
+            for _ in 0..random.range(1, 9) {
+                let at = (i32.wrap(random.below(6)), 64, i32.wrap(random.below(6)))
+                let was = told.get(at) ?? 0
+                let is = i64.wrap(random.below(9))
+                all.push((at.0, at.1, at.2, u32.wrap(was), u32.wrap(is)))
+                told.insert(at, is)
+            }
+            _ = r.take(body(OVER, now, all), 0)
+            now += random.range(1000, 40000)
+            for m in r.take_moves() { sums.insert(m.at, (sums.get(m.at) ?? 0) + i64(m.is) - i64(m.was)) }
+            if k % 5 == 2 { r.flush() }
+            if random.chance(0.1) {
+                kept_at = r.flushed()!
+                kept = sums.copy()
+            }
+        }
         r.close()
     }
     remove_dir_all(dir)!

@@ -3,9 +3,11 @@
 ///
 ///     calx run --release tests/history/clock.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [CHANGES]
 ///
-/// WORLD is only read. In a copy of its history, CHANGES blocks deep under every other tile of a field of 8 × 8 have been
-/// dug out and filled again, and in all tiles a few blocks have been put on top. Then each tile is asked for alone, and
-/// all of them in lists, and the times of both kinds are compared.
+/// WORLD is only read. In a copy of its history, CHANGES blocks deep under the three western rows of a field of 8 × 8 tiles
+/// have been dug out and filled again, none of them where anybody sees it, as what's done in an open cave may well take
+/// longer. In all tiles a few blocks have been put high in the air. Then each tile of those rows and
+/// of the three eastern ones is asked for alone, and the times of both are compared. No tile of the one kind has any of the
+/// other beside it, as a tile takes the changes of those around it as well. strain.calx does the same behind other work.
 module tests.history.clock
 
 import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
@@ -17,8 +19,8 @@ import std.random.{Random}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
 import server.record.{Record, bind_one}
-import server.states.{load_states}
-import tests.history.town.{REGIONS, Town, save}
+import server.states.{SOLID, States, load_states}
+import tests.history.town.{Land, REGIONS, Town, save}
 
 fn main() ! Error {
     let a = args()
@@ -37,7 +39,8 @@ fn main() ! Error {
         var all: List<(i32, i32, i32, u32, u32)> = []
         for t in 0..64 {
             let (bx, bz) = ((t % 8 - 4) * 64 + i32.wrap(r.below(64)), (t / 8 - 4) * 64 + i32.wrap(r.below(64)))
-            let y = town.land.top(bx, bz) + 1
+            // High in the air, as over the sea there's no land to put it on, and then only the other tiles would have any.
+            let y = 180
             if town.land.at(bx, y, bz) != 0 or not town.land.is_there(bx, bz) { continue }
             all.push((bx, y, bz, 0, 14))
             town.land.over.insert((bx, y, bz), 14)
@@ -48,11 +51,11 @@ fn main() ! Error {
         var all: List<(i32, i32, i32, u32, u32)> = []
         var again: List<(i32, i32, i32, u32, u32)> = []
         for t in 0..64 {
-            if (t % 8 + t / 8) % 2 != 0 { continue }
-            for _ in 0..2000 {
+            if t % 8 > 2 { continue }
+            for _ in 0..2600 {
                 let at = ((t % 8 - 4) * 64 + i32.wrap(r.below(64)), -50 + i32.wrap(r.below(70)), (t / 8 - 4) * 64 + i32.wrap(r.below(64)))
                 let was = u32(town.land.at(at.0, at.1, at.2))
-                if was == 0 or was == 65535 { continue }
+                if was == 65535 or not is_buried(mut town.land, at, states.value) { continue }
                 all.push((at.0, at.1, at.2, was, 0))
                 again.push((at.0, at.1, at.2, 0, was))
             }
@@ -83,6 +86,14 @@ fn main() ! Error {
     if bad > 0 { exit(1) }
 }
 
+// Whether a place has rock on all sides, so that nobody sees it or what's done to it.
+fn is_buried(land: mut Land, at: (i32, i32, i32), states: States) -> bool {
+    for (x, y, z) in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+        if states.kinds[usize(land.at(at.0 + x, at.1 + y, at.2 + z))] & SOLID == 0 { return false }
+    }
+    return true
+}
+
 fn time_them(url: String, begin: i64, r: mut Random) -> i32 ! Error {
     for _ in 0..200 {
         unsafe { sleep(50000000) }
@@ -90,7 +101,7 @@ fn time_them(url: String, begin: i64, r: mut Random) -> i32 ! Error {
         if let ok(res) = one.wait() { if res.status == 200 { break } }
     }
     var tiles: List<(i32, i32)> = []
-    for z in -4..4 { for x in -4..4 { tiles.push((x, z)) } }
+    for z in -4..4 { for x in [-4, -3, -2, 1, 2, 3] { tiles.push((x, z)) } }
     // Each asked for alone, at many moments, in an order that's different each time. The first time at each it's made.
     var quiet: List<f64> = []
     var dug: List<f64> = []
@@ -106,8 +117,8 @@ fn time_them(url: String, begin: i64, r: mut Random) -> i32 ! Error {
             let res = try one.wait()
             let ms = unsafe { Instant.now() }.secs_since(start) * 1000.0
             if res.status != 200 { continue }
-            if (x + z) & 1 == 0 { dug.push(ms) } else { quiet.push(ms) }
-            if round == 0 { if (x + z) & 1 == 0 { first_dug.push(ms) } else { first_quiet.push(ms) } }
+            if x < 0 { dug.push(ms) } else { quiet.push(ms) }
+            if round == 0 { if x < 0 { first_dug.push(ms) } else { first_quiet.push(ms) } }
         }
     }
     // Later than its step is where the two could be told apart.

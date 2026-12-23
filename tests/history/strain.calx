@@ -1,0 +1,265 @@
+/// Times the past of a region where somebody dug a little under ground, and of one where nobody did. Nobody may be able to
+/// tell which is which, not from a coarser tile either, and not by asking for more at once than the machine can keep up
+/// with. From the project's folder:
+///
+///     calx run --release tests/history/strain.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [THREADS] [EACH] [ROUNDS]
+///
+/// WORLD is only read. In its history EACH blocks were dug out deep under each of the 36 tiles in the middle of a region and
+/// filled again. Nothing of that shows. Unlike in clock.calx no tile of the other region has any of it beside it, as a
+/// tile takes the changes of those around it as well. The two regions change places halfway, so the land isn't what
+/// tells them apart. It wants a machine that isn't busy.
+module tests.history.strain
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
+import std.env.{args}
+import std.fs.{exists, make_dir_all}
+import std.http.{Request, get}
+import std.process.{Child, Command, Stdio, exit}
+import std.random.{Random}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import server.record.{Record, bind_one}
+import server.states.{States, load_states}
+import tests.history.town.{Land, REGIONS}
+
+// The regions that are held against each other, both of them whole.
+const PAIR: [(i32, i32); 2] = [(0, 0), (-1, -1)]
+
+struct Setup {
+    server: String
+    jar: String
+    world: String
+    out: String
+    url: String
+    port: String
+    threads: String
+}
+
+// How long each kind of thing took, over a dug region and over the other.
+struct Times {
+    name: String
+    dug: List<f64>
+    quiet: List<f64>
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER PORT, and may take THREADS, EACH and ROUNDS" }
+    if exists(a[3]) { fail "{a[3]} is there already; name a new folder, as this never overwrites one" }
+    let threads = if a.len() > 5 { a[5].copy() } else { String("4") }
+    let each = usize.parse(if a.len() > 6 { a[6].copy() } else { String("60") }) ?? 60
+    let rounds = i32.parse(if a.len() > 7 { a[7].copy() } else { String("3") }) ?? 3
+    let states = Shared(load_states("data/blocks.json")!)
+    let begin = (unsafe { Timestamp.now() }.unix_ms / 60000 - 300) * 60000
+    let s = Setup { server: a[0].copy(), jar: a[1].copy(), world: a[2].copy(), out: a[3].copy(), url: "http://127.0.0.1:{a[4]}", port: a[4].copy(), threads: threads.copy() }
+    for (i, r) in PAIR.enumerate() { try write_history(s, "{s.out}/history{i}", r, each, begin, states) }
+    var all: List<Times> = []
+    for name in ["the overview", "level 3", "level 2", "level 1", "a near tile", "36 near tiles at once", "all of it at once"] { all.push(Times { name: String(name), dug: [], quiet: [] }) }
+    for k in 0..usize.wrap(rounds) * 2 * all.len() {
+        // Each kind each time from the start, so that nothing is kept from the last.
+        let (round, kind) = (k / all.len(), k % all.len())
+        var child = try start(s, "{s.out}/history{round % 2}")
+        var wrong = String()
+        if let err(e) = time_both(s, kind, round % 2, round / 2 % 2 == 1, begin + 60000, mut all[kind]) { wrong = "{e}" }
+        child.kill()
+        _ = child.wait()
+        if not wrong.is_empty() { fail "{wrong}" }
+    }
+    var bad = 0
+    println("{each} blocks dug under each of 36 tiles, {threads} threads. In milliseconds, over digging and over none:")
+    for t in all {
+        let (p, q) = (middle(t.dug), middle(t.quiet))
+        // Later by a step, more often than not.
+        let tells = p > q * 1.4
+        if tells { bad += 1 }
+        println("  {if tells { "PROBLEM: " } else { "" }}{t.name}: {p:.0} and {q:.0}    {t.dug.map(|m| "{m:.0}").join(" ")} | {t.quiet.map(|m| "{m:.0}").join(" ")}")
+    }
+    bad += try behind(s, begin, usize.wrap(rounds))
+    if bad > 0 { exit(1) }
+}
+
+// A history with nothing in it but digging under one region, and what `show_something` has.
+fn write_history(s: Setup, folder: String, region: (i32, i32), each: usize, begin: i64, states: Shared<States>) ! Error {
+    try make_dir_all(folder)
+    var record = try Record.open(folder, states, 365, 2048, begin)
+    var land = Land.new("{s.world}/{REGIONS}", states)
+    var r = Random.new(5)
+    // As many as a body has room for at a time, one round of them a minute.
+    let a_round = each.min(1500)
+    for round in 0..(each + a_round - 1) / a_round {
+        var out: List<(i32, i32, i32, u16, u16)> = []
+        var back: List<(i32, i32, i32, u16, u16)> = []
+        for tz in 1..7 {
+            for tx in 1..7 {
+                for _ in 0..a_round {
+                    let at = ((region.0 * 8 + tx) * 64 + i32.wrap(r.below(64)), -55 + i32.wrap(r.below(50)), (region.1 * 8 + tz) * 64 + i32.wrap(r.below(64)))
+                    let was = land.at(at.0, at.1, at.2)
+                    if was == 0 or was == 65535 { continue }
+                    out.push((at.0, at.1, at.2, was, 0))
+                    back.push((at.0, at.1, at.2, 0, was))
+                }
+            }
+        }
+        let minute = i64.wrap(round) * 2 + 10
+        _ = record.take(body(begin + minute * 60000, out), 0)
+        _ = record.take(body(begin + (minute + 1) * 60000, back), 0)
+        if let b = record.to_bind() { _ = record.bound(bind_one(b, states.value)) }
+    }
+    try show_something(mut record, mut land, begin)
+    if let b = record.bind_now() { _ = record.bound(bind_one(b, states.value)) }
+    record.close()
+}
+
+fn body(time: i64, all: List<(i32, i32, i32, u16, u16)>) -> List<u8> {
+    let name = "minecraft:overworld"
+    var b: List<u8> = [1, u8.wrap(name.len())]
+    b.extend(name.to_bytes())
+    put_i64_le(mut b, time)
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for (x, y, z, was, is) in all {
+        put_i32_le(mut b, x)
+        put_i32_le(mut b, y)
+        put_i32_le(mut b, z)
+        put_u32_le(mut b, u32(was))
+        put_u32_le(mut b, u32(is))
+    }
+    return b
+}
+
+fn start(s: Setup, history: String) -> Child ! Error {
+    var child = try Command.new(s.server).args([s.world.copy(), "--jar", s.jar.copy(), "--port", s.port.copy(), "--history", history.copy(), "--threads", s.threads.copy(), "--on-demand", "--no-previews"]).stdout(Stdio.Append("{s.out}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    for _ in 0..400 {
+        unsafe { sleep(50000000) }
+        var one = get("{s.url}/history.json", [], 5000, 1 << 20)
+        if let ok(res) = one.wait() { if res.status == 200 { return child } }
+    }
+    child.kill()
+    _ = child.wait()
+    fail "the map didn't start; see {s.out}/server.log"
+}
+
+// What to ask of a region, for each kind: near tiles are the 36 in its middle, and so are the levels'.
+fn paths(region: (i32, i32), kind: usize) -> List<String> {
+    let (x, z) = (region.0 * 8, region.1 * 8)
+    return match kind {
+        0 => ["/overview/0/{region.0}/{region.1}"],
+        1 => ["/tile/0/3/{region.0}/{region.1}"],
+        2 => ["/tile/0/2/{region.0 * 2}/{region.1 * 2}"],
+        3 => ["/tile/0/1/{region.0 * 4 + 1}/{region.1 * 4 + 1}"],
+        4 => ["/tile/0/0/{x + 3}/{z + 3}"],
+        5 => {
+            var out: List<String> = []
+            for dz in 1..7 { for dx in 1..7 { out.push("/tile/0/0/{x + dx}/{z + dz}") } }
+            out
+        },
+        _ => {
+            var out: List<String> = ["/overview/0/{region.0}/{region.1}", "/tile/0/3/{region.0}/{region.1}"]
+            for dz in 0..2 { for dx in 0..2 { out.push("/tile/0/2/{region.0 * 2 + dx}/{region.1 * 2 + dz}") } }
+            for dz in 0..4 { for dx in 0..4 { out.push("/tile/0/1/{region.0 * 4 + dx}/{region.1 * 4 + dz}") } }
+            out
+        },
+    }
+}
+
+// How long until the last of some answers is there.
+fn ask(s: Setup, all: List<String>, at: i64?) -> f64 ! Error {
+    let begun = unsafe { Instant.now() }
+    var out: List<Request> = []
+    for p in all { out.push(get("{s.url}{p}{if let ms = at { "?at={ms}" } else { "" }}", [], 60000, 1 << 26)) }
+    for r in mut out {
+        let res = try r.wait()
+        if res.status != 200 and res.status != 204 { fail "an answer gives {res.status}" }
+    }
+    return unsafe { Instant.now() }.secs_since(begun) * 1000.0
+}
+
+fn time_both(s: Setup, kind: usize, dug: usize, dug_first: bool, at: i64, t: mut Times) ! Error {
+    // Today's first, in both, as anyone's page does, so that none of that has to be made any more.
+    for r in PAIR { _ = try ask(s, paths(r, kind), none) }
+    unsafe { sleep(500000000) }
+    for turn in 0usize..2 {
+        let which = if (turn == 0) == dug_first { dug } else { 1 - dug }
+        let ms = try ask(s, paths(PAIR[which], kind), some(at))
+        if which == dug { t.dug.push(ms) } else { t.quiet.push(ms) }
+        unsafe { sleep(300000000) }
+    }
+}
+
+fn middle(all: List<f64>) -> f64 {
+    var sorted = all.copy()
+    sorted.sort_by(|a, b| a.total_cmp(b))
+    return if sorted.is_empty() { 0.0 } else { sorted[sorted.len() / 2] }
+}
+
+// The two other regions, where something that everyone can see changes in every tile each minute for an hour, long after
+// the digging. Whoever asks for those knows how much work they make.
+const BUSY: [(i32, i32); 2] = [(0, -1), (-1, 0)]
+const BUSY_FROM: i64 = 200
+
+fn show_something(record: mut Record, land: mut Land, begin: i64) ! Error {
+    var spots: List<(i32, i32)> = []
+    for r in BUSY {
+        for t in 0..64 {
+            let (x, z) = ((r.0 * 8 + t % 8) * 64 + 31, (r.1 * 8 + t / 8) * 64 + 33)
+            if land.is_there(x, z) { spots.push((x, z)) }
+        }
+    }
+    if spots.len() != 128 { fail "the regions around the middle aren't whole, so this checks nothing" }
+    for k in 0i64..60 {
+        let (was, is) = if k % 2 == 0 { (0u16, 14u16) } else { (14u16, 0u16) }
+        // Over any tree, and never more than eight times in one place, or a book keeps only the last.
+        _ = record.take(body(begin + (BUSY_FROM + k) * 60000, spots.map(|p| (p.0, 180 + i32.wrap(k / 8), p.1, was, is))), 0)
+    }
+}
+
+// What's asked for first: how many overviews and how many tiles of level 2 and 3, all of them known to take work.
+const LOADS: [(str, i64, i64, i64); 6] = [("nothing", 0, 0, 0), ("a level 2", 0, 1, 0), ("an overview", 1, 0, 0), ("an overview and a level 2", 1, 1, 0), ("a level 3", 0, 0, 1), ("two overviews", 2, 0, 0)]
+// What's asked for after it, of a region that was dug under or of the other: by its number in `paths`.
+const TARGETS: [(str, usize); 3] = [("the overview", 0), ("one of level 1", 3), ("a near tile", 4)]
+
+// Asks for something that's known to take work, and right after it for one thing of a region that was dug under, or of the
+// other. If the first uses up the time there is, the second comes a step late if there's anything left to do for it.
+fn behind(s: Setup, begin: i64, rounds: usize) -> i32 ! Error {
+    var bad: i32 = 0
+    println("The same behind something else that takes work, over digging and over none:")
+    for (what, kind) in TARGETS {
+        for (load, overviews, twos, threes) in LOADS {
+            var t = Times { name: "{what} behind {load}", dug: [], quiet: [] }
+            for k in 0..rounds * 4 {
+                let (dug, which) = (k % 2, k / 2 % 2)
+                var child = try start(s, "{s.out}/history{dug}")
+                var wrong = String()
+                match time_behind(s, PAIR[which], kind, (overviews, twos, threes), begin) {
+                    ok(ms) => { if which == dug { t.dug.push(ms) } else { t.quiet.push(ms) } },
+                    err(e) => wrong = "{e}",
+                }
+                child.kill()
+                _ = child.wait()
+                if not wrong.is_empty() { fail "{wrong}" }
+            }
+            // Every time over digging later than any over none, by more than chance makes of it.
+            let tells = (t.dug.min() ?? 0.0) > (t.quiet.max() ?? 0.0) + 50.0
+            if tells { bad += 1 }
+            println("  {if tells { "PROBLEM: " } else { "" }}{t.name}: {t.dug.map(|m| "{m:.0}").join(" ")} | {t.quiet.map(|m| "{m:.0}").join(" ")}")
+        }
+    }
+    return bad
+}
+
+fn time_behind(s: Setup, region: (i32, i32), kind: usize, load: (i64, i64, i64), begin: i64) -> f64 ! Error {
+    var first: List<String> = []
+    for k in 0..load.0 { first.push("/overview/0/{BUSY[usize.wrap(k)].0}/{BUSY[usize.wrap(k)].1}") }
+    // In the region that no overview is asked of, so that each has tiles of its own to make.
+    for _ in 0..load.1 { first.push("/tile/0/2/{BUSY[1].0 * 2}/{BUSY[1].1 * 2}") }
+    for _ in 0..load.2 { first.push("/tile/0/3/{BUSY[1].0}/{BUSY[1].1}") }
+    if not first.is_empty() { _ = try ask(s, first, none) }
+    _ = try ask(s, paths(region, kind), none)
+    unsafe { sleep(300000000) }
+    var before: List<Request> = []
+    for p in first { before.push(get("{s.url}{p}?at={begin + (BUSY_FROM + 3) * 60000}", [], 60000, 1 << 26)) }
+    // They're all there before the last one is asked for.
+    if not first.is_empty() { unsafe { sleep(10000000) } }
+    let ms = try ask(s, paths(region, kind), some(begin + 60000))
+    for r in mut before { _ = try r.wait() }
+    return ms
+}

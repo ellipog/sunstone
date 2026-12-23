@@ -2,22 +2,30 @@
 /// only passes things on, so how much was dug under ground never shows in how long anybody waits for it.
 module server.keeper
 
+import std.bytes.{i32_le, put_i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.fs.{read, remove_file, write}
 import std.memory.{trim}
 import std.net.{Waker}
+import std.path
 import std.process.{exit}
 import std.signal.{Signal, handle, pending}
 import std.thread.{Task}
 import std.time.{Instant, Timestamp}
 import server.chunk.{Chunk}
-import server.dimensions.{Dimension}
-import server.ledger.{tile_key, tile_of}
+import server.desk.{Answer}
+import server.dimensions.{Dimension, regions_in}
+import server.ledger.{Book, Change, mark_for, tile_key, tile_of}
 import server.levels.{COARSEST, parts_across}
-import server.orders.{Errand, Fetched, Message, OVERVIEW, Sieve, Trail, Want, Wish, Word}
+import server.line.{USUAL, step_for}
+import server.orders.{Errand, Fetched, Mended, Message, OVERVIEW, PART, Printed, Proof, Sieve, Trail, Want, Wish, Word}
 import server.past.{Kin, Moment}
-import server.record.{Binding, Record, bind_one, loss_of, minute_of}
+import server.prints.{Prints, Stamps, Sums}
+import server.prover.{Prover}
+import server.places.{read_body}
+import server.record.{Binding, Move, Record, bind_one, minute_of}
 import server.rewind.{Historian}
-import server.states.{States}
-import server.store.{Store}
+import server.states.{States, UNKNOWN}
+import server.store.{Store, mark_of}
 import server.work.{chunks_of}
 
 /// How often what's new is written, how often it's put on the disk, and how often old books are looked at, in
@@ -38,6 +46,21 @@ const CHECK_AFTER: i64 = 10000
 const CHECKED: usize = 160
 const MANY_ODD: u64 = 40
 const ONE_IN: u64 = 25
+/// How long the past waits at the start for what the game has saved meanwhile to be looked at, before it's said to be there,
+/// in milliseconds. Until that's done, all of it is as it is now.
+const LOOKS_FOR: i64 = 3500
+/// How long after changes were lost the game has surely saved every chunk they were in, in milliseconds.
+const SAVED_BY: i64 = 600000
+/// How often it's said what's new of when tiles last looked otherwise, in milliseconds, and how long after a save they're
+/// looked at. Before that it could be saved again in the same second.
+const PUBLISH_EVERY: i64 = 5000
+const LOOK_AFTER: i64 = 4000
+/// A chunk saved less than so many milliseconds ago may have been saved twice in the same second.
+const TWICE: i64 = 2000
+/// The file in the history's folder that has it while the program doesn't run.
+const AGES: str = "ages"
+/// The file there that has how fast this machine is taken to be.
+const SPEED: str = "speed"
 /// The minute that stands for today, and the one its answers are kept under.
 const NOW: u32 = u32.MAX
 const TODAY: u32 = u32.MAX - 1
@@ -103,17 +126,39 @@ struct Need {
     askers: List<u32>
     // Those that wait for it, and which part it is of each.
     parents: List<(u64, usize)>
+    // What it waits for itself.
+    kids: List<u64>
     // For something coarser, what's come of its parts, and those of today as far as they're known.
     then: Map<usize, Span>
     today: List<Shared<List<u8>>?>
+    // For an overview, today's as a whole, if that's known.
+    whole: Shared<Answer>?
     // What to make it of, once that's all there, and for which minutes.
     parts: List<Shared<List<u8>>?>
     from: u32
     to: u32
     missing: usize
+    // Its place in the line of the visitor who asked first, and who that is. 0 is nobody, as when it's only looked at again.
     order: u64
+    who: u64
+    is_queued: bool
     is_out: bool
     // Something it's made of has changed since it was begun, so it isn't kept.
+    is_old: bool
+}
+
+// What's known of when a tile last looked otherwise: from which minute on it looks as it does now, how many changes there
+// are to go through to make it as it was before, and a mark of what they are.
+struct Age {
+    since: u32
+    load: u32
+    mark: u64
+}
+
+// A look at that which is under way: which tile, when it was begun, and whether it's been overtaken.
+struct Aging {
+    key: u64
+    begun: i64
     is_old: bool
 }
 
@@ -129,6 +174,31 @@ struct Mind {
     // Bodies that came before the record was open.
     early: List<(List<u8>, bool)>
     early_bytes: usize
+    // What the world should be by what was told, how many looks at it are out, and which regions have chunks that have never
+    // been looked at.
+    prints: Prints
+    proofs: List<Proof>
+    looking: usize
+    to_scan: List<(usize, i32, i32)>
+    // The next of those, for the thread that has nothing else to do, and whether it's at one.
+    first_look: Proof?
+    is_scanning: bool
+    // Whether what came of that is still to be written, when the game last said anything, if there's one to hear, and the
+    // chunks whose last save isn't explained, each with a number that grows. `traced` has how far that had come as each
+    // errand that takes changes with it was made.
+    is_scanned: bool
+    heard: i64?
+    odd_chunks: Map<u64, u64>
+    odd_count: u64
+    traced: Map<u32, u64>
+    whole: Map<u16, u64>
+    // Until when what's missing in a dimension may not have been found yet, and whether it's still the start.
+    doubts: Map<usize, i64>
+    is_starting: bool
+    // Chunks where something was missing that couldn't be told, since that was last said. And how many places turned out to be
+    // what they were before their last change, as in a world that was put back from a backup.
+    lost_chunks: Set<(usize, i32, i32)>
+    reverted: u64
     // What a mistake in the server stopped, which isn't tried again until something there changes.
     failed: Set<u64>
     chunks: Store<Chunk>
@@ -140,7 +210,27 @@ struct Mind {
     needs: Map<u64, Need>
     index: Map<(u64, u32), u64>
     next_need: u64
-    queue: PriorityQueue<(u64, u64)>
+    // What can be made now, for each visitor, and whose turn it is.
+    queues: Map<u64, PriorityQueue<(u64, u64)>>
+    turns: Deque<u64>
+    // The age of every tile that has one, by its key as a near tile. Those that will have one from the next time on that it's
+    // said, those where it isn't known yet, and those to be looked at, by when. `due` are the ones that are.
+    ages: Map<u64, Age>
+    fresh: Map<u64, (Age, Shared<Sieve>?)>
+    cold: Set<u64>
+    stale: PriorityQueue<(i64, u64)>
+    due: Set<u64>
+    aging: Map<u32, Aging>
+    aged_at: i64
+    aged_for: i64
+    is_warm: bool
+    has_told_ages: bool
+    published: i64
+    asked_at: i64
+    // How long the last pieces of work took that say how fast this machine is, and how much slower than usual it's taken to be
+    // by them, or 0 before the first.
+    speeds: List<u64>
+    slowness: u64
     // The errands that are out, which need each is for, and what it makes. Two for the same tile are never out at once.
     out: Map<u32, (u64, u64)>
     busy: Set<u64>
@@ -162,6 +252,13 @@ struct Mind {
 impl Task for Keeper {
     fn run(own self) {
         let kin = Shared(Kin.new(self.states.value))
+        let stamps = Shared(Stamps.new(self.states.value, kin.value))
+        let proofs = Receiver<Proof>()
+        var to_prover = proofs.sender()
+        _ = unsafe { Thread.spawn(Prover { proofs: proofs, out: self.back.copy(), states: self.states.copy(), stamps: stamps.copy() }) }
+        let firsts = Receiver<Proof>()
+        var to_scanner = firsts.sender()
+        _ = unsafe { Thread.spawn(Prover { proofs: firsts, out: self.back.copy(), states: self.states.copy(), stamps: stamps.copy() }) }
         let errands = Receiver<Errand>()
         var to_historians = errands.sender()
         for _ in 0..self.threads { _ = unsafe { Thread.spawn(Historian { errands: errands.share(), out: self.back.copy(), states: self.states.copy(), kin: kin.copy() }) } }
@@ -170,12 +267,14 @@ impl Task for Keeper {
         _ = unsafe { Thread.spawn(Binder { jobs: bindings, out: self.back.copy(), states: self.states.copy() }) }
         var out = self.out
         var mind = Mind {
-            record: none, folder: self.folder.copy(), states: self.states.copy(), days: self.days, megabytes: self.megabytes, dimensions: self.dimensions.copy(), started: self.started, knows: true, early: [], early_bytes: 0, failed: Set(),
-            chunks: Store.new(self.room / 8), sifted: Store.new(self.room / 8 * 5), room: self.room, spans: Map(), weight: 0, clock: 0, needs: Map(), index: Map(), next_need: 0, queue: PriorityQueue(), out: Map(), busy: Set(), next_errand: 0, checks: [], is_checked: false, checking: 0, fits: 0, odd: 0, odd_since: u32.MAX,
+            record: none, folder: self.folder.copy(), states: self.states.copy(), days: self.days, megabytes: self.megabytes, dimensions: self.dimensions.copy(), started: self.started, knows: true, early: [], early_bytes: 0, prints: Prints.new(path.join(self.folder, "prints"), self.dimensions.map(|d| d.value.id.copy()), stamps), proofs: [], looking: 0, to_scan: [], first_look: none, is_scanning: false, is_scanned: false, heard: none, odd_chunks: Map(), odd_count: 0, traced: Map(), whole: Map(), doubts: Map(),
+            is_starting: true, lost_chunks: Set(), reverted: 0, failed: Set(),
+            chunks: Store.new(self.room / 8), sifted: Store.new(self.room / 8 * 5), room: self.room, spans: Map(), weight: 0, clock: 0, needs: Map(), index: Map(), next_need: 0, queues: Map(), turns: Deque(), ages: Map(), fresh: Map(), cold: Set(),
+            stale: PriorityQueue(), due: Set(), aging: Map(), aged_at: 0, aged_for: 0, is_warm: false, has_told_ages: false, published: 0, asked_at: -QUIET, speeds: [], slowness: 0, out: Map(), busy: Set(), next_errand: 0, checks: [], is_checked: false, checking: 0, fits: 0, odd: 0, odd_since: u32.MAX,
             threads: self.threads, told: (0, 0), words: [], said: Set(),
         }
         let opened = unsafe { Instant.now() }
-        var (wrote, synced, tidied, tried, asked) = (0i64, 0i64, 0i64, -TRY_AGAIN, 0i64)
+        var (wrote, synced, tidied, tried) = (0i64, 0i64, 0i64, -TRY_AGAIN)
         var is_resting = true
         // A book that couldn't be bound, and when it's tried again.
         var waiting: Binding? = none
@@ -203,7 +302,7 @@ impl Task for Keeper {
             while let o = next {
                 match o {
                     Ask(w) => {
-                        asked = running
+                        mind.asked_at = running
                         is_resting = false
                         mind.ask(w, now)
                     },
@@ -223,7 +322,17 @@ impl Task for Keeper {
                 if many % 64 == 0 { break }
                 next = self.orders.next()
             }
+            mind.look_after(running)
+            for p in mind.proofs { to_prover.send(p.copy()) }
+            mind.proofs.clear()
+            if let p = mind.first_look.take() { to_scanner.send(p) }
             while let e = mind.hand_out() { to_historians.send(e) }
+            while let e = mind.next_age(running) { to_historians.send(e) }
+            // At first as soon as it's all known, which is before there's anything to ask for.
+            if mind.record != none and (running - mind.published >= PUBLISH_EVERY or (not mind.is_warm and mind.stale.is_empty() and mind.aging.is_empty())) {
+                mind.published = running / PUBLISH_EVERY * PUBLISH_EVERY
+                mind.publish()
+            }
             // By then the game has said when it loaded the world, if it says so at all.
             if running >= CHECK_AFTER { mind.plan_checks() }
             if let e = mind.next_check() { to_historians.send(e) }
@@ -233,6 +342,8 @@ impl Task for Keeper {
                     wrote = running
                     r.flush()
                     to_bind = r.to_bind()
+                    // What's in the journals that go has to be in the sums on the disk before they do.
+                    if to_bind != none { if let told = r.flushed() { _ = mind.prints.save(told) } }
                 }
                 if running - synced >= SYNC_EVERY {
                     synced = running
@@ -247,8 +358,8 @@ impl Task for Keeper {
             if running >= bind_at {
                 if let b = waiting.take() { to_binder.send(b) }
             }
-            mind.tell(now)
-            if not is_resting and running - asked >= QUIET {
+            mind.tell(now, running)
+            if not is_resting and running - mind.asked_at >= QUIET {
                 is_resting = true
                 mind.rest()
                 trim()
@@ -266,19 +377,42 @@ impl Task for Keeper {
 
 impl Mind {
     fn open(mut self, now: i64, running: i64) {
-        match Record.open(self.folder, self.states, self.days, self.megabytes, now) {
+        match Record.open(self.folder, self.states, self.days, self.megabytes, now, tells: true) {
             ok(r) => {
-                var mine = r
-                mine.trust(self.knows)
-                for (b, may_be_known) in self.early { _ = mine.take(b, running, may_be_known) }
-                if self.early_bytes > MOST_WAIT {
-                    for d in self.dimensions { _ = mine.take(loss_of(d.value.id, now), running) }
-                }
+                self.record = some(r)
+                self.read_speed()
+                // First what's written of already, and then what the world has become since.
+                self.pass_on(now)
+                self.learn()
+                for d in 0..self.dimensions.len() { self.look_over(d) }
+                let early = self.early.copy()
                 self.early = []
-                self.record = some(mine)
+                for (b, may_be_known) in early { self.changed(b.copy(), may_be_known, running) }
+                // Some of it wasn't even kept.
+                if self.early_bytes > MOST_WAIT { for d in 0..self.dimensions.len() { self.doubts.insert(d, running + SAVED_BY) } }
             },
             err(e) => self.say("The history can't be opened yet, and it's tried again: {e}."),
         }
+    }
+
+    // Goes by how fast this machine was the last time, until several looks at it say otherwise.
+    fn read_speed(mut self) {
+        var last: u64 = 0
+        if let ok(b) = read(path.join(self.folder, SPEED)) { last = u64.parse((String.from_utf8(b) ?? String()).trim()) ?? 0 }
+        if last == 0 or step_for(last * USUAL / 100, 0) != last {
+            if self.slowness != 0 { self.write_speed() }
+            return
+        }
+        self.speeds = [last * USUAL / 100; 5]
+        if last == self.slowness { return }
+        self.slowness = last
+        self.words.push(Word.Speed(last))
+    }
+
+    // Without it, it's found out again.
+    fn write_speed(self) {
+        let file = path.join(self.folder, SPEED)
+        if let err(e) = write(file, "{self.slowness}\n".to_bytes()) { eprintln("{file} can't be written: {e}") }
     }
 
     fn say(mut self, text: String) {
@@ -288,65 +422,311 @@ impl Mind {
     }
 
     // Says from when to when there's a history, when that has changed, and what the owner should know.
-    fn tell(mut self, now: i64) {
+    fn tell(mut self, now: i64, running: i64) {
         var notes: List<String> = []
         if let r = mut self.record {
             notes = r.take_notes()
-            let range = r.range(now)
-            if range != self.told {
-                self.told = range
-                self.words.push(Word.Range(range.0, range.1))
+            if let range = r.offered(now) {
+                if range != self.told and ((not self.is_starting and self.is_warm) or running >= LOOKS_FOR) {
+                    self.told = range
+                    self.words.push(Word.Range(range.0, range.1))
+                }
             }
         }
         for n in notes { self.say(n) }
     }
 
     fn take(mut self, order: own Message, running: i64) {
+        let now = unsafe { Timestamp.now() }.unix_ms
         match order {
             Hello(knows, started) => {
+                let is_back = knows and not self.knows
                 self.knows = knows
                 if started > 0 { self.started = started }
-                if let r = mut self.record { r.trust(knows) }
+                self.prints.started = self.started
+                if is_back and self.record != none { for d in 0..self.dimensions.len() { self.look_over(d) } }
                 if not knows { self.say("The map was made for another version of the game, so it can't tell which blocks change. The history goes on once both are of the same version.") }
                 self.forget_all()
             },
             Changed(b, may_be_known) => self.changed(b, may_be_known, running),
+            Heard(at) => self.heard = some(at),
             Saved(d, rx, rz, chunks) => {
-                var tiles = Set<(i32, i32)>()
-                for i in chunks { tiles.insert(((rx * 32 + i32(i) % 32) >> 2, (rz * 32 + i32(i) / 32) >> 2)) }
-                for (x, z) in tiles { self.outdate(d, x, z) }
+                self.age_chunks(d, rx, rz, chunks, running + LOOK_AFTER)
+                if self.record != none { self.look_at(d, rx, rz, chunks) }
             },
-            Found(d) => self.dimensions.push(d),
+            Found(d) => {
+                self.prints.found(d.value.id)
+                self.dimensions.push(d)
+                let last = self.dimensions.len() - 1
+                if self.record != none { self.look_over(last) }
+            },
+            Printed(p) => self.printed(p, now),
+            Mended(m) => self.mended(m, now),
+            Speed(ns) => {
+                // The one in the middle of the last few, as now and then something else is in the way.
+                self.speeds.push(ns)
+                if self.speeds.len() > 9 { _ = self.speeds.remove(0) }
+                var sorted = self.speeds.copy()
+                sorted.sort()
+                let step = step_for(sorted[sorted.len() / 2], self.slowness)
+                if step == self.slowness { return }
+                self.slowness = step
+                self.words.push(Word.Speed(step))
+                if self.record != none { self.write_speed() }
+            },
             Drop(id) => self.unask(id),
-            Made(f) => self.made(f),
+            Made(f) => self.made(f, running),
             Ask(_) | Bound(_) | Stop => {},
         }
     }
 
     // Writes the last of it, and lets another program have the history.
     fn close(mut self) {
+        if let told = self.told_so_far() { if self.prints.save(told) and not self.is_starting { self.write_down(told) } }
         if let r = mut self.record { r.close() }
         self.record = none
     }
 
     fn changed(mut self, b: own List<u8>, may_be_known: bool, running: i64) {
-        var tiles: List<u64> = []
-        var is_loss = false
-        if let r = mut self.record {
-            tiles = r.take(b, running, may_be_known)
-            is_loss = b.len() > 0 and b[0] == 2
-        } else {
+        if self.record == none {
             self.early_bytes += b.len()
             if self.early_bytes <= MOST_WAIT { self.early.push((b, may_be_known)) } else { self.say("The history couldn't be opened for so long that some of what changed is lost.") }
             return
         }
-        if is_loss { self.forget_all() }
-        for key in tiles {
-            let (rd, x, z) = tile_of(key)
-            var d: usize? = none
-            if let r = self.record { d = self.dimensions.position(|o| o.value.id == r.dimensions[rd]) }
-            if let n = d { self.outdate(n, x, z) }
+        let body = read_body(b) else return
+        if b[0] == 2 {
+            // Which chunks it was in is found out once they're saved, and until then it may be any.
+            if let d = self.dimensions.position(|o| o.value.id == body.dimension) { self.doubts.insert(d, running + SAVED_BY) }
+            return
         }
+        // Nobody knows what those numbers mean. What they did to the world is found out once somebody does.
+        if not self.knows { return }
+        // What it looks like once these are taken back is found out when they've been saved: until then it's not on the map.
+        if let r = mut self.record { _ = r.take(b, running, may_be_known) }
+        self.pass_on(body.time)
+        // A save that was waiting for these is explained now.
+        for (cd, x, z) in self.prints.explained(self.told_if_full()) { self.is_explained(cd, x, z) }
+    }
+
+    // How far the journals are, if all that's been told is in them.
+    fn told_so_far(mut self) -> (u32, u64)? {
+        if let r = mut self.record { return r.flushed() }
+        return none
+    }
+
+    // The same if some of the sums have to make room for others, which takes it.
+    fn told_if_full(mut self) -> (u32, u64)? {
+        return if self.prints.is_full() { self.told_so_far() } else { none }
+    }
+
+    fn age_chunks(mut self, d: usize, rx: i32, rz: i32, chunks: List<u16>, at: i64) {
+        var tiles = Set<(i32, i32)>()
+        for i in chunks { tiles.insert(((rx * 32 + i32(i) % 32) >> 2, (rz * 32 + i32(i) / 32) >> 2)) }
+        for (x, z) in tiles { self.age(d, x, z, at) }
+    }
+
+    // What the world should be.
+
+    // Has the sums follow what was told, at some time. None of it can be from later than now, whatever it says.
+    fn pass_on(mut self, at: i64) {
+        let time = at.min(unsafe { Timestamp.now() }.unix_ms)
+        var numbers: List<usize?> = []
+        var moves: List<Move> = []
+        let told = self.told_if_full()
+        if let r = mut self.record {
+            moves = r.take_moves()
+            for id in r.dimensions { numbers.push(self.dimensions.position(|d| d.value.id == id and d.value.shape.sky)) }
+        }
+        // From the journals it's a region at a time, as one that has been put away is taken to have all of it.
+        if moves.any(|m| m.from != none) { moves.sort_by_key(|m| (m.dimension, m.at.0 >> 9, m.at.2 >> 9)) }
+        for m in moves {
+            let when = if m.from == none { time } else { time.min((i64(m.minute) + 1) * 60000) }
+            if let d = numbers[m.dimension] { self.prints.change(d, m.at, m.was, m.is, when, m.from, told) }
+        }
+    }
+
+    // Looks at all of a dimension that was saved since it was last looked at, and later at what never has been.
+    fn look_over(mut self, d: usize) {
+        if not self.dimensions[d].value.shape.sky { return }
+        let folder = self.dimensions[d].value.folder.copy()
+        for (x, z) in regions_in(folder) {
+            let saved = self.prints.saved(d, x, z, self.told_if_full())
+            if saved.any(|s| s != 0) { self.ask_for(Proof.Region { dimension: d, folder: folder.copy(), x: x, z: z, saved: saved.copy(), is_first: false }) }
+            if saved.any(|s| s == 0) { self.to_scan.push((d, x, z)) }
+        }
+    }
+
+    fn look_at(mut self, d: usize, x: i32, z: i32, chunks: List<u16>) {
+        if not self.knows or not self.dimensions[d].value.shape.sky { return }
+        let folder = self.dimensions[d].value.folder.copy()
+        self.ask_for(Proof.Chunks { dimension: d, folder: folder, x: x, z: z, which: chunks.copy() })
+    }
+
+    fn ask_for(mut self, p: own Proof) {
+        self.looking += 1
+        self.proofs.push(p)
+    }
+
+    fn printed(mut self, p: own Printed, now: i64) {
+        let told = self.told_if_full()
+        for (i, saved, sums) in p.all {
+            let (x, z) = (p.x * 32 + i32(i) % 32, p.z * 32 + i32(i) / 32)
+            // The game has saved it meanwhile, and that has been looked at.
+            if p.is_first and self.prints.saved_at(p.dimension, x, z, told) != 0 { continue }
+            self.hold_against(p.dimension, x, z, sums.copy(), saved, now, told)
+        }
+        // The game is just writing those, so they're saved again or looked at again in a moment.
+        if not p.torn.is_empty() { self.look_at(p.dimension, p.x, p.z, p.torn) }
+        if p.is_done {
+            if p.is_first {
+                self.is_scanning = false
+                self.is_scanned = true
+            } else { self.looking -= 1 }
+        }
+        // What was saved while nobody looked isn't what was known then.
+        if self.is_starting { self.unlearn_chunks(p.dimension, p.all.map(|c| (p.x * 32 + i32(c.0) % 32, p.z * 32 + i32(c.0) / 32))) }
+    }
+
+    // Holds what a chunk was saved as against what was told. If it isn't what it should be, the sections that goes for count as
+    // unknown before it until it's explained, and whatever was made without knowing that is made again.
+    fn hold_against(mut self, d: usize, x: i32, z: i32, sums: own Sums, saved: u32, now: i64, told: (u32, u64)?) {
+        let known = self.prints.unexplained(d, x, z)
+        if self.prints.printed(d, x, z, sums, saved, now, told) {
+            self.is_explained(d, x, z)
+            return
+        }
+        // Nothing new if that was known already.
+        if self.prints.unexplained(d, x, z) == known and self.odd_chunks.contains(key_of(CHUNK, d, x, z)) { return }
+        self.odd_count += 1
+        self.odd_chunks.insert(key_of(CHUNK, d, x, z), self.odd_count)
+    }
+
+    // The same once it's explained, or was all along.
+    fn is_explained(mut self, d: usize, x: i32, z: i32) {
+        if self.odd_chunks.remove(key_of(CHUNK, d, x, z)) != none { self.unlearn_chunks(d, [(x, z)]) }
+    }
+
+    // Whether what an errand for a tile made of the changes it had with it holds. It read some chunks itself, and may have been
+    // the first to see what the game has just saved. If that isn't what it should be, what it made says too much.
+    fn holds(mut self, d: usize, x: i32, z: i32, f: Fetched) -> bool {
+        let begun = self.traced.remove(f.id) else return true
+        let now = unsafe { Timestamp.now() }.unix_ms
+        let told = self.told_if_full()
+        for (cx, cz, c) in f.chunks {
+            let saved = self.prints.saved_at(d, cx, cz, told)
+            if not c.value.there or saved == 0 or (saved == c.value.saved and i64(saved) * 1000 + TWICE < now) { continue }
+            let sums = self.prints.stamps.value.of(c.value, mut self.whole)
+            self.hold_against(d, cx, cz, sums, c.value.saved, now, told)
+        }
+        for cz in z * 4 - 1..z * 4 + 5 {
+            for cx in x * 4 - 1..x * 4 + 5 { if (self.odd_chunks.get(key_of(CHUNK, d, cx, cz)) ?? 0u64) > begun { return false } }
+        }
+        return true
+    }
+
+    fn unlearn_chunks(mut self, d: usize, chunks: List<(i32, i32)>) {
+        var keys = Set<u64>()
+        for (x, z) in chunks { for k in Mind.around(d, x >> 2, z >> 2) { if self.is_touched(k) { keys.insert(k) } } }
+        var all: List<u64> = []
+        for k in keys { all.push(k) }
+        all.sort()
+        self.unlearn(all)
+    }
+
+    // Whether anything's written of a tile or one beside it.
+    fn is_touched(self, key: u64) -> bool {
+        let (_, d, x, z) = unkey(key)
+        let rd = self.record_number(d) else return false
+        if let r = self.record { for dz in -1..2 { for dx in -1..2 { if r.touched.contains(tile_key(rd, x + dx, z + dz)) { return true } } } }
+        return false
+    }
+
+    fn mended(mut self, m: own Mended, now: i64) {
+        self.looking -= 1
+        let (d, cx, cz) = (m.odd.dimension, m.odd.x, m.odd.z)
+        if m.is_late {
+            self.look_at(d, cx >> 5, cz >> 5, [u16.wrap((cz & 31) * 32 + (cx & 31))])
+            return
+        }
+        let name = self.dimensions[d].value.id.copy()
+        var matters = true
+        if let r = self.record { matters = not r.is_too_early(m.odd.saved) }
+        if let r = mut self.record {
+            if matters {
+                for (at, is) in m.places { _ = r.mend(name, at, is, minute_of(now)) }
+                for y in m.sections { _ = r.mark(name, cx, cz, some(y), minute_of(now)) }
+            }
+        }
+        if matters and not m.sections.is_empty() { self.lost_chunks.insert((d, cx, cz)) }
+        self.reverted += u64(m.reverted)
+        self.prints.settled(d, cx, cz, self.told_if_full())
+        if self.prints.unexplained(d, cx, cz) == none { _ = self.odd_chunks.remove(key_of(CHUNK, d, cx, cz)) }
+        self.unlearn_chunks(d, [(cx, cz)])
+    }
+
+    // Asks after what isn't as it should be, and says when everything's known.
+    fn look_after(mut self, running: i64) {
+        if self.record == none { return }
+        let now = unsafe { Timestamp.now() }.unix_ms
+        for o in self.prints.overdue(now, self.started, self.heard ?? now, self.told_if_full()) {
+            var p: Proof? = none
+            if let r = self.record {
+                var trail = Trail { key: 0, recent: [] }
+                var books: List<Shared<Book>> = []
+                if let n = r.dimensions.position(|id| id == self.dimensions[o.dimension].value.id) {
+                    trail.key = tile_key(n, o.x >> 2, o.z >> 2)
+                    trail.recent = r.recent(trail.key)
+                    for b in r.books { if b.value.has(trail.key) { books.push(b.copy()) } }
+                }
+                p = some(Proof.Mend { folder: self.dimensions[o.dimension].value.folder.copy(), odd: o.copy(), trail: trail, books: books })
+            }
+            if let one = p { self.ask_for(one) }
+        }
+        // Some of them were only waiting to be looked at once more.
+        for (d, x, z) in self.prints.explained(self.told_if_full()) { self.is_explained(d, x, z) }
+        for n in self.prints.notes.copy() { self.say(n) }
+        self.prints.notes.clear()
+        let is_busy = self.looking > 0
+        if not is_busy and (self.is_scanned or not self.lost_chunks.is_empty()) {
+            // Before it's forgotten what they were.
+            if let told = self.told_so_far() { _ = self.prints.save(told) }
+            self.is_scanned = false
+        }
+        if not is_busy and not self.lost_chunks.is_empty() {
+            let n = self.lost_chunks.len()
+            self.words.push(Word.Say("Something changed in {n} chunk{if n == 1 { "" } else { "s" }} that the map wasn't told of, so there the past begins now."))
+            self.lost_chunks.clear()
+        }
+        if not is_busy {
+            let n = self.reverted
+            if n >= MANY_ODD { self.say("{n} blocks are what they were before the last change the history has of them. The world may have been restored from a backup, or changed while the game was off. What it was like until then is still in the past.") }
+            self.reverted = 0
+        }
+        if self.is_starting and not is_busy {
+            self.is_starting = false
+            if self.told != (0, 0) { self.words.push(Word.Anew) }
+        }
+        var over: List<usize> = []
+        for (d, until) in self.doubts { if running >= until and not is_busy { over.push(d) } }
+        for d in over {
+            _ = self.doubts.remove(d)
+            self.words.push(Word.Anew)
+        }
+        // What has never been looked at comes a region at a time.
+        if self.is_scanning or self.is_starting or not self.knows { return }
+        let (d, x, z) = self.to_scan.pop() else return
+        let (folder, saved) = (self.dimensions[d].value.folder.copy(), self.prints.saved(d, x, z, none))
+        self.is_scanning = true
+        self.first_look = some(Proof.Region { dimension: d, folder: folder, x: x, z: z, saved: saved, is_first: true })
+    }
+
+    // Whether something may be missing in a dimension that hasn't been found yet.
+    fn is_doubtful(self, d: usize) -> bool {
+        return self.is_doubtful_now() or self.doubts.contains(d)
+    }
+
+    fn is_doubtful_now(self) -> bool {
+        return self.is_starting or not self.knows
     }
 
     // The record's own number for a dimension, if anything's written of it.
@@ -369,28 +749,42 @@ impl Mind {
         for n in mut self.needs.values() { n.is_old = true }
     }
 
-    // Lets go of all that's made of a tile, or of what's beside it, because something in it has changed.
-    fn outdate(mut self, d: usize, x: i32, z: i32) {
-        var keys = Set<u64>()
-        for dz in -1..2 {
-            for dx in -1..2 {
-                keys.insert(key_of(0, d, x + dx, z + dz))
-                keys.insert(key_of(OVERVIEW, d, (x + dx) >> 3, (z + dz) >> 3))
-            }
-        }
-        // A coarser tile takes in the ones around it as well.
+    // The nine tiles that something in one of them may make a difference to.
+    fn around(d: usize, x: i32, z: i32) -> List<u64> {
+        var out: List<u64> = []
+        for dz in -1..2 { for dx in -1..2 { out.push(key_of(0, d, x + dx, z + dz)) } }
+        return out
+    }
+
+    // Lets go of all that was made of one tile, and of everything coarser that it's in.
+    fn outdate(mut self, key: u64) {
+        let (_, d, x, z) = unkey(key)
+        var keys: List<u64> = [key, key_of(PART, d, x, z), key_of(OVERVIEW, d, x >> 3, z >> 3)]
         for l in 1..COARSEST + 1 {
-            for dz in -2..3 {
-                for dx in -2..3 { keys.insert(key_of(l, d, (x + dx) >> u32.wrap(l), (z + dz) >> u32.wrap(l))) }
-            }
+            for dz in -1..2 { for dx in -1..2 { keys.push(key_of(l, d, (x + dx) >> u32.wrap(l), (z + dz) >> u32.wrap(l))) } }
         }
         for k in keys {
             self.let_go(k)
-            self.sifted.remove(k)
             self.failed.remove(k)
         }
-        for n in mut self.needs.values() {
-            if keys.contains(n.key) { n.is_old = true }
+        for n in mut self.needs.values() { if keys.contains(n.key) { n.is_old = true } }
+    }
+
+    // Has nothing be known of some tiles any more. They're made for whoever asks, until it's been found out again. Up to then
+    // they're reckoned at what they were, as this may be over something that nobody can see.
+    fn unlearn(mut self, keys: List<u64>) {
+        for k in keys {
+            _ = self.ages.remove(k)
+            _ = self.fresh.remove(k)
+            self.sifted.remove(k)
+            self.outdate(k)
+            self.cold.insert(k)
+            self.stale.push((0i64, k))
+        }
+        // Later on it's so few of them that nothing else has to cost more for it.
+        if self.is_starting and not self.cold.is_empty() and self.is_warm {
+            self.is_warm = false
+            if self.has_told_ages { self.words.push(Word.Ages([], false)) }
         }
     }
 
@@ -439,30 +833,158 @@ impl Mind {
         return none
     }
 
-    // The minute from which on nothing in a tile or beside it has changed any more, or 0 if nothing ever has.
-    fn quiet_since(self, d: usize, x: i32, z: i32) -> u32 {
-        let rd = self.record_number(d) else return 0
-        var out: u32 = 0
-        if let r = self.record {
-            for dz in -1..2 {
-                for dx in -1..2 {
-                    if let m = r.touched.get(tile_key(rd, x + dx, z + dz)) { out = out.max(m + 1) }
-                }
-            }
-        }
-        return out
-    }
-
     // The same as today for these minutes.
     fn same(from: u32, to: u32) -> Span {
         return Span { from: from, to: to, same: true, body: Shared(List<u8>()), raw: 0, parts: [] }
     }
 
-    // What a tile was at a minute, without making it.
-    fn look(mut self, d: usize, x: i32, z: i32, minute: u32) -> Span? {
-        let since = self.quiet_since(d, x, z)
-        if minute >= since { return some(Mind.same(since, NOW)) }
-        return self.find(key_of(0, d, x, z), minute)
+    // Whether a tile was at a minute as it is now, by what's known of it already. Nothing's ever made to find that out.
+    fn is_same(self, d: usize, x: i32, z: i32, minute: u32) -> Span? {
+        let key = key_of(0, d, x, z)
+        if let a = self.ages.find(key) { return if minute >= a.since { some(Mind.same(a.since, NOW)) } else { none } }
+        return if self.cold.contains(key) { none } else { some(Mind.same(0, NOW)) }
+    }
+
+    // When tiles last looked otherwise. It's found out for every tile where anything ever changed before anybody asks, so
+    // that where only something hidden did there's nothing to do for them.
+
+    // Has a tile and those around it be looked at some time from now.
+    fn age(mut self, d: usize, x: i32, z: i32, at: i64) {
+        for k in Mind.around(d, x, z) {
+            if not self.dimensions[d].value.shape.sky { return }
+            if self.due.contains(k) { continue }
+            self.due.insert(k)
+            self.stale.push((at, k))
+        }
+    }
+
+    // Takes in what was known when the program last ended, and has the rest looked at.
+    fn learn(mut self) {
+        let file = path.join(self.folder, AGES)
+        let known = read_ages(file)
+        // It only holds if the program ended as it should. So it's gone until it does.
+        if let err(_) = remove_file(file) {}
+        var touched: List<u64> = []
+        if let r = self.record { for (key, _) in r.touched { touched.push(key) } }
+        for key in touched {
+            let (rd, x, z) = tile_of(key)
+            var d: usize? = none
+            var name = String()
+            if let r = self.record { name = r.dimensions[rd].copy() }
+            d = self.dimensions.position(|o| o.value.id == name and o.value.shape.sky)
+            let n = d else continue
+            for k in Mind.around(n, x, z) {
+                if self.ages.contains(k) or self.cold.contains(k) { continue }
+                let (_, _, tx, tz) = unkey(k)
+                if let a = known.get((mark_of(name.to_bytes()), tx, tz)) { self.ages.insert(k, Age { since: a.0, load: a.1, mark: a.2 }) } else {
+                    self.cold.insert(k)
+                    self.stale.push((0i64, k))
+                }
+            }
+        }
+        self.is_warm = self.cold.is_empty()
+        self.has_told_ages = false
+        self.publish()
+    }
+
+    // The next tile whose age is to be found out, if there's time for that.
+    fn next_age(mut self, running: i64) -> Errand? {
+        if self.is_doubtful_now() or self.out.len() + self.aging.len() >= self.threads or not self.is_idle() { return none }
+        // While nobody looks at the past it takes no more than a quarter of one thread.
+        if self.is_warm and running - self.asked_at >= QUIET and (not self.aging.is_empty() or running < self.aged_at + self.aged_for * 3) { return none }
+        loop {
+            let (at, key) = self.stale.peek() else return none
+            if at > running { return none }
+            _ = self.stale.pop()
+            self.due.remove(key)
+            if self.is_aging(key) {
+                self.stale.push((running + 1000, key))
+                return none
+            }
+            let (_, d, x, z) = unkey(key)
+            if not self.is_touched(key) { continue }
+            var e = self.blank(d, x, z)
+            e.want = Want.Age(self.moment_of(d, NOW - 1))
+            self.trace(mut e, d, x, z)
+            self.aging.insert(e.id, Aging { key: key, begun: running, is_old: false })
+            return some(e)
+        }
+    }
+
+    fn is_aging(self, key: u64) -> bool {
+        for a in self.aging.values() { if a.key == key { return true } }
+        return false
+    }
+
+    fn aged(mut self, f: Fetched, running: i64) {
+        let mine = self.aging.remove(f.id) else return
+        self.aged_at = running
+        self.aged_for = running - mine.begun
+        if f.moved or f.torn or mine.is_old {
+            self.stale.push((running + 1000, mine.key))
+            return
+        }
+        // A mistake in the server. It's shown as it is now.
+        let (since, load) = if f.failed { (0u32, 0u32) } else { (f.since, f.load) }
+        var mark: u64 = 0
+        if let s = f.sifted { mark = s.value.what() }
+        self.fresh.insert(mine.key, (Age { since: since, load: load, mark: mark }, f.sifted.copy()))
+        // It was saved just now and may be again in the same second, so the changes weren't kept.
+        if f.sifted == none and since > 0 { self.stale.push((running + 5000, mine.key)) }
+    }
+
+    // Goes by the new ages from now on, and says so. It's only done every few seconds, so that when it is says nothing.
+    fn publish(mut self) {
+        var told: List<(u64, u32, u32)> = []
+        for (key, (a, sifted)) in self.fresh.copy() {
+            var is_new = true
+            if let had = self.ages.find(key) {
+                is_new = had.mark != a.mark or had.since != a.since or a.mark == 0
+                if had.since != a.since or had.load != a.load { told.push((key, a.since, a.load)) }
+            } else { told.push((key, a.since, a.load)) }
+            if is_new { self.outdate(key) }
+            self.ages.insert(key, a)
+            self.cold.remove(key)
+            if let s = sifted {
+                var weight: usize = 500
+                for t in s.value.tiles { weight += t.packed.len() + t.hides.len() }
+                self.sifted.insert(key, s.copy(), weight)
+            }
+        }
+        self.fresh.clear()
+        let is_warm = self.is_warm or self.cold.is_empty()
+        if told.is_empty() and is_warm == self.is_warm and self.has_told_ages { return }
+        if not self.has_told_ages {
+            told = []
+            for (key, a) in self.ages { if a.since > 0 { told.push((key, a.since, a.load)) } }
+        }
+        self.has_told_ages = true
+        self.is_warm = is_warm
+        self.words.push(Word.Ages(told, is_warm))
+    }
+
+    // Writes down what's known, for the next start. By then the game may have saved any chunk again. That's only seen of those
+    // that have been looked at, so what's known of a tile with any others isn't worth anything then.
+    fn write_down(mut self, told: (u32, u64)) {
+        var keys: List<(usize, i32, i32, u64)> = []
+        for (key, _) in self.ages {
+            if self.due.contains(key) or self.fresh.contains(key) or self.is_aging(key) { continue }
+            let (_, d, x, z) = unkey(key)
+            // A region at a time.
+            keys.push((d, x >> 3, z >> 3, key))
+        }
+        keys.sort()
+        var all: List<(u64, i32, i32, Age)> = []
+        for (d, _, _, key) in keys {
+            let (_, _, x, z) = unkey(key)
+            var is_seen = true
+            for cz in z * 4 - 1..z * 4 + 5 {
+                for cx in x * 4 - 1..x * 4 + 5 { is_seen = is_seen and self.prints.saved_at(d, cx, cz, some(told)) != 0 }
+            }
+            if not is_seen { continue }
+            if let a = self.ages.find(key) { all.push((mark_of(self.dimensions[d].value.id.to_bytes()), x, z, a)) }
+        }
+        write_ages(path.join(self.folder, AGES), all)
     }
 
     // Asking.
@@ -470,32 +992,74 @@ impl Mind {
     fn ask(mut self, w: own Wish, now: i64) {
         var minute = NOW
         if let r = self.record {
-            let (from, to) = r.range(now)
-            minute = minute_of(w.at).max(from).min(to)
+            if let (from, to) = r.offered(now) { minute = minute_of(w.at).max(from).min(to) }
         }
-        if minute == NOW or w.dimension >= self.dimensions.len() or not self.dimensions[w.dimension].value.shape.sky {
+        if minute == NOW or w.dimension >= self.dimensions.len() or not self.dimensions[w.dimension].value.shape.sky or self.is_doubtful(w.dimension) {
             self.words.push(Word.AsNow(w.id))
             return
         }
-        let (id, is_new) = self.need(key_of(w.kind, w.dimension, w.x, w.z), minute, u64(w.id))
+        let (id, is_new) = self.need(key_of(w.kind, w.dimension, w.x, w.z), minute, u64(w.id), w.who)
         if let n = mut self.needs.find(id) {
             n.askers.push(w.id)
             if n.today.is_empty() { n.today = w.parts }
+            if n.whole == none { n.whole = w.today }
         }
         if is_new { self.go_on(id) }
     }
 
-    // The need for something at a minute, and whether it's a new one.
-    fn need(mut self, key: u64, minute: u32, order: u64) -> (u64, bool) {
+    // The need for something at a minute, and whether it's a new one. Somebody who joins another has it in their own line too.
+    fn need(mut self, key: u64, minute: u32, order: u64, who: u64) -> (u64, bool) {
         if let id = self.index.get((key, minute)) {
-            if let n = self.needs.find(id) {
-                if not n.is_old { return (id, false) }
+            var is_there = false
+            if let n = self.needs.find(id) { is_there = not n.is_old }
+            if is_there {
+                self.share(id, order, who)
+                return (id, false)
             }
         }
         self.next_need += 1
         self.index.insert((key, minute), self.next_need)
-        self.needs.insert(self.next_need, Need { key: key, minute: minute, askers: [], parents: [], then: Map(), today: [], parts: [], from: 0, to: NOW, missing: 0, order: order, is_out: false, is_old: false })
+        self.needs.insert(self.next_need, Need { key: key, minute: minute, askers: [], parents: [], kids: [], then: Map(), today: [], whole: none, parts: [], from: 0, to: NOW, missing: 0, order: order, who: who, is_queued: false, is_out: false, is_old: false })
         return (self.next_need, true)
+    }
+
+    fn share(mut self, id: u64, order: u64, who: u64) {
+        var kids: List<u64> = []
+        var is_queued = false
+        if let n = self.needs.find(id) {
+            if n.who == who { return }
+            kids = n.kids.copy()
+            is_queued = n.is_queued and not n.is_out
+        }
+        if is_queued { self.line_up(id, order, who) }
+        for k in kids { self.share(k, order, who) }
+    }
+
+    // Puts something that can be made now in somebody's line.
+    fn line_up(mut self, id: u64, order: u64, who: u64) {
+        if let mine = mut self.queues.find(who) {
+            mine.push((order, id))
+            return
+        }
+        var mine = PriorityQueue<(u64, u64)>()
+        mine.push((order, id))
+        self.queues.insert(who, mine)
+        self.turns.push_last(who)
+    }
+
+    fn line_up_own(mut self, id: u64) {
+        var (order, who) = (0u64, 0u64)
+        if let n = mut self.needs.find(id) {
+            n.is_queued = true
+            order = n.order
+            who = n.who
+        }
+        self.line_up(id, order, who)
+    }
+
+    // Whether nobody waits for anything that could be made now.
+    fn is_idle(self) -> bool {
+        return self.queues.is_empty()
     }
 
     fn end(mut self, id: u64) -> Need? {
@@ -506,11 +1070,10 @@ impl Mind {
 
     // Answers a need if it's known, and otherwise sees to it that it's made.
     fn go_on(mut self, id: u64) {
-        var (key, minute, order) = (0u64, 0u32, 0u64)
+        var (key, minute) = (0u64, 0u32)
         if let n = self.needs.find(id) {
             key = n.key
             minute = n.minute
-            order = n.order
         } else {
             return
         }
@@ -519,25 +1082,32 @@ impl Mind {
             return
         }
         let (kind, d, x, z) = unkey(key)
-        let known = if kind == 0 and minute != NOW { self.look(d, x, z, minute) } else { self.find(key, minute.min(TODAY)) }
+        var known: Span? = none
+        if (kind == 0 or kind == PART) and minute != NOW { known = self.is_same(d, x, z, minute) }
+        if known == none { known = self.find(key, minute.min(TODAY)) }
         if let s = known {
             self.finish(id, s)
             return
         }
-        if kind == 0 { self.queue.push((order, id)) } else { self.gather(id, kind, d, x, z, minute, order) }
+        if kind == 0 or kind == PART { self.line_up_own(id) } else { self.gather(id, kind, d, x, z, minute) }
     }
 
     // Finds out what each part of something coarser was, and has made what isn't known.
-    fn gather(mut self, id: u64, kind: usize, d: usize, x: i32, z: i32, minute: u32, order: u64) {
+    fn gather(mut self, id: u64, kind: usize, d: usize, x: i32, z: i32, minute: u32) {
         let is_overview = kind == OVERVIEW
         let across = if is_overview { 8 } else { i32.wrap(parts_across(kind)) }
         let (left, top) = if is_overview { (x * 8, z * 8) } else { (x * (across - 2) - 1, z * (across - 2) - 1) }
         let which: usize = if is_overview { 3 } else { kind - 1 }
         var then = Map<usize, Span>()
         var today: List<Shared<List<u8>>?> = []
+        var (order, who) = (0u64, 0u64)
+        var has_whole = false
         if let n = self.needs.find(id) {
             then = n.then.copy()
             today = n.today.copy()
+            has_whole = n.whole != none
+            order = n.order
+            who = n.who
         }
         let count = usize.wrap(across * across)
         while today.len() < count { today.push(none) }
@@ -546,9 +1116,12 @@ impl Mind {
         var asked: List<(u64, usize, bool)> = []
         for slot in 0..count {
             let (px, pz) = (left + i32.wrap(slot) % across, top + i32.wrap(slot) / across)
+            let k = key_of(PART, d, px, pz)
             if not then.contains(slot) {
-                if let s = self.look(d, px, pz, minute) { then.insert(slot, s) } else {
-                    let (child, is_new) = self.need(key_of(0, d, px, pz), minute, order)
+                var known = self.is_same(d, px, pz, minute)
+                if known == none { known = self.find(k, minute) }
+                if let s = known { then.insert(slot, s) } else {
+                    let (child, is_new) = self.need(k, minute, order, who)
                     asked.push((child, slot, is_new))
                     continue
                 }
@@ -561,21 +1134,24 @@ impl Mind {
         }
         // Once any of it differs, what's as it is now is needed as well.
         var parts: List<Shared<List<u8>>?> = []
-        if differs and asked.is_empty() {
+        if differs and asked.is_empty() and has_whole {
             for slot in 0..count {
                 var part: Shared<List<u8>>? = none
-                var is_same = true
-                if let s = then.find(slot) {
-                    is_same = s.same
-                    if not s.same { part = some(s.parts[which].copy()) }
-                }
-                if is_same {
-                    let k = key_of(0, d, left + i32.wrap(slot) % across, top + i32.wrap(slot) / across)
+                if let s = then.find(slot) { if not s.same and which < s.parts.len() { part = some(s.parts[which].copy()) } }
+                parts.push(part)
+            }
+        } else if differs and asked.is_empty() {
+            for slot in 0..count {
+                var part: Shared<List<u8>>? = none
+                // One that was made and turned out the same has today's.
+                if let s = then.find(slot) { if which < s.parts.len() { part = some(s.parts[which].copy()) } }
+                if part == none {
+                    let k = key_of(PART, d, left + i32.wrap(slot) % across, top + i32.wrap(slot) / across)
                     if today[slot] == none {
                         if let s = self.find(k, TODAY) { today[slot] = some(s.parts[which].copy()) }
                     }
                     if today[slot] == none {
-                        let (child, is_new) = self.need(k, NOW, order)
+                        let (child, is_new) = self.need(k, NOW, order, who)
                         asked.push((child, slot, is_new))
                     }
                     part = today[slot].copy()
@@ -593,6 +1169,7 @@ impl Mind {
             n.to = to
             n.missing = asked.len()
             n.parts = parts
+            n.kids = asked.map(|a| a.0)
         }
         for (child, slot, _) in asked {
             if let c = mut self.needs.find(child) { c.parents.push((id, slot)) }
@@ -601,7 +1178,7 @@ impl Mind {
             if is_new { self.go_on(child) }
         }
         if not asked.is_empty() { return }
-        if differs { self.queue.push((order, id)) } else { self.finish(id, Mind.same(from, to)) }
+        if differs { self.line_up_own(id) } else { self.finish(id, Mind.same(from, to)) }
     }
 
     fn unask(mut self, asker: u32) {
@@ -620,12 +1197,34 @@ impl Mind {
 
     // Making.
 
-    // The next thing for a historian, if one's free.
+    // The next thing for a historian, if one's free. Visitors have turns, one thing at a time, and what's only looked at
+    // again comes when none of them waits.
     fn hand_out(mut self) -> Errand? {
+        var tries = self.turns.len()
+        while tries > 0 and self.out.len() + self.aging.len() < self.threads {
+            tries -= 1
+            let who = self.turns.pop_first() else return none
+            if who == 0 and not self.turns.is_empty() {
+                self.turns.push_last(who)
+                continue
+            }
+            let made = self.next_of(who)
+            var is_over = false
+            if let mine = self.queues.find(who) { is_over = mine.is_empty() }
+            if is_over { _ = self.queues.remove(who) } else { self.turns.push_last(who) }
+            if made != none { return made }
+            if is_over { tries = tries.min(self.turns.len()) }
+        }
+        return none
+    }
+
+    fn next_of(mut self, who: u64) -> Errand? {
         var stay: List<(u64, u64)> = []
         var out: Errand? = none
-        while out == none and self.out.len() < self.threads {
-            let (order, id) = self.queue.pop() else break
+        while out == none {
+            var top: (u64, u64)? = none
+            if let mine = mut self.queues.find(who) { top = mine.pop() }
+            let (order, id) = top else break
             var (key, minute, is_wanted) = (0u64, 0u32, false)
             if let n = self.needs.find(id) {
                 if n.is_out { continue }
@@ -650,48 +1249,73 @@ impl Mind {
             }
             out = some(self.errand(id, key, minute))
         }
-        for s in stay { self.queue.push(s) }
+        if let mine = mut self.queues.find(who) { for s in stay { mine.push(s) } }
         return out
+    }
+
+    fn blank(mut self, d: usize, x: i32, z: i32) -> Errand {
+        self.next_errand = self.next_errand.wrapping_add(1).max(1)
+        return Errand { id: self.next_errand, want: Want.Overview, dimension: self.dimensions[d].copy(), x: x, z: z, chunks: [], sifted: none, trails: [], books: [], parts: [] }
+    }
+
+    fn moment_of(self, d: usize, minute: u32) -> Moment {
+        var moment = Moment { minute: minute, from: 0, cut: false, started: minute_of(self.started), losses: [] }
+        let n = self.record_number(d) else return moment
+        if let r = self.record {
+            moment.from = r.from
+            moment.cut = r.cut
+            moment.losses = r.lost_in(n)
+        }
+        return moment
+    }
+
+    // Gives an errand all there is of the changes around a tile.
+    fn trace(mut self, e: mut Errand, d: usize, x: i32, z: i32) {
+        for (cx, cz) in chunks_of(x, z) { e.chunks.push(self.chunks.find(key_of(CHUNK, d, cx, cz))) }
+        let n = self.record_number(d) else return
+        self.traced.insert(e.id, self.odd_count)
+        if let r = self.record {
+            for i in 0..9 {
+                let (tx, tz) = (x + i % 3 - 1, z + i / 3 - 1)
+                let k = tile_key(n, tx, tz)
+                var recent = r.recent(k)
+                // Where the last save isn't explained yet, it's as if it were known by now that something's missing.
+                if not self.odd_chunks.is_empty() {
+                    for cz in tz * 4..tz * 4 + 4 {
+                        for cx in tx * 4..tx * 4 + 4 {
+                            let (since, sections) = self.prints.unexplained(d, cx, cz) else continue
+                            for y in sections { recent.push(Change { place: mark_for(cx, cz, some(y)), minute: minute_of(since).max(r.last), before: UNKNOWN, after: 0 }) }
+                        }
+                    }
+                }
+                e.trails.push(Trail { key: k, recent: recent })
+            }
+            for b in r.books {
+                if e.trails.any(|t| b.value.has(t.key)) { e.books.push(b.copy()) }
+            }
+        }
     }
 
     fn errand(mut self, id: u64, key: u64, minute: u32) -> Errand {
         let (kind, d, x, z) = unkey(key)
-        self.next_errand = self.next_errand.wrapping_add(1)
-        var e = Errand { id: self.next_errand, want: Want.Overview, dimension: self.dimensions[d].copy(), x: x, z: z, chunks: [], sifted: none, trails: [], books: [], parts: [] }
-        self.out.insert(self.next_errand, (id, key))
+        var e = self.blank(d, x, z)
+        self.out.insert(e.id, (id, key))
         self.busy.insert(key)
         if let n = mut self.needs.find(id) {
             n.is_out = true
-            if kind != 0 {
+            if kind != 0 and kind != PART {
                 e.parts = n.parts.copy()
+                e.today = n.whole.take()
                 n.parts.clear()
                 n.then.clear()
                 if kind != OVERVIEW { e.want = Want.Level(kind) }
                 return e
             }
         }
-        for (cx, cz) in chunks_of(x, z) { e.chunks.push(self.chunks.find(key_of(CHUNK, d, cx, cz))) }
-        var moment = Moment { minute: minute, from: 0, cut: false, started: minute_of(self.started), losses: [] }
-        var rd: usize? = none
-        if minute != NOW { rd = self.record_number(d) }
-        if let n = rd {
-            e.sifted = self.sifted.find(key)
-            if let r = self.record {
-                moment.from = r.from
-                moment.cut = r.cut
-                moment.losses = r.lost_in(n)
-                if e.sifted == none {
-                    for i in 0..9 {
-                        let k = tile_key(n, x + i % 3 - 1, z + i / 3 - 1)
-                        e.trails.push(Trail { key: k, recent: r.recent(k) })
-                    }
-                    for b in r.books {
-                        if e.trails.any(|t| b.value.has(t.key)) { e.books.push(b.copy()) }
-                    }
-                }
-            }
-        }
-        e.want = Want.Tile(moment)
+        let moment = self.moment_of(d, minute)
+        if minute != NOW { e.sifted = self.sifted.find(key_of(0, d, x, z)) }
+        if minute == NOW or e.sifted != none { for (cx, cz) in chunks_of(x, z) { e.chunks.push(self.chunks.find(key_of(CHUNK, d, cx, cz))) } } else { self.trace(mut e, d, x, z) }
+        e.want = if kind == PART { Want.Part(moment) } else { Want.Tile(moment) }
         return e
     }
 
@@ -717,13 +1341,13 @@ impl Mind {
 
     // The next of those, when nobody waits for anything.
     fn next_check(mut self) -> Errand? {
-        if self.checking != 0 or not self.out.is_empty() or not self.queue.is_empty() { return none }
+        if self.checking != 0 or not self.out.is_empty() or not self.aging.is_empty() or not self.is_idle() { return none }
         let (d, x, z) = self.checks.pop() else return none
         let rd = self.record_number(d) else return none
-        self.next_errand = self.next_errand.wrapping_add(1).max(1)
-        self.checking = self.next_errand
         let key = tile_key(rd, x, z)
-        var e = Errand { id: self.next_errand, want: Want.Check(minute_of(self.started)), dimension: self.dimensions[d].copy(), x: x, z: z, chunks: [], sifted: none, trails: [], books: [], parts: [] }
+        var e = self.blank(d, x, z)
+        e.want = Want.Check(minute_of(self.started))
+        self.checking = e.id
         if let r = self.record {
             e.trails.push(Trail { key: key, recent: r.recent(key) })
             for b in r.books { if b.value.has(key) { e.books.push(b.copy()) } }
@@ -742,43 +1366,50 @@ impl Mind {
         self.say("{odd} of {all} blocks that were looked at aren't what the history says they last became, the earliest of them on {when} UTC. The world may have been restored from a backup, or changed while the game was off. The past shows those blocks as they are now, whatever time it's asked for.")
     }
 
-    fn made(mut self, f: own Fetched) {
+    fn made(mut self, f: own Fetched, running: i64) {
         for n in f.notes { self.say(n) }
         if f.id == self.checking and self.checking != 0 {
             self.check_made(f)
             return
         }
+        if let a = self.aging.find(f.id) {
+            let (_, d, _, _) = unkey(a.key)
+            for (cx, cz, c) in f.chunks { self.chunks.insert(key_of(CHUNK, d, cx, cz), c.copy(), c.value.weight()) }
+            let (_, _, x, z) = unkey(a.key)
+            var g = f
+            if not self.holds(d, x, z, g) { g.moved = true }
+            self.aged(g, running)
+            return
+        }
         let (id, key) = self.out.remove(f.id) else return
         self.busy.remove(key)
         if f.failed { self.failed.insert(key) }
+        let (kind, d, x, z) = unkey(key)
+        let is_one = kind == 0 or kind == PART
+        let is_sure = not is_one or self.holds(d, x, z, f)
+        for (cx, cz, c) in f.chunks { self.chunks.insert(key_of(CHUNK, d, cx, cz), c.copy(), c.value.weight()) }
         var (minute, is_old, from, to) = (0u32, false, f.from, f.to)
         if let n = self.needs.find(id) {
             minute = n.minute
             is_old = n.is_old
-            if key >> 56 != 0 {
+            if not is_one {
                 from = n.from
                 to = n.to
             }
         } else {
             return
         }
-        let (_, d, _, _) = unkey(key)
-        for (x, z, c) in f.chunks { self.chunks.insert(key_of(CHUNK, d, x, z), c.copy(), c.value.weight()) }
-        if f.moved {
+        if f.moved or not is_sure {
             // The books it was to look in have been bound into another since, or a chunk was saved.
-            self.sifted.remove(key)
-            var order: u64 = 0
-            if let n = mut self.needs.find(id) {
-                n.is_out = false
-                order = n.order
-            }
-            self.queue.push((order, id))
+            self.sifted.remove(key_of(0, d, x, z))
+            if let n = mut self.needs.find(id) { n.is_out = false }
+            self.line_up_own(id)
             return
         }
         if let all = f.sifted {
             var weight: usize = 500
             for s in all.value.tiles { weight += s.packed.len() + s.hides.len() }
-            if not is_old { self.sifted.insert(key, all.copy(), weight) }
+            if not is_old { self.sifted.insert(key_of(0, d, x, z), all.copy(), weight) }
         }
         if f.torn or f.failed {
             self.give_up(id, f.torn)
@@ -799,7 +1430,7 @@ impl Mind {
         let n = self.end(id) else return
         for a in n.askers { self.words.push(if span.same { Word.AsNow(a) } else { Word.Then(a, span.body.value.copy(), span.raw) }) }
         let (kind, _, _, _) = unkey(n.key)
-        if kind != 0 {
+        if kind != 0 and kind != PART {
             if span.same and not n.is_old and self.find(n.key, n.minute) == none { self.keep(n.key, span) }
             return
         }
@@ -828,6 +1459,41 @@ impl Mind {
 }
 
 const CHUNK: usize = 15
+
+/// The first bytes of the file with the ages.
+const AGES_MAGIC: u64 = 0x3130454741534E53
+
+// What's in the file with the ages: for each tile, by a mark of its dimension's name and its place, from when on it looks as
+// it did when that was written, how many changes there are to go through, and a mark of them. Nothing if it isn't whole.
+fn read_ages(file: String) -> Map<(u64, i32, i32), (u32, u32, u64)> {
+    var out = Map<(u64, i32, i32), (u32, u32, u64)>()
+    let ok(b) = read(file) else return out
+    if b.len() < 16 or u64_le(b, 0) != AGES_MAGIC or mark_of(b[16..].copy()) != u64_le(b, 8) { return out }
+    var at: usize = 16
+    while at + 32 <= b.len() {
+        out.insert((u64_le(b, at), i32_le(b, at + 8), i32_le(b, at + 12)), (u32_le(b, at + 16), u32_le(b, at + 20), u64_le(b, at + 24)))
+        at += 32
+    }
+    return out
+}
+
+fn write_ages(file: String, all: List<(u64, i32, i32, Age)>) {
+    var body: List<u8> = []
+    for (name, x, z, a) in all {
+        put_u64_le(mut body, name)
+        put_i32_le(mut body, x)
+        put_i32_le(mut body, z)
+        put_u32_le(mut body, a.since)
+        put_u32_le(mut body, a.load)
+        put_u64_le(mut body, a.mark)
+    }
+    var out: List<u8> = []
+    put_u64_le(mut out, AGES_MAGIC)
+    put_u64_le(mut out, mark_of(body))
+    out.extend(body)
+    // Without it, all of it is found out again.
+    if let err(e) = write(file, out) { eprintln("{file} can't be written: {e}") }
+}
 
 /// A kind of answer, a dimension and a place as one number.
 pub fn key_of(kind: usize, d: usize, x: i32, z: i32) -> u64 {

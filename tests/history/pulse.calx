@@ -1,0 +1,78 @@
+/// Whether /history.json tells the moment somebody digs. From the project's folder:
+///
+///     calx run --release tests/history/pulse.calx -- PORT
+///
+/// It has the threads that keep the past run as in the server, with nothing in the history. Then, some seconds into a
+/// minute, one block is dug up deep under ground, and what /history.json would say is held against what it said before.
+/// It waits for up to a minute for the clock.
+module tests.history.pulse
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
+import std.env.{args}
+import std.fs.{make_dir_all, remove_dir_all, temp_dir}
+import std.http.server.{Server}
+import std.json.{Json, parse}
+import std.process.{exit}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import server.desk.{Desk}
+import server.record.{Record}
+import server.slider.{Slider}
+import server.states.{load_states}
+import tests.ground.{entry}
+
+fn now() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+// The end that's told of, once the threads have had a moment.
+fn end_of(slider: mut Slider, desk: mut Desk) -> i64 {
+    unsafe { sleep(20000000) }
+    _ = slider.turn(mut desk)
+    let ok(j) = parse(String.from_utf8(slider.about().body) ?? String()) else return 0
+    return (j.get("to") ?? Json.Null).as_i64() ?? 0
+}
+
+fn main() ! Error {
+    let a = args()
+    let port = u16.parse(if a.len() > 0 { a[0].copy() } else { String("8339") }) ?? 8339
+    let states = Shared(load_states("data/blocks.json")!)
+    let dir = try temp_dir()
+    try make_dir_all("{dir}/world")
+    // It was begun an hour ago, as there's nothing to ask for in the first ten minutes.
+    var older = try Record.open("{dir}/history", states, 365, 100, now() - 3600000)
+    older.close()
+    // Only for what wakes the main thread.
+    let server = try Server.listen(port)
+    var desk = Desk.new([], [], 1 << 24)
+    var slider = Slider.begin("{dir}/history", "{dir}/world", 365, 100, 1, 192, states, [], try server.waker(), unsafe { Instant.now() })
+    var is_there = false
+    for _ in 0..500 { if end_of(mut slider, mut desk) > 0 { is_there = true; break } }
+    if not is_there { fail "there's no history" }
+    // Early in a minute, while it still ends at the one before.
+    while now() % 60000 < 2000 or now() % 60000 > 7000 { unsafe { sleep(50000000) } }
+    let before = end_of(mut slider, mut desk)
+    let begun = now()
+    var moved = false
+    while now() - begun < 2000 { if end_of(mut slider, mut desk) != before { moved = true } }
+    let name = "minecraft:overworld"
+    var b: List<u8> = [1, u8.wrap(name.len())]
+    b.extend(name.to_bytes())
+    put_i64_le(mut b, now())
+    put_u32_le(mut b, 1)
+    for n in [6400i32, -40, 6400] { put_i32_le(mut b, n) }
+    put_u32_le(mut b, u32(states.value.of(entry("stone"))))
+    put_u32_le(mut b, 0)
+    let dug = now()
+    slider.changed(b)
+    var after = before
+    while now() - dug < 2000 and after == before { after = end_of(mut slider, mut desk) }
+    let took = now() - dug
+    slider.close()
+    try remove_dir_all(dir)
+    println("{before} for two seconds{if moved { ", but it moved by itself" } else { "" }}, and {after} within {took} ms of a block being dug up, {dug % 60000 / 1000} s into the minute")
+    if after != before and not moved {
+        println("PROBLEM: /history.json tells within a second that something changed somewhere, under ground too")
+        exit(1)
+    }
+}

@@ -1042,8 +1042,8 @@ impl Desk {
         if has_old and not overview { self.tasks[k].dated = true }
     }
 
-    /// The parts of a coarser tile, or of an overview at the level after the coarsest, that are known and as good as new,
-    /// in the order it takes them. One of a region that isn't there has nothing in it.
+    /// The parts of a coarser tile, or of an overview at the level after the coarsest, that are known, in the order it takes
+    /// them. They may be a few seconds old. One of a region that isn't there has nothing in it.
     pub fn known_parts(self, d: usize, level: usize, x: i32, z: i32) -> List<Shared<List<u8>>?> {
         let across = if level > COARSEST { 8 } else { i32.wrap(parts_across(level)) }
         let (left, top) = if level > COARSEST { (x * 8, z * 8) } else { (x * (across - 2) - 1, z * (across - 2) - 1) }
@@ -1051,10 +1051,16 @@ impl Desk {
         for pz in top..top + across {
             for px in left..left + across {
                 let k = key(PART + u64(level), d, px, pz)
-                if not self.places[d].regions.contains((px >> 3, pz >> 3)) { out.push(some(Shared(List<u8>()))) } else if self.old.contains(k) { out.push(none) } else { out.push(self.parts[level - 1].peek(k)) }
+                out.push(if self.places[d].regions.contains((px >> 3, pz >> 3)) { self.parts[level - 1].peek(k) } else { some(Shared(List<u8>())) })
             }
         }
         return out
+    }
+
+    /// Today's overview of a region, if it's known. It may be a few seconds old.
+    pub fn known_overview(self, d: usize, x: i32, z: i32) -> Shared<Answer>? {
+        let a = self.answers.peek(key(OVERVIEW, d, x, z)) else return none
+        return if a.value.body.is_empty() { none } else { some(a) }
     }
 
     fn is_to_come(self, k: u64) -> bool {

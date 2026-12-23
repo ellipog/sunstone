@@ -11,7 +11,9 @@
 /// - the tile, its summaries and its patch are the same, byte for byte, when all that isn't sent today is something else,
 ///   and so is everything that's written of those places.
 ///
-/// With LOST, that share of the changes is left out at random, in stretches, with a word that some were lost.
+/// Plants and snow aren't part of the past, so they may differ. With LOST, that share of the changes is left out at random,
+/// in stretches. The sections of chunks that aren't what the rest makes of them then get a mark, as the server gives them
+/// once it finds out. Nothing that was hidden may show for that.
 module tests.history.random
 
 import std.env.{args}
@@ -19,11 +21,11 @@ import std.pool.{set_workers}
 import std.process.{exit}
 import std.random.{Random}
 import server.chunk.{Chunk, LIGHT, Section, Span, bits_for, longs_for}
-import server.ledger.{Change, place_in}
+import server.ledger.{Change, mark_for, place_in}
 import server.levels.{summaries}
 import server.overview.{patch_then}
 import server.past.{Kin, Moment, Near, Turner}
-import server.states.{States, load_states}
+import server.states.{States, UNKNOWN as NOBODY_KNOWS, load_states}
 import server.tile.{Volume, any_inside}
 import tests.ground.{SKY}
 import tests.hidden.area.{Area, FLOOR, HIGH, LIMIT, NOTHING, SOLID, Table, UNKNOWN, look_at, read_area, read_table, steps}
@@ -46,7 +48,10 @@ struct Story {
     area: Area
     steps: List<Step>
     minute: u32
-    losses: List<u32>
+    // Which chunk of the 36, which section of it, and when it was found out that something's missing there.
+    marks: List<(usize, i32, u32)>
+    // From when to when nothing was written down.
+    gaps: List<(u32, u32)>
 }
 
 struct Found {
@@ -101,7 +106,8 @@ fn main() ! Error {
 fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found {
     var out = Found { text: [], checked: 0, past: 0, made_up: 0, covers: 0, right: 0, bared: 0 }
     var r = Random.new(seed)
-    var s = Story { area: land.copy(), steps: [], minute: FROM + 5, losses: [] }
+    var s = Story { area: land.copy(), steps: [], minute: FROM + 5, marks: [], gaps: [] }
+    let kin = Kin.new(states)
     s.play(mut r, table)
     let now = s.area.ids.copy()
     let all = s.steps.copy()
@@ -125,7 +131,15 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
     }
     for name in ["grass_block", "sand", "gravel", "mud", "snow_block", "stone"] { earth[usize(usual(table, name))] = true }
     // The same world with everything else changed, and with another past there.
-    var other = Story { area: s.area.copy(), steps: [], minute: s.minute, losses: s.losses.copy() }
+    var other = Story { area: s.area.copy(), steps: [], minute: s.minute, marks: s.marks.copy(), gaps: [] }
+    // Something may be missing wherever nothing shows, and nobody's to know.
+    for c in 0usize..36 {
+        for section in 0usize..24 {
+            var shows = false
+            for i in 0usize..4096 { shows = shows or sent[(section * 16 + i / 256) * LAYER + c / 6 * 16 * SIDE + c % 6 * 16 + i / 16 % 16 * SIDE + i % 16] }
+            if not shows and r.coin() { other.marks.push((c, i32.wrap(section) + FLOOR / 16, FROM + u32.wrap(r.below(u64(s.minute - FROM))))) }
+        }
+    }
     let kinds = ["stone", "air", "diamond_ore", "glowstone", "glass", "lava", "chest", "grass_block", "oak_planks", "white_carpet"].map(|n| usual(table, n))
     for i in 0..now.len() {
         if may_change[i] { other.area.ids[i] = kinds[r.index(kinds.len())] }
@@ -197,7 +211,7 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
                 if table.kinds[usize(b.id)] != SOLID or now[i] == NOTHING { out.text.push("at {minute} {table.name(b.id)} shows where something's covered now, at {where(i)}") }
                 continue
             }
-            if alike(b.id, now[i], table) { continue }
+            if alike(b.id, now[i], table) or kin.without_plants(b.id) == kin.without_plants(then.ids[i]) { continue }
             out.past += 1
             // Where something hid it then there may be made-up ground, of a kind that's sent today.
             if table.kinds[usize(b.id)] == SOLID and earth[usize(b.id)] and not look_at(known, table, far_known, i).shows {
@@ -211,8 +225,10 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
                 continue
             }
             if not look_at(then, table, far_then, i).may {
+                // What came and went while nothing was written down never comes out. Then it's as it was when that began.
+                if s.gaps.any(|g| g.0 < minute and minute <= g.1) { continue }
                 out.bared += 1
-                if lost == 0.0 { out.text.push("at {minute} {table.name(b.id)} shows at {where(i)}, and it was hidden then{around(i, then, now, far_then, far, table)}") }
+                out.text.push("at {minute} {table.name(b.id)} shows at {where(i)}, and it was hidden then{around(i, then, now, far_then, far, table)}")
             }
         }
         if lost > 0.0 { continue }
@@ -224,6 +240,7 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
                 out.right += 1
                 continue
             }
+            if kin.without_plants(then.ids[i]) == kin.without_plants(now[i]) or kin.without_plants(then.ids[i]) != then.ids[i] { continue }
             // A fluid with none of its sides showing isn't sent.
             if got[i] == NOTHING and table.wet[usize(then.ids[i])] { continue }
             if hides(s.area, sent, table, i) {
@@ -409,18 +426,27 @@ impl Story {
         self.minute += 3
     }
 
-    // Leaves out stretches of the changes, and says when.
+    // Leaves out stretches of the changes, and marks what's another for that.
     fn lose(mut self, r: mut Random, share: f64) {
         var out: List<Step> = []
-        var gone = false
-        for s in self.steps {
-            if r.chance(0.02) {
-                gone = r.chance(share)
-                if gone { self.losses.push(s.minute) }
+        // What each place was before the stretch, and what it became.
+        var gone = Map<usize, (u16, u16)>()
+        var from: u32 = 0
+        for (k, s) in self.steps.copy().enumerate() {
+            let is_last = k + 1 == self.steps.len()
+            if is_last or r.chance(0.02) {
+                if from > 0 {
+                    // It's found out some time later, and never too early.
+                    let found = (s.minute + u32.wrap(r.below(60))).min(self.minute)
+                    var which = Set<(usize, i32)>()
+                    for (i, (was, is)) in gone { if was != is { which.insert((i / SIDE % SIDE / 16 * 6 + i % SIDE / 16, i32.wrap(i / LAYER / 16) + FLOOR / 16)) } }
+                    for (c, section) in which { self.marks.push((c, section, found)) }
+                    self.gaps.push((from, s.minute))
+                    gone.clear()
+                }
+                from = if not is_last and r.chance(share) { s.minute } else { 0 }
             }
-            // The word of it comes once there's room again.
-            if gone and self.losses[self.losses.len() - 1] < s.minute { self.losses.push(s.minute) }
-            if not gone { out.push(s) }
+            if from > 0 { gone.insert(s.i, ((gone.get(s.i) ?? (s.before, 0u16)).0, s.after)) } else { out.push(s) }
         }
         self.steps = out
     }
@@ -499,7 +525,6 @@ struct Teller {
     chunks: List<Shared<Chunk>>
     mine: List<Shared<Chunk>>
     near: List<Near>
-    losses: List<u32>
     turner: Turner
     volume: Volume
 }
@@ -519,11 +544,15 @@ impl Teller {
                     let (x, z) = (i32.wrap(t.i % SIDE) - 16, i32.wrap(t.i / SIDE % SIDE) - 16)
                     if x >> 6 == dx and z >> 6 == dz { all.push(Change { place: place_in(x, i32.wrap(t.i / LAYER) + FLOOR, z), minute: t.minute, before: t.before, after: t.after }) }
                 }
+                for (c, section, minute) in s.marks {
+                    let (cx, cz) = (i32.wrap(c % 6) - 1, i32.wrap(c / 6) - 1)
+                    if cx >> 2 == dx and cz >> 2 == dz { all.push(Change { place: mark_for(cx, cz, some(section)), minute: minute, before: NOBODY_KNOWS, after: 0 }) }
+                }
                 all.sort_by_key(|c| c.place)
                 near.push(Near { dx: dx, dz: dz, all: Shared(all), hides: [] })
             }
         }
-        return Teller { chunks: chunks, mine: mine, near: near, losses: s.losses.copy(), turner: Turner.new(Shared(Kin.new(states))), volume: Volume.new() }
+        return Teller { chunks: chunks, mine: mine, near: near, turner: Turner.new(Shared(Kin.new(states))), volume: Volume.new() }
     }
 
     // The tile from only those changes that may matter, as the server keeps them.
@@ -531,7 +560,7 @@ impl Teller {
         self.volume.fill(self.chunks, states, SKY)
         self.volume.see(states, SKY)
         let near = self.turner.thin(self.volume, self.near, states)
-        _ = self.turner.turn(mut self.volume, self.chunks, near, Moment { minute: minute, from: FROM, cut: false, started: 0, losses: self.losses.copy() }, states)
+        _ = self.turner.turn(mut self.volume, self.chunks, near, Moment { minute: minute, from: FROM, cut: false, started: 0, losses: [] }, states)
         self.volume.look(states)
         return self.volume.shown.bytes()
     }
@@ -539,7 +568,7 @@ impl Teller {
     fn at(mut self, minute: u32, states: States) -> (List<u8>, List<List<u8>>) {
         self.volume.fill(self.chunks, states, SKY)
         self.volume.see(states, SKY)
-        let turned = self.turner.turn(mut self.volume, self.chunks, self.near, Moment { minute: minute, from: FROM, cut: false, started: 0, losses: self.losses.copy() }, states)
+        let turned = self.turner.turn(mut self.volume, self.chunks, self.near, Moment { minute: minute, from: FROM, cut: false, started: 0, losses: [] }, states)
         self.volume.look(states)
         var parts: List<List<u8>> = []
         for p in summaries(self.volume, states) { parts.push(p.copy()) }

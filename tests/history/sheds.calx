@@ -1,12 +1,11 @@
-/// How often something that was hidden in a building above ground shows, once changes have been lost. From the project's
+/// Whether something that was hidden in a building above ground ever shows, once changes have been lost. From the project's
 /// folder:
 ///
 ///     calx run --release tests/history/sheds.calx -- [HOW_MANY] [SEED]
 ///
 /// Each is a shed with a treasure in it that's torn down in the end, and one stretch of what happened is lost. Half of them
-/// stood before anything was written down. It's asked for the treasure at every minute at which it was hidden. This is
-/// known and can't be helped: nothing that's left says there was a roof. So it only counts, and fails if it's more than
-/// one in ten.
+/// stood before anything was written down. It's asked for the treasure at every minute at which it was hidden. Nothing that's
+/// left says there was a roof, but the chunk isn't what the changes made of it, and that's found out. So it never shows.
 module tests.history.sheds
 
 import std.env.{args}
@@ -35,7 +34,7 @@ fn main() {
         }
     }
     println("{sheds} of {count} sheds show their treasure at some minute when it was hidden, {old} of them ones that stood before the record began; that's {minutes} of the {asked} minutes asked for")
-    if usize.wrap(sheds) * 10 > count { exit(1) }
+    if sheds > 0 { exit(1) }
 }
 
 // Whether the shed was there from the start, at how many minutes its treasure showed though it was hidden, and how many
@@ -81,7 +80,6 @@ fn shed(seed: u64, states: States) -> (bool, i32, i32) {
     let from = START + u32.wrap(r.below(u64(last - START)))
     let to = from + u32.wrap(r.range(1, 40))
     s.changes.retain(|c| c.1 < from or c.1 >= to)
-    s.moment.losses = [to]
     var t = Teller.new(s, states)
     var (shows, asked) = (0, 0)
     var minute = closed

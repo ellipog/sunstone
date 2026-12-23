@@ -17,7 +17,10 @@
 //     burst     more blocks changed at once than can be passed on in a tick, or than the game keeps. It takes RECORDER too,
 //               which is tests/calcite/recorder.calx, built
 //     history   the page goes back in time, to before a board in the air was put and another taken away. It takes Chrome, and
-//               port 8229 for it, and three minutes, as the page shows no history that's shorter than two
+//               port 8229 for it, and two minutes. Then the plugin is loaded again and the game restarts, and it has to be the
+//               same after that
+//     asleep    what's changed from the console and saved while an empty server has paused: it's in the past once the server goes
+//               on. If it's stopped or killed before that, only what that was about has lost its past. It takes five minutes
 //     show      starts everything with one bot who walks about, and stays up until NEW_FOLDER/stop is there
 //
 // CALCITE is the server's program. BOTS is tests/calcite/bots.calx, built in a Calcite checkout: copy it to
@@ -33,8 +36,9 @@ import std.json.{Json, parse}
 import std.path
 import std.process.{Child, Command, Stdio, attach, exit}
 import std.thread
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 import std.zip.{Writer, Zip}
+import std.bytes.{u16_le, u32_le}
 import std.zlib.{Format, decompress}
 import browser.{Browser, Tab}
 
@@ -68,7 +72,8 @@ fn log_of(file: String) -> String {
 
 impl Game {
     // `foreign` is a process that a copied run.json tells of, as if this folder were a copy of a running server's.
-    fn start(a: List<String>, more: List<(String, String)> = [], foreign: u32 = 0) -> Game ! Error {
+    // With `begun` its history began an hour ago.
+    fn start(a: List<String>, more: List<(String, String)> = [], foreign: u32 = 0, begun: bool = false) -> Game ! Error {
         let folder = try absolute(a[6])
         if exists(folder) { fail "{folder} is there already; name a new folder" }
         try copy_dir_all(a[5], folder)
@@ -83,6 +88,7 @@ impl Game {
         try copy(a[3], path.join(folder, "plugins/sunstone.calcite"))
         if foreign != 0 { for name in ["run.json", "start.json"] { try write_text(path.join(folder, "plugins/sunstone/{name}"), "\{\"port\":1,\"pid\":{foreign},\"version\":\"another\",\"folder\":\"/another/server/plugins/sunstone\"\}") } }
         if a.len() > 8 { try copy(a[8], path.join(folder, "plugins/vanish.calcite")) }
+        if begun { try begin_early(path.join(folder, "plugins/sunstone")) }
         if exists(a[4]) { try copy(a[4], path.join(folder, "plugins/sunstone/cache/client-26.4.1.jar")) }
         let server = try Game.run(a, folder)
         let bots = try Command.new(try absolute(a[2])).arg(port.copy()).stdin(Stdio.Pipe).stdout(Stdio.File(path.join(folder, "bots.log"))).stderr(Stdio.Stdout).ends_with_this().spawn()
@@ -230,6 +236,7 @@ fn main() ! Error {
         "show" => try show(a),
         "burst" => try burst(a),
         "history" => try history(a),
+        "asleep" => try asleep(a),
         "page" => try pages(a),
         "textures" => try textures(a),
         "hello" => try hello(a),
@@ -932,6 +939,122 @@ fn pages(a: List<String>) ! Error {
     g.end(c)
 }
 
+// Says that a plugin's history began an hour ago, before there's anything in it. In the first ten minutes there's none to see.
+fn begin_early(folder: String) ! Error {
+    let minute = unsafe { Timestamp.now() }.unix_ms / 60000 - 60
+    try make_dir_all(path.join(folder, "history"))
+    try write_text(path.join(folder, "history/about.json"), "\{\"format\":1,\"from\":{minute},\"cut\":false,\"missing\":0,\"limits\":[]\}\n")
+}
+
+// Every block that's sent of some layers of a near tile of the Overworld, as it is now or was at a time: how high it is, which
+// place in the layer it has, and what it is. docs/tiles.md has how a tile is put together. The ground under it is never the same
+// for long, as grass goes where water comes, and plants are shown as they are now at any time.
+fn layers_at(g: Game, tx: i32, tz: i32, at: i64?, low: i32, high: i32) -> String ! Error {
+    let r = try ask("GET", "{g.url()}/tile/0/0/{tx}/{tz}{if let ms = at { "?at={ms}" } else { "" }}", [])
+    if r.status != 200 { return "the tile gives {r.status}" }
+    let b = try decompress(r.body, Format.Gzip, 1 << 27)
+    let (floor, layers, blocks, used) = (i32.wrap(u32_le(b, 4)), usize(u32_le(b, 8)), usize(u32_le(b, 12)), usize(u32_le(b, 24)))
+    let palette = 28 + layers * 4
+    let kinds = palette + used * 2
+    var out: List<String> = []
+    var i: usize = 0
+    for y in 0..layers {
+        for _ in 0..u32_le(b, 28 + y * 4) {
+            let height = floor + i32.wrap(y)
+            if height >= low and height <= high { out.push("{height}:{u16_le(b, kinds + blocks * 2 + i * 2)}={u16_le(b, palette + usize(u16_le(b, kinds + i * 2)) * 2)}") }
+            i += 1
+        }
+    }
+    return out.join(" ")
+}
+
+// Waits until the map has read the chunks around a place for the first time. Before that nobody can tell what's missing there.
+fn is_read(g: Game, x: i32, z: i32) -> bool {
+    return waits_for(|| exists(path.join(g.folder, "plugins/sunstone/history/prints/minecraft.overworld/r.{x >> 9}.{z >> 9}")), 120000)
+}
+
+// How often the map has said that something's missing.
+fn missing(g: Game) -> List<String> {
+    return log_of(path.join(g.folder, "plugins/sunstone/log.txt")).lines().filter(|l| l.contains("wasn't told of")).map(|l| l.copy())
+}
+
+// An empty server that has paused calls no plugins, and its console still works.
+fn asleep(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    var g = try Game.start(a, [("pause-when-empty-seconds", "5")], begun: true)
+    c.is("the map comes up", g.up())
+    c.is("there's a history", waits_for(|| history_of(g).0 > 0, 20000))
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (px, pz) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
+    let y = i32.saturate(f64.parse(where[1])!.floor()) + 60
+    // One tile for what's told of in the end, and one two tiles away for what never is. They stay loaded, and some of it may
+    // only be made now.
+    let (x, z) = ((px >> 6) * 64 + 4, (pz >> 6) * 64 + 20)
+    try g.console("forceload add {x} {z} {x + 150} {z + 12}")
+    wait(8000)
+    try g.console("save-all flush")
+    c.is("the map has read the world there", is_read(g, x, z) and is_read(g, x + 128, z))
+    wait(5000)
+    let from = history_of(g).0
+    let (tx, tz) = (x >> 6, z >> 6)
+    let (before, other) = ((try layers_at(g, tx, tz, some(from), y, y + 3)), (try layers_at(g, tx + 2, tz, some(from), y, y + 3)))
+    try g.console("fill {x} {y} {z} {x + 19} {y} {z + 9} minecraft:bricks")
+    try g.console("fill {x + 128} {y} {z} {x + 137} {y} {z + 9} minecraft:bricks")
+    wait(2000)
+    try g.console("save-all flush")
+    wait(15000)
+    c.is("before the first sheet it's as it was", (try layers_at(g, tx, tz, some(from), y, y + 3)) == before and (try layers_at(g, tx + 2, tz, some(from), y, y + 3)) == other)
+
+    // The minute the first was put has to be over before there's a moment between the two.
+    wait(61000)
+    try g.bot("leave Ann")
+    c.is("the server pauses", g.until("run.log", "pausing", 30000))
+    wait(1000)
+    let slept = unsafe { Timestamp.now() }.unix_ms
+    try g.console("fill {x} {y + 1} {z} {x + 24} {y + 1} {z + 9} minecraft:gold_block")
+    try g.console("save-all flush")
+    wait(64000)
+    c.is("nothing's given up while it's paused", missing(g).is_empty(), missing(g).join(" | "))
+    c.is("and until it goes on nobody knows what was there", (try layers_at(g, tx, tz, some(from), y, y + 3)) != before)
+    c.is("somewhere else it's as it was", (try layers_at(g, tx + 2, tz, some(from), y, y + 3)) == other)
+    try g.bot("join Ann")
+    wait(40000)
+    c.is("it goes on, and nothing's missing", missing(g).is_empty(), missing(g).join(" | "))
+    c.is("before the first sheet it's as it was again", (try layers_at(g, tx, tz, some(from), y, y + 3)) == before)
+    // Ann may have changed nothing, so the tile is the same with the first sheet and without the second.
+    let between = try layers_at(g, tx, tz, some(slept), y, y + 3)
+    c.is("between the two it's neither the one nor the other", not between.is_empty() and between != before and between != try layers_at(g, tx, tz, none, y, y + 3))
+
+    // The next time it's stopped before anybody comes, and the time after that it's killed. Nobody tells of what was changed then.
+    for (k, how) in ["stopped", "killed"].enumerate() {
+        if k == 0 { try g.bot("leave Ann") }
+        c.is("it pauses again before it's {how}", g.until("run.log", "pausing", 40000, 2 + k))
+        wait(1000)
+        try g.console("fill {x + 128} {y + 1 + i32.wrap(k)} {z} {x + 137} {y + 1 + i32.wrap(k)} {z + 9} minecraft:gold_block")
+        try g.console("save-all flush")
+        wait(5000)
+        let ready = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+        if k == 0 { try g.console("stop") } else { g.server.kill_tree() }
+        _ = g.server.wait()
+        g.server = try Game.run(a, g.folder)
+        c.is("the server starts again once it's {how}", g.until("run.log", "Done (", 60000, ready) and g.up(60000))
+        // Until all of it has been held against what was told. What has changed since the last save waits for the next one.
+        wait(3000)
+        try g.console("save-all flush")
+        wait(25000)
+        let lines = missing(g)
+        c.is("something's missing in one chunk", not lines.is_empty() and lines.all(|l| l.contains("changed in 1 chunk ")), lines.join(" | "))
+        // The first who asks for a tile that has changed gets the old one, and has the new one made.
+        _ = try layers_at(g, tx + 2, tz, none, y, y + 3)
+        wait(2000)
+        c.is("there it's as it is now at every time before", (try layers_at(g, tx + 2, tz, some(from), y, y + 3)) == try layers_at(g, tx + 2, tz, none, y, y + 3))
+        c.is("where it was told of all along it's as it was", (try layers_at(g, tx, tz, some(from), y, y + 3)) == before and (try layers_at(g, tx, tz, some(slept), y, y + 3)) == between)
+    }
+    g.end(c, has_crashed: true)
+}
+
 // From the blocks that change in the game to the page: a purple board in the air that's there when the history begins and is
 // taken away, and a red one beside it that comes. No land has such colours.
 fn history(a: List<String>) ! Error {
@@ -948,26 +1071,37 @@ fn history(a: List<String>) ! Error {
     let folder = path.join(g.folder, "plugins/sunstone")
 
     // It's turned off for a while, so that something can be there before it begins.
-    c.is("there's a history from the start", waits_for(|| history_of(g).0 > 0, 10000))
+    c.is("there's a history from the start", waits_for(|| exists(path.join(folder, "history/about.json")), 10000))
+    wait(6000)
+    let early = try ask("GET", "{g.url()}/history.json", [])
+    c.is("though none to see for the first ten minutes", early.status == 404, "{early.status} {text(early)}")
     let (first, _) = g.run_json()
     try write_text(path.join(folder, "sunstone.toml"), "history = false\n")
     c.is("the map starts again without one", waits_for(|| g.run_json().0 != first and g.run_json().0 != 0, 40000) and g.up() and history_of(g).0 == 0)
-    c.is("what there was is still there, and says that it was off", exists(path.join(folder, "history/paused")))
+    c.is("what there was is still there", exists(path.join(folder, "history/about.json")))
     try remove_dir_all(path.join(folder, "history"))
+    try begin_early(folder)
+    // It's said to have begun an hour ago, so nothing may change that it isn't told of until it's there. This world is new, and
+    // there's water flowing all over it.
+    try g.console("tick freeze")
     try g.console("fill {purple} minecraft:magenta_concrete")
+    wait(1000)
     try g.console("save-all flush")
     wait(3000)
     let (second, _) = g.run_json()
     try write_text(path.join(folder, "sunstone.toml"), "history = true\n")
     c.is("and again with one", waits_for(|| g.run_json().0 != second and g.run_json().0 != 0, 40000) and g.up())
-    c.is("which begins now", waits_for(|| history_of(g).0 > 0, 10000))
+    c.is("which began an hour ago", waits_for(|| history_of(g).0 > 0, 10000))
     let from = history_of(g).0
+    c.is("the map has read the world there", is_read(g, x, z))
+    try g.console("tick unfreeze")
     wait(2000)
     try g.console("fill {purple} minecraft:air")
     try g.console("fill {red} minecraft:red_concrete")
     wait(1000)
     try g.console("save-all flush")
-    c.is("two minutes later it's long enough for the page", waits_for(|| history_of(g).1 - from >= 120000, 150000))
+    // Until it's been held against what was told, and the past goes by it.
+    wait(15000)
 
     // As the page asks for it.
     let (tx, tz) = ((x + 7) >> 6, z >> 6)
@@ -979,6 +1113,9 @@ fn history(a: List<String>) ! Error {
     let listed = try ask("POST", "{g.url()}/tiles?at={from}", [("Content-Type", "application/json")], "[[0,0,{tx},{tz},\"{tag.replace("\"", "")}\"]]")
     c.is("nor in a list", listed.status == 200 and listed.body.len() == 20 and listed.body[4] == 48 and listed.body[5] == 1, "{listed.status}, {listed.body.len()} bytes")
 
+    // The first who asks for a tile that has changed gets the old one, and has the new one made. The boards reach into others.
+    for dz in -1..2 { for dx in -1..2 { _ = try ask("GET", "{g.url()}/tile/0/0/{tx + dx}/{tz + dz}", []) } }
+    wait(3000)
     var chrome = try Browser.start(path.join(g.folder, "chrome"), "8229")
     let view = "{g.url()}/#{x}/{y - 14}/{z}/60/0/75/12"
     var page = try chrome.open(view)
@@ -995,6 +1132,31 @@ fn history(a: List<String>) ! Error {
     c.is("a link to that moment shows it too", linked.until("!!window.sunstone && window.sunstone.past.shown === {from}", 60000) and shows_boards(mut linked, path.join(g.folder, "linked.png"), true, false), linked.notes.join(" | "))
     println("        the page: {page.notes.join(" | ")}")
     chrome.end()
+
+    // All of that is still there once the plugin has been loaded again and the game has restarted, with blocks changing all the
+    // while beside the boards. Some of those changes never come, and they're found out.
+    // The block that's put and taken away all the time isn't looked at: once one of its changes never came, nobody knows what was
+    // there before.
+    let boards = "{try layers_at(g, tx, tz, some(from), y, y + 2)} and {try layers_at(g, tx, tz, some(from), y + 5, y + 16)}"
+    for (what, done) in [("plugin reload sunstone", "eloaded"), ("restart", "Done (")] {
+        let times = log_of(path.join(g.folder, "run.log")).split(done).len()
+        for k in 0..80 {
+            try g.console("setblock {x} {y + 3} {z + k % 3} minecraft:{if k % 2 == 0 { "blue_concrete" } else { "air" }}")
+            try g.console("setblock {x + k % 8} {y + 5 + k / 8} {z} minecraft:{if what == "restart" { "stone" } else { "dirt" }}")
+            if k == 40 { try g.console(what) }
+            wait(40)
+        }
+        c.is("{what}: it's done", g.until("run.log", done, 60000, times))
+        wait(3000)
+        c.is("{what}: the map is there", g.up())
+        try g.console("save-all flush")
+        // Until all that was saved has been held against what was told.
+        wait(25000)
+        let after = "{try layers_at(g, tx, tz, some(from), y, y + 2)} and {try layers_at(g, tx, tz, some(from), y + 5, y + 16)}"
+        c.is("{what}: the past is what it was", after == boards, "{after}, not {boards}")
+    }
+    let told = log_of(path.join(folder, "log.txt")).lines().filter(|l| l.contains("wasn't told of"))
+    c.is("nothing of it was given up", told.is_empty(), told.join(" | "))
     g.end(c)
 }
 

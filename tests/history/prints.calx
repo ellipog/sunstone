@@ -1,0 +1,478 @@
+/// Whether changes that nobody told of are found, whichever they are, and that nothing's found where all of them were told.
+/// From the project's folder:
+///
+///     calx test tests/history/prints.calx --release
+module tests.history.prints
+
+import std.fs.{remove_dir_all, temp_dir}
+import std.random.{Random}
+import server.past.{Kin}
+import server.prints.{Odd, Prints, Stamps, missing}
+import server.states.{States}
+import tests.ground.{GROUND, Ground, entry, table}
+
+const OVER: str = "minecraft:overworld"
+const T: i64 = 1800000000000
+
+// A world that changes, and what's told of it.
+struct Play {
+    ground: Ground
+    blocks: Map<(i32, i32, i32), String>
+    prints: Prints
+    stamps: Shared<Stamps>
+    whole: Map<u16, u64>
+    ids: Map<String, u16>
+    now: i64
+}
+
+fn play(dir: String, states: States) -> Play {
+    let stamps = Shared(Stamps.new(states, Kin.new(states)))
+    return Play { ground: Ground.new(), blocks: Map(), prints: Prints.new(dir, [String(OVER)], stamps), stamps: stamps, whole: Map(), ids: Map(), now: T }
+}
+
+impl Play {
+    fn id(mut self, name: String, states: States) -> u16 {
+        if let known = self.ids.get(name) { return known }
+        let id = states.of(entry(name))
+        self.ids.insert(name.copy(), id)
+        return id
+    }
+
+    fn what(self, at: (i32, i32, i32)) -> String {
+        if let b = self.blocks.find(at) { return b.copy() }
+        return if at.1 > GROUND { "air" } else if at.1 == GROUND { "grass_block" } else { "stone" }
+    }
+
+    fn put(mut self, at: (i32, i32, i32), name: String, is_told: bool, states: States) {
+        let had = self.what(at)
+        let was = self.id(had, states)
+        let is = self.id(name, states)
+        self.blocks.insert(at, name.copy())
+        self.ground.put(at.0, at.1, at.2, name)
+        if is_told { self.prints.change(0, at, was, is, self.now, none, none) }
+    }
+
+    // The game saves the chunk at 0, 0, as it is or as it was in `then`. Whether it's as it should be.
+    fn save(mut self, then: Ground?, states: States) -> bool {
+        let chunks = (then.copy() ?? self.ground.copy()).chunks(states, 0, 0)
+        // The volume of the tile at 0, 0 begins a chunk before it.
+        let sums = self.stamps.value.of(chunks[7].value, mut self.whole)
+        return self.prints.printed(0, 0, 0, sums, u32.wrap(self.now / 1000), self.now, none)
+    }
+
+    // What isn't explained some seconds from now, if the game talks on until then.
+    fn left(mut self, seconds: i64) -> List<Odd> {
+        var out: List<Odd> = []
+        for s in 0..seconds + 1 { out.extend(self.prints.overdue(self.now + s * 1000, 0, self.now + s * 1000, none)) }
+        return out
+    }
+}
+
+const NAMES: [str; 7] = ["stone", "air", "bricks", "oak_planks", "glass", "dirt", "water"]
+
+@test
+fn what_was_told_is_as_it_should_be() {
+    let states = table()
+    let dir = temp_dir()!
+    for seed in 0u64..12 {
+        var p = play(dir, states)
+        var r = Random.new(seed)
+        // Changes go on while it's saved for the first time.
+        for _ in 0..r.range(0, 30) {
+            p.put((i32.wrap(r.below(16)), 60 + i32.wrap(r.below(12)), i32.wrap(r.below(16))), NAMES[r.index(7)], true, states)
+            p.now += i64.wrap(r.below(900))
+        }
+        assert(p.save(none, states))
+        for round in 0..8 {
+            for _ in 0..r.range(0, 60) {
+                p.put((i32.wrap(r.below(16)), 60 + i32.wrap(r.below(12)), i32.wrap(r.below(16))), NAMES[r.index(7)], true, states)
+                p.now += i64.wrap(r.below(700))
+            }
+            // The game took down what's in it some changes ago.
+            let then = p.ground.copy()
+            for _ in 0..r.range(0, 10) { p.put((i32.wrap(r.below(16)), 60 + i32.wrap(r.below(12)), i32.wrap(r.below(16))), NAMES[r.index(7)], true, states) }
+            assert(p.save(some(then), states), "{seed}: save {round} isn't as it should be")
+            assert(p.left(20).is_empty())
+            p.now += 20000
+        }
+    }
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+@test
+fn plants_and_what_does_not_show_make_no_difference() {
+    let states = table()
+    let dir = temp_dir()!
+    var p = play(dir, states)
+    p.put((3, GROUND + 1, 3), "oak_leaves distance=3", true, states)
+    assert(p.save(none, states))
+    p.now += 60000
+    // Nobody tells of any of these.
+    p.put((4, GROUND + 1, 4), "short_grass", false, states)
+    p.put((5, GROUND + 1, 4), "snow layers=2", false, states)
+    p.put((3, GROUND + 1, 3), "oak_leaves distance=5", false, states)
+    assert(p.save(none, states))
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+@test
+fn one_change_that_was_not_told_is_found_with_its_section() {
+    let states = table()
+    let dir = temp_dir()!
+    var p = play(dir, states)
+    assert(p.save(none, states))
+    p.now += 60000
+    p.put((1, 70, 1), "bricks", true, states)
+    p.put((9, 20, 9), "air", false, states)
+    assert(not p.save(none, states))
+    // It may still be told of.
+    assert(p.left(14).is_empty())
+    // Until then nobody knows of just that section what it was before.
+    let (since, sections) = p.prints.unexplained(0, 0, 0) else panic("the section isn't in doubt")
+    assert(since == p.now and sections == [1])
+    let odd = p.left(15)
+    assert(odd.len() == 1 and odd[0].sections.len() == 1 and odd[0].sections[0].0 == 1, "{odd.len()}")
+    p.prints.settled(0, 0, 0, none)
+    assert(p.prints.unexplained(0, 0, 0) == none)
+    // From then on it goes by that save.
+    p.now += 60000
+    p.put((2, 70, 1), "bricks", true, states)
+    assert(p.save(none, states) and p.left(20).is_empty())
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+// Whoever works out a tile reads its chunks too, and brings the same save again and again.
+@test
+fn the_same_save_counts_once() {
+    let states = table()
+    let dir = temp_dir()!
+    var p = play(dir, states)
+    assert(p.save(none, states) and p.left(20).is_empty())
+    p.now += 60000
+    p.put((9, 20, 9), "air", false, states)
+    let saved = u32.wrap(p.now / 1000)
+    var given_up = 0usize
+    for s in 0i64..15 {
+        let now = p.now + s * 1000
+        let sums = p.stamps.value.of(p.ground.chunks(states, 0, 0)[7].value, mut p.whole)
+        assert(not p.prints.printed(0, 0, 0, sums, saved, now, none))
+        let (since, _) = p.prints.unexplained(0, 0, 0) else panic("it isn't in doubt any more")
+        assert(since == p.now)
+        given_up += p.prints.overdue(now + 500, 0, now + 500, none).len()
+    }
+    assert(given_up == 0)
+    // It's a quarter of a minute since it was first seen.
+    assert(p.prints.overdue(p.now + 15500, 0, p.now + 15500, none).len() == 1)
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+@test
+fn what_is_told_late_is_not_missing() {
+    let states = table()
+    let dir = temp_dir()!
+    var p = play(dir, states)
+    assert(p.save(none, states))
+    p.now += 60000
+    let (stone, air) = (p.id("stone", states), p.id("air", states))
+    p.put((9, 20, 9), "air", false, states)
+    assert(not p.save(none, states))
+    p.prints.change(0, (9, 20, 9), stone, air, p.now + 2000, none, none)
+    assert(p.prints.explained(none) == [(0usize, 0, 0)] and p.prints.unexplained(0, 0, 0) == none)
+    assert(p.left(20).is_empty())
+    // It's said too if that only turns out when somebody asks what isn't explained.
+    p.now += 60000
+    p.put((9, 22, 9), "air", false, states)
+    assert(not p.save(none, states))
+    p.prints.change(0, (9, 22, 9), stone, air, p.now + 2000, none, none)
+    assert(p.left(20).is_empty() and p.prints.explained(none) == [(0usize, 0, 0)])
+    // One that was saved in the very second the game began may be from after that.
+    p.now += 60000
+    p.put((9, 23, 9), "air", false, states)
+    assert(not p.save(none, states))
+    assert(p.prints.overdue(p.now, p.now + 400, 0, none).is_empty())
+    p.prints.change(0, (9, 23, 9), stone, air, p.now + 2000, none, none)
+    assert(p.prints.explained(none).len() == 1)
+    // Of what was saved before the game began, nothing more is told, so there's no waiting for it.
+    p.put((9, 21, 9), "air", false, states)
+    p.now += 60000
+    assert(not p.save(none, states))
+    assert(p.prints.overdue(p.now, p.now + 5000, 0, none).len() == 1)
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+// Where water flows it never stops changing. It's told of a little later, several changes at a time and with one time for all of
+// them, and the game writes what a chunk was some time after it took that down. That's all as it should be, also if it begins
+// in the middle of it.
+@test
+fn what_never_stops_changing_is_not_missing() {
+    let states = table()
+    let dir = temp_dir()!
+    for seed in 0u64..24 {
+        var p = play("{dir}/{seed}", states)
+        var r = Random.new(seed)
+        let old = p.ground.copy()
+        var waiting: List<((i32, i32, i32), u16, u16)> = []
+        // What was taken down, when it says it was saved, and when that's looked at.
+        var saves: List<(Ground, i64, i64)> = []
+        // At times what's read first is a file from long ago.
+        if seed % 3 == 0 { saves.push((old, T - 86400000, T + i64.wrap(r.below(20000)))) }
+        let every = 1 + r.below(12)
+        var heard = p.now
+        // What's written later was taken down later.
+        var last = p.now
+        for step in 0u64..700 {
+            p.now += 250
+            for _ in 0..r.below(3) {
+                let at = (i32.wrap(r.below(5)), 60 + i32.wrap(r.below(8)), i32.wrap(r.below(5)))
+                let name = ["water", "air", "stone", "dirt"][r.index(4)]
+                let had = p.what(at)
+                let was = p.id(had, states)
+                p.put(at, name, false, states)
+                waiting.push((at, was, p.id(name, states)))
+            }
+            if step % every == 0 {
+                heard = p.now
+                for (at, was, is) in waiting { p.prints.change(0, at, was, is, p.now, none, none) }
+                waiting.clear()
+                _ = p.prints.explained(none)
+            }
+            if r.chance(0.02) {
+                last = (p.now + i64.wrap(r.below(6000))).max(last + 1000)
+                saves.push((p.ground.copy(), last, last + i64.wrap(r.below(900))))
+            }
+            for k in 0..saves.len() {
+                let (g, saved, at) = saves[k].copy()
+                if at > p.now or at <= p.now - 250 { continue }
+                let sums = p.stamps.value.of(g.chunks(states, 0, 0)[7].value, mut p.whole)
+                // One that was taken down earlier and comes later isn't looked at.
+                if u32.wrap(saved / 1000) < p.prints.saved_at(0, 0, 0, none) { continue }
+                _ = p.prints.printed(0, 0, 0, sums, u32.wrap(saved / 1000), p.now, none)
+            }
+            assert(p.prints.overdue(p.now, 0, heard, none).is_empty(), "{seed}: something's missing at step {step}")
+        }
+        // It comes to rest, and all of it is told of.
+        for (at, was, is) in waiting { p.prints.change(0, at, was, is, p.now, none, none) }
+        p.now += 90000
+        assert(p.save(none, states), "{seed}: it isn't as it should be in the end")
+        assert(p.left(40).is_empty())
+        // A roof is told of, and that it goes isn't. It's just like the moment before it was put then.
+        p.now += 90000
+        for x in 0..5 { p.put((x, 75, 5), "bricks", true, states) }
+        p.now += 60000
+        if seed % 2 == 0 { assert(p.save(none, states)) }
+        p.now += 60000
+        for x in 0..5 { p.put((x, 75, 5), "air", false, states) }
+        assert(not p.save(none, states), "{seed}: a roof that went with nobody to tell isn't noticed")
+        assert(p.left(20).len() == 1)
+    }
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+// The map stops dead and starts again while the game goes on. What it was told of is in the journals, a few changes at a time, so
+// it doesn't know every moment there was. A chunk that was saved in between is saved again soon, and then it's sure.
+@test
+fn a_map_that_starts_again_in_a_game_waits_for_the_next_save() {
+    let states = table()
+    let dir = temp_dir()!
+    for seed in 0u64..16 {
+        let is_missing = seed % 2 == 1
+        var p = play("{dir}/{seed}", states)
+        var r = Random.new(seed)
+        assert(p.save(none, states) and p.left(20).is_empty())
+        p.now += 60000
+        assert(p.prints.save((1, 0)))
+        // What a few seconds' changes come to at each place, as a journal has it.
+        var frames: List<List<((i32, i32, i32), u16, u16)>> = []
+        var then = p.ground.copy()
+        var saved = p.now
+        for k in 0..60 {
+            if k % 5 == 0 { frames.push([]) }
+            let at = (i32.wrap(r.below(4)), 60 + i32.wrap(r.below(4)), i32.wrap(r.below(4)))
+            let had = p.what(at)
+            let was = p.id(had, states)
+            let name = ["water", "air", "stone", "dirt"][r.index(4)]
+            p.put(at, name, false, states)
+            let is = p.id(name, states)
+            let f = frames.len() - 1
+            var is_there = false
+            for one in mut frames[f] { if one.0 == at { one.2 = is; is_there = true } }
+            if not is_there { frames[f].push((at, was, is)) }
+            if is_missing and k == 30 { for x in 8..14 { p.put((x, 66, 9), "bricks", false, states) } }
+            p.now += 300
+            if k == 33 {
+                then = p.ground.copy()
+                saved = p.now
+            }
+        }
+        var q = Prints.new("{dir}/{seed}", [String(OVER)], p.stamps)
+        assert(q.saved(0, 0, 0, none)[0] == u32.wrap(T / 1000))
+        for (k, f) in frames.enumerate() { for (at, was, is) in f { q.change(0, at, was, is, p.now, some((1u32, u64(k) * 100)), none) } }
+        let sums = p.stamps.value.of(then.chunks(states, 0, 0)[7].value, mut p.whole)
+        _ = q.printed(0, 0, 0, sums, u32.wrap(saved / 1000), p.now, none)
+        p.prints = q
+        // It isn't given up on, as it has changed since.
+        assert(p.left(120).is_empty(), "{seed}: it's given up on before the next save")
+        p.now += 120000
+        p.put((1, 60, 1), "bricks", true, states)
+        assert(p.save(none, states) != is_missing, "{seed}")
+        assert(p.left(20).len() == (if is_missing { 1 } else { 0 }), "{seed}")
+    }
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+// A server with nobody on stops calling its plugins, and its console still works. What's changed from there and saved is told
+// of once it goes on, or never if it's stopped before that.
+@test
+fn what_a_paused_server_changed_is_waited_for() {
+    let states = table()
+    let dir = temp_dir()!
+    let hour: i64 = 3600000
+    for goes_on in [true, false] {
+        var p = play("{dir}/{goes_on}", states)
+        assert(p.save(none, states))
+        p.now += 60000
+        for k in 0..200 { p.put((k % 16, 70, k / 16), "bricks", true, states) }
+        let heard = p.now
+        assert(p.save(none, states))
+        // Now it's paused. Some of it goes on top of those, and some elsewhere.
+        p.now += 120000
+        var untold: List<((i32, i32, i32), u16, u16)> = []
+        for k in 0..250 {
+            let at = (k % 16, if k < 200 { 71 } else { 90 }, k % 200 / 16)
+            untold.push((at, p.id("air", states), p.id("oak_planks", states)))
+            p.put(at, "oak_planks", false, states)
+        }
+        assert(not p.save(none, states))
+        // However long that lasts, it isn't given up on, and it's known which sections it's about.
+        for h in 0i64..30 { assert(p.prints.overdue(p.now + h * hour, 0, heard, none).is_empty()) }
+        let (_, sections) = p.prints.unexplained(0, 0, 0) else panic("nothing's in doubt")
+        assert(sections == [4, 5], "{sections}")
+        let saved = p.now
+        p.now += 30 * hour
+        if goes_on {
+            // First the game is heard, and then it tells.
+            assert(p.prints.overdue(p.now, 0, p.now, none).is_empty())
+            for (at, was, is) in untold { p.prints.change(0, at, was, is, p.now, none, none) }
+            assert(p.prints.explained(none).len() == 1 and p.prints.unexplained(0, 0, 0) == none)
+            assert(p.left(60).is_empty())
+            // None of it counts twice at the next save.
+            p.put((3, 20, 3), "air", true, states)
+            assert(p.save(none, states))
+        } else {
+            // It's stopped, and started again.
+            assert(p.prints.save((1, 0)))
+            var q = Prints.new("{dir}/{goes_on}", [String(OVER)], p.stamps)
+            let was = q.saved(0, 0, 0, none)[0]
+            assert(was != 0 and was != u32.wrap(saved / 1000), "it would be taken for known")
+            let sums = p.stamps.value.of(p.ground.chunks(states, 0, 0)[7].value, mut p.whole)
+            assert(not q.printed(0, 0, 0, sums, u32.wrap(saved / 1000), p.now, none))
+            let odd = q.overdue(p.now, p.now, 0, none)
+            assert(odd.len() == 1 and odd[0].sections.map(|s| s.0) == [4, 5])
+        }
+    }
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+@test
+fn it_is_known_after_a_new_start() {
+    let states = table()
+    let dir = temp_dir()!
+    var p = play(dir, states)
+    assert(p.save(none, states) and p.left(20).is_empty())
+    p.now += 60000
+    p.put((1, 70, 1), "bricks", true, states)
+    // The first twenty bytes of the third journal have been read into it. By then it's sure what the first save had.
+    assert(p.left(20).is_empty())
+    assert(p.prints.save((3, 20)))
+    let (air, bricks) = (p.id("air", states), p.id("bricks", states))
+    for is_missing in [false, true] {
+        var q = Prints.new(dir, [String(OVER)], p.stamps)
+        assert(q.saved(0, 0, 0, none)[0] == u32.wrap(T / 1000))
+        // What's in it already, and what isn't.
+        q.change(0, (1, 70, 1), air, bricks, p.now, some((3u32, 8u64)), none)
+        if not is_missing { q.change(0, (2, 70, 1), air, bricks, p.now, some((3u32, 20u64)), none) }
+        var g = p.ground.copy()
+        g.put(2, 70, 1, "bricks")
+        let sums = p.stamps.value.of(g.chunks(states, 0, 0)[7].value, mut p.whole)
+        assert(q.printed(0, 0, 0, sums, u32.wrap(p.now / 1000) + 9, p.now + 9000, none) != is_missing, "{is_missing}")
+    }
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+// A lamp that's switched on and off, and some of that isn't told of. Where it's told of again, it's seen that it had become
+// another meanwhile. The sum takes that in, and nothing else is missing.
+@test
+fn what_changes_say_themselves_that_they_lack_is_known() {
+    let states = table()
+    let dir = temp_dir()!
+    for seed in 0u64..12 {
+        var p = play("{dir}/{seed}", states)
+        var r = Random.new(seed)
+        assert(p.save(none, states) and p.left(20).is_empty())
+        p.now += 60000
+        for k in 0..60 {
+            let at = (3 + k % 3, 70, 3)
+            let next = if p.what(at) == "air" { "bricks" } else { "air" }
+            // Each place is told of at the start and at the end.
+            p.put(at, next, k < 6 or k > 52 or r.coin(), states)
+            p.now += 100
+        }
+        p.now += 30000
+        assert(p.save(none, states), "{seed}: something's missing")
+        assert(p.left(20).is_empty())
+        // Once something was really missing, it doesn't count on what was told of before that.
+        p.now += 60000
+        for x in 3..11 { p.put((x, 70, 3), "stone", false, states) }
+        assert(not p.save(none, states))
+        assert(p.left(20).len() == 1)
+        p.prints.settled(0, 0, 0, none)
+        p.now += 60000
+        for x in 3..11 { p.put((x, 70, 3), "dirt", true, states) }
+        p.now += 60000
+        assert(p.save(none, states) and p.left(20).is_empty(), "{seed}: it's counted twice")
+    }
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+@test
+fn a_few_missing_changes_are_worked_out() {
+    let states = table()
+    let stamps = Stamps.new(states, Kin.new(states))
+    var r = Random.new(3)
+    var kinds: List<u16> = []
+    for n in NAMES { kinds.push(states.of(entry(n))) }
+    for round in 0..60 {
+        var before: List<u16> = []
+        for _ in 0..4096 { before.push(kinds[r.index(3)]) }
+        let should = stamps.sum_of(before)
+        assert(missing(stamps, before, Map(), Set(), should, []) == some(List<u16>()))
+        var now = before.copy()
+        var told = Map<u16, u16>()
+        var changed = Set<u16>()
+        // Some at places the record knows, and up to two or many at others.
+        for _ in 0..r.range(0, 6) {
+            let at = u16.wrap(r.below(4096))
+            told.insert(at, before[usize(at)])
+            if r.coin() { now[usize(at)] = kinds[r.index(7)] }
+        }
+        let others = if round % 4 == 3 { 5 } else { round % 4 }
+        var done = 0
+        while done < others {
+            let at = u16.wrap(r.below(4096))
+            if told.contains(at) or changed.contains(at) { continue }
+            changed.insert(at)
+            now[usize(at)] = if before[usize(at)] == kinds[2] { kinds[1] } else { kinds[2] }
+            done += 1
+        }
+        for (at, was) in told { if now[usize(at)] != was { changed.insert(at) } }
+        // One that was changed right before the save may just not be in it, so it's explained and not said to be missing.
+        var unsure = Set<u16>()
+        for (at, _) in told { if r.chance(0.3) { unsure.insert(at) } }
+        for at in unsure { changed.remove(at) }
+        let got = missing(stamps, now, told, unsure, should, kinds)
+        if others > 2 { assert(got == none, "{round}: five others were made up") } else {
+            let all = got else panic("{round}: {others} others weren't found")
+            assert(all.len() == changed.len() and all.all(|at| changed.contains(at)), "{round}: {all}")
+        }
+    }
+}

@@ -13,13 +13,14 @@
 //     whole    a day of ten players through real servers: against a copy from then, with cellars and without, and a backup
 //     feed     changes told to a running server, before and after they are saved, and through a crash
 //     day      how many bytes a day takes, what a tile costs, and how long dragging the slider takes
-//     clock    whether digging shows in how long anything takes. This and `day` want a machine that isn't busy
+//     clock    whether digging shows in how long anything takes, or in when the past ends. This and `day` want a machine that
+//              isn't busy
 //     disk     a disk that's full
 import std.env.{args, variable}
 import std.fs.{absolute, copy_dir_all, exists, make_dir_all, read_text, remove_dir_all, write, write_text}
 import std.process.{Command, Output, exit}
 
-const PROGRAMS: [str; 9] = ["random", "sheds", "whole", "feed", "make", "live", "clock", "cost", "disk"]
+const PROGRAMS: [str; 12] = ["random", "sheds", "whole", "feed", "make", "live", "clock", "cost", "disk", "pulse", "strain", "crowd"]
 const PARTS: [str; 8] = ["build", "unit", "random", "whole", "feed", "day", "clock", "disk"]
 /// The file that says a folder is this program's own.
 const MARK: str = "made by tests.history.all"
@@ -55,7 +56,7 @@ fn main() ! Error {
                 for p in PROGRAMS { try t.make("tests/history/{p}.calx", "{out}/bin/{p}") }
             },
             "unit" => {
-                for p in ["ledger", "past", "record", "had"] {
+                for p in ["ledger", "past", "record", "had", "held", "told", "line", "prints"] {
                     let o = try Command.new(t.calx).args(["test", "tests/history/{p}.calx", "--release"]).dir(t.build).output()
                     try t.note(p, o)
                 }
@@ -80,7 +81,12 @@ fn main() ! Error {
             },
             "clock" => {
                 try t.clear("clock")
+                try t.clear("strain")
+                try t.clear("crowd")
                 try t.run("clock", [server.copy(), jar.copy(), world.copy(), "{out}/clock", port.copy(), "40000"], "clock")
+                try t.run("pulse", [port.copy()], "pulse")
+                try t.run("strain", [server.copy(), jar.copy(), world.copy(), "{out}/strain", port.copy(), "4", "60", "1"], "strain")
+                try t.run("crowd", [server.copy(), jar.copy(), world.copy(), "{out}/crowd", port.copy()], "crowd")
             },
             _ => try t.full_disk(),
         }

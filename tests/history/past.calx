@@ -3,6 +3,7 @@
 ///     calx test tests/history/past.calx --release
 module tests.history.past
 
+import server.overview.{overview, overview_over}
 import server.states.{States}
 import tests.ground.{GROUND, Sent, sent, table}
 import tests.history.story.{START, Story, Teller, Then}
@@ -78,7 +79,8 @@ fn it_is_the_same_as_a_map_made_then() {
     let states = table()
     var s = Story.new()
     s.had_all((5, 9), (64, 70), (5, 5), "cobblestone")
-    s.wait(1)
+    // Later than what counts as there all along.
+    s.wait(21)
     s.put(40, 64, 40, "oak_log")
     s.fill((39, 41), (65, 66), (39, 41), "oak_leaves")
     s.wait(1)
@@ -119,7 +121,7 @@ fn at_that_time(s: Story, minute: u32) -> Story {
         }
         out.had(at.0, at.1, at.2, name)
     }
-    if minute <= START + 2 { out.had_all((5, 9), (64, 70), (5, 5), "cobblestone") }
+    if minute <= START + 22 { out.had_all((5, 9), (64, 70), (5, 5), "cobblestone") }
     return out
 }
 
@@ -267,7 +269,8 @@ fn a_house_on_a_slope_rises_from_its_first_stone() {
     var t = Teller.new(s, states)
     let was = seen(t.at(START, states), states)
     assert(not was.has("stone_bricks") and not was.has("bricks"), "a wall was there before it was built")
-    assert(not was.has("oak_planks"), "the other wall was there before it was built")
+    // Its upper end is level with the ground beside it, as a floor over a hollow would be, so that's there all along.
+    for x in 26..30 { for y in 70..75 { assert(was.at(x, y, 10) != "oak_planks", "the other wall was there at {x} {y} before it was built") } }
 }
 
 @test
@@ -355,6 +358,93 @@ fn a_door_that_was_open_as_the_record_began() {
     s.put(24, 65, 20, "stone_bricks")
     var t = Teller.new(s, states)
     assert(seen(t.at(START, states), states).at(24, 65, 20) == "stone_bricks")
+}
+
+// Something that was put up in a time that nobody's sure of, and then all of what it's made of, but for what's inside.
+fn put_up(s: mut Story, is_tower: bool) -> List<(i32, i32, i32)> {
+    if is_tower {
+        s.fill((20, 24), (64, 80), (20, 24), "lime_concrete")
+    } else {
+        for (x, z) in [(20, 20), (28, 20), (20, 28), (28, 28)] { s.fill((x, x), (64, 68), (z, z), "oak_log") }
+        s.wait(1)
+        s.fill((21, 27), (64, 67), (20, 20), "white_wool")
+        s.fill((21, 27), (64, 67), (28, 28), "white_wool")
+        s.fill((20, 20), (64, 67), (21, 27), "white_wool")
+        s.fill((28, 28), (64, 67), (21, 27), "white_wool")
+        s.put(24, 65, 20, "glass")
+        s.wait(1)
+        // It sticks out by two on every side.
+        s.fill((18, 30), (69, 69), (18, 30), "spruce_slab type=bottom")
+        s.fill((21, 27), (70, 70), (21, 27), "spruce_planks")
+    }
+    var out: List<(i32, i32, i32)> = []
+    for (at, _, _, _) in s.changes { if not out.contains(at) { out.push(at) } }
+    return out
+}
+
+// How many of these places have something at a minute, and how many could.
+fn standing(t: mut Teller, all: List<(i32, i32, i32)>, minute: u32, states: States) -> (usize, usize) {
+    let (then, now) = (seen(t.at(minute, states), states), seen(t.at(u32.MAX, states), states))
+    var (n, most) = (0usize, 0usize)
+    for (x, y, z) in all {
+        if now.at(x, y, z) == "" { continue }
+        most += 1
+        if then.at(x, y, z) == now.at(x, y, z) { n += 1 }
+    }
+    return (n, most)
+}
+
+@test
+fn what_was_put_up_when_nobody_was_sure_is_never_seen_in_part() {
+    let states = table()
+    for is_tower in [true, false] {
+        // Right after the record began, on the first day of one that something was let go of, and after a loss.
+        for kind in 0..3 {
+            var s = Story.new()
+            s.moment.cut = kind == 1
+            s.wait(if kind == 0 { 4 } else { 300 })
+            if kind == 2 { s.moment.losses = [START + 200] }
+            let begun = s.minute
+            let all = put_up(mut s, is_tower)
+            s.wait(3000)
+            s.put(50, 64, 50, "bricks")
+            var t = Teller.new(s, states)
+            for m in [START, START + 3, begun - 1, begun, begun + 1, begun + 2, begun + 3, begun + 2000] {
+                let (n, most) = standing(mut t, all, m, states)
+                assert(n == most and most > 80, "{n} of {most} show at {m - START}, tower {is_tower}, {kind}")
+            }
+            // What was put up long after that shows when it was.
+            assert(seen(t.at(begun + 2000, states), states).at(50, 64, 50) == "")
+        }
+        // Once everybody's sure, it isn't there before it was put up, and none of it stays behind.
+        var s = Story.new()
+        s.wait(40)
+        let all = put_up(mut s, is_tower)
+        s.wait(5)
+        var t = Teller.new(s, states)
+        let (n, _) = standing(mut t, all, START + 39, states)
+        assert(n == 0, "{n} show before it was put up, tower {is_tower}")
+    }
+}
+
+// A door that stood open right as the record began, and a post that was put beside it a little later. Nobody may see by the post
+// that there was a door.
+@test
+fn a_door_in_a_time_nobody_is_sure_of_changes_nothing_beside_it() {
+    same_all_along(|on| {
+        var s = Story.new()
+        s.had_all((20, 28), (64, 67), (20, 28), "stone_bricks")
+        s.had_all((21, 27), (64, 66), (21, 27), "air")
+        if on { s.had(24, 65, 20, "air") }
+        s.wait(4)
+        if on { s.put(24, 65, 20, "stone_bricks") }
+        s.wait(2)
+        s.fill((24, 24), (64, 66), (18, 18), "oak_fence")
+        s.put(24, 65, 19, "oak_planks")
+        s.wait(30)
+        s.put(50, 64, 50, "bricks")
+        s
+    }, "a door that was closed as the record began")
 }
 
 @test
@@ -550,6 +640,41 @@ fn a_secret_at_the_edge_of_a_tile() {
     }
 }
 
+fn no_part() -> Shared<List<u8>>? { return none }
+
+// An overview of the past is laid over today's, so that only what was another has to be made.
+@test
+fn an_overview_laid_over_today_is_the_one_made_of_all_its_parts() {
+    let states = table()
+    var s = Story.new()
+    s.wait(20)
+    s.fill((10, 30), (64, 70), (10, 30), "bricks")
+    s.wait(5)
+    s.fill((70, 80), (62, GROUND), (12, 30), "water")
+    s.fill((40, 44), (GROUND, GROUND), (40, 44), "air")
+    var (now, then, laid): (List<Shared<List<u8>>?>, List<Shared<List<u8>>?>, List<Shared<List<u8>>?>) = ([], [], [])
+    for i in 0..64 {
+        // Two tiles of it are there.
+        if i > 1 {
+            now.push(none)
+            then.push(none)
+            laid.push(none)
+            continue
+        }
+        var t = Teller.new(s, states, i, 0)
+        now.push(some(Shared(t.at(u32.MAX, states).parts[3].copy())))
+        then.push(some(Shared(t.at(START + 22, states).parts[3].copy())))
+        laid.push(then[usize.wrap(i)].copy())
+    }
+    let today = overview(now)
+    let whole = overview(then)
+    assert(not whole.is_empty() and today != whole)
+    assert(overview_over(today, laid) == whole, "it's another if it's laid over today's")
+    // Where one was as it is now it isn't laid.
+    assert(overview_over(today, laid.map(|_| no_part())) == today)
+    assert(overview_over([1, 2, 3], laid).is_empty())
+}
+
 // Lost changes.
 
 @test
@@ -585,7 +710,8 @@ fn a_change_that_does_not_fit_shows_what_is_there_now() {
     s.put(12, 64, 12, "gold_block")
     s.wait(3)
     s.put(14, 64, 14, "bricks")
-    // The middle of what became of one of them is lost.
+    // The middle of what became of one of them is lost, and it hasn't been found out yet.
+    s.finds = false
     s.changes.retain(|c| not (c.0 == (10, 64, 10) and c.3 == "gold_block"))
     var t = Teller.new(s, states)
     for m in [START, START + 21, START + 25] {

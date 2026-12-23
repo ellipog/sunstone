@@ -1,13 +1,15 @@
 /// Small worlds with a past: flat ground where blocks are put and taken away, minute by minute, with every change
-/// written down as the link would tell of it.
+/// written down as the link would tell of it. A test may take some of `changes` away. Then the parts of chunks that aren't
+/// what the changes made of them are marked, as the server does when it holds what the game saves against what it was told:
+/// see server/prints.calx.
 module tests.history.story
 
 import server.chunk.{Chunk}
-import server.ledger.{Change, place_in}
+import server.ledger.{Change, mark_for, place_in}
 import server.levels.{summaries}
 import server.overview.{patch_then}
 import server.past.{Kin, Moment, Near, Turned, Turner}
-import server.states.{States}
+import server.states.{States, UNKNOWN}
 import server.tile.{TILE, Volume}
 import tests.ground.{GROUND, Ground, SKY, entry}
 
@@ -16,25 +18,54 @@ pub const START: u32 = 1000
 
 pub struct Story {
     blocks: Map<(i32, i32, i32), String>
+    // What was there before the first change, where that's not what's there in every story.
+    first: Map<(i32, i32, i32), String>
     /// Where each thing happened, in the order it did, and what it was before and after.
     pub changes: List<((i32, i32, i32), u32, String, String)>
     pub minute: u32
     pub moment: Moment
+    /// Whether what isn't as the changes say is found out.
+    pub finds: bool
 }
 
 impl Story {
     pub fn new() -> Story {
-        return Story { blocks: Map(), changes: [], minute: START, moment: Moment { minute: 0, from: START, cut: false, started: 0, losses: [] } }
+        return Story { blocks: Map(), first: Map(), changes: [], minute: START, moment: Moment { minute: 0, from: START, cut: false, started: 0, losses: [] }, finds: true }
     }
 
     pub fn at(self, x: i32, y: i32, z: i32) -> String {
         if let b = self.blocks.find((x, y, z)) { return b.copy() }
-        return if y > GROUND { "air" } else if y == GROUND { "grass_block" } else { "stone" }
+        return usual(y)
     }
 
     /// What was there before anything was written down.
     pub fn had(mut self, x: i32, y: i32, z: i32, block: String) {
         self.blocks.insert((x, y, z), block.copy())
+        self.first.insert((x, y, z), block.copy())
+    }
+
+    // The sections of chunks that aren't what the changes say.
+    fn unsaid(self) -> List<(i32, i32, i32)> {
+        var told = Map<(i32, i32, i32), String>()
+        var out: List<(i32, i32, i32)> = []
+        for (at, _, before, after) in self.changes {
+            let had = self.said(told, at)
+            // One that doesn't follow from the last says so by itself. The sum of them all is wrong then too.
+            if had != before { out.push((at.0 >> 4, at.2 >> 4, at.1 >> 4)) }
+            told.insert(at, after.copy())
+        }
+        for (at, b) in self.blocks {
+            if self.said(told, at) != b { out.push((at.0 >> 4, at.2 >> 4, at.1 >> 4)) }
+        }
+        out.sort()
+        return out
+    }
+
+    // What's in a place by what was told so far.
+    fn said(self, told: Map<(i32, i32, i32), String>, at: (i32, i32, i32)) -> String {
+        if let b = told.find(at) { return b.copy() }
+        if let b = self.first.find(at) { return b.copy() }
+        return usual(at.1)
     }
 
     pub fn had_all(mut self, x: (i32, i32), y: (i32, i32), z: (i32, i32), block: String) {
@@ -92,6 +123,7 @@ impl Story {
     pub fn near(self, states: States, tx: i32, tz: i32) -> List<Near> {
         var out: List<Near> = []
         var known = Map<String, u16>()
+        let marks = if self.finds { self.unsaid() } else { List<(i32, i32, i32)>() }
         for dz in -1..2 {
             for dx in -1..2 {
                 var mine: List<Change> = []
@@ -104,12 +136,21 @@ impl Story {
                     }
                     mine.push(Change { place: place_in(at.0, at.1, at.2), minute: minute, before: ids[0], after: ids[1] })
                 }
+                for (i, s) in marks.enumerate() {
+                    if (i > 0 and marks[i - 1] == s) or s.0 >> 2 != tx + dx or s.1 >> 2 != tz + dz { continue }
+                    mine.push(Change { place: mark_for(s.0, s.1, some(s.2)), minute: self.minute, before: UNKNOWN, after: 0 })
+                }
                 mine.sort_by_key(|c| c.place)
                 out.push(Near { dx: dx, dz: dz, all: Shared(mine), hides: [] })
             }
         }
         return out
     }
+}
+
+// What's at a height where a story hasn't put anything.
+fn usual(y: i32) -> String {
+    return if y > GROUND { "air" } else if y == GROUND { "grass_block" } else { "stone" }
 }
 
 /// A tile of a story's past, and all that's made of it.

@@ -1,0 +1,118 @@
+/// A machine that's only reckoned, and that everything asked of the past has to go through. It says when each answer goes out.
+///
+/// Every part of what's asked for costs a time that's known as it's asked for, by what anybody can see: whether that tile
+/// looked different then, and how much of it. What the real machine has to do, which goes by what was dug under ground as
+/// well, never comes into it. So when an answer goes out says only what was asked, by whom and when. The real machine just
+/// has to be faster than this one.
+///
+/// Visitors have equal shares of it. Whoever asks for a lot has to wait for it, and nobody else has to.
+module server.line
+
+/// How long the piece of work that says how fast a machine is takes on the one that costs were set by, in nanoseconds.
+pub const USUAL: u64 = 1500000
+/// How much slower than that a machine may be taken to be, in hundredths. There are few steps, so that what's measured can go
+/// up and down with whatever else it does without anything taking longer or less.
+const STEPS: [u64; 14] = [59, 77, 100, 130, 169, 220, 286, 371, 483, 627, 816, 1060, 1379, 1792]
+
+/// The step for a machine that takes so long for that piece of work, in nanoseconds, where it was taken to be at `now`, or 0 if
+/// this is the first time. It stays as it is until it's clearly another.
+pub fn step_for(took: u64, now: u64) -> u64 {
+    let slowness = took * 100 / USUAL
+    if now != 0 and slowness * 100 <= now * 115 and slowness * 150 >= now * 100 { return now }
+    for s in STEPS { if slowness <= s { return s } }
+    return STEPS[STEPS.len() - 1]
+}
+
+// What someone waits for: who asked, and how much there's still to do.
+struct Job {
+    asker: u32
+    left: u64
+}
+
+// What a visitor waits for, in the order it was asked for. One who waits for nothing has none of these.
+struct Lane {
+    client: String
+    jobs: List<Job>
+}
+
+pub struct Line {
+    lanes: List<Lane>
+    // How many nanoseconds of work it does in one.
+    threads: u64
+    // Up to when it's been reckoned.
+    at: u64
+    // What's done, and when that was.
+    done: List<(u32, u64)>
+}
+
+impl Line {
+    pub fn new(threads: usize) -> Line {
+        return Line { lanes: [], threads: u64(threads.max(1)), at: 0, done: [] }
+    }
+
+    /// Puts something in a visitor's line that takes so many nanoseconds of one thread.
+    pub fn ask(mut self, client: String, asker: u32, cost: u64, now: u64) {
+        self.go_to(now)
+        let job = Job { asker: asker, left: cost.max(1) }
+        if let i = self.lanes.position(|l| l.client == client) { self.lanes[i].jobs.push(job) } else { self.lanes.push(Lane { client: client.copy(), jobs: [job] }) }
+    }
+
+    /// How long everything a visitor waits for would take if they were alone, in nanoseconds.
+    pub fn waits(self, client: String) -> u64 {
+        var sum: u64 = 0
+        for l in self.lanes { if l.client == client { for j in l.jobs { sum += j.left } } }
+        return sum / self.threads
+    }
+
+    /// Takes something out that nobody wants any more. What's been done for it is gone.
+    pub fn forget(mut self, asker: u32) {
+        for l in mut self.lanes { l.jobs.retain(|j| j.asker != asker) }
+        self.lanes.retain(|l| not l.jobs.is_empty())
+        self.done.retain(|d| d.0 != asker)
+    }
+
+    /// What's been done by now, and when each was.
+    pub fn take(mut self, now: u64) -> List<(u32, u64)> {
+        self.go_to(now)
+        let out = self.done.copy()
+        self.done.clear()
+        return out
+    }
+
+    /// When the next is done if nobody asks for anything more, or never.
+    pub fn wakes_at(self) -> u64 {
+        if not self.done.is_empty() { return self.at }
+        return if self.lanes.is_empty() { u64.MAX } else { self.at + self.time_for(self.least()) }
+    }
+
+    // The least that's left of what's at the head of a line.
+    fn least(self) -> u64 {
+        var out = u64.MAX
+        for l in self.lanes { out = out.min(l.jobs[0].left) }
+        return out
+    }
+
+    // How long it takes until so much has been done for each visitor.
+    fn time_for(self, work: u64) -> u64 {
+        return (work * u64(self.lanes.len()) + self.threads - 1) / self.threads
+    }
+
+    fn go_to(mut self, now: u64) {
+        while self.at < now {
+            if self.lanes.is_empty() {
+                self.at = now
+                return
+            }
+            let least = self.least()
+            let long = self.time_for(least)
+            let is_done = self.at + long <= now
+            let work = if is_done { least } else { (now - self.at) * self.threads / u64(self.lanes.len()) }
+            self.at = if is_done { self.at + long } else { now }
+            for l in mut self.lanes {
+                l.jobs[0].left -= work.min(l.jobs[0].left)
+                if l.jobs[0].left == 0 { self.done.push((l.jobs.remove(0).asker, self.at)) }
+            }
+            self.lanes.retain(|l| not l.jobs.is_empty())
+        }
+    }
+}

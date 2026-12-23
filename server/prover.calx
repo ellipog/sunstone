@@ -1,0 +1,170 @@
+/// The threads that read what the game saved, for server/prints.calx to hold against what was told. When a chunk isn't as it
+/// should be, one finds out what changed there, as far as that can be told. Another takes its time for the first look at all
+/// the world, which may go on for hours, so that nothing waits for that.
+module server.prover
+
+import std.fs.{read_part}
+import std.panic.{isolate_owned}
+import std.thread
+import std.thread.{Task}
+import std.time.{Instant}
+import server.ledger.{Book, Change, FIRST_MARK, Pages}
+import server.orders.{Mended, Message, Printed, Proof, Trail}
+import server.prints.{Odd, Stamps, missing}
+import server.states.{States, UNKNOWN}
+import server.world.{HEADER, Reader, entry, is_place}
+
+/// How many chunks are read before what they are is told.
+const AT_ONCE: usize = 64
+/// How many states are tried for what a place was that the record doesn't know.
+const KINDS: usize = 80
+
+pub struct Prover {
+    pub proofs: Receiver<Proof>
+    pub out: Sender<Message>
+    pub states: Shared<States>
+    pub stamps: Shared<Stamps>
+}
+
+struct Desk {
+    states: Shared<States>
+    stamps: Shared<Stamps>
+    reader: Reader
+    whole: Map<u16, u64>
+    out: Sender<Message>
+}
+
+impl Task for Prover {
+    fn run(own self) {
+        var desk = Desk { states: self.states.copy(), stamps: self.stamps.copy(), reader: Reader.new(self.states), whole: Map(), out: self.out.copy() }
+        while let p = self.proofs.wait() {
+            // So that a mistake over one of them doesn't leave the keeper waiting.
+            let sorry = match p {
+                Region { dimension, folder: _, x, z, saved: _, is_first } => Message.Printed(Printed { dimension: dimension, x: x, z: z, all: [], torn: [], is_done: true, is_first: is_first }),
+                Chunks { dimension, folder: _, x, z, which: _ } => Message.Printed(Printed { dimension: dimension, x: x, z: z, all: [], torn: [], is_done: true, is_first: false }),
+                Mend { folder: _, odd, trail: _, books: _ } => Message.Mended(Mended { odd: odd.copy(), places: [], sections: odd.sections.map(|s| s.0), reverted: 0, is_late: false }),
+            }
+            match isolate_owned((desk, p), do_one) {
+                ok(back) => desk = back,
+                err(e) => {
+                    eprintln("A mistake in the server stopped a look at what the game saved, at {e.location}: {e.message}.")
+                    desk = Desk { states: self.states.copy(), stamps: self.stamps.copy(), reader: Reader.new(self.states), whole: Map(), out: self.out.copy() }
+                    desk.out.send(sorry)
+                },
+            }
+        }
+    }
+}
+
+fn do_one(given: own (Desk, Proof)) -> Desk {
+    var desk = given.0
+    match given.1 {
+        Region { dimension, folder, x, z, saved, is_first } => {
+            var (known, new) = (List<u16>(), List<u16>())
+            if let ok(header) = read_part("{folder}/r.{x}.{z}.mca", 0, HEADER) {
+                for i in 0u16..1024 {
+                    let (place, time) = entry(header, i32(i) % 32, i32(i) / 32)
+                    if not is_place(place) or time == saved[usize(i)] { continue }
+                    if saved[usize(i)] != 0 { known.push(i) } else if is_first { new.push(i) }
+                }
+            }
+            // Those that have been looked at before are looked at again whenever they're saved.
+            desk.print(dimension, folder, (x, z), if is_first { new } else { known }, is_first)
+        },
+        Chunks { dimension, folder, x, z, which } => desk.print(dimension, folder, (x, z), which, false),
+        Mend { folder, odd, trail, books } => desk.mend(folder, odd, trail, books),
+    }
+    return desk
+}
+
+impl Desk {
+    fn print(mut self, dimension: usize, folder: String, at: (i32, i32), which: List<u16>, is_slow: bool) {
+        var i: usize = 0
+        loop {
+            let begun = unsafe { Instant.now() }
+            let some_of = which[i..(i + AT_ONCE).min(which.len())].copy()
+            i += some_of.len()
+            var p = Printed { dimension: dimension, x: at.0, z: at.1, all: [], torn: [], is_done: i >= which.len(), is_first: is_slow }
+            for k in some_of {
+                // One at a time, so that one that's being written holds up none of the others.
+                let got = self.reader.chunks(folder, [(at.0 * 32 + i32(k) % 32, at.1 * 32 + i32(k) / 32)], [none])
+                let c = got.chunks[0].copy()
+                if got.torn { p.torn.push(k) } else if c.value.there { p.all.push((k, c.value.saved, self.stamps.value.of(c.value, mut self.whole))) }
+            }
+            _ = self.reader.take_notes()
+            let is_done = p.is_done
+            self.out.send(Message.Printed(p))
+            if is_done { return }
+            // No more than half of the time, as there's no hurry.
+            if is_slow { unsafe { thread.sleep(Instant.now().nanos_since(begun)) } }
+        }
+    }
+
+    fn mend(mut self, folder: String, odd: Odd, trail: Trail, books: List<Shared<Book>>) {
+        var out = Mended { odd: odd.copy(), places: [], sections: [], reverted: 0, is_late: false }
+        let got = self.reader.chunks(folder, [(odd.x, odd.z)], [none])
+        _ = self.reader.take_notes()
+        let c = got.chunks[0].copy()
+        if got.torn or c.value.saved != odd.saved {
+            out.is_late = true
+            self.out.send(Message.Mended(out))
+            return
+        }
+        // What the record says each place of the chunk is, and all it ever was.
+        var all: List<Change> = []
+        for b in books {
+            let ok(opened) = Pages.open(b.value) else continue
+            var pages = opened
+            if let ok(some_of) = pages.changes(b.value, trail.key) { all.extend(some_of) }
+            pages.close()
+        }
+        all.extend(trail.recent)
+        var told = Map<(i32, u16), u16>()
+        var before = Map<(i32, u16), u16>()
+        var kinds: List<u16> = [0]
+        for id in c.value.ids { note_kind(mut kinds, id) }
+        for n in all {
+            if n.place >= FIRST_MARK or (n.place & 63) >> 4 != u32.wrap(odd.x & 3) or (n.place >> 6 & 63) >> 4 != u32.wrap(odd.z & 3) { continue }
+            let y = i32.wrap(n.place >> 12) - 2048
+            let at = (y >> 4, u16.wrap(u32.wrap(y & 15) << 8 | (n.place >> 6 & 15) << 4 | (n.place & 15)))
+            if n.after != UNKNOWN { told.insert(at, n.after) }
+            before.insert(at, n.before)
+            note_kind(mut kinds, n.before)
+            note_kind(mut kinds, n.after)
+        }
+        // Where something was changed after the save, it's what was there before that.
+        var is_later = Set<(i32, u16)>()
+        // What each place had that changed around the time of the save. The save may just be from before that, but only if it has
+        // one of those.
+        var unsure = Map<(i32, u16), List<u16>>()
+        for (y, at, was, is_after) in odd.around {
+            if let had = mut unsure.find((y, at)) { had.push(was) } else { unsure.insert((y, at), [was, told.get((y, at)) ?? was]) }
+            if not is_after or is_later.contains((y, at)) { continue }
+            is_later.insert((y, at))
+            told.insert((y, at), was)
+        }
+        for (y, should) in odd.sections {
+            var now: List<u16> = [0; 4096]
+            for s in c.value.sections {
+                if s.y != y { continue }
+                for at in 0usize..4096 { now[at] = c.value.block(s, at & 15, at >> 8, at >> 4 & 15) }
+            }
+            var here = Map<u16, u16>()
+            var maybe = Set<u16>()
+            for ((h, at), was) in told { if h == y { here.insert(at, was) } }
+            for ((h, at), had) in unsure { if h == y and had.any(|id| self.stamps.value.step(id, now[usize(at)], usize(at)) == 0) { maybe.insert(at) } }
+            if let found = missing(self.stamps.value, now, here, maybe, should, kinds) {
+                for at in found {
+                    let k = i32(at)
+                    out.places.push(((odd.x * 16 + (k & 15), y * 16 + (k >> 8), odd.z * 16 + (k >> 4 & 15)), now[usize(at)]))
+                    if before.get((y, at)) == some(now[usize(at)]) { out.reverted += 1 }
+                }
+            } else { out.sections.push(y) }
+        }
+        self.out.send(Message.Mended(out))
+    }
+}
+
+fn note_kind(kinds: mut List<u16>, id: u16) {
+    if id != UNKNOWN and kinds.len() < KINDS and not kinds.contains(id) { kinds.push(id) }
+}

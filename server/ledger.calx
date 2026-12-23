@@ -20,9 +20,11 @@ const PAGE: usize = 16384
 const LEVEL: i32 = 12
 /// The most a page or a book's contents may unpack to.
 const MOST: u64 = 268435456
-/// A place that changes more often than this in one book, which is a day's at most, has a machine there, a door that's much
-/// used, or a field that grows. Of its changes only the first is kept, and what all the others came to.
+/// A place that changes more often than this in one day has a machine there, or a door that's much used. Of its changes only
+/// the first is kept, and what all the others came to.
 const BUSY: usize = 16
+/// How many minutes a day has.
+const A_DAY: u32 = 1440
 
 /// A block that became another in some minute. The minute is counted from 1970, and the block was `after` when it ended.
 pub struct Change {
@@ -38,9 +40,28 @@ pub fn place_in(x: i32, y: i32, z: i32) -> u32 {
     return u32.wrap(y + 2048) << 12 | u32.wrap(z & 63) << 6 | u32.wrap(x & 63)
 }
 
-/// The lowest and the highest place there's room for. A world can't be higher.
+/// The lowest and the highest place there's room for. A world can't be higher: the game has from -2032 to 2031.
 pub const LOWEST: i32 = -2048
-pub const HIGHEST: i32 = 2047
+pub const HIGHEST: i32 = 2045
+
+/// From this place on they aren't blocks but marks. One says that changes to a part of a chunk are missing from before the
+/// minute it's of. It goes from `UNKNOWN` to air, so that nothing takes it for a change that came to nothing.
+pub const FIRST_MARK: u32 = 4094 << 12
+
+/// The mark for a section of a chunk, by its height in sections, or for the whole of one.
+pub fn mark_for(cx: i32, cz: i32, section: i32?) -> u32 {
+    let (x, z) = (u32.wrap(cx & 3) << 4, u32.wrap(cz & 3) << 4)
+    let s = section else return FIRST_MARK | z << 6 | x
+    let n = u32.wrap(s + 128) & 255
+    return 4095 << 12 | (z | n >> 4) << 6 | x | (n & 15)
+}
+
+/// Which of a tile's chunks a mark is for, from 0 to 3 both ways, and which section, or none for all of it.
+pub fn mark_in(place: u32) -> (usize, usize, i32?) {
+    let (x, z) = (place & 63, place >> 6 & 63)
+    let section: i32? = if place >> 12 == 4095 { some(i32.wrap((z & 15) << 4 | (x & 15)) - 128) } else { none }
+    return (usize(x >> 4), usize(z >> 4), section)
+}
 
 /// A tile as one number: its dimension, by its place in a list, and where it is.
 pub fn tile_key(dimension: usize, x: i32, z: i32) -> u64 {
@@ -52,6 +73,9 @@ pub fn tile_of(key: u64) -> (usize, i32, i32) {
 }
 
 // Names of states. What a number means changes with the game's version, so names are what's written.
+
+/// The name of what nobody knows.
+const NOBODY_KNOWS: str = "?"
 
 /// Gives states their names.
 pub struct Namer {
@@ -66,9 +90,9 @@ impl Namer {
         return Namer { firsts: firsts }
     }
 
-    /// Such as `minecraft:oak_slab[type=top,waterlogged=false]`, or `?` for one the table doesn't have.
+    /// Such as `minecraft:oak_slab[type=top,waterlogged=false]`, or `?` for `UNKNOWN` and one the table doesn't have.
     pub fn name(self, states: States, id: u16) -> String {
-        if id == UNKNOWN or self.firsts.is_empty() { return String("?") }
+        if id == UNKNOWN or self.firsts.is_empty() { return String(NOBODY_KNOWS) }
         var low: usize = 0
         var high = self.firsts.len()
         while high - low > 1 {
@@ -228,35 +252,46 @@ pub struct Draft {
 }
 
 /// Sorts a tile's changes by place, and leaves out what comes to nothing. Those of one place stay in the order they came.
-/// Of a place that changes all the time, the first change is kept, and one for all the others.
+///
+/// Of a place that changes all day, only the day's first change is kept, and one for all the others. What it was in between
+/// isn't known then, so that one goes from `UNKNOWN`. It's done by whole days, and it comes to the same whatever of a day
+/// has been through this before. So how a lamp blinks never depends on when something was bound, which goes by how much
+/// is dug anywhere.
 pub fn tidy(changes: mut List<Change>) {
+    settle(mut changes, UNKNOWN, u32.MAX)
+}
+
+// The same for the days before `until` alone, with the number that stands for `UNKNOWN`. A day that isn't over is left as it
+// is.
+fn settle(changes: mut List<Change>, unknown: u16, until: u32) {
     changes.sort_by_key(|c| c.place)
     var out: List<Change> = []
     out.reserve(changes.len())
     var i: usize = 0
     while i < changes.len() {
-        var end = i + 1
-        while end < changes.len() and changes[end].place == changes[i].place { end += 1 }
-        let busy = end - i > BUSY
+        let (place, day) = (changes[i].place, changes[i].minute / A_DAY)
         let start = out.len()
-        for k in i..end {
-            let c = changes[k]
+        while i < changes.len() and changes[i].place == place and changes[i].minute / A_DAY == day {
+            let c = changes[i]
+            i += 1
             if out.len() > start {
-                let was = out[out.len() - 1]
-                // The first of a busy place's stays by itself, as that's often when what's so busy was put there.
-                let same = (busy and out.len() > start + 1) or was.minute == c.minute
+                let last = out.len() - 1
                 // Only if one follows from the other. Otherwise something's missing between them, and that must show.
-                if same and was.after == c.before {
-                    let last = out.len() - 1
+                if out[last].minute == c.minute and out[last].after == c.before {
                     out[last].after = c.after
-                    out[last].minute = c.minute
                     if out[last].before == c.after { _ = out.pop() }
                     continue
                 }
             }
             if c.before != c.after { out.push(c) }
         }
-        i = end
+        // How many there were, with one that stands for many as too many by itself.
+        var count: usize = 0
+        for k in start..out.len() { count += if out[k].before == unknown { BUSY + 1 } else { 1 } }
+        if count <= BUSY or out.len() < start + 3 or day >= until { continue }
+        let last = out[out.len() - 1]
+        while out.len() > start + 1 { _ = out.pop() }
+        out.push(Change { place: place, minute: last.minute, before: unknown, after: last.after })
     }
     changes = out
 }
@@ -427,6 +462,15 @@ pub fn bind(path: String, draft: own Draft, old: Book?, states: States) -> Book 
         reader = some(try Pages.open(o))
     }
     tiles.sort_by_key(|t| along(t.0))
+    // The numbers of what nobody knows and of air.
+    var special: [u16; 2] = [0; 2]
+    for (i, n) in [NOBODY_KNOWS, "minecraft:air"].enumerate() {
+        special[i] = known.get(n) ?? u16.wrap(names.len())
+        if not known.contains(n) and names.len() < 65535 {
+            known.insert(String(n), special[i])
+            names.push(String(n))
+        }
+    }
 
     var body: List<u8> = []
     put_u64_le(mut body, BOOK)
@@ -443,16 +487,20 @@ pub fn bind(path: String, draft: own Draft, old: Book?, states: States) -> Book 
         var all: List<Change> = []
         if let o = old {
             if let r = mut reader {
-                all = try r.raw(o, key)
-                for c in mut all {
-                    c.minute = c.minute.min(o.no_later)
-                    c.before = turned[usize(c.before)]
-                    c.after = turned[usize(c.after)]
+                match r.raw(o, key) {
+                    ok(before) => {
+                        for c in before { all.push(Change { place: c.place, minute: c.minute.min(o.no_later), before: turned[usize(c.before)], after: turned[usize(c.after)] }) }
+                    },
+                    // It's gone for good, so that's what the new one says.
+                    err(FsError.BadPath) => {
+                        for k in 0..16 { all.push(Change { place: mark_for(k % 4, k / 4, none), minute: o.to.min(o.no_later), before: special[0], after: special[1] }) }
+                    },
+                    err(e) => fail e,
                 }
             }
         }
         all.extend(tiles[i].1)
-        tidy(mut all)
+        settle(mut all, special[0], draft.to / A_DAY)
         // Let go of at once, as a day of them may be a lot.
         tiles[i].1 = []
         if not all.is_empty() {
@@ -751,6 +799,13 @@ pub fn frame(names: List<String>, entries: List<Entry>) -> List<u8> {
 /// What's in a journal, as far as it's whole, with every state's name in the order they came. A crash can leave the last
 /// frame half written, and that's as if it had never been. `false` if it ended so.
 pub fn read_journal(path: String) -> (List<String>, List<Entry>, bool) ! FsError {
+    var starts: List<u64> = []
+    let (names, out, is_whole) = try read_entries(path, mut starts)
+    return (names, out, is_whole)
+}
+
+/// The same, with where in the file the frame of each entry starts.
+pub fn read_entries(path: String, starts: mut List<u64>) -> (List<String>, List<Entry>, bool) ! FsError {
     let b = try read(path)
     var names: List<String> = []
     var out: List<Entry> = []
@@ -763,7 +818,9 @@ pub fn read_journal(path: String) -> (List<String>, List<Entry>, bool) ! FsError
         let packed = b[at + 12..at + 12 + len]
         if xxh64(packed) != u64_le(b, at + 4) { return (names, out, false) }
         let ok(flat) = decompress(packed, MOST) else return (names, out, false)
-        if not read_frame(flat, mut names, mut out) { return (names, out, false) }
+        let is_right = read_frame(flat, mut names, mut out)
+        while starts.len() < out.len() { starts.push(u64(at)) }
+        if not is_right { return (names, out, false) }
         at += 12 + len
     }
     return (names, out, true)

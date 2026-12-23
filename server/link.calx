@@ -468,6 +468,11 @@ impl Link {
         return self.people.told(s.may(now_ms()).hidden, s.player.uuid)
     }
 
+    /// How long ago the plugin was last heard, in nanoseconds.
+    pub fn heard_ago(self) -> u64 {
+        return unsafe { Instant.now() }.nanos_since(self.heard_at)
+    }
+
     /// In how many milliseconds there's something to tell of who's on, or nothing if there isn't.
     pub fn news_in(self) -> i64? {
         if not self.has_news { return none }

@@ -6,11 +6,21 @@
 /// covered now, there's made-up ground up to ground level, and air above.
 ///
 /// **A cover** is a block that's sent and closes the way to a place that isn't. It tells of what's behind it. At or under
-/// ground level it's always as it is now. Above, it's as it was until the first time it was opened.
+/// ground level it's always as it is now. Above, it's as it was until the first time it was opened, or something was put
+/// there that can open.
+///
+/// **Plants and snow** are always as they are now, as they go when somebody digs under them.
+///
+/// **Where changes are missing**, everything in and around that chunk is as it is now, at every time before that was found.
+///
+/// **In a time that nobody's sure of**, right after the record began or after something was lost, whatever was put up is
+/// taken to have been there all along. A cover that was closed then may have been a door that stood open for a moment. The
+/// rest goes the same way, or a building would show with its corners missing, and with them which of its blocks cover
+/// something.
 module server.past
 
 import server.chunk.{Chunk}
-import server.ledger.{Change}
+import server.ledger.{Change, FIRST_MARK, mark_in}
 import server.room.{refill}
 import server.states.{AIR, CLOSER, FLUID, HIDDEN, LEAVES, SIZE, SOLID, States, UNKNOWN}
 import server.tile.{ACROSS, AS_LIT, AS_SAVED, LAYER, MARGIN, TILE, Volume, WIDE}
@@ -21,9 +31,9 @@ const SURELY: i64 = 30000
 /// If something was open when the record began, or right after changes were lost, and was closed within so many minutes, it
 /// may have been a door that stood open just then.
 const A_DAY: u32 = 1440
-/// The same for when it was begun for the first time. A house that's built so soon after that is there all along.
-const JUST_THEN: u32 = 10
-/// How many columns away ground still counts as near for times before a loss.
+/// The same for when it was begun for the first time. That's never seen, as the past is only told of from then on.
+pub const JUST_THEN: u32 = 10
+/// How many columns around a chunk with changes missing are as they are now as well. A house may stand in both.
 const AROUND: usize = 15
 /// Fewer columns of earth than this, with nothing but what's been built around them, are a flower bed on a roof. Two
 /// columns belong together if one is no more than `STEP` higher.
@@ -61,6 +71,20 @@ const THROUGH: [str; 47] = [
     "potatoes", "beetroots", "nether_wart", "sugar_cane", "_mushroom", "_roots", "sprouts", "coral", ":fire", "stem", "glow_lichen",
 ]
 
+// Plants, and what else grows, falls or burns by itself. Parts of names. Those that stand in water leave water.
+const NATURAL: [str; 68] = [
+    ":short_grass", ":tall_grass", ":grass", "fern", "dry_grass", "seagrass", ":kelp", "sapling", "propagule", "dandelion", "poppy", "orchid", "allium", "azure_bluet", "_tulip", "oxeye_daisy", "cornflower", "lily_of_the_valley",
+    "wither_rose", "sunflower", "lilac", "rose_bush", "peony", "torchflower", "pitcher_", "closed_eyeblossom", "open_eyeblossom", "spore_blossom", "cactus_flower", "wildflowers", "petals", "leaf_litter", ":bush", "_bush",
+    ":red_mushroom", ":brown_mushroom", "crimson_fungus", "warped_fungus", "crimson_roots", "warped_roots", "nether_sprouts", "moss_carpet", "hanging_moss", "sugar_cane", ":cactus", "bamboo", ":wheat", ":carrots", ":potatoes",
+    ":beetroots", "_stem", ":cocoa", "nether_wart", "sea_pickle", "lily_pad", ":vine", "_vines", "glow_lichen", "hanging_roots", "dripleaf", "azalea", ":snow", "sculk_vein", "_coral", "_fan", ":fire", ":soul_fire", "firefly",
+]
+// What has one of those in its name and is something else. Stems of melons and pumpkins are plants, those of fungi are wood.
+const NOT_NATURAL: [str; 14] = ["potted_", "_block", "_leaves", "_planks", "_slab", "_stairs", "_fence", "_door", "_sign", "_button", "_pressure_plate", "_mosaic", "warped_stem", "crimson_stem"]
+// Those that hang on what's beside or over them, and don't need anything under them.
+const HANGS: [str; 11] = [":vine", "_vines", "glow_lichen", "hanging_", "spore_blossom", ":cocoa", "sculk_vein", "_wall_fan", "propagule", "lily_pad", "moss_carpet"]
+// What can be opened, or moves by itself. Parts of names.
+const OPENS: [str; 6] = ["_door", "_trapdoor", "_fence_gate", "piston", "shulker_box", "scaffolding"]
+
 /// What the past has to know of each state.
 pub struct Kin {
     // What stands for a state as made-up ground, or `UNKNOWN` for what isn't ground.
@@ -71,15 +95,24 @@ pub struct Kin {
     dims: List<bool>
     /// Whether it's something small that the height of the ground is counted without.
     pub through: List<bool>
+    // What's in a place without the plants and snow in it: air, water, or the state itself. Whether it's one of those that
+    // hang on something, and whether it's something that can open.
+    bare: List<u16>
+    plants: List<bool>
+    hangs: List<bool>
+    opens: List<bool>
     grass: u16
 }
 
 impl Kin {
     pub fn new(states: States) -> Kin {
-        var k = Kin { earth: [UNKNOWN; 65536], canon: [], dims: [false; 65536], through: [false; 65536], grass: 0 }
+        var k = Kin { earth: [UNKNOWN; 65536], canon: [], dims: [false; 65536], through: [false; 65536], bare: [], plants: [false; 65536], hangs: [false; 65536], opens: [false; 65536], grass: 0 }
         k.canon.reserve(65536)
         for i in 0u32..65536 { k.canon.push(u16.wrap(i)) }
+        k.bare = k.canon.copy()
         if let g = states.by_name.find("minecraft:grass_block") { k.grass = u16.wrap(g.default) }
+        var water: u16 = 0
+        if let w = states.by_name.find("minecraft:water") { water = u16.wrap(w.default) }
         for (name, b) in states.by_name {
             var other = UNKNOWN
             for (kind, stands) in EARTH {
@@ -89,11 +122,27 @@ impl Kin {
             if name.starts_with("minecraft:") and name.ends_with("_ore") { other = u16.wrap(b.default) }
             // A shelf of small things that aren't full cubes.
             let small = THROUGH.any(|t| name.contains(t)) and not name.contains("_block") and not name.ends_with("grass_block")
+            let grows = name.starts_with("minecraft:") and NATURAL.any(|t| name.contains(t)) and not NOT_NATURAL.any(|t| name.contains(t))
+            let is_in_water = ["seagrass", ":kelp"].any(|t| name.contains(t))
+            let is_air = name == "minecraft:cave_air" or name == "minecraft:void_air"
+            let hanging = HANGS.any(|t| name.contains(t))
+            let can_open = OPENS.any(|t| name.contains(t))
             for id in b.first..b.first + b.count {
                 let i = usize(id)
                 k.earth[i] = other
                 k.dims[i] = states.kinds[i] & FLUID != 0 or states.kinds[i] & SIZE == LEAVES or name.ends_with(":ice") or name.ends_with("frosted_ice") or name.ends_with("cobweb")
                 k.through[i] = small and states.kinds[i] & SOLID == 0
+                if is_air { k.bare[i] = 0 }
+                if grows {
+                    var has_water = is_in_water
+                    for p in b.properties {
+                        if p.name == "waterlogged" and p.values[usize((id - b.first) / p.stride % u32.wrap(p.values.len()))] == "true" { has_water = true }
+                    }
+                    k.bare[i] = if has_water { water } else { 0 }
+                    k.plants[i] = true
+                    k.hangs[i] = hanging
+                }
+                k.opens[i] = can_open
                 var stands = id
                 for p in b.properties {
                     let value = (id - b.first) / p.stride % u32.wrap(p.values.len())
@@ -114,6 +163,17 @@ impl Kin {
     fn alike(self, a: u16, b: u16) -> bool {
         return self.canon[usize(a)] == self.canon[usize(b)]
     }
+
+    /// What's in a place without the plants and snow in it.
+    pub fn without_plants(self, id: u16) -> u16 {
+        return self.bare[usize(id)]
+    }
+
+    // What the past has where there was `id` and there's `now`: plants and snow that come or go make no difference.
+    fn then(self, id: u16, now: u16) -> u16 {
+        let was = self.bare[usize(id)]
+        return if was == self.bare[usize(now)] { now } else { was }
+    }
 }
 
 /// The changes of one of the nine tiles there are to a tile and those around it, by where it is from the one in the middle.
@@ -129,6 +189,8 @@ pub struct Near {
 }
 
 const LOW: u8 = 64
+// The bit for something small, such as a torch, that stands on a cover.
+const STANDS: u8 = 128
 
 /// The moment that's asked for: the start of a minute, with every change of the minutes before it. And what's known of the
 /// record.
@@ -139,7 +201,7 @@ pub struct Moment {
     pub cut: bool
     /// When the game last loaded the world from the disk. What was changed before that is in the files, or it's gone.
     pub started: u32
-    /// When changes to this dimension were lost.
+    /// Minutes before which nothing's known for sure of this dimension, so that all of it is as it is now.
     pub losses: List<u32>
 }
 
@@ -168,44 +230,94 @@ pub struct Turner {
     was_open: List<u8>
     was_shut: List<u8>
     was_kinds: List<u8>
+    was_day: List<u8>
     // The same for the past, with nothing made up in it.
     then_open: List<u8>
     then_shut: List<u8>
-    // For each column, the layer of the ground, what it's made of, how high something may be and still be set into
-    // it, and the highest ground around.
+    // For each column, the layer of the ground, what it's made of, and how high something may be and still be set into it.
     level: List<i32>
     earth: List<u16>
     sunk: List<i32>
-    around: List<i32>
+    // For each column, the first minute that's known for sure, or 0 if all of them are.
+    known_from: List<u32>
 }
 
 impl Turner {
     pub fn new(kin: Shared<Kin>) -> Turner {
-        return Turner { kin: kin.copy(), was_open: [], was_shut: [], was_kinds: [], then_open: [], then_shut: [], level: [], earth: [], sunk: [], around: [] }
+        return Turner { kin: kin.copy(), was_open: [], was_shut: [], was_kinds: [], was_day: [], then_open: [], then_shut: [], level: [], earth: [], sunk: [], known_from: [] }
     }
 
     /// Lays the blocks there were at a moment over the tile that `v` holds, filled and seen, and finds what shows of them.
-    /// `v` is left as it was if nothing differs.
-    pub fn turn(mut self, v: mut Volume, chunks: List<Shared<Chunk>>, near: List<Near>, moment: Moment, states: States) -> Turned {
+    /// `v` is left as it was if nothing differs. How light it was is only worked out if `is_lit`.
+    pub fn turn(mut self, v: mut Volume, chunks: List<Shared<Chunk>>, near: List<Near>, moment: Moment, states: States, is_lit: bool = true) -> Turned {
+        var laid: List<(u32, u16)> = []
+        let out = self.lay_past(mut v, chunks, near, moment, states, is_lit, mut laid)
+        if not out.differs { return out }
+        let lamps = v.lamplight()
+        v.see_again(states)
+        keep(mut self.then_open, v.open)
+        keep(mut self.then_shut, v.shut)
+
+        self.make_up(mut v, states)
+        v.see_again(states)
+        self.bare(mut v, states)
+        if not is_lit { return out }
+        var glowing: List<u32> = []
+        for (i, id) in laid {
+            if states.glows[usize(id)] != 0 { glowing.push(i) }
+        }
+        let new_lamps = v.light_again(glowing, states)
+        let new_day = self.daylight(v, states)
+        self.light(mut v, lamps, new_lamps, self.was_day, new_day)
+        return out
+    }
+
+    /// From which minute on a tile looks as it does now, or 0 if it always has. It goes by what shows alone: what only
+    /// changed where nobody sees it, or changed back without anyone seeing, makes no difference to it.
+    pub fn same_since(mut self, v: mut Volume, chunks: List<Shared<Chunk>>, near: List<Near>, moment: Moment, states: States) -> u32 {
+        var at = moment.copy()
+        at.minute = u32.MAX - 1
+        // Each step goes back to before the last thing that may have made a difference.
+        for _ in 0..100000 {
+            var laid: List<(u32, u16)> = []
+            let turned = self.lay_past(mut v, chunks, near, at, states, false, mut laid)
+            if turned.differs { return turned.to }
+            if turned.from == 0 { return 0 }
+            at.minute = turned.from - 1
+        }
+        return at.minute
+    }
+
+    // The first half of `turn`: lays what was there over the tile, with all that's covered now as rock, and leaves out what
+    // didn't show for sure. `laid` is what's left of it. If that's nothing, `v` is as it was.
+    fn lay_past(mut self, v: mut Volume, chunks: List<Shared<Chunk>>, near: List<Near>, moment: Moment, states: States, is_lit: bool, laid: mut List<(u32, u16)>) -> Turned {
         var out = Turned { differs: false, from: 0, to: u32.MAX }
         if near.all(|n| n.all.value.is_empty()) { return out }
         for l in moment.losses { out.include(l + 1, moment.minute) }
+        if moment.losses.any(|l| l >= moment.minute) { return out }
+        self.find_missing(v, near, moment, states, mut out)
         raise(mut v, near, moment.minute, states)
-        self.find_ground(v, moment, states)
-        var laid: List<(u32, u16)> = []
+        self.find_ground(v, states)
         var odd: List<u32> = []
         for n in near { self.look_through(v, chunks, n, moment, states, mut laid, mut odd, mut out) }
         if laid.is_empty() { return out }
-        out.differs = true
         keep(mut self.was_open, v.open)
         keep(mut self.was_shut, v.shut)
         keep(mut self.was_kinds, v.kinds)
-        let lamps = v.lamplight()
-        let day = self.daylight(v, states)
+        if is_lit { self.was_day = self.daylight(v, states) }
 
         // First with nothing made up, and nothing known of what's covered now. What shows then did show.
         self.close_covered(mut v)
         for (i, id) in laid { lay(mut v, usize(i), id, states) }
+        self.uproot(mut v, mut laid, states)
+        // Nothing may be seen through a column where changes are missing either: there may have been a wall in it.
+        for c in 0..LAYER {
+            if self.known_from[c] <= moment.minute { continue }
+            for y in 0..v.high {
+                let i = y * LAYER + c
+                if v.kinds[i] & SOLID == 0 { odd.push(u32.wrap(i)) }
+            }
+        }
         if not odd.is_empty() {
             // Nobody may know what those let through then, so what's only seen past one is as it is now.
             for i in odd { lay_unknown(mut v, usize(i)) }
@@ -215,23 +327,18 @@ impl Turner {
                 if v.is_sent(states, usize(i)) { sure.push((i, id)) } else { self.put_back(mut v, usize(i)) }
             }
             laid = sure
+            if laid.is_empty() {
+                // Nothing of it is sure, so it's all as it is now.
+                keep(mut v.kinds, self.was_kinds)
+                keep(mut v.open, self.was_open)
+                keep(mut v.shut, self.was_shut)
+                v.laid.clear()
+                return out
+            }
             for i in odd { self.put_back(mut v, usize(i)) }
             for (i, id) in laid { lay(mut v, usize(i), id, states) }
         }
-        v.see_again(states)
-        keep(mut self.then_open, v.open)
-        keep(mut self.then_shut, v.shut)
-
-        self.make_up(mut v, states)
-        v.see_again(states)
-        self.bare(mut v, states)
-        var glowing: List<u32> = []
-        for (i, id) in laid {
-            if states.glows[usize(id)] != 0 { glowing.push(i) }
-        }
-        let new_lamps = v.light_again(glowing, states)
-        let new_day = self.daylight(v, states)
-        self.light(mut v, lamps, new_lamps, day, new_day)
+        out.differs = true
         return out
     }
 
@@ -239,7 +346,7 @@ impl Turner {
     /// something at ground level, which is always as it is now. If that can be seen past, that it ever changed still counts,
     /// so one change stays.
     pub fn thin(mut self, v: Volume, near: List<Near>, states: States) -> List<Near> {
-        self.find_ground(v, Moment { minute: 0, from: 0, cut: false, started: 0, losses: [] }, states)
+        self.find_ground(v, states)
         var out: List<Near> = []
         for n in near {
             var kept: List<Change> = []
@@ -258,12 +365,13 @@ impl Turner {
                     if at / LAYER < v.high and v.is_there(at % LAYER) {
                         // What's covered now goes, whoever asks. Those that are kept aren't looked at again.
                         if not v.is_sent(states, at) { continue }
-                        let hides = hidden_beside(v, at, states)
-                        let is_low = hides != 0 and i32.wrap(at / LAYER) <= self.sunk[at % LAYER]
-                        note = hides | (if is_low { LOW } else { 0 })
-                        if is_low { most = if v.kinds[at] & SOLID != 0 { start } else { start + 1 } } else if hides != 0 and self.kin.value.alike(last.after, v.block(at)) {
+                        let now = v.block(at)
+                        // Nothing but plants and snow.
+                        if self.is_natural(n.all.value, start, i, now) { continue }
+                        note = self.note_of(v, at, states)
+                        if note & LOW != 0 { most = if v.kinds[at] & SOLID != 0 { start } else { start + 1 } } else if note != 0 and self.kin.value.alike(last.after, now) {
                             // Once it's been opened, what became of it later is all the same but for how it ended.
-                            if let k = opened_at(n.all.value, start, i, hides, states) {
+                            if let (k, _) = self.opened_at(n.all.value, start, i, now, note, states) {
                                 if k + 2 < i and self.follows(n.all.value, start, i) {
                                     most = k + 1
                                     ends = true
@@ -281,17 +389,94 @@ impl Turner {
         return out
     }
 
-    // Whether each change of a place follows from the one before it.
+    // Whether each change of a place follows from the one before it, or says that nobody knows what was there before it.
     fn follows(self, all: List<Change>, start: usize, end: usize) -> bool {
         for k in start + 1..end {
-            if not self.kin.value.alike(all[k - 1].after, all[k].before) { return false }
+            if all[k].before != UNKNOWN and not self.kin.value.alike(all[k - 1].after, all[k].before) { return false }
         }
         return true
     }
 
+    // Whether all that ever was in a place is as good as what's there now, because it only differs in plants and snow.
+    fn is_natural(self, all: List<Change>, start: usize, end: usize, now: u16) -> bool {
+        for k in start..end {
+            if self.kin.value.then(all[k].before, now) != now or self.kin.value.then(all[k].after, now) != now { return false }
+        }
+        return true
+    }
+
+    // What there is to know of a place that's sent: the sides it covers something over, `LOW` if it does at ground level, or
+    // `STANDS` if it's in the open and right over a cover.
+    fn note_of(self, v: Volume, at: usize, states: States) -> u8 {
+        let hides = hidden_beside(v, at, states)
+        if hides != 0 { return hides | (if i32.wrap(at / LAYER) <= self.sunk[at % LAYER] { LOW } else { 0 }) }
+        return if at >= LAYER and hidden_beside(v, at - LAYER, states) != 0 { STANDS } else { 0 }
+    }
+
+    // Finds from when on everything's known in each column, by the marks that say where changes are missing. A mark counts if
+    // anything shows today of the section it's for. What nobody ever sees may have changed as it liked.
+    fn find_missing(mut self, v: Volume, near: List<Near>, moment: Moment, states: States, out: mut Turned) {
+        self.known_from = [0; LAYER]
+        var chunks: [u32; 36] = [0; 36]
+        var is_any = false
+        for n in near {
+            var k = n.all.value.len()
+            while k > 0 and n.all.value[k - 1].place >= FIRST_MARK {
+                k -= 1
+                let c = n.all.value[k]
+                let (cx, cz, section) = mark_in(c.place)
+                let (x, z) = (n.dx * 4 + i32.wrap(cx) + 1, n.dz * 4 + i32.wrap(cz) + 1)
+                if x < 0 or z < 0 or x >= i32.wrap(ACROSS) or z >= i32.wrap(ACROSS) { continue }
+                let i = usize.wrap(z) * ACROSS + usize.wrap(x)
+                if chunks[i] > c.minute or not section_shows(v, i, section, states) { continue }
+                chunks[i] = c.minute + 1
+                is_any = true
+            }
+        }
+        if not is_any { return }
+        for i in 0usize..36 {
+            if chunks[i] == 0 { continue }
+            out.include(chunks[i], moment.minute)
+            let (x, z) = (i % ACROSS * 16, i / ACROSS * 16)
+            for cz in z - z.min(AROUND)..(z + 16 + AROUND).min(WIDE) {
+                for cx in x - x.min(AROUND)..(x + 16 + AROUND).min(WIDE) { self.known_from[cz * WIDE + cx] = self.known_from[cz * WIDE + cx].max(chunks[i]) }
+            }
+        }
+    }
+
+    // Takes away the plants and snow that stood on something that wasn't there yet, or hung on it.
+    fn uproot(self, v: mut Volume, laid: mut List<(u32, u16)>, states: States) {
+        var at: usize = 0
+        while at < laid.len() {
+            let i = usize(laid[at].0)
+            at += 1
+            if v.kinds[i] & SOLID != 0 { continue }
+            for d in 0usize..6 {
+                let n = v.next_to(i, d) else continue
+                if v.laid[n] != AS_SAVED { continue }
+                let what = v.block(n)
+                if not self.kin.value.plants[usize(what)] { continue }
+                var is_held = false
+                if self.kin.value.hangs[usize(what)] {
+                    for e in 0usize..6 {
+                        let m = v.next_to(n, e) else continue
+                        if v.kinds[m] & SOLID != 0 or (e < 2 and self.kin.value.hangs[usize(v.block(m))]) or (e == 0 and v.kinds[m] & FLUID != 0) { is_held = true }
+                    }
+                } else {
+                    // It's on whatever is under it.
+                    is_held = d != 1 or v.kinds[i] & (AIR | FLUID) == 0
+                }
+                if is_held { continue }
+                let left = self.kin.value.without_plants(what)
+                lay(mut v, n, left, states)
+                laid.push((u32.wrap(n), left))
+            }
+        }
+    }
+
     // Finds how high the ground is in each column and what it's made of, from what's sent of it today. Where someone has
     // built on it, it's as high as the nearest that shows.
-    fn find_ground(mut self, v: Volume, moment: Moment, states: States) {
+    fn find_ground(mut self, v: Volume, states: States) {
         self.level = [NO_GROUND; LAYER]
         self.earth = [self.kin.value.grass; LAYER]
         // Whether a column's ground shows, or something else is on it.
@@ -315,9 +500,38 @@ impl Turner {
             }
         }
         self.drop_beds(mut shows, mut built)
+        let tops = self.level.copy()
         self.spread(shows, built)
+        self.level_floors(v, shows, built, tops, states)
         self.sunk = set_in(self.level)
-        self.around = if moment.losses.any(|l| l >= moment.minute) { highest(self.level, AROUND) } else { List<i32>() }
+    }
+
+    // A floor that's level with the ground beside it is on that ground, all of it, even where it reaches over the edge of a
+    // cliff. `tops` is how high what's in each column goes.
+    fn level_floors(mut self, v: Volume, shows: List<bool>, built: List<bool>, tops: List<i32>, states: States) {
+        // For each column, whether it's been reached from ground as high as it is, and from ground one higher. What's higher
+        // than the ground stands on it.
+        var seen: List<u8> = [0; LAYER]
+        var queue: List<(u32, i32)> = []
+        for c in 0..LAYER { if shows[c] { queue.push((u32.wrap(c), self.level[c])) } }
+        var at: usize = 0
+        while at < queue.len() {
+            let (c, ground) = queue[at]
+            at += 1
+            for n in beside(usize(c)) {
+                if not built[n] or tops[n] > ground or tops[n] < ground - 1 { continue }
+                // A wall goes on under its top, and can be seen to.
+                if tops[n] > 0 {
+                    let under = usize.wrap(tops[n] - 1) * LAYER + n
+                    if self.kin.value.earth[usize(v.block(under))] == UNKNOWN and v.kinds[under] & AIR == 0 and v.is_sent(states, under) { continue }
+                }
+                let bit = u8.wrap(1u32 << u32.wrap(ground - tops[n]))
+                if seen[n] & bit != 0 { continue }
+                seen[n] |= bit
+                self.level[n] = self.level[n].max(tops[n])
+                queue.push((u32.wrap(n), ground))
+            }
+        }
     }
 
     // Takes earth that's a flower bed on a roof, and not the ground, for something built. That's only so if there's nothing
@@ -423,23 +637,30 @@ impl Turner {
             let (x, z) = (x0 + i32.wrap(place & 63), z0 + i32.wrap(place >> 6 & 63))
             if x < 0 or z < 0 or x >= i32.wrap(WIDE) or z >= i32.wrap(WIDE) { continue }
             let y = height(place) - v.floor
-            // Lower than anything that shows. Nothing's higher than there's room for but air that was air then too.
-            if y < 0 or y >= i32.wrap(v.high) { continue }
+            // Lower than anything that shows, or not a block at all.
+            if y < 0 or place >= FIRST_MARK { continue }
             let c = usize.wrap(z) * WIDE + usize.wrap(x)
+            if not v.is_there(c) { continue }
+            if y >= i32.wrap(v.high) {
+                // Nothing's higher than there's room for but air that was air then too. At another minute it's something else.
+                for k in start..i { out.include(n.all.value[k].minute + 1, moment.minute) }
+                continue
+            }
             let at = usize.wrap(y) * LAYER + c
             // What's covered now is never looked at, whatever became of it.
-            if not v.is_there(c) or (not is_known and not v.is_sent(states, at)) { continue }
-            let hides = if is_known { n.hides[group - 1] & 63 } else { hidden_beside(v, at, states) }
-            let is_set_in = if is_known { n.hides[group - 1] & LOW != 0 } else { hides != 0 and y <= self.sunk[c] }
+            if not is_known and not v.is_sent(states, at) { continue }
+            if moment.minute < self.known_from[c] { continue }
+            let now = v.block(at)
+            if not is_known and self.is_natural(n.all.value, start, i, now) { continue }
+            let note = if is_known { n.hides[group - 1] } else { self.note_of(v, at, states) }
             // What's shown as it is now though it was something else may let more be seen than that did. It counts for as
             // long as anything's written of it, not just while it was, or that would tell when it changed.
-            let is_low = (not self.around.is_empty() and y <= self.around[c]) or is_set_in
-            if is_low or opened_at(n.all.value, start, i, hides, states) != none {
+            if note & LOW != 0 or (note & 63 != 0 and self.opened_at(n.all.value, start, i, now, note, states) != none) {
                 if v.kinds[at] & SOLID == 0 { odd.push(u32.wrap(at)) }
-                if is_low { continue }
+                if note & LOW != 0 { continue }
             }
 
-            match self.judge(n.all.value, start, i, v.block(at), hides, chunks[usize.wrap(z) / 16 * ACROSS + usize.wrap(x) / 16].value.saved, moment, states, mut out) {
+            match self.judge(n.all.value, start, i, now, note, chunks[usize.wrap(z) / 16 * ACROSS + usize.wrap(x) / 16].value.saved, self.known_from[c], moment, states, mut out) {
                 Now => {},
                 Was(id) => laid.push((u32.wrap(at), id)),
                 Odd => odd.push(u32.wrap(at)),
@@ -447,53 +668,84 @@ impl Turner {
         }
     }
 
-    // What a place in the open was. `all[start..end]` are its changes, `now` is what's there, and `hides` the sides it
-    // covers something over.
-    fn judge(self, all: List<Change>, start: usize, end: usize, now: u16, hides: u8, saved: u32, moment: Moment, states: States, out: mut Turned) -> Say {
+    // What a place in the open was. `all[start..end]` are its changes, `now` is what's there, `note` is what `note_of` says
+    // of it, and `known_from` is the first minute that's known for sure.
+    fn judge(self, all: List<Change>, start: usize, end: usize, now: u16, note: u8, saved: u32, known_from: u32, moment: Moment, states: States, out: mut Turned) -> Say {
+        let kin = self.kin.copy()
         let last = all[end - 1]
-        let is_sure = is_settled(saved, last.minute, moment.started)
-        var fits = self.kin.value.alike(last.after, now)
+        var fits = kin.value.alike(kin.value.then(last.after, now), now)
         // A change the game hasn't saved yet.
-        if not fits and not is_sure {
-            fits = self.kin.value.alike(all[start].before, now)
-            for k in start..end { fits = fits or self.kin.value.alike(all[k].after, now) }
+        if not fits and not is_settled(saved, last.minute, moment.started) {
+            fits = kin.value.alike(kin.value.then(all[start].before, now), now)
+            for k in start..end { fits = fits or kin.value.alike(kin.value.then(all[k].after, now), now) }
         }
-        for k in start + 1..end { fits = fits and self.kin.value.alike(all[k - 1].after, all[k].before) }
-        if not fits { return if hides != 0 { Say.Now } else { Say.Odd } }
-        if hides == 0 {
+        for k in start + 1..end { fits = fits and (all[k].before == UNKNOWN or kin.value.alike(kin.value.then(all[k - 1].after, now), kin.value.then(all[k].before, now))) }
+        if not fits { return if note & 63 != 0 { Say.Now } else { Say.Odd } }
+        let was = kin.value.then(value_at(all, start, end, moment.minute), now)
+        let opening = self.opened_at(all, start, end, now, note, states)
+        // From when on it's as it is now, whatever it was.
+        let open_from = if let (_, at) = opening { at } else { u32.MAX }
+        if note & 63 == 0 {
             for k in start..end { out.include(all[k].minute + 1, moment.minute) }
-            let was = value_at(all, start, end, moment.minute)
-            return if self.kin.value.alike(was, now) { Say.Now } else { Say.Was(was) }
+            if kin.value.alike(was, now) { return Say.Now }
+            if was == UNKNOWN { return Say.Odd }
+            // Something small that was taken away from a cover and put back. That nothing was there says when it was opened.
+            if moment.minute >= open_from and is_little(kin.value, states, was) and is_little(kin.value, states, now) { return Say.Now }
+            // It goes by what became of this place alone, never by what's beside it, as that may have been a door.
+            if not is_little(kin.value, states, now) and is_little(kin.value, states, kin.value.then(all[start].before, now)) {
+                for k in start..end {
+                    if all[k].after == UNKNOWN or is_little(kin.value, states, kin.value.then(all[k].after, now)) { continue }
+                    if moment.minute <= all[k].minute and is_doubtful(all[k].minute + 1, known_from, moment) { return Say.Now }
+                    break
+                }
+            }
+            return Say.Was(was)
         }
         // A cover. It may be shown open for as long as it hadn't been closed yet, and closed until it was opened.
-        var k = start
-        var id = all[start].before
-        if states.closes[usize(id)] & hides != hides {
-            while k < end and states.closes[usize(all[k].after)] & hides != hides { k += 1 }
-            if k == end { return Say.Now }
-            let closed_at = all[k].minute + 1
-            let doubtful = closed_at < moment.from + (if moment.cut { A_DAY } else { JUST_THEN }) or moment.losses.any(|l| l < closed_at and closed_at <= l + A_DAY)
-            for i in start..k + 1 {
-                if not doubtful or i == k { out.include(all[i].minute + 1, moment.minute) }
+        if open_from == 0 { return Say.Now }
+        if opening != none { out.include(open_from, moment.minute) }
+        if moment.minute >= open_from { return Say.Now }
+        var closed_at: u32 = 0
+        if not closes(kin.value, states, kin.value.then(all[start].before, now), note) {
+            closed_at = open_from
+            for k in start..end {
+                if closes(kin.value, states, kin.value.then(all[k].after, now), note) {
+                    closed_at = closed_at.min(all[k].minute + 1)
+                    break
+                }
             }
-            if moment.minute < closed_at {
-                if doubtful { return Say.Now }
-                let was = value_at(all, start, end, moment.minute)
-                return if self.kin.value.alike(was, now) { Say.Now } else { Say.Was(was) }
-            }
-            id = all[k].after
-            k += 1
+            if closed_at == u32.MAX { return Say.Now }
+            if is_doubtful(closed_at, known_from, moment) {
+                // It may have been a door that stood open just then.
+                out.include(closed_at, moment.minute)
+                if moment.minute < closed_at { return Say.Now }
+            } else { closed_at = 0 }
         }
-        while k < end {
-            let from = all[k].minute + 1
-            out.include(from, moment.minute)
-            if moment.minute < from { return if self.kin.value.alike(id, now) { Say.Now } else { Say.Was(id) } }
-            id = all[k].after
-            // From the first time it was opened it's as it is now.
-            if states.closes[usize(id)] & hides != hides { return Say.Now }
-            k += 1
+        for k in start..end {
+            let at = all[k].minute + 1
+            if at > closed_at and at < open_from { out.include(at, moment.minute) }
         }
-        return if self.kin.value.alike(id, now) { Say.Now } else { Say.Was(id) }
+        return if was == UNKNOWN or kin.value.alike(was, now) { Say.Now } else { Say.Was(was) }
+    }
+
+    // Which change first opened a cover after it had been closed, or put something there that can open, or left nobody
+    // knowing what's there, and from which minute on that counts. It's 0 if there was a way through from the start. For
+    // something small on a cover it's the first time that was taken away.
+    fn opened_at(self, all: List<Change>, start: usize, end: usize, now: u16, note: u8, states: States) -> (usize, u32)? {
+        if note == 0 { return none }
+        let kin = self.kin.copy()
+        let is_cover = note & 63 != 0
+        let first = kin.value.then(all[start].before, now)
+        if is_cover and (first == UNKNOWN or kin.value.opens[usize(first)]) { return some((start, 0u32)) }
+        var closed = closes(kin.value, states, first, note)
+        for k in start..end {
+            if is_cover and k > start and all[k].before == UNKNOWN { return some((k, all[k - 1].minute + 1)) }
+            let id = kin.value.then(all[k].after, now)
+            let is_closed = closes(kin.value, states, id, note)
+            if (closed and not is_closed) or (is_cover and (id == UNKNOWN or kin.value.opens[usize(id)])) { return some((k, all[k].minute + 1)) }
+            closed = closed or is_closed
+        }
+        return none
     }
 
     // Has everything that's covered now count as rock.
@@ -769,20 +1021,43 @@ fn end_of(all: List<Change>, start: usize) -> usize {
     return end
 }
 
-// Which change opened a cover for the first time after it had been closed, if any did.
-fn opened_at(all: List<Change>, start: usize, end: usize, hides: u8, states: States) -> usize? {
-    if hides == 0 { return none }
-    var closed = states.closes[usize(all[start].before)] & hides == hides
-    for k in start..end {
-        let is_closed = states.closes[usize(all[k].after)] & hides == hides
-        if closed and not is_closed { return some(k) }
-        closed = closed or is_closed
+// Whether a state closes all the sides that a cover has to, or for what stands on one, whether it's something small.
+fn closes(kin: Kin, states: States, id: u16, note: u8) -> bool {
+    if note & 63 == 0 { return kin.through[usize(id)] and not kin.plants[usize(id)] }
+    return id != UNKNOWN and states.closes[usize(id)] & note & 63 == note & 63
+}
+
+// Whether something that was there from a minute on may have been there all along, as that was so soon after the record
+// began, or after changes were lost. `known_from` is the first minute that's known for sure in its column.
+fn is_doubtful(from: u32, known_from: u32, moment: Moment) -> bool {
+    let lost_by = (moment.losses.max() ?? 0).max(if known_from > 0 { known_from - 1 } else { 0 })
+    return from < moment.from + (if moment.cut { A_DAY } else { JUST_THEN }) or (lost_by > 0 and lost_by < from and from <= lost_by + A_DAY)
+}
+
+// Whether what's in a place is nothing, or something small that's in nobody's way.
+fn is_little(kin: Kin, states: States, id: u16) -> bool {
+    return kin.through[usize(id)] or states.kinds[usize(id)] & (AIR | FLUID) != 0
+}
+
+// Whether anything shows today of a section of one of the volume's chunks, or of any of it if it's none of its sections.
+fn section_shows(v: Volume, chunk: usize, section: i32?, states: States) -> bool {
+    let at = section else return true
+    let low = at * 16 - v.floor
+    if low + 16 <= 0 { return false }
+    // What's over everything there is stands in the open.
+    if low + 16 > i32.wrap(v.high) { return true }
+    let (x0, z0) = (chunk % ACROSS * 16, chunk / ACROSS * 16)
+    for y in usize.wrap(low.max(0))..usize.wrap(low + 16) {
+        for z in z0..z0 + 16 {
+            for x in x0..x0 + 16 {
+                if v.is_sent(states, (y * WIDE + z) * WIDE + x) { return true }
+            }
+        }
     }
-    return none
+    return false
 }
 
 // What a place was as a minute began: what the first change since found there, or what the last one left.
-
 fn value_at(all: List<Change>, start: usize, end: usize, minute: u32) -> u16 {
     for k in start..end {
         if all[k].minute >= minute { return all[k].before }
@@ -844,21 +1119,6 @@ fn set_in(level: List<i32>) -> List<i32> {
     return out
 }
 
-// The highest of the columns up to `reach` away both ways, for each.
-fn highest(level: List<i32>, reach: usize) -> List<i32> {
-    var out = level.copy()
-    for step in [1usize, WIDE] {
-        let before = out.copy()
-        for c in 0..LAYER {
-            let at = c / step % WIDE
-            var most = before[c]
-            for k in at - at.min(reach)..(at + reach + 1).min(WIDE) { most = most.max(before[c - at * step + k * step]) }
-            out[c] = most
-        }
-    }
-    return out
-}
-
 // The height most of these columns have, the lowest of them if there are several.
 fn most_common(level: List<i32>, which: List<bool>) -> i32 {
     var all: List<i32> = []
@@ -884,7 +1144,7 @@ fn raise(v: mut Volume, near: List<Near>, minute: u32, states: States) {
     var most = top - 1
     for n in near {
         var i: usize = 0
-        while i < n.all.value.len() {
+        while i < n.all.value.len() and n.all.value[i].place < FIRST_MARK {
             let end = end_of(n.all.value, i)
             let y = height(n.all.value[i].place)
             if y > most and states.kinds[usize(value_at(n.all.value, i, end, minute))] & AIR == 0 { most = y }

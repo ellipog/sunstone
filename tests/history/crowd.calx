@@ -1,0 +1,132 @@
+/// How long one visitor who asks for a lot of the past makes everybody else wait for it. From the project's folder:
+///
+///     calx run --release tests/history/crowd.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [THREADS]
+///
+/// WORLD is only read. In its history something that everyone can see changes in every tile of four regions each minute for an
+/// hour. One visitor asks for as many overviews at different minutes as they may have waiting. Another asks for one near
+/// tile of the past and one of today, before that and in the middle of it. It wants a machine that isn't busy.
+module tests.history.crowd
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
+import std.env.{args}
+import std.fs.{exists, make_dir_all, read_text}
+import std.http.{Header, Request, get}
+import std.process.{Command, Stdio, exit}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import server.record.{Record, bind_one}
+import server.states.{States, load_states}
+import tests.history.town.{Land, REGIONS}
+
+/// The most that may wait at once for one visitor, as the server has it.
+const EACH_WAITS: i64 = 64
+/// How long the other one may have to wait, in milliseconds. In peace it's 120.
+const PATIENCE: f64 = 1000.0
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER PORT, and may take THREADS" }
+    let out = a[3].copy()
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    let states = Shared(load_states("data/blocks.json")!)
+    let begin = (unsafe { Timestamp.now() }.unix_ms / 60000 - 300) * 60000
+    try write_history("{out}/history", "{a[2]}/{REGIONS}", begin, states)
+    var child = try Command.new(a[0]).args([a[2].copy(), "--jar", a[1].copy(), "--port", a[4].copy(), "--history", "{out}/history", "--threads", if a.len() > 5 { a[5].copy() } else { String("4") }, "--on-demand", "--no-previews", "--behind-proxy", "--report"]).stdout(Stdio.File("{out}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    let url = "http://127.0.0.1:{a[4]}"
+    var is_bad = true
+    match go(url, begin) {
+        ok(b) => is_bad = b,
+        err(e) => println("PROBLEM: {e}"),
+    }
+    // Until it has said how it went.
+    unsafe { sleep(10500000000) }
+    child.kill()
+    _ = child.wait()
+    for line in (try read_text("{out}/server.log") ?? String()).lines() {
+        if line.starts_with("of the past") { println("  {line}") }
+    }
+    if is_bad { exit(1) }
+}
+
+// Who asks. The map takes this for an address, as it's told that there's a proxy in front of it.
+fn from(who: str) -> List<Header> {
+    return [Header { name: "X-Forwarded-For", value: String(who) }]
+}
+
+fn time_one(url: String, path: String) -> f64 ! Error {
+    let start = unsafe { Instant.now() }
+    var one = get("{url}{path}", from("198.51.100.7"), 120000, 1 << 26)
+    let res = try one.wait()
+    if res.status != 200 { fail "{path} gives {res.status}" }
+    return unsafe { Instant.now() }.secs_since(start) * 1000.0
+}
+
+fn go(url: String, begin: i64) -> bool ! Error {
+    for _ in 0..400 {
+        unsafe { sleep(50000000) }
+        var one = get("{url}/history.json", [], 5000, 1 << 20)
+        if let ok(res) = one.wait() { if res.status == 200 { break } }
+    }
+    let near = "/tile/0/0/2/2"
+    _ = try time_one(url, near)
+    let calm = try time_one(url, "{near}?at={begin + 5 * 60000}")
+    let calm_now = try time_one(url, "/tile/0/0/3/2")
+    println("in peace: {calm:.0} ms for a near tile of the past, {calm_now:.0} for one of today")
+    // As many as one visitor may, over four regions at sixteen minutes, all of which have the stone.
+    let start = unsafe { Instant.now() }
+    var many: List<Request> = []
+    for k in 0i64..EACH_WAITS { many.push(get("{url}/overview/0/{k % 2 - 1}/{k / 2 % 2 - 1}?at={begin + (11 + k / 4 * 2) * 60000}", from("203.0.113.9"), 300000, 1 << 26)) }
+    unsafe { sleep(20000000) }
+    let busy = try time_one(url, "{near}?at={begin + 7 * 60000}")
+    let busy_now = try time_one(url, "/tile/0/0/2/3")
+    var answers: i32 = 0
+    var tags = Set<String>()
+    for r in mut many {
+        let res = try r.wait()
+        if res.status == 200 { answers += 1 }
+        tags.insert(res.header("etag") ?? String())
+    }
+    let all = unsafe { Instant.now() }.secs_since(start)
+    println("while somebody else asks for {EACH_WAITS} overviews: {busy:.0} ms for one of the past, {busy_now:.0} for one of today")
+    println("{answers} of those came, {tags.len()} of them different, in {all:.2} s")
+    // And how long it goes on being slow once that's over.
+    let after = try time_one(url, "{near}?at={begin + 9 * 60000}")
+    println("right after: {after:.0} ms")
+    if busy <= PATIENCE { return false }
+    println("PROBLEM: one visitor makes another wait {busy / calm:.0} times as long")
+    return true
+}
+
+// A stone on the ground in every tile, there in one minute and gone in the next, for an hour.
+fn write_history(folder: String, regions: String, begin: i64, states: Shared<States>) ! Error {
+    try make_dir_all(folder)
+    var record = try Record.open(folder, states, 365, 2048, begin)
+    var land = Land.new(regions, states)
+    var spots: List<(i32, i32, i32)> = []
+    for tz in -8..8 {
+        for tx in -8..8 {
+            let (x, z) = (tx * 64 + 31, tz * 64 + 33)
+            if not land.is_there(x, z) { continue }
+            // High enough to be over any tree.
+            spots.push((x, 180, z))
+        }
+    }
+    for k in 0i64..60 {
+        let name = "minecraft:overworld"
+        var b: List<u8> = [1, u8.wrap(name.len())]
+        b.extend(name.to_bytes())
+        put_i64_le(mut b, begin + k * 60000)
+        put_u32_le(mut b, u32.wrap(spots.len()))
+        for (x, y, z) in spots {
+            // Never the same twice, and never more than sixteen times in one place, or a book keeps only the last.
+            put_i32_le(mut b, x)
+            put_i32_le(mut b, y + i32.wrap(k / 8))
+            put_i32_le(mut b, z)
+            put_u32_le(mut b, if k % 2 == 0 { 0 } else { 14 })
+            put_u32_le(mut b, if k % 2 == 0 { 14 } else { 0 })
+        }
+        _ = record.take(b, 0)
+    }
+    if let b = record.bind_now() { _ = record.bound(bind_one(b, states.value)) }
+    record.close()
+}

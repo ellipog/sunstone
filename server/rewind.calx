@@ -6,14 +6,15 @@ import std.bytes.{put_u32_le}
 import std.memory.{trim}
 import std.panic.{isolate_owned}
 import std.thread.{Task}
-import std.zlib.{Format, compress}
+import std.time.{Instant}
+import std.zlib.{Format, compress, decompress}
 import server.chunk.{Chunk}
-import server.ledger.{Change, Pages, pack, pack_bytes, unpack, unpack_bytes}
+import server.ledger.{Change, FIRST_MARK, Pages, mark_for, pack, pack_bytes, tidy, unpack, unpack_bytes}
 import server.levels.{join, summaries}
 import server.orders.{Errand, Fetched, Message, Sieve, Sifted}
-import server.overview.{overview, patch_then}
+import server.overview.{overview, overview_over, patch_then}
 import server.past.{Kin, Moment, Near, Turner, is_settled}
-import server.states.{States}
+import server.states.{States, UNKNOWN}
 import server.store.{mark_of}
 import server.tile.{MARGIN, TILE, Volume, WIDE, any_inside, is_inside}
 import server.work.{chunks_of, own_chunks}
@@ -34,12 +35,15 @@ impl Task for Historian {
         var out = self.out
         let states = self.states
         var maker: Rewinder? = none
+        out.send(Message.Speed(time_work()))
         loop {
             var next = unsafe { self.errands.wait_for(IDLE) }
             if next == none {
                 maker = none
                 trim()
                 next = self.errands.wait()
+                // The machine may be busier by now, or less.
+                if next != none { out.send(Message.Speed(time_work())) }
             }
             let errand = next else return
             let id = errand.id
@@ -60,6 +64,33 @@ impl Task for Historian {
     }
 }
 
+/// How long a thread takes here for a piece of work that's always the same: some memory gone through, and some sums. It says how
+/// fast this machine is, and nothing of what's in the world. It's the best of three, as anything else may get in the way of one.
+pub fn time_work() -> u64 {
+    return work_once().min(work_once()).min(work_once())
+}
+
+fn work_once() -> u64 {
+    let begun = unsafe { Instant.now() }
+    var all: List<u32> = []
+    all.reserve(262144)
+    var h: u32 = 1
+    for i in 0u32..262144 {
+        h = (h ^ i).wrapping_mul(0x9E3779B1)
+        all.push(h ^ h >> 15)
+    }
+    var sum: u32 = 0
+    var at: usize = 0
+    for _ in 0..262144 {
+        at = usize(all[at] & 262143)
+        sum = sum.wrapping_add(all[at])
+        all[at] = sum
+    }
+    let took = unsafe { Instant.now() }.nanos_since(begun)
+    // So that it isn't left out as something nobody needs.
+    return if sum == 7 { took + 1 } else { took }
+}
+
 fn make_one(given: own (Rewinder, Errand)) -> (Rewinder, Fetched) {
     var maker = given.0
     let made = maker.make(given.1)
@@ -67,7 +98,7 @@ fn make_one(given: own (Rewinder, Errand)) -> (Rewinder, Fetched) {
 }
 
 fn nothing(id: u32) -> Fetched {
-    return Fetched { id: id, same: false, from: 0, to: u32.MAX, body: [], raw: 0, parts: [], chunks: [], sifted: none, moved: false, fits: 0, odd: 0, odd_since: u32.MAX, torn: false, failed: false, notes: [] }
+    return Fetched { id: id, same: false, from: 0, to: u32.MAX, body: [], raw: 0, parts: [], chunks: [], sifted: none, since: 0, load: 0, moved: false, fits: 0, odd: 0, odd_since: u32.MAX, torn: false, failed: false, notes: [] }
 }
 
 /// Makes the past on one thread.
@@ -87,9 +118,13 @@ impl Rewinder {
         var made = nothing(e.id)
         var bytes: List<u8> = []
         match e.want {
-            Tile(moment) => bytes = self.tile(e, moment, mut made),
+            Tile(moment) => bytes = self.tile(e, moment, Kind.Body, mut made),
+            Part(moment) => bytes = self.tile(e, moment, Kind.Parts, mut made),
+            Age(moment) => bytes = self.tile(e, moment, Kind.Age, mut made),
             Level(l) => bytes = join(l, e.x, e.z, e.parts, self.states.value, e.dimension.value.shape.sky),
-            Overview => bytes = overview(e.parts),
+            Overview => {
+                if let today = e.today { if let ok(raw) = decompress(today.value.body, Format.Gzip, 1 << 24) { bytes = overview_over(raw, e.parts) } } else { bytes = overview(e.parts) }
+            },
             Check(started) => {
                 self.check(e, started, mut made)
                 return made
@@ -122,7 +157,7 @@ impl Rewinder {
         for t in e.trails { all.extend(t.recent) }
         all.sort_by_key(|c| c.place)
         for (i, c) in all.enumerate() {
-            if i + 1 < all.len() and all[i + 1].place == c.place { continue }
+            if (i + 1 < all.len() and all[i + 1].place == c.place) or c.place >= FIRST_MARK { continue }
             let (x, y, z) = (usize(c.place & 63), i32.wrap(c.place >> 12) - 2048, usize(c.place >> 6 & 63))
             let chunk = got.chunks[z / 16 * 4 + x / 16].copy()
             if not chunk.value.there or not is_settled(chunk.value.saved, c.minute, started) { continue }
@@ -130,14 +165,15 @@ impl Rewinder {
             for s in chunk.value.sections {
                 if s.y == y >> 4 { now = chunk.value.block(s, x % 16, usize.wrap(y & 15), z % 16) }
             }
-            if self.turner.kin.value.look(now) == self.turner.kin.value.look(c.after) { made.fits += 1 } else {
+            let kin = self.turner.kin.copy()
+            if kin.value.without_plants(kin.value.look(now)) == kin.value.without_plants(kin.value.look(c.after)) { made.fits += 1 } else {
                 made.odd += 1
                 made.odd_since = made.odd_since.min(c.minute)
             }
         }
     }
 
-    fn tile(mut self, e: Errand, moment: Moment, made: mut Fetched) -> List<u8> {
+    fn tile(mut self, e: Errand, moment: Moment, kind: Kind, made: mut Fetched) -> List<u8> {
         let wanted = chunks_of(e.x, e.z)
         let got = self.reader.chunks(e.dimension.value.folder, wanted, e.chunks)
         for i in got.read { made.chunks.push((wanted[i].0, wanted[i].1, got.chunks[i].copy())) }
@@ -147,7 +183,7 @@ impl Rewinder {
         }
         if not any_inside(got.chunks) {
             made.same = true
-            for _ in 0..4 { made.parts.push(Shared(List<u8>())) }
+            if kind == Kind.Parts { for _ in 0..4 { made.parts.push(Shared(List<u8>())) } }
             return []
         }
         let shape = e.dimension.value.shape
@@ -173,7 +209,12 @@ impl Rewinder {
             }
             if mark != 0 { made.sifted = some(Shared(Sieve { mark: mark, tiles: sifted })) }
         }
-        let turned = self.turner.turn(mut self.volume, got.chunks, near, moment, self.states.value)
+        if kind == Kind.Age {
+            made.since = self.turner.same_since(mut self.volume, got.chunks, near, moment, self.states.value)
+            made.load = load_of(near)
+            return []
+        }
+        let turned = self.turner.turn(mut self.volume, got.chunks, near, moment, self.states.value, kind == Kind.Body)
         self.volume.look(self.states.value)
         if turned.differs and not self.turner.is_clean(self.volume, self.states.value) {
             // It never has been so. If it is, the present is all that may be shown.
@@ -185,14 +226,35 @@ impl Rewinder {
         made.same = self.volume.laid.is_empty()
         made.from = turned.from
         made.to = turned.to
+        if kind == Kind.Body { return if made.same { List<u8>() } else { self.volume.shown.bytes() } }
         for p in summaries(self.volume, self.states.value) { made.parts.push(Shared(p.copy())) }
         var mine: List<Shared<Chunk>> = []
         for (i, c) in got.chunks.enumerate() {
             if is_inside(i) { mine.push(c.copy()) }
         }
         made.parts.push(Shared(patch_then(mine, self.volume, self.states.value, self.turner.kin.value.through)))
-        return if made.same { List<u8>() } else { self.volume.shown.bytes() }
+        return []
     }
+}
+
+// What's wanted of a tile: what a page is sent, what coarser ones are made of, or since when it's been as it is.
+enum Kind {
+    Body
+    Parts
+    Age
+}
+
+// How many changes there are in the open, where they cover nothing. Of those everybody can know.
+fn load_of(near: List<Near>) -> u32 {
+    var out: u32 = 0
+    for n in near {
+        var group: usize = 0
+        for (i, c) in n.all.value.enumerate() {
+            if i > 0 and n.all.value[i - 1].place != c.place { group += 1 }
+            if group >= n.hides.len() or n.hides[group] & 63 == 0 { out += 1 }
+        }
+    }
+    return out
 }
 
 // The changes of the nine tiles at places that are sent today. What's changed anywhere else isn't even kept in memory, and
@@ -211,7 +273,11 @@ fn sift(v: Volume, states: States, e: Errand, made: mut Fetched) -> List<Near> {
             let (x0, z0) = window(i)
             match pages.sift(b.value, t.key, |place| is_wanted(v, place, x0, z0, states), mut out[i]) {
                 ok => {},
-                err(_) => made.notes.push("A part of {b.value.path} isn't whole, so it's left out of the past."),
+                err(_) => {
+                    made.notes.push("A part of {b.value.path} isn't whole, so it's left out of the past.")
+                    // Whatever was in it is missing from all sixteen of the tile's chunks.
+                    for k in 0..16 { out[i].push(Change { place: mark_for(k % 4, k / 4, none), minute: b.value.to.min(b.value.no_later), before: UNKNOWN, after: 0 }) }
+                },
             }
         }
         pages.close()
@@ -223,7 +289,7 @@ fn sift(v: Volume, states: States, e: Errand, made: mut Fetched) -> List<Near> {
             if is_wanted(v, c.place, x0, z0, states) { out[i].push(c) }
         }
         var all = out[i].copy()
-        all.sort_by_key(|c| c.place)
+        tidy(mut all)
         let at = i32.wrap(i)
         near.push(Near { dx: at % 3 - 1, dz: at / 3 - 1, all: Shared(all), hides: [] })
     }

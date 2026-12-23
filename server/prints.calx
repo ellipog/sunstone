@@ -1,0 +1,820 @@
+/// Finds out whether any change is missing from the record, by holding what the game saves against what the map was told.
+///
+/// Each section of a chunk, 16 × 16 × 16 blocks, has a sum: a number for each of its blocks, by what it is and where, all
+/// added up. A change takes one number away and adds another. So from the sum of what was saved once and the changes told
+/// of since, it's known what the sum of the next save has to be. If it's another, something changed that nobody told of,
+/// whatever the reason was: the plugin was away, the game dropped it, the disk was full, or somebody edited the world.
+///
+/// What nothing on the map shows, and plants and snow, don't count. They come and go all the time, and the past is without
+/// them. docs/history.md says what's done about a chunk that isn't as it should be.
+module server.prints
+
+import std.bytes.{i32_le, put_i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.fs.{FsError, make_dir_all, read, rename, write}
+import std.path
+import std.zstd.{compress, decompress, xxh64}
+import server.chunk.{Chunk, bits_for}
+import server.ledger.{Namer}
+import server.past.{Kin}
+import server.states.{States}
+
+/// The first bytes of a region's file: its kind and its version.
+const MAGIC: u64 = 0x3130544E52504E53
+const CHUNKS: usize = 1024
+/// How many regions' sums are in memory at most. Each takes some 200 KB.
+const SHEETS: usize = 24
+/// How many changes of one chunk are remembered since its last save, and how many in all.
+const EACH_TRAIL: usize = 65536
+const ALL_TRAILS: usize = 400000
+/// All that's in a save has been told of once the game has been heard so long after it, and some time more has gone by, in
+/// milliseconds. It tells of changes a few times a second, and may have many waiting. A server with nobody on stops calling
+/// its plugins, and what's changed from its console then is told of when it goes on.
+const LATER: i64 = 5000
+const PATIENCE: i64 = 10000
+/// How long the game may take at the most to save a chunk again that has changed since, in milliseconds.
+const SAVED_BY: i64 = 600000
+/// How many chunks may wait for a game that says nothing. Past that they're taken for unexplained.
+const MOST_WAIT: usize = 4096
+/// Around the time a save says it's from, in milliseconds, the changes that may or may not be in it. The game takes down what's
+/// in a chunk first and writes it later, and changes that are told of together all get the time of the last.
+const BEFORE: i64 = 30000
+const AFTER: i64 = 25000
+/// How old a save has to be for all that's in it to have been told of, if the game has been heard since.
+const FRESH: i64 = 60000
+
+/// What each state counts as.
+pub struct Stamps {
+    marks: List<u64>
+    // The sum of a section with nothing but air. It's taken away from every sum, so one of air has none.
+    air: u64
+}
+
+/// The sums of a chunk's sections, from its lowest one up. What's over or under them has nothing in it.
+pub struct Sums {
+    pub low: i32
+    pub all: List<u64>
+}
+
+impl Stamps {
+    pub fn new(states: States, kin: Kin) -> Stamps {
+        let namer = Namer.new(states)
+        var known = Map<u16, u64>()
+        var marks: List<u64> = []
+        marks.reserve(65536)
+        for i in 0u32..65536 {
+            // By its name, as numbers change with the game's version.
+            let id = kin.without_plants(kin.look(u16.wrap(i)))
+            let mark = known.get(id) ?? xxh64(namer.name(states, id).to_bytes())
+            known.insert(id, mark)
+            marks.push(mark)
+        }
+        var out = Stamps { marks: marks, air: 0 }
+        for at in 0usize..4096 { out.air = out.air.wrapping_add(out.one(0, at)) }
+        return out
+    }
+
+    // What a block counts for in a place of a section, which is `(y * 16 + z) * 16 + x`.
+    fn one(self, id: u16, at: usize) -> u64 {
+        var h = (self.marks[usize(id)] ^ u64(at).wrapping_mul(0x9E3779B97F4A7C15)).wrapping_mul(0xD6E8FEB86659FD93)
+        h = (h ^ (h >> 32)).wrapping_mul(0xD6E8FEB86659FD93)
+        return h ^ (h >> 32)
+    }
+
+    /// The sum of a section from what's in each place of it.
+    pub fn sum_of(self, all: List<u16>) -> u64 {
+        var sum: u64 = 0
+        for (at, id) in all.enumerate() { sum = sum.wrapping_add(self.one(id, at)) }
+        return sum.wrapping_sub(self.air)
+    }
+
+    /// How much a change makes of a difference. 0 if nobody can see one.
+    pub fn step(self, was: u16, is: u16, at: usize) -> u64 {
+        if self.marks[usize(was)] == self.marks[usize(is)] { return 0 }
+        return self.one(is, at).wrapping_sub(self.one(was, at))
+    }
+
+    /// The sums of a chunk as it was saved. `whole` keeps those of sections with one state alone from one chunk to the next.
+    pub fn of(self, c: Chunk, whole: mut Map<u16, u64>) -> Sums {
+        var out = Sums { low: 0, all: [] }
+        if c.sections.is_empty() { return out }
+        var (low, high) = (i32.MAX, i32.MIN)
+        for s in c.sections {
+            low = low.min(s.y)
+            high = high.max(s.y)
+        }
+        out.low = low
+        out.all = [0; usize.wrap(high - low + 1)]
+        for s in c.sections {
+            var sum: u64 = 0
+            if s.states.len == 0 { continue }
+            if s.blocks.len == 0 {
+                let id = c.ids[s.states.from]
+                if let known = whole.get(id) { sum = known } else {
+                    for at in 0usize..4096 { sum = sum.wrapping_add(self.one(id, at)) }
+                    whole.insert(id, sum)
+                }
+            } else {
+                let bits = bits_for(s.states.len, 4)
+                let each = 64 / usize(bits)
+                let mask = (1u64 << bits) - 1
+                var at: usize = 0
+                for k in 0..s.blocks.len {
+                    var word = c.longs[s.blocks.from + k]
+                    for _ in 0..each.min(4096 - at) {
+                        let n = usize.wrap(word & mask)
+                        // One past the end is what `Chunk.block` takes for unknown.
+                        sum = sum.wrapping_add(self.one(if n < s.states.len { c.ids[s.states.from + n] } else { 65535 }, at))
+                        word = word >> bits
+                        at += 1
+                    }
+                    if at >= 4096 { break }
+                }
+            }
+            out.all[usize.wrap(s.y - low)] = sum.wrapping_sub(self.air)
+        }
+        return out
+    }
+}
+
+impl Sums {
+    pub fn at(self, y: i32) -> u64 {
+        let i = i64(y) - i64(self.low)
+        return if i >= 0 and i < i64.wrap(self.all.len()) { self.all[usize.wrap(i)] } else { 0 }
+    }
+}
+
+// The sums of a region's chunks, as they should be now by all that's been told.
+struct Sheet {
+    low: i32
+    count: usize
+    // When the version of each chunk that this is from was saved, or 0 if there's none yet.
+    saved: List<u32>
+    sums: List<u64>
+    used: u64
+    is_new: bool
+    // Everything that was told before this place in the journals is in it: the journal's number, and how far in it.
+    told: (u32, u64)
+}
+
+// A change since a chunk's last save: when it was, which place it's in, what the section's sum was before it, and what was
+// there.
+struct Move {
+    // A number that grows, and `is_late` if it was told of so soon after a chunk was first read that it may have been in that
+    // save, whatever its time.
+    n: u64
+    is_late: bool
+    time: i64
+    y: i32
+    at: u16
+    was: u16
+    sum: u64
+}
+
+// What a section's sum was in a save where it isn't known which changes that had: its time in milliseconds, and the number of the
+// last change that may be in it whenever that was.
+struct Seen {
+    sum: u64
+    time: i64
+    upto: u64
+}
+
+// What a save of a section comes to: the place in `moves` of the first change that came after it, and how much more its sum was
+// than it says. `is_loose` if there's more than one way to see it.
+struct Hit {
+    from: usize
+    more: u64
+    is_loose: bool
+}
+
+// What's going on in a chunk since its last save.
+struct Trail {
+    moves: List<Move>
+    // What the last change of each place in it left there, by its section and its place in that.
+    left: Map<(i32, u16), u16>
+    // The saves of each section where it isn't known which changes they had, from the first one on. Until that's clear, the
+    // section's sum is only how much it has changed since. `is_open` while more may be told of that was in the first.
+    loose: Map<i32, List<Seen>>
+    is_open: bool
+    // When that save was from and seen, and when the game was heard long enough after that, or 0.
+    first: u32
+    first_since: i64
+    first_heard: i64
+    // A save that isn't as it should be yet, when it says it's from, and when it was seen.
+    waits: Sums?
+    saved: u32
+    seen: i64
+    // Which sections that goes for, by what was told when that was last looked at, and whether more has been told since.
+    odd: List<i32>
+    is_new: bool
+    // How many saves in a row that goes for, and the number of the last change that had been told of by the last.
+    tries: u32
+    told: u64
+    // When it was found so, and when the game was heard long enough after that, or 0.
+    since: i64
+    heard: i64
+}
+
+/// A chunk that isn't what it should be: what each section that differs should have been at the time of the save, and what
+/// was changed around then: in which section, at which place, what was there before, and whether it was after the save. The
+/// save may not have what was changed right before it either, as the game writes a chunk some time after it took it down.
+pub struct Odd {
+    pub dimension: usize
+    pub x: i32
+    pub z: i32
+    pub saved: u32
+    pub sections: List<(i32, u64)>
+    pub around: List<(i32, u16, u16, bool)>
+}
+
+pub struct Prints {
+    folder: String
+    names: List<String>
+    pub stamps: Shared<Stamps>
+    sheets: Map<(usize, i32, i32), Sheet>
+    trails: Map<(usize, i32, i32), Trail>
+    moves: usize
+    clock: u64
+    // When the game was last heard.
+    heard: i64
+    next_move: u64
+    /// When the game loaded the world. All that was told of before that is in the files.
+    pub started: i64
+    // Those that turned out to be fine when somebody asked what isn't.
+    fine: List<(usize, i32, i32)>
+    /// What the owner should know.
+    pub notes: List<String>
+}
+
+impl Prints {
+    /// `folder` is where the sums of each region are kept, and `names` are the dimensions' names by their numbers.
+    pub fn new(folder: String, names: List<String>, stamps: Shared<Stamps>) -> Prints {
+        return Prints { folder: folder.copy(), names: names.copy(), stamps: stamps.copy(), sheets: Map(), trails: Map(), moves: 0, clock: 0, heard: 0, next_move: 0, started: 0, fine: [], notes: [] }
+    }
+
+    /// Whether some of it has to make room for more.
+    pub fn is_full(self) -> bool {
+        return self.sheets.len() >= SHEETS
+    }
+
+    pub fn found(mut self, name: String) {
+        self.names.push(name.copy())
+    }
+
+    // Files.
+
+    fn file(self, at: (usize, i32, i32)) -> String {
+        return path.join(path.join(self.folder, self.names[at.0].replace(":", ".").replace("/", ".")), "r.{at.1}.{at.2}")
+    }
+
+    // Has a region's sums in memory. `told` is how far the journals are, for those that have to make room.
+    fn open(mut self, at: (usize, i32, i32), told: (u32, u64)?) {
+        self.clock += 1
+        let now = self.clock
+        if let s = mut self.sheets.find(at) {
+            s.used = now
+            return
+        }
+        if self.sheets.len() >= SHEETS { if let t = told { self.make_room(t) } }
+        var sheet = read_sheet(self.file(at)) ?? Sheet { low: 0, count: 0, saved: [0; CHUNKS], sums: [], used: 0, is_new: false, told: (0, 0) }
+        sheet.used = now
+        self.sheets.insert(at, sheet)
+    }
+
+    fn make_room(mut self, told: (u32, u64)) {
+        var ages: List<(u64, (usize, i32, i32))> = []
+        for (at, s) in self.sheets { ages.push((s.used, at)) }
+        ages.sort()
+        for (_, at) in ages[..ages.len() / 4 + 1] {
+            if self.put_away(at, told) { _ = self.sheets.remove(at) }
+        }
+    }
+
+    // Writes a region's sums if they're new. Whether they're on the disk.
+    fn put_away(mut self, at: (usize, i32, i32), told: (u32, u64)) -> bool {
+        let file = self.file(at)
+        // Where it isn't known yet which changes the first save had, it's as if there had been none.
+        var unsure: List<usize> = []
+        for (c, t) in self.trails { if not t.loose.is_empty() and (c.0, c.1 >> 5, c.2 >> 5) == at { unsure.push(chunk_in(c.1, c.2)) } }
+        let s = mut self.sheets.find(at) else return true
+        if not s.is_new { return true }
+        s.told = told
+        var wrong = String()
+        match write_sheet(file, s, unsure) {
+            ok => s.is_new = false,
+            err(e) => wrong = "{e}",
+        }
+        if wrong.is_empty() { return true }
+        if self.notes.len() < 20 { self.notes.push("What the history should find in the world can't be written: {wrong}.") }
+        return false
+    }
+
+    /// Writes all that's new. Everything told so far has to be in the journals, up to the place `told`. Whether it's all on
+    /// the disk now.
+    pub fn save(mut self, told: (u32, u64)) -> bool {
+        var all: List<(usize, i32, i32)> = []
+        for (at, _) in self.sheets { all.push(at) }
+        var fine = true
+        for at in all { fine = self.put_away(at, told) and fine }
+        return fine
+    }
+
+    /// When a chunk was saved whose sums there are, or 0.
+    pub fn saved_at(mut self, d: usize, cx: i32, cz: i32, told: (u32, u64)?) -> u32 {
+        let region = (d, cx >> 5, cz >> 5)
+        self.open(region, told)
+        return self.sheets[region].saved[chunk_in(cx, cz)]
+    }
+
+    /// When each chunk of a region was saved that there are sums of, or 0.
+    pub fn saved(mut self, d: usize, rx: i32, rz: i32, told: (u32, u64)?) -> List<u32> {
+        self.open((d, rx, rz), told)
+        return self.sheets[(d, rx, rz)].saved.copy()
+    }
+
+    // Changes.
+
+    /// Takes in a change that was told of at `time`. `at` is the place in the journals it's in, if it's read from there: what's
+    /// in the sums already isn't taken twice, and `time` is when its minute was over.
+    pub fn change(mut self, d: usize, place: (i32, i32, i32), was: u16, is: u16, time: i64, at: (u32, u64)?, told: (u32, u64)?) {
+        let (x, y, z) = place
+        let cell = usize.wrap((y & 15) << 8 | (z & 15) << 4 | (x & 15))
+        let step = self.stamps.value.step(was, is, cell)
+        if step == 0 { return }
+        let region = (d, x >> 9, z >> 9)
+        self.open(region, told)
+        let i = chunk_in(x >> 4, z >> 4)
+        var sum: u64 = 0
+        if let s = mut self.sheets.find(region) {
+            if let from = at { if (from.0, from.1) < (s.told.0, s.told.1) { return } }
+            sum = s.get(i, y >> 4)
+            s.set(i, y >> 4, sum.wrapping_add(step))
+            s.is_new = true
+        }
+        let t = self.trail((d, x >> 4, z >> 4))
+        // It doesn't go on from the last one there. Something in between wasn't told of, and what that came to is known by now:
+        // from what the last one left to what this one found. The record has it too, as a place whose changes don't fit.
+        let key = (y >> 4, u16.wrap(cell))
+        let lost = if let left = self.trails[t].left.get(key) { self.stamps.value.step(left, was, cell) } else { 0 }
+        if lost != 0 {
+            let left = self.trails[t].left[key]
+            self.note(t, y >> 4, cell, left, sum, time)
+            sum = sum.wrapping_add(lost)
+            if let s = mut self.sheets.find(region) { s.set(i, y >> 4, sum.wrapping_add(step)) }
+        }
+        self.note(t, y >> 4, cell, was, sum, time)
+        self.trails[t].left.insert(key, is)
+        self.trails[t].is_new = true
+        if self.trails[t].moves.len() > EACH_TRAIL or self.moves > ALL_TRAILS { self.forget_some() }
+    }
+
+    // Takes down a change in a chunk's trail, with what the section's sum was before it.
+    fn note(mut self, t: (usize, i32, i32), y: i32, cell: usize, was: u16, sum: u64, time: i64) {
+        self.moves += 1
+        self.next_move += 1
+        let (n, is_late) = (self.next_move, self.trails[t].is_open)
+        self.trails[t].moves.push(Move { n: n, is_late: is_late, time: time, y: y, at: u16.wrap(cell), was: was, sum: sum })
+    }
+
+    fn trail(mut self, at: (usize, i32, i32)) -> (usize, i32, i32) {
+        if not self.trails.contains(at) { self.trails.insert(at, Trail { moves: [], left: Map(), loose: Map(), is_open: false, first: 0, first_since: 0, first_heard: 0, waits: none, saved: 0, seen: 0, odd: [], is_new: false, tries: 0, told: 0, since: 0, heard: 0 }) }
+        return at
+    }
+
+    // Lets go of the older half of the longest trail. A save from back then isn't as it should be any more, which is on the
+    // safe side.
+    fn forget_some(mut self) {
+        var most: usize = 0
+        var which = (0usize, 0, 0)
+        for (at, t) in self.trails {
+            if t.moves.len() > most {
+                most = t.moves.len()
+                which = at
+            }
+        }
+        if let t = mut self.trails.find(which) {
+            t.moves = t.moves[most / 2..].copy()
+            self.moves -= most / 2
+        }
+    }
+
+    // Saves.
+
+    /// Takes in what a chunk is that was saved at `saved`, in seconds, and seen at `now`, in milliseconds. Whether it's as it
+    /// should be, or there was nothing to go by. If it isn't, it may still be: `overdue` says so once it's been long enough.
+    pub fn printed(mut self, d: usize, cx: i32, cz: i32, sums: own Sums, saved: u32, now: i64, told: (u32, u64)?) -> bool {
+        let region = (d, cx >> 5, cz >> 5)
+        self.open(region, told)
+        let i = chunk_in(cx, cz)
+        if self.sheets[region].saved[i] == 0 {
+            // The first there is. What's in it may still have to be told of.
+            let time = i64(saved) * 1000
+            if time + FRESH > now or time + LATER > self.heard {
+                let t = self.trail((d, cx, cz))
+                self.trails[t].is_open = true
+                self.trails[t].first = saved
+                self.trails[t].first_since = now
+                self.trails[t].first_heard = 0
+            }
+            for y in self.heights(region, sums) { self.go_by(region, (d, cx, cz), y, sums.at(y), saved) }
+            self.accept(region, i, saved)
+            return true
+        }
+        let t = self.trail((d, cx, cz))
+        // Whoever reads the chunk for something else brings the same save again. That's no reason to wait any longer for what
+        // explains it.
+        var is_same = false
+        if let had = self.trails[t].waits { is_same = self.trails[t].saved == saved and had.low == sums.low and had.all == sums.all }
+        if is_same { return self.look(d, cx, cz) }
+        self.trails[t].tries = if self.trails[t].waits == none { 1 } else { self.trails[t].tries + 1 }
+        self.trails[t].told = self.next_move
+        self.trails[t].waits = some(sums)
+        self.trails[t].saved = saved
+        self.trails[t].seen = now
+        self.trails[t].since = now
+        self.trails[t].heard = 0
+        return self.look(d, cx, cz)
+    }
+
+    // The heights of the sections that a region's sheet or a chunk has any sums for.
+    fn heights(self, region: (usize, i32, i32), sums: Sums) -> List<i32> {
+        var out: List<i32> = []
+        let s = self.sheets.find(region) else return out
+        let low = if s.count == 0 { sums.low } else { s.low.min(sums.low) }
+        let high = (s.low + i32.wrap(s.count)).max(sums.low + i32.wrap(sums.all.len()))
+        for y in low..high { out.push(y) }
+        return out
+    }
+
+    fn accept(mut self, region: (usize, i32, i32), i: usize, saved: u32) {
+        if let s = mut self.sheets.find(region) {
+            s.saved[i] = saved
+            s.is_new = true
+        }
+    }
+
+    // The save a chunk has waiting, when it's from, and when it was seen.
+    fn waiting(self, at: (usize, i32, i32)) -> (Sums, u32, i64)? {
+        let t = self.trails.find(at) else return none
+        let sums = t.waits.copy() else return none
+        return some((sums, t.saved, t.seen))
+    }
+
+    // Whether the save a chunk has waiting is as it should be by now, for some moment since the last one. If so, that's what
+    // it goes by from now on. The region's sums have to be in memory.
+    fn look(mut self, d: usize, cx: i32, cz: i32) -> bool {
+        let (region, i) = ((d, cx >> 5, cz >> 5), chunk_in(cx, cz))
+        let (sums, saved, _) = self.waiting((d, cx, cz)) else return true
+        // For each section, how far back it was so, by its place in `moves`, and how much more it was than it says.
+        var found = Map<i32, Hit>()
+        var odd: List<i32> = []
+        for y in self.heights(region, sums) {
+            if let hit = self.match_one(region, i, (d, cx, cz), y, sums.at(y), saved) { found.insert(y, hit) } else { odd.push(y) }
+        }
+        let is_odd = not odd.is_empty()
+        if let mine = mut self.trails.find((d, cx, cz)) {
+            mine.odd = odd
+            mine.is_new = false
+        }
+        if is_odd { return false }
+        var kept: List<Move> = []
+        var gone: usize = 0
+        if let mine = self.trails.find((d, cx, cz)) {
+            for (k, m) in mine.moves.enumerate() {
+                let h = found.get(m.y) ?? Hit { from: 0, more: 0, is_loose: false }
+                if k < h.from { gone += 1 } else { kept.push(Move { n: m.n, is_late: m.is_late and h.is_loose, time: m.time, y: m.y, at: m.at, was: m.was, sum: m.sum.wrapping_add(h.more) }) }
+            }
+        }
+        self.moves -= gone
+        if let s = mut self.sheets.find(region) {
+            for (y, h) in found {
+                let sum = s.get(i, y).wrapping_add(h.more)
+                if h.more != 0 { s.set(i, y, sum) }
+            }
+        }
+        self.accept(region, i, saved)
+        let upto = self.next_move
+        var is_over = false
+        if let mine = mut self.trails.find((d, cx, cz)) {
+            mine.moves = kept
+            for (y, h) in found {
+                if not h.is_loose { _ = mine.loose.remove(y) } else if let all = mut mine.loose.find(y) { all.push(Seen { sum: sums.at(y), time: i64(saved) * 1000, upto: upto }) }
+            }
+            mine.is_open = mine.is_open and not mine.loose.is_empty()
+            mine.waits = none
+            is_over = mine.moves.is_empty() and mine.loose.is_empty()
+        }
+        if is_over { _ = self.trails.remove((d, cx, cz)) }
+        return true
+    }
+
+    // At which moment a section had the sum it has in a save: before one of its changes, or now if it's after all of them. What
+    // had surely happened by then has to be in it: a roof that was put up and went with nobody to tell would look just like the
+    // moment before it was put.
+    fn match_one(self, region: (usize, i32, i32), i: usize, at: (usize, i32, i32), y: i32, want: u64, saved: u32) -> Hit? {
+        let s = self.sheets.find(region) else return none
+        let now = s.get(i, y)
+        let t = self.trails.find(at) else return if now == want { some(Hit { from: 0, more: 0, is_loose: false }) } else { none }
+        var may = Set<u64>()
+        if t.loose.contains(y) { may = Prints.may_be(t, y, now) } else { may.insert(0) }
+        // The latest moment that fits. If others fit with another start, it stays open which it is.
+        var first: Hit? = none
+        let time = i64(saved) * 1000
+        let surely = if is_older(saved, self.started) { self.started } else { time - BEFORE }
+        for k in 0..t.moves.len() + 1 {
+            var sum = now
+            if k > 0 {
+                let m = t.moves[t.moves.len() - k]
+                if m.time < surely { break }
+                if m.y != y { continue }
+                sum = m.sum
+            }
+            let more = want.wrapping_sub(sum)
+            if not may.contains(more) { continue }
+            if let h = first { if h.more != more { return some(Hit { from: 0, more: 0, is_loose: true }) } } else { first = some(Hit { from: t.moves.len() - k, more: more, is_loose: false }) }
+        }
+        return first
+    }
+
+    // How much more a section's sum may be than it says, given all its saves so far where that isn't clear. Each was made between
+    // two changes of about its time, or after all of them.
+    fn may_be(t: Trail, y: i32, now: u64) -> Set<u64> {
+        var out = Set<u64>()
+        let all = t.loose.find(y) else return out
+        for (i, s) in all.enumerate() {
+            var mine = Set<u64>()
+            var is_over = false
+            for m in t.moves {
+                if m.y != y or (m.time < s.time - BEFORE and not m.is_late) { continue }
+                mine.insert(s.sum.wrapping_sub(m.sum))
+                if m.time > s.time + AFTER and not m.is_late and m.n > s.upto {
+                    is_over = true
+                    break
+                }
+            }
+            if not is_over { mine.insert(s.sum.wrapping_sub(now)) }
+            if i == 0 { out = mine } else {
+                var both = Set<u64>()
+                for more in out { if mine.contains(more) { both.insert(more) } }
+                out = both
+            }
+        }
+        return out
+    }
+
+    // Has a section go by a save, with the changes that came after it. If it isn't known which those are, that's left open until
+    // the next save says.
+    fn go_by(mut self, region: (usize, i32, i32), at: (usize, i32, i32), y: i32, sum: u64, saved: u32) {
+        let i = chunk_in(at.1, at.2)
+        if let t = mut self.trails.find(at) { t.loose.insert(y, [Seen { sum: sum, time: i64(saved) * 1000, upto: 0 }]) } else {
+            if let s = mut self.sheets.find(region) {
+                s.set(i, y, sum)
+                s.is_new = true
+            }
+            return
+        }
+        self.settle(at, y)
+    }
+
+    // Has a section be known again, if there's only one way to see its saves by now.
+    fn settle(mut self, at: (usize, i32, i32), y: i32) {
+        let (region, i) = ((at.0, at.1 >> 5, at.2 >> 5), chunk_in(at.1, at.2))
+        var now: u64 = 0
+        if let s = self.sheets.find(region) { now = s.get(i, y) }
+        var only: u64 = 0
+        if let t = mut self.trails.find(at) {
+            let may = Prints.may_be(t, y, now)
+            if t.is_open or may.len() != 1 { return }
+            for more in may { only = more }
+            for m in mut t.moves { if m.y == y { m.sum = m.sum.wrapping_add(only) } }
+            _ = t.loose.remove(y)
+        }
+        if let s = mut self.sheets.find(region) {
+            s.set(i, y, now.wrapping_add(only))
+            s.is_new = true
+        }
+    }
+
+    // Nothing more is told of that was in the first save of a chunk, so it may be known by now what that had.
+    fn shut(mut self, at: (usize, i32, i32)) {
+        var open: List<i32> = []
+        if let t = mut self.trails.find(at) {
+            t.is_open = false
+            for (y, _) in t.loose { open.push(y) }
+        }
+        for y in open { self.settle(at, y) }
+        var is_over = false
+        if let t = self.trails.find(at) { is_over = t.waits == none and t.moves.is_empty() and t.loose.is_empty() }
+        if is_over { _ = self.trails.remove(at) }
+    }
+
+    /// The sections of a chunk whose last save isn't explained, as far as what's been told goes, and when that was seen. Until
+    /// it is, nobody knows what they were before that.
+    pub fn unexplained(self, d: usize, cx: i32, cz: i32) -> (i64, List<i32>)? {
+        if let t = self.trails.find((d, cx, cz)) { if t.waits != none and not t.odd.is_empty() { return some((t.since, t.odd.copy())) } }
+        return none
+    }
+
+    /// The chunks whose save has been explained since this was last asked, as what was in it has been told of after all.
+    pub fn explained(mut self, told: (u32, u64)?) -> List<(usize, i32, i32)> {
+        var all: List<(usize, i32, i32)> = []
+        for (at, t) in self.trails { if t.waits != none and t.is_new and t.seen >= 0 { all.push(at) } }
+        var out = self.fine.copy()
+        self.fine.clear()
+        for at in all {
+            self.open((at.0, at.1 >> 5, at.2 >> 5), told)
+            if self.look(at.0, at.1, at.2) { out.push(at) }
+        }
+        return out
+    }
+
+    /// The chunks whose save should have been explained by now and isn't. `started` is when the game loaded the world: of what
+    /// was saved before that, nothing more is told. `heard` is when the game last said anything. One that has changed since is
+    /// saved again soon, and that may explain it: after a new start of the map, not every moment in between is known. Each stays
+    /// until `settled` is called for it.
+    pub fn overdue(mut self, now: i64, started: i64, heard: i64, told: (u32, u64)?) -> List<Odd> {
+        var all: List<(usize, i32, i32)> = []
+        let is_much = self.waits() > MOST_WAIT
+        self.heard = heard
+        self.started = started
+        for t in mut self.trails.values() {
+            if t.waits != none and t.heard == 0 and heard >= t.since + LATER { t.heard = now }
+            if t.is_open and t.first_heard == 0 and heard >= t.first_since + LATER { t.first_heard = now }
+        }
+        var known: List<(usize, i32, i32)> = []
+        for (at, t) in self.trails { if t.is_open and (is_older(t.first, started) or (t.first_heard != 0 and now - t.first_heard >= PATIENCE)) { known.push(at) } }
+        for at in known {
+            self.open((at.0, at.1 >> 5, at.2 >> 5), told)
+            self.shut(at)
+        }
+        for (at, t) in self.trails {
+            if t.waits == none or t.seen < 0 { continue }
+            let time = i64(t.saved) * 1000
+            let is_over = (t.heard != 0 and now - t.heard >= PATIENCE) or (is_much and now - t.seen >= PATIENCE)
+            let comes_again = t.tries < 2 and now - t.since < SAVED_BY and t.moves.any(|m| m.n > t.told or m.time > time)
+            if is_older(t.saved, started) or (is_over and not comes_again) { all.push(at) }
+        }
+        var out: List<Odd> = []
+        for at in all {
+            self.open((at.0, at.1 >> 5, at.2 >> 5), told)
+            if self.look(at.0, at.1, at.2) {
+                self.fine.push(at)
+                continue
+            }
+            let (region, i) = ((at.0, at.1 >> 5, at.2 >> 5), chunk_in(at.1, at.2))
+            var o = Odd { dimension: at.0, x: at.1, z: at.2, saved: 0, sections: [], around: [] }
+            if let t = mut self.trails.find(at) {
+                t.seen = -1
+                o.saved = t.saved
+            }
+            let t = self.trails.find(at) else continue
+            let sums = t.waits.copy() else continue
+            let time = i64(t.saved) * 1000
+            for y in self.heights(region, sums) {
+                if self.match_one(region, i, at, y, sums.at(y), t.saved) != none { continue }
+                // What it was right before the first change after the save.
+                var should: u64 = 0
+                if let s = self.sheets.find(region) { should = s.get(i, y) }
+                for m in t.moves { if m.y == y and m.time > time { should = m.sum; break } }
+                o.sections.push((y, should))
+            }
+            for m in t.moves { if m.time > time - BEFORE { o.around.push((m.y, m.at, m.was, m.time > time)) } }
+            out.push(o)
+        }
+        return out
+    }
+
+    /// Takes an odd chunk as it was saved, once what was missing has been written down.
+    pub fn settled(mut self, d: usize, cx: i32, cz: i32, told: (u32, u64)?) {
+        let (at, region, i) = ((d, cx, cz), (d, cx >> 5, cz >> 5), chunk_in(cx, cz))
+        let (sums, saved, seen) = self.waiting(at) else return
+        // Another has come meanwhile, which has to be looked at first.
+        if seen >= 0 { return }
+        self.open(region, told)
+        for y in self.heights(region, sums) {
+            if self.match_one(region, i, at, y, sums.at(y), saved) == none { self.go_by(region, at, y, sums.at(y), saved) }
+        }
+        self.accept(region, i, saved)
+        if let mine = mut self.trails.find(at) {
+            mine.waits = none
+            // By now it's another than what was told of last, at some place or other.
+            mine.left.clear()
+        }
+    }
+
+    /// How many chunks have a save that's still to be explained.
+    pub fn waits(self) -> usize {
+        var n: usize = 0
+        for (_, t) in self.trails { if t.waits != none { n += 1 } }
+        return n
+    }
+}
+
+impl Sheet {
+    fn get(self, i: usize, y: i32) -> u64 {
+        let k = i64(y) - i64(self.low)
+        return if k >= 0 and k < i64.wrap(self.count) { self.sums[i * self.count + usize.wrap(k)] } else { 0 }
+    }
+
+    fn set(mut self, i: usize, y: i32, sum: u64) {
+        if self.count == 0 { self.low = y }
+        if y < self.low or y >= self.low + i32.wrap(self.count) {
+            if sum == 0 { return }
+            // Room for the 24 of an ordinary world at once.
+            let low = self.low.min(y).min(-4)
+            let count = usize.wrap((self.low + i32.wrap(self.count)).max(y + 1).max(20) - low)
+            var sums: List<u64> = [0; CHUNKS * count]
+            for k in 0..CHUNKS { for n in 0..self.count { sums[k * count + usize.wrap(self.low - low) + n] = self.sums[k * self.count + n] } }
+            self.sums = sums
+            self.low = low
+            self.count = count
+        }
+        self.sums[i * self.count + usize.wrap(y - self.low)] = sum
+    }
+}
+
+// Whether a save is from before the game loaded the world. It says only in which second it was made.
+fn is_older(saved: u32, started: i64) -> bool {
+    return (i64(saved) + 1) * 1000 <= started
+}
+
+fn chunk_in(cx: i32, cz: i32) -> usize {
+    return usize.wrap((cz & 31) * 32 + (cx & 31))
+}
+
+fn write_sheet(file: String, s: Sheet, unsure: List<usize>) ! FsError {
+    var flat: List<u8> = []
+    flat.reserve(CHUNKS * 4 + s.sums.len() * 8)
+    for (i, t) in s.saved.enumerate() { put_u32_le(mut flat, if unsure.contains(i) { 0 } else { t }) }
+    for v in s.sums { put_u64_le(mut flat, v) }
+    let packed = compress(flat, 1)
+    var out: List<u8> = []
+    put_u64_le(mut out, MAGIC)
+    put_u64_le(mut out, xxh64(packed))
+    put_u32_le(mut out, s.told.0)
+    put_u64_le(mut out, s.told.1)
+    put_i32_le(mut out, s.low)
+    put_u32_le(mut out, u32.wrap(s.count))
+    out.extend(packed)
+    if let folder = path.parent_dir(file) { try make_dir_all(folder) }
+    try write("{file}.part", out)
+    try rename("{file}.part", file)
+}
+
+// What was written, or nothing if it isn't there or isn't whole. Then the region is taken as it is.
+fn read_sheet(file: String) -> Sheet? {
+    let ok(b) = read(file) else return none
+    if b.len() < 36 or u64_le(b, 0) != MAGIC { return none }
+    let packed = b[36..].copy()
+    if xxh64(packed) != u64_le(b, 8) { return none }
+    let count = usize(u32_le(b, 32))
+    if count > 4096 { return none }
+    let size = CHUNKS * 4 + CHUNKS * count * 8
+    let ok(flat) = decompress(packed, u64(size)) else return none
+    if flat.len() != size { return none }
+    var s = Sheet { low: i32_le(b, 28), count: count, saved: [], sums: [], used: 0, is_new: false, told: (u32_le(b, 16), u64_le(b, 20)) }
+    for k in 0..CHUNKS { s.saved.push(u32_le(flat, k * 4)) }
+    s.sums.reserve(CHUNKS * count)
+    for k in 0..CHUNKS * count { s.sums.push(u64_le(flat, CHUNKS * 4 + k * 8)) }
+    return some(s)
+}
+
+/// Finds the changes that are missing from one section, if there are few enough to tell. `now` is what's in each place of
+/// it, `told` what should be, by the record, where that's known, and `should` the sum it should have. Gives the places
+/// that became something else, or nothing if it can't be told. Where one of the `unsure` places is something else, the save
+/// may just be from before that, so it explains a part of the difference and isn't given.
+///
+/// Where the record knows what a place was, it's seen at once. One or two other places are found by trying what each of
+/// them may have been.
+pub fn missing(stamps: Stamps, now: List<u16>, told: Map<u16, u16>, unsure: Set<u16>, should: u64, kinds: List<u16>) -> List<u16>? {
+    var out: List<u16> = []
+    // How much of the difference is still to be explained.
+    var left = stamps.sum_of(now).wrapping_sub(should)
+    for (at, was) in told {
+        let step = stamps.step(was, now[usize(at)], usize(at))
+        if step == 0 { continue }
+        left = left.wrapping_sub(step)
+        if not unsure.contains(at) { out.push(at) }
+    }
+    if left == 0 { return some(out) }
+    var single = Map<u64, u16>()
+    for at in 0u16..4096 {
+        if told.contains(at) { continue }
+        for was in kinds {
+            let step = stamps.step(was, now[usize(at)], usize(at))
+            if step == left {
+                out.push(at)
+                return some(out)
+            }
+            if step != 0 { single.insert(step, at) }
+        }
+    }
+    for (step, at) in single {
+        if let other = single.get(left.wrapping_sub(step)) {
+            if other == at { continue }
+            out.push(at)
+            out.push(other)
+            return some(out)
+        }
+    }
+    return none
+}

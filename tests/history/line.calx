@@ -1,0 +1,106 @@
+/// The reckoned machine that says when each answer of the past goes out: that it goes by what's asked alone, and that
+/// visitors have equal shares. From the project's folder:
+///
+///     calx test tests/history/line.calx --release
+module tests.history.line
+
+import std.random.{Random}
+import server.line.{Line, USUAL, step_for}
+
+const MS: u64 = 1000000
+
+// Everything that's done by a time, however often it's looked at in between.
+fn all(l: mut Line, from: u64, until: u64, step: u64) -> List<(u32, u64)> {
+    var out: List<(u32, u64)> = []
+    var at = from
+    while at < until {
+        out.extend(l.take(at))
+        at += step
+    }
+    out.extend(l.take(until))
+    return out
+}
+
+@test
+fn one_visitor_has_all_of_it() {
+    for threads in [1usize, 4] {
+        var l = Line.new(threads)
+        for k in 0u32..144 { l.ask("ann", k, 16 * MS, 0) }
+        assert(l.waits("ann") == 144 * 16 * MS / u64(threads) and l.waits("ben") == 0)
+        let done = all(mut l, 0, 5000 * MS, 7 * MS)
+        assert(done.len() == 144)
+        for (k, d) in done.enumerate() { assert(d.0 == u32.wrap(k) and d.1 / MS == (u64(k) + 1) * 16 / u64(threads), "{d}") }
+        assert(l.wakes_at() == u64.MAX)
+    }
+}
+
+@test
+fn whoever_asks_for_a_lot_holds_up_nobody_else() {
+    var l = Line.new(4)
+    for k in 0u32..64 { l.ask("greedy", k, 640 * MS, 0) }
+    l.ask("ann", 100, 16 * MS, 50 * MS)
+    let done = all(mut l, 0, 20000 * MS, 3 * MS)
+    // Half of the machine for as long as she needs it, though she came last.
+    assert(done[0].0 == 100 and done[0].1 == 58 * MS, "{done[0]}")
+    // And the other loses no more than what she had.
+    assert(done.len() == 65 and done[64].1 == 64 * 160 * MS + 4 * MS, "{done[64]}")
+}
+
+@test
+fn how_often_it_is_looked_at_makes_no_difference() {
+    var r = Random.new(5)
+    for _ in 0..40 {
+        var asks: List<(u64, u32, u32, u64)> = []
+        var at: u64 = 0
+        for k in 0u32..60 {
+            at += r.below(30) * MS
+            asks.push((at, u32.wrap(r.below(5)), k, (1 + r.below(40)) * MS))
+        }
+        var seen: List<List<(u32, u64)>> = []
+        for steps in [1u64, 13, 400] {
+            var l = Line.new(3)
+            var out: List<(u32, u64)> = []
+            var now: u64 = 0
+            for (when, who, k, cost) in asks {
+                while now + steps * MS < when {
+                    now += steps * MS
+                    out.extend(l.take(now))
+                }
+                l.ask("{who}", k, cost, when)
+            }
+            out.extend(l.take(at + 100000 * MS))
+            out.sort()
+            seen.push(out)
+        }
+        for k in 0..seen[0].len() {
+            for i in [1usize, 2] {
+                assert(seen[0][k].0 == seen[i][k].0)
+                // A part of a nanosecond is lost each time it's looked at.
+                assert(seen[0][k].1.max(seen[i][k].1) - seen[0][k].1.min(seen[i][k].1) < 100000, "{seen[0][k]} and {seen[i][k]}")
+            }
+        }
+    }
+}
+
+@test
+fn what_is_called_off_takes_no_more_time() {
+    var l = Line.new(1)
+    l.ask("ann", 1, 100 * MS, 0)
+    l.ask("ann", 2, 100 * MS, 0)
+    l.ask("ben", 3, 10 * MS, 0)
+    l.forget(1)
+    let done = all(mut l, 0, 1000 * MS, MS)
+    assert(done == [(3, 20 * MS), (2, 110 * MS)], "{done}")
+}
+
+@test
+fn what_a_machine_is_taken_for_stays_until_it_is_clearly_another() {
+    let first = step_for(USUAL * 122 / 100, 0)
+    assert(first == 130)
+    // What else goes on makes it seem a little slower or faster.
+    for took in [90u64, 100, 118, 135, 149] { assert(step_for(USUAL * took / 100, first) == first, "{took}") }
+    assert(step_for(USUAL * 170 / 100, first) == 220 and step_for(USUAL * 60 / 100, first) == 77)
+    // It's never taken to be faster than it is, unless it's slower than there's a step for.
+    for took in 1u64..1700 { assert(step_for(USUAL * took / 100, 0) >= took) }
+    assert(step_for(USUAL * 9000 / 100, 0) == 1792)
+}

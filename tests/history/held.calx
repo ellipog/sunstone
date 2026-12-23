@@ -1,0 +1,215 @@
+/// More ways to look for what's hidden through the past, which find nothing. Each makes the same world twice, once with
+/// something hidden, and the pasts of both have to be the same at every minute. From the project's folder:
+///
+///     calx test tests/history/held.calx --release
+module tests.history.held
+
+import server.chunk.{Chunk}
+import server.ledger.{Change, tidy}
+import server.levels.{summaries}
+import server.overview.{patch_then}
+import server.past.{Kin, Near, Turner}
+import server.states.{States}
+import server.tile.{Volume, is_inside}
+import tests.ground.{GROUND, SKY, table}
+import tests.history.story.{START, Story}
+
+// A tile of a story and all that's made of it, as the server would make it from a world the game saved at `saved`, with
+// the changes as a book has them if `in_book`.
+fn told(s: Story, saved: u32, minute: u32, in_book: bool, states: States) -> (List<u8>, List<List<u8>>) {
+    var near: List<Near> = []
+    for n in s.near(states, 0, 0) {
+        var all: List<Change> = n.all.value.copy()
+        if in_book { tidy(mut all) }
+        near.push(Near { dx: n.dx, dz: n.dz, all: Shared(all), hides: [] })
+    }
+    let chunks = s.world_at(saved).chunks(states, 0, 0)
+    var v = Volume.new()
+    v.fill(chunks, states, SKY)
+    v.see(states, SKY)
+    let kin = Shared(Kin.new(states))
+    var turner = Turner.new(kin)
+    // What's kept from one minute to the next is what's looked at, as in the server.
+    let few = turner.thin(v, near, states)
+    var moment = s.moment.copy()
+    moment.minute = minute
+    let turned = turner.turn(mut v, chunks, few, moment, states)
+    v.look(states)
+    if turned.differs { assert(turner.is_clean(v, states), "something's sent that isn't now") }
+    var parts: List<List<u8>> = []
+    for p in summaries(v, states) { parts.push(p.copy()) }
+    var mine: List<Shared<Chunk>> = []
+    for (i, c) in chunks.enumerate() { if is_inside(i) { mine.push(c.copy()) } }
+    parts.push(patch_then(mine, v, states, kin.value.through))
+    return (v.shown.bytes(), parts)
+}
+
+fn same(make: Fn(bool) -> Story, what: str, saved: u32 = u32.MAX, in_book: bool = false) {
+    let states = table()
+    let (plain, secret) = (make(false), make(true))
+    var minutes = plain.minutes()
+    minutes.extend(secret.minutes())
+    minutes.sort()
+    var last = u32.MAX
+    for m in minutes {
+        if m == last { continue }
+        last = m
+        let (a, b) = (told(plain, saved, m, in_book, states), told(secret, saved, m, in_book, states))
+        assert(a.0 == b.0, "{what}: the tile differs at minute {m - START}")
+        assert(a.1 == b.1, "{what}: a coarser tile or the overview differs at minute {m - START}")
+    }
+}
+
+// Digs a room with valuables from above, under a layer that's put back later.
+fn dig(s: mut Story, x: (i32, i32), z: (i32, i32), top: i32) {
+    s.fill(x, (top - 8, top), z, "air")
+    s.wait(3)
+    s.put(x.0, top - 8, z.0, "diamond_block")
+    s.put(x.1, top - 8, z.1, "glowstone")
+    s.wait(30)
+}
+
+@test
+fn dug_and_covered_since_the_last_save() {
+    // The game last saved before any of it, so today's tile is of a time when nobody had dug.
+    same(|on| {
+        var s = Story.new()
+        s.wait(5)
+        s.put(10, 64, 10, "bricks")
+        s.wait(5)
+        if on {
+            dig(mut s, (20, 27), (20, 27), GROUND)
+            s.fill((20, 27), (GROUND, GROUND), (20, 27), "grass_block")
+        } else { s.wait(33) }
+        s.wait(5)
+        s.put(12, 64, 10, "bricks")
+        s
+    }, "a cellar since the last save", START + 8)
+}
+
+@test
+fn under_a_square_that_is_higher_than_the_ground() {
+    same(|on| {
+        var s = Story.new()
+        // A square of stone bricks two blocks up, which was there all along.
+        s.had_all((8, 50), (64, 65), (8, 50), "stone_bricks")
+        s.wait(30)
+        if on {
+            dig(mut s, (20, 27), (20, 27), 65)
+            s.fill((20, 27), (65, 65), (20, 27), "stone_bricks")
+            s.wait(50)
+            // And opened again for a moment.
+            s.put(22, 65, 22, "air")
+            s.wait(2)
+            s.put(22, 65, 22, "stone_bricks")
+        }
+        s.minute = START + 500
+        s.put(10, 66, 10, "bricks")
+        s
+    }, "a cellar under a raised square")
+}
+
+@test
+fn under_a_garden_between_houses() {
+    same(|on| {
+        var s = Story.new()
+        // Streets all around on a hill that was built, and a garden smaller than what counts as ground in the middle.
+        s.had_all((4, 59), (64, 67), (4, 59), "stone_bricks")
+        s.had_all((26, 32), (64, 66), (26, 32), "dirt")
+        s.had_all((26, 32), (67, 67), (26, 32), "grass_block")
+        s.wait(30)
+        if on {
+            dig(mut s, (28, 30), (28, 30), 67)
+            s.fill((28, 30), (67, 67), (28, 30), "dirt")
+            s.wait(9)
+            s.fill((28, 30), (67, 67), (28, 30), "grass_block")
+        }
+        s.minute = START + 500
+        s.put(10, 68, 10, "bricks")
+        s
+    }, "a cellar under a garden")
+}
+
+@test
+fn a_hatch_in_the_ground_that_is_used_all_day() {
+    for in_book in [false, true] {
+        same(|on| {
+            var s = Story.new()
+            if on { s.had_all((30, 32), (50, 62), (30, 32), "air") }
+            s.wait(30)
+            if on {
+                for k in 0..20 {
+                    s.put(31, GROUND, 31, if k % 3 == 0 { "oak_trapdoor half=top,open=true" } else { "air" })
+                    s.wait(1)
+                    s.put(31, GROUND, 31, if k % 2 == 0 { "oak_planks" } else { "dirt" })
+                    s.wait(7)
+                }
+                s.put(31, GROUND, 31, "grass_block")
+            }
+            s.minute = START + 500
+            s.put(10, 64, 10, "bricks")
+            s
+        }, "a hatch that's used all day", u32.MAX, in_book)
+    }
+}
+
+@test
+fn a_door_at_the_corner_of_a_hill() {
+    same(|on| {
+        var s = Story.new()
+        // A hill in two steps, with its corner at 30, 30, and a door there that's seen from two sides.
+        s.had_all((30, 63), (GROUND, 70), (30, 63), "stone")
+        s.had_all((40, 63), (71, 78), (40, 63), "stone")
+        if on { s.had_all((31, 38), (64, 66), (31, 38), "air") }
+        s.wait(30)
+        if on {
+            s.fill((30, 30), (64, 65), (31, 31), "air")
+            s.put(33, 64, 33, "chest")
+            s.wait(4)
+            s.fill((30, 30), (64, 65), (31, 31), "stone")
+            s.wait(9)
+            // From above, on the lower step.
+            s.put(34, 70, 34, "air")
+            s.wait(2)
+            s.put(34, 70, 34, "stone")
+        }
+        s.minute = START + 500
+        s.put(10, 64, 10, "bricks")
+        s
+    }, "a door at the corner of a hill")
+}
+
+@test
+fn through_two_losses() {
+    same(|on| {
+        var s = Story.new()
+        s.wait(30)
+        if on { dig(mut s, (20, 27), (20, 27), GROUND) } else { s.wait(33) }
+        s.moment.losses = [s.minute]
+        s.wait(10)
+        if on { s.fill((20, 27), (GROUND, GROUND), (20, 27), "grass_block") }
+        s.wait(10)
+        s.moment.losses.push(s.minute)
+        s.wait(10)
+        s.put(10, 64, 10, "bricks")
+        s
+    }, "a cellar through two losses")
+}
+
+@test
+fn odd_times() {
+    let states = table()
+    var s = Story.new()
+    s.wait(30)
+    s.put(10, 64, 10, "bricks")
+    s.wait(30)
+    let now = told(s, u32.MAX, s.minute, false, states)
+    let before = told(s, u32.MAX, START, false, states)
+    assert(now != before)
+    // The first minute there is, and the last.
+    assert(told(s, u32.MAX, 0, false, states) == before)
+    assert(told(s, u32.MAX, u32.MAX - 1440, false, states) == now)
+    // A block of a minute isn't there as that minute starts, and is as the next one does.
+    assert(told(s, u32.MAX, START + 30, false, states) == before)
+    assert(told(s, u32.MAX, START + 31, false, states) == now)
+}

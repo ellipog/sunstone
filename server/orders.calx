@@ -2,10 +2,13 @@
 module server.orders
 
 import server.chunk.{Chunk}
+import server.desk.{Answer}
 import server.dimensions.{Dimension}
 import server.ledger.{Book, Change}
 import server.past.{Moment}
+import server.prints.{Odd, Sums}
 import server.record.{Bound}
+import server.store.{mark_of}
 
 /// What the keeper is told and asked.
 pub enum Message {
@@ -13,6 +16,8 @@ pub enum Message {
     Hello(bool, i64)
     /// The body of a `/link/changes`, and whether some of it may be in the record already.
     Changed(List<u8>, bool)
+    /// When the game last said anything, in milliseconds. If nobody ever says so, there's no game to hear.
+    Heard(i64)
     /// Chunks of a region were saved: the dimension's number, the region, and their places in it.
     Saved(usize, i32, i32, List<u16>)
     /// There's one more dimension, which goes last.
@@ -22,6 +27,10 @@ pub enum Message {
     Drop(u32)
     Made(Fetched)
     Bound(Bound)
+    Speed(u64)
+    /// What the game saved, and what came of what wasn't as it should be.
+    Printed(Printed)
+    Mended(Mended)
     /// The program ends.
     Stop
 }
@@ -29,6 +38,8 @@ pub enum Message {
 /// Something of the past that somebody wants.
 pub struct Wish {
     pub id: u32
+    /// A number for the visitor, or 0 if nobody waits for it.
+    pub who: u64
     pub dimension: usize
     /// Its level, or `OVERVIEW`.
     pub kind: usize
@@ -38,10 +49,14 @@ pub struct Wish {
     pub at: i64
     /// For a coarser tile or an overview, the parts of today's that are known, in the order it takes them.
     pub parts: List<Shared<List<u8>>?>
+    /// Today's overview, if it's one of those and that's known. Then only what was another has to be made.
+    pub today: Shared<Answer>? = none
 }
 
 /// The kind of a region's overview. The kinds under it are the levels.
 pub const OVERVIEW: usize = 4
+/// The kind of what those are made of, tile by tile.
+pub const PART: usize = 5
 
 /// What the keeper says.
 pub enum Word {
@@ -54,14 +69,25 @@ pub enum Word {
     Later(u32)
     Failed(u32)
     Say(String)
+    /// From when on some tiles look as they do now, by their keys, and what each takes to make as it was before, in changes.
+    /// Those that aren't named are as they've always been. `true` once that goes for all there are.
+    Ages(List<(u64, u32, u32)>, bool)
+    /// How much slower than usual this machine is taken to be, in hundredths.
+    Speed(u64)
     /// All of it is written.
     Stopped
+    /// What the past was said to be doesn't hold any more, now that more is known.
+    Anew
 }
 
 /// What a historian is to make.
 pub enum Want {
-    /// A tile as it was, or as it is now for a moment at the end of time.
+    /// A tile as it was.
     Tile(Moment)
+    /// What coarser tiles and overviews take of one, as it was, or as it is now for a moment at the end of time.
+    Part(Moment)
+    /// From when on a tile looks as it does now, and the changes that anybody can see anything of.
+    Age(Moment)
     /// The tile of a coarser level, or a region's overview, of parts that are known.
     Level(usize)
     Overview
@@ -96,6 +122,15 @@ pub struct Sieve {
     pub tiles: List<Sifted>
 }
 
+impl Sieve {
+    /// A mark of the changes themselves, whichever chunks they were sifted by.
+    pub fn what(self) -> u64 {
+        var h: u64 = 1
+        for t in self.tiles { h = (h ^ mark_of(t.packed)).wrapping_mul(0x9E3779B97F4A7C15) ^ mark_of(t.hides) }
+        return h.max(1)
+    }
+}
+
 pub struct Errand {
     pub id: u32
     pub want: Want
@@ -109,6 +144,8 @@ pub struct Errand {
     pub trails: List<Trail>
     pub books: List<Shared<Book>>
     pub parts: List<Shared<List<u8>>?>
+    /// For an overview, today's to lay them over. Those that were as they are now aren't among them then.
+    pub today: Shared<Answer>? = none
 }
 
 /// What came of it.
@@ -126,6 +163,10 @@ pub struct Fetched {
     pub chunks: List<(i32, i32, Shared<Chunk>)>
     /// The changes it found at places that are sent today, if it looked for them.
     pub sifted: Shared<Sieve>?
+    /// For an age, the first minute from which on the tile is as it is now, and how many changes there are to go through
+    /// for it that have nothing to do with what's hidden.
+    pub since: u32
+    pub load: u32
     /// A book is no longer there, as it's become part of another, or `sifted` was of other chunks. It has to be asked for
     /// again.
     pub moved: bool
@@ -137,4 +178,39 @@ pub struct Fetched {
     pub torn: bool
     pub failed: bool
     pub notes: List<String>
+}
+
+/// What the thread that reads what the game saved is asked to do.
+pub enum Proof {
+    /// Read those chunks of a region that were saved at another time than `saved` has for them. If it has none for one, that's
+    /// only read when `is_first`, and then it takes its time: this is done once for each chunk of a world.
+    Region { dimension: usize, folder: String, x: i32, z: i32, saved: List<u32>, is_first: bool }
+    /// Read these chunks of a region, by their places in it.
+    Chunks { dimension: usize, folder: String, x: i32, z: i32, which: List<u16> }
+    /// Find out what's another in a chunk. The trail is its tile's, and the books are those that have any of it.
+    Mend { folder: String, odd: Odd, trail: Trail, books: List<Shared<Book>> }
+}
+
+/// What chunks of a region turned out to be: their places in it, when each was saved, and its sums.
+pub struct Printed {
+    pub dimension: usize
+    pub x: i32
+    pub z: i32
+    pub all: List<(u16, u32, Sums)>
+    /// Those that couldn't be read just now.
+    pub torn: List<u16>
+    /// Whether that's all that was asked for, and whether it was the first look at those that never had one.
+    pub is_done: bool
+    pub is_first: bool
+}
+
+/// What came of an odd chunk: what each place is that nobody told of, and the sections where that can't be told.
+pub struct Mended {
+    pub odd: Odd
+    pub places: List<((i32, i32, i32), u16)>
+    pub sections: List<i32>
+    /// How many of those places are what they were before the last change that the record has of them.
+    pub reverted: usize
+    /// It has been saved again since, so this says nothing.
+    pub is_late: bool
 }

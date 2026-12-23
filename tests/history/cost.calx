@@ -1,7 +1,9 @@
-/// What a tile of the past costs to make, on one thread: the first time, and once what it takes is kept. From the
-/// project's folder:
+/// What a tile of the past costs to make, on one thread, and how that compares with what server/slider.calx reckons for it.
+/// From the project's folder:
 ///
 ///     calx run --release tests/history/cost.calx -- MADE_FOLDER
+///
+/// What's reckoned has to be more than nearly all of them take, or answers are late, and how late goes by what was dug as well.
 module tests.history.cost
 
 import std.env.{args}
@@ -13,11 +15,15 @@ import server.ledger.{Book, tile_key}
 import server.orders.{Errand, Sieve, Trail, Want}
 import server.past.{Kin, Moment}
 import server.record.{Record}
-import server.rewind.{Rewinder}
+import server.rewind.{Rewinder, time_work}
+import server.line.{step_for}
+import server.slider.{CHANGE, LESS, PIECE, PLAIN, TILE}
 import server.states.{load_states}
 import server.work.{chunks_of}
 import tests.ground.{SKY}
 import tests.history.town.{REGIONS}
+
+const KINDS: [str; 5] = ["since when it's as it is", "a tile as it was", "a part as it was", "a part as it is now", "a tile with none of its chunks kept"]
 
 fn main() ! Error {
     let a = args()
@@ -30,10 +36,16 @@ fn main() ! Error {
     var weight: usize = 0
     for b in r.books { weight += b.value.weight() }
     println("the history opens in {opened:.0} ms, with {r.books.len()} books that take {weight >> 10} KB of memory")
+    var speeds: List<u64> = []
+    for _ in 0..21 { speeds.push(time_work()) }
+    speeds.sort()
+    let slowness = step_for(speeds[10], 0)
+    println("the piece of work takes {speeds[10] / 1000} µs, so this machine is reckoned at {slowness}% of the usual time")
     let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{a[0]}/world/{REGIONS}", shape: SKY })
     var maker = Rewinder.new(states, Shared(Kin.new(states.value)))
-    var times: List<List<f64>> = [[], [], []]
-    var (kept, bytes, tiles, differ) = (0usize, 0usize, 0, 0)
+    var times: List<List<f64>> = [[], [], [], [], []]
+    var (took, is_to) = ([0u64; 5], [0u64; 5])
+    var (kept, bytes, tiles, ever) = (0usize, 0usize, 0, 0)
     for z in -5..5 {
         for x in -5..5 {
             var trails: List<Trail> = []
@@ -42,22 +54,31 @@ fn main() ! Error {
             for b in r.books { if trails.any(|t| b.value.has(t.key)) { books.push(b.copy()) } }
             var chunks: List<Shared<Chunk>?> = []
             for _ in chunks_of(x, z) { chunks.push(none) }
+            let nothing = chunks.copy()
             var sifted: Shared<Sieve>? = none
-            // The first time, then at another moment, and then without anything of the past, which is what today costs.
-            for k in 0usize..3 {
-                let minute = if k == 0 { (first + last) / 2 } else if k == 1 { first + (last - first) / 3 } else { u32.MAX }
+            var (since, load) = (0u32, 0u32)
+            for k in 0usize..5 {
+                let minute = if k == 0 { u32.MAX - 1 } else if k == 3 { u32.MAX } else { first + (last - first) / u32.wrap(k + 1) }
+                // Only what looked otherwise is ever made.
+                if k > 0 and k != 3 and minute >= since { continue }
+                let moment = Moment { minute: minute, from: first, cut: false, started: 0, losses: [] }
                 let e = Errand {
-                    id: 0, want: Want.Tile(Moment { minute: minute, from: first, cut: false, started: 0, losses: [] }), dimension: d.copy(), x: x, z: z, chunks: chunks.copy(), sifted: if k == 2 { none } else { sifted.copy() },
-                    trails: if k == 0 { trails.copy() } else { [] }, books: if k == 0 { books.copy() } else { [] }, parts: [],
+                    id: 0, want: if k == 0 { Want.Age(moment) } else if k == 1 or k == 4 { Want.Tile(moment) } else { Want.Part(moment) }, dimension: d.copy(), x: x, z: z, chunks: if k == 4 { nothing.copy() } else { chunks.copy() },
+                    sifted: if k == 0 or k == 3 { none } else { sifted.copy() }, trails: if k == 0 { trails.copy() } else { [] }, books: if k == 0 { books.copy() } else { [] }, parts: [],
                 }
                 let begin = unsafe { Instant.now() }
                 let made = maker.make(e)
-                let ms = unsafe { Instant.now() }.secs_since(begin) * 1000.0
-                if made.parts.len() == 4 and made.parts[0].value.is_empty() { break }
-                times[k].push(ms)
+                let ns = unsafe { Instant.now() }.nanos_since(begin)
+                if made.chunks.is_empty() and k == 0 { break }
+                times[k].push(f64.nearest(ns) / 1000000.0)
+                let reckoned = (if k == 3 { PLAIN } else if k == 2 { PIECE + u64(load) * LESS } else { TILE + u64(load) * CHANGE }) * slowness / 100
+                took[k] += ns
+                is_to[k] += reckoned
                 if k > 0 { continue }
                 tiles += 1
-                if not made.same { differ += 1 }
+                since = made.since
+                load = made.load
+                if since > 0 { ever += 1 }
                 for (cx, cz, c) in made.chunks {
                     for (i, at) in chunks_of(x, z).enumerate() { if at == (cx, cz) { chunks[i] = some(c.copy()) } }
                 }
@@ -66,12 +87,14 @@ fn main() ! Error {
             }
         }
     }
-    println("{tiles} tiles, {differ} of them different then, {kept / usize.wrap(tiles.max(1))} changes kept for each in {bytes / usize.wrap(tiles.max(1)) >> 10} KB")
-    for (i, n) in ["the first time", "at another moment", "nothing of the past"].enumerate() {
+    println("{tiles} tiles, {ever} of them different at some time, {kept / usize.wrap(tiles.max(1))} changes kept for each in {bytes / usize.wrap(tiles.max(1)) >> 10} KB")
+    for (i, n) in KINDS.enumerate() {
         var all = times[i].copy()
+        if all.is_empty() { continue }
         all.sort_by(|p, q| p.total_cmp(q))
         // In the middle, as others use this machine too.
-        println("  {n}: {all[all.len() / 2]:.1} ms, and {all[all.len() * 9 / 10]:.1} for one in ten")
+        // What counts is all of them together. For the few that take longer there's a tenth of a second.
+        println("  {n}: {all[all.len() / 2]:.1} ms, {all[all.len() * 9 / 10]:.1} for one in ten, and {all[all.len() - 1]:.1} at the most{if i == 0 { String() } else { "; {all.len()} of them take {took[i] / 1000000} ms, and they're reckoned at {is_to[i] / 1000000}" }}")
     }
     r.close()
 }

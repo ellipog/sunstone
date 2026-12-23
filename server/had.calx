@@ -157,6 +157,10 @@ impl Had {
     /// Lets go of all of it once nobody has asked for a while. Call it now and then.
     pub fn rest(mut self, now: u64) {
         if self.answers.len() == 0 or now - self.asked_at < QUIET { return }
+        self.forget()
+    }
+
+    pub fn forget(mut self) {
         self = Had.new(self.room)
     }
 

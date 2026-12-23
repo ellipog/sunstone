@@ -66,6 +66,12 @@ impl Game {
         return Game { server: server.copy(), jar: jar.copy(), world: world.copy(), folder: folder.copy(), url: String(), child: none }
     }
 
+    /// Says that the history began an hour ago, before there's anything in it. In its first ten minutes there's none to see.
+    pub fn begin_early(self) ! Error {
+        try make_dir_all("{self.folder}/history")
+        try write_text("{self.folder}/history/about.json", "\{\"format\":1,\"from\":{now() / 60000 - 60},\"cut\":false,\"missing\":0,\"limits\":[]\}\n")
+    }
+
     /// Starts the map, and says hello once it's there, as a game that has only just loaded the world. With `since` it's one that
     /// loaded it then and has run on since, and `far` is the number of the change after the last that a map has said it has.
     pub fn start(mut self, since: i64? = none, far: i64 = 0) ! Error {

@@ -270,6 +270,10 @@ pub fn beat(ctx: GlobalCtx) ! AbiError {
     let now = now_ms()
     var mail = try Mail.of(ctx)
     let letters = mail.all.len()
+    // The game only keeps what changes from when it's asked to, so that comes first of all, and not only once there's a map to
+    // tell. A hot restart goes on counting the beats, so the first one of the new process may be any. If it can't be done yet,
+    // the look around does it later, and says what's wrong.
+    if s.worlds.is_empty() and not s.app.is_empty() { if let err(_) = watch_worlds(ctx, mut s) {} }
     // One thing that goes wrong doesn't keep the rest from going on, nor count as a fault of the plugin's.
     if b.n % LOOK == 1 { if let err(e) = look_after(ctx, mut s, now) { tell_once(ctx, mut s, "Something went wrong while looking after the map's server: {e.name()}.") } }
     if s.port != 0 {

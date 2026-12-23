@@ -30,7 +30,6 @@ import server.levels.{COARSEST}
 import server.link.{LARGEST, Link, Stage, Step, beside}
 import server.preview.{Previews}
 import server.ready.{make_ready}
-import server.record.{leave_gap}
 import server.mobs.{Pretenders}
 import server.settings.{Settings}
 import server.shapes.{Outfits, Tailor}
@@ -56,9 +55,7 @@ const BACK_SOON: f64 = 60.0
 /// client and all of them together may have open.
 const LISTED: usize = 1024
 const AT_ONCE: usize = 16
-/// The same for a list of the past, whose answers go out by a timetable. The more are begun ahead of their time, the
-/// fewer are late.
-const AHEAD_OF_TIME: usize = 48
+
 const EACH_LISTS: usize = 4
 const ALL_LISTS: usize = 500
 /// After how many seconds without reading anything a client that asked for a list is let go.
@@ -323,9 +320,7 @@ fn begin(args: mut Args, folder: String) -> (Server, Link, Prepared) ! Error {
     args.no_previews = args.no_previews or not s.previews
     args.threads = s.threads
     args.memory = some(s.memory)
-    let history = path.join(folder, "history")
-    if not s.history { leave_gap(history) }
-    args.history = if s.history { some(history) } else { none }
+    args.history = if s.history { some(path.join(folder, "history")) } else { none }
     args.history_days = s.history_days
     args.history_megabytes = s.history_megabytes
     // Calcite says who's asking, and nobody else reaches this port from outside.
@@ -666,7 +661,7 @@ impl Site {
     }
 
     // /tile/X/Z, /tile/D/X/Z or /tile/D/L/X/Z, or the first two for an overview.
-    fn make(mut self, req: own Request, client: String, parts: List<String>) {
+    fn make(mut self, req: own Request, visitor: String, parts: List<String>) {
         let overview = parts[1] == "overview"
         let mobs = parts[1] == "entities"
         let most: usize = if overview or mobs { 5 } else { 6 }
@@ -699,22 +694,25 @@ impl Site {
             self.server.respond(req, nothing())
             return
         }
+        // Mobs of the past aren't kept.
+        let at = match time_in(req.query, self.has_past() and not mobs) {
+            ok(t) => t,
+            err(res) => {
+                self.server.respond(req, res)
+                return
+            },
+        }
+        let client = line_of(visitor, at)
         let waits = self.waits.get(client) ?? 0
-        if waits >= EACH_WAITS {
+        var is_much = waits >= EACH_WAITS
+        if at != none { if let s = self.slider { is_much = is_much or s.is_full(client) } }
+        if is_much {
             self.server.respond(req, Response.error(429, "That's too much at once.").with_header(String("Retry-After"), String("1")))
             return
         }
         if self.waiting.len() >= ALL_WAIT {
             self.server.respond(req, busy())
             return
-        }
-        // Mobs of the past aren't kept.
-        let at = match time_in(req.query, self.slider != none and not mobs) {
-            ok(t) => t,
-            err(res) => {
-                self.server.respond(req, res)
-                return
-            },
         }
         let id = self.next_id
         self.next_id = self.next_id.wrapping_add(1)
@@ -758,6 +756,11 @@ impl Site {
         return res.with_header(String("Set-Cookie"), "{VISIT}{self.names.next_u64():016x}{self.names.next_u64():016x}; Path=/; HttpOnly; SameSite=Strict")
     }
 
+    fn has_past(self) -> bool {
+        if let s = self.slider { return s.has_past() }
+        return false
+    }
+
     // Goes on with the past, and sends what's been asked of it once it's time.
     fn slide(mut self) {
         var due: List<(u32, Reply)> = []
@@ -765,6 +768,7 @@ impl Site {
             // What has come is handed on at once: whatever's still here when the program is asked to stop is lost.
             if let l = mut self.link {
                 s.hello(l.knows_states(), l.started)
+                s.heard(l.heard_ago())
                 for (b, may_be_known) in l.changes { s.changed(b.copy(), may_be_known) }
                 l.changes.clear()
             }
@@ -861,7 +865,7 @@ impl Site {
             self.server.respond(req, Response.error(405).with_header(String("Allow"), String("POST")))
             return
         }
-        let client = self.client_safely(req)
+        let visitor = self.client_safely(req)
         let items = match isolate(|| list_or_why(req.text() ?? String())) {
             ok((all, why)) => {
                 if not why.is_empty() {
@@ -875,13 +879,14 @@ impl Site {
                 return
             },
         }
-        let at = match time_in(req.query, self.slider != none) {
+        let at = match time_in(req.query, self.has_past()) {
             ok(t) => t,
             err(res) => {
                 self.server.respond(req, res)
                 return
             },
         }
+        let client = line_of(visitor, at)
         var open: usize = 0
         for (_, b) in self.batches {
             if b.client == client { open += 1 }
@@ -931,7 +936,9 @@ impl Site {
             let (client, item) = (p.client.copy(), p.item.copy())
             if let mine = mut self.batches.find(number) { mine.moved_at = now }
             let waits = self.waits.get(client) ?? 0
-            if next == count or making >= (if p.at == none { AT_ONCE } else { AHEAD_OF_TIME }) or waits >= EACH_WAITS or self.waiting.len() >= ALL_WAIT { return }
+            var is_much = p.at == none and (making >= AT_ONCE or waits >= EACH_WAITS)
+            if p.at != none { if let s = self.slider { is_much = s.is_ahead(client) } }
+            if next == count or is_much or self.waiting.len() >= ALL_WAIT { return }
             if let mine = mut self.batches.find(number) { mine.next += 1 }
             if item.d < 0 or item.d >= i64.wrap(self.desk.dimensions()) or item.level < 0 or item.level > i64.wrap(COARSEST) + 1 {
                 self.send_record(number, next, 404, 0, [])
@@ -1197,6 +1204,12 @@ fn size_of(reply: Reply) -> usize {
         Kept(a) => a.value.body.len(),
         _ => 0,
     }
+}
+
+// Whose line something goes in: the past has one of its own for each visitor, or what they wait for there would hold up
+// what they ask of today.
+fn line_of(client: String, at: i64?) -> String {
+    return if at == none { client.copy() } else { "{client}, the past" }
 }
 
 // A list's 4 stands for an overview.

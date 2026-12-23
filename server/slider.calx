@@ -1,29 +1,57 @@
 /// The main thread's side of the past: it passes on what's asked, and says when each answer goes out.
 ///
-/// An answer goes out by a timetable that's set when it's asked for, one after another for each visitor. When it was
-/// ready is never seen: one that isn't there in time goes out some whole steps later. So nobody can tell how much there
-/// was to undo, which goes by what was dug under ground as well. Only what a browser has had before does it get at once,
-/// and server/had.calx says why that tells nothing.
+/// An answer goes out by a timetable that's reckoned from what was asked, by whom and when: see server/line.calx. What each
+/// thing costs in that goes by what anybody can see. When it was ready is never seen: one that isn't there in time goes out
+/// some whole steps later. So nobody can tell how much there was to undo, which goes by what was dug under ground as well.
+/// Only what a browser has had before does it get at once, and server/had.calx says why that tells nothing.
 module server.slider
 
 import std.fs.{metadata}
 import std.http.server.{Response}
 import std.net.{Waker}
-import std.time.{Instant}
+import std.time.{Instant, Timestamp}
 import server.desk.{Answer, Desk, Reply, answer_of, mixed}
 import server.dimensions.{Dimension}
 import server.had.{Had}
 import server.keeper.{Keeper, key_of}
+import server.levels.{COARSEST, parts_across}
+import server.line.{Line}
 import server.orders.{Message, OVERVIEW, Wish, Word}
 import server.record.{minute_of}
 import server.states.{States}
+import server.store.{mark_of}
 import server.watch.{News}
 
-/// How long after it's asked for an answer goes out, at the least, for a near tile and for something coarser, and how
-/// far apart one visitor's answers are, in nanoseconds. They get longer on a machine that can't keep up.
+/// How long after its turn is over an answer goes out, at the least, for a near tile and for something coarser, in
+/// nanoseconds. It's room for whatever the machine has to do besides. They get longer on one that can't keep up.
 const NEAR: u64 = 120000000
 const COARSE: u64 = 240000000
-const APART: u64 = 4000000
+/// What a thread is taken to need, in nanoseconds: for something that's as it is now, for a tile that was another, for a
+/// part of something coarser that was, for one that wasn't if any other was, for one of either that this visitor has just
+/// had made, for putting those together, for laying an overview over today's, and for each change there is to go through for
+/// a tile or for a part. It has room for what isn't in memory, on the machine that takes `USUAL` in server/line.calx for the
+/// piece of work that says how fast one is: how late something is would go by all that was ever changed there, under ground too.
+pub const SAME: u64 = 4000000
+pub const TILE: u64 = 10000000
+pub const PIECE: u64 = 8500000
+pub const PLAIN: u64 = 5500000
+pub const AGAIN: u64 = 100000
+pub const WHOLE: u64 = 6000000
+pub const OVER: u64 = 15000000
+pub const CHANGE: u64 = 200
+pub const LESS: u64 = 130
+/// How many of the last parts that were made for a visitor are taken to be there still, and of how many visitors that's
+/// known at the most, and for how long.
+const REMEMBERED: usize = 600
+const VISITORS: usize = 500
+const REMEMBERS: u64 = 60000000000
+/// How long what one visitor asks for one by one may take in all, if nobody else waited for anything. Past that they're told
+/// that it's too much at once. A page asks for lists, or for as many as a browser lets it at a time, and never comes near it.
+const MOST: u64 = 15000000000
+/// How long it takes at the least until it's passed on that the game was heard again.
+const HEARS: u64 = 1000000000
+/// How far ahead a list is asked for.
+const AHEAD: u64 = 500000000
 /// How many of the last answers it goes by whether the machine keeps up, and how many of those may be late.
 const RECENT: usize = 200
 const MOST_LATE: usize = 4
@@ -45,9 +73,44 @@ struct Slot {
     browser: u64
     // Whether it has gone out already, and is only looked at again.
     is_check: bool
+    // When it goes out, or 0 while it isn't known yet, as its turn isn't over.
     due: u64
     step: u64
     reply: Reply?
+}
+
+// The last parts that were made for a visitor, by what they are, and when the last of them was asked for.
+struct Made {
+    all: Set<u64>
+    order: Deque<u64>
+    at: u64
+}
+
+impl Made {
+    // Whether it's one of those. It is from now on.
+    fn has(mut self, part: u64) -> bool {
+        if self.all.contains(part) { return true }
+        self.all.insert(part)
+        self.order.push_last(part)
+        if self.order.len() > REMEMBERED { if let old = self.order.pop_first() { self.all.remove(old) } }
+        return false
+    }
+}
+
+// What the desk has of something as it is now, so that it needn't be made again: an overview, or the parts of something
+// coarser, in the order it takes them. Those that are old count as well. That one is old says that a chunk was saved, under
+// ground too, and today's answers go by it as long as there's no new one.
+struct Now {
+    whole: Shared<Answer>?
+    parts: List<Shared<List<u8>>?>
+}
+
+impl Now {
+    fn of(desk: Desk, d: usize, kind: usize, x: i32, z: i32) -> Now {
+        let whole = if kind == OVERVIEW { desk.known_overview(d, x, z) } else { none }
+        let parts = if kind == 0 or whole != none { List<Shared<List<u8>>?>() } else { desk.known_parts(d, kind, x, z) }
+        return Now { whole: whole, parts: parts }
+    }
 }
 
 pub struct Slider {
@@ -56,14 +119,24 @@ pub struct Slider {
     slots: Map<u32, Slot>
     checks: usize
     had: Had
-    // When each visitor's next answer may be begun.
-    lines: Map<String, u64>
+    line: Line
+    // What was made for each visitor just now. What others had made says nothing here, as that would tell of them.
+    made: Map<String, Made>
+    // From when on tiles look as they do now, and how many changes there are to go through before that. One that isn't there
+    // always has. Before `is_warm` that isn't known of all of them, and then each costs as much as one that was another.
+    ages: Map<u64, (u32, u32)>
+    is_warm: bool
+    // How much slower than usual this machine is, in hundredths.
+    slowness: u64
+    // From when on it's said what there is, as when that was found out says how much is written down.
+    tells_at: u64
     // The answers that are there, by when they go out.
     going: PriorityQueue<(u64, u32)>
     opened: Instant
     range: (u32, u32)?
-    // What the last hello said.
+    // What the last hello said, and when the game was last heard, by the same clock.
     told: (bool, i64)
+    heard_at: u64
     // How many times slower than it might everything goes, and which of the last answers were late.
     pub pace: u64
     lates: Deque<bool>
@@ -90,7 +163,7 @@ impl Slider {
         }
         let out = orders.sender()
         _ = unsafe { Thread.spawn(keeper) }
-        return Slider { out: out, words: words, slots: Map(), checks: 0, had: Had.new(memory * SHARE / 3), lines: Map(), going: PriorityQueue(), opened: opened, range: none, told: (true, 0), pace: 1, lates: Deque(), count: 0, late: 0, notes: [] }
+        return Slider { out: out, words: words, slots: Map(), checks: 0, had: Had.new(memory * SHARE / 3), line: Line.new(threads), made: Map(), ages: Map(), is_warm: false, slowness: 100, tells_at: 0, going: PriorityQueue(), opened: opened, range: none, told: (true, 0), heard_at: 0, pace: 1, lates: Deque(), count: 0, late: 0, notes: [] }
     }
 
     fn clock(self) -> u64 {
@@ -101,7 +174,7 @@ impl Slider {
 
     /// Takes in the body of a `/link/changes`, and whether some of it may be in the record already, as when the last server
     /// ended before it had answered. This is all there is to call for one.
-    pub fn changed(mut self, body: own List<u8>, may_be_known: bool) {
+    pub fn changed(mut self, body: own List<u8>, may_be_known: bool = false) {
         self.out.send(Message.Changed(body, may_be_known))
     }
 
@@ -111,6 +184,16 @@ impl Slider {
         if self.told == (knows, started) { return }
         self.told = (knows, started)
         self.out.send(Message.Hello(knows, started))
+    }
+
+    /// Takes in how long ago the game last said anything, in nanoseconds. One with nobody on it says nothing for hours, and what
+    /// it saves meanwhile it only tells of later.
+    pub fn heard(mut self, ago: u64) {
+        let now = self.clock()
+        let at = (now - ago.min(now)).max(1)
+        if self.heard_at != 0 and at < self.heard_at + HEARS { return }
+        self.heard_at = at
+        self.out.send(Message.Heard(unsafe { Timestamp.now() }.unix_ms - i64.wrap(ago / 1000000)))
     }
 
     /// Has the last of it written, for the program's end.
@@ -131,45 +214,112 @@ impl Slider {
         }
     }
 
+    /// Whether there's a past to ask for, or may be in a moment.
+    pub fn has_past(self) -> bool {
+        return self.told_range() != none or self.clock() < OPENS_IN
+    }
+
     /// The answer to `/history.json`.
     pub fn about(self) -> Response {
-        if let (from, to) = self.range { return Response.json("\{\"from\":{i64(from) * 60000},\"to\":{i64(to) * 60000}\}").with_header("Cache-Control", "no-cache") }
+        if let (from, to) = self.told_range() { return Response.json("\{\"from\":{i64(from) * 60000},\"to\":{i64(to) * 60000}\}").with_header("Cache-Control", "no-cache") }
         // A page that's told there's none doesn't ask again, and it's known in a moment.
         return if self.clock() < OPENS_IN { Response.error(503).with_header("Retry-After", "1") } else { Response.error(404) }
     }
 
+    // What's told of when the history goes from and to, once it's time to tell.
+    fn told_range(self) -> (u32, u32)? {
+        return if self.range != none and self.clock() >= self.tells_at { self.range } else { none }
+    }
+
     // Asking.
+
+    /// Whether a visitor waits for so much already that nothing more is taken from them.
+    pub fn is_full(self, client: String) -> bool {
+        return self.line.waits(client) > MOST
+    }
+
+    /// The same for the next of a list, which can wait. What's made before its time takes up memory.
+    pub fn is_ahead(self, client: String) -> bool {
+        return self.line.waits(client) > AHEAD
+    }
+
+    // What something costs of the reckoned machine's time, by what anybody can see of it, and what the visitor had made before.
+    // `today` is what's known of it as it is now, which goes by what's been asked for alone.
+    fn cost(mut self, client: String, d: usize, kind: usize, x: i32, z: i32, minute: u32, today: Now, now: u64) -> u64 {
+        var sum: u64 = 0
+        if kind == 0 {
+            sum = if let n = self.load(d, x, z, minute) { TILE + n * CHANGE } else { SAME }
+        } else {
+            let across = if kind == OVERVIEW { 8 } else { i32.wrap(parts_across(kind.min(COARSEST))) }
+            let (left, top) = if kind == OVERVIEW { (x * 8, z * 8) } else { (x * (across - 2) - 1, z * (across - 2) - 1) }
+            var parts: List<(u64, u64?)> = []
+            var differs = false
+            for pz in top..top + across {
+                for px in left..left + across {
+                    let n = self.load(d, px, pz, minute)
+                    differs = differs or n != none
+                    parts.push((key_of(0, d, px, pz), n))
+                }
+            }
+            if differs {
+                var mine = self.made.remove(client) ?? Made { all: Set(), order: Deque(), at: 0 }
+                mine.at = now
+                for (i, (k, n)) in parts.enumerate() {
+                    if n == none and (today.whole != none or (i < today.parts.len() and today.parts[i] != none)) { continue }
+                    let what = if n == none { mixed(k, u64.MAX) } else { mixed(k, u64(minute)) }
+                    sum += if mine.has(what) { AGAIN } else if let changes = n { PIECE + changes * LESS } else { PLAIN }
+                }
+                if self.made.len() >= VISITORS {
+                    var gone: List<String> = []
+                    for (who, m) in self.made { if m.at + REMEMBERS < now { gone.push(who.copy()) } }
+                    for who in gone { _ = self.made.remove(who) }
+                }
+                if self.made.len() < VISITORS { self.made.insert(client.copy(), mine) }
+                sum += if today.whole != none { OVER } else { WHOLE }
+            } else { sum = SAME }
+        }
+        return sum * self.slowness / 100 * self.pace
+    }
+
+    // How many changes there are to go through for a tile, if it looked otherwise at a minute, or may have.
+    fn load(self, d: usize, x: i32, z: i32, minute: u32) -> u64? {
+        if not self.is_warm { return some(0u64) }
+        let (since, n) = self.ages.get(key_of(0, d, x, z)) ?? (0u32, 0u32)
+        return if minute < since { some(u64(n)) } else { none }
+    }
 
     /// Asks for a tile of `level`, or an overview, as it was at a time in milliseconds. `turn` gives the answer, unless it's
     /// one that `browser` has had lately. 0 is a browser that nobody knows.
     pub fn ask(mut self, desk: Desk, d: usize, level: usize, overview: bool, x: i32, z: i32, at: i64, asker: u32, client: String, browser: u64) -> Reply? {
         let now = self.clock()
         let kind = if overview { OVERVIEW } else { level }
+        // Until it's said that there's a history there's none.
+        let (from, to) = self.told_range() else return some(Reply.Later)
         let k = mixed(key_of(kind, d, x, z), u64(minute_of(at)))
         var slot = Slot { what: (d, level, overview, x, z, client.copy()), k: k, browser: browser, is_check: true, due: now, step: 0, reply: none }
         if let a = self.had.again(browser, k, now) {
             if self.checks < CHECKS and self.had.is_due(k, now) {
                 self.checks += 1
                 self.slots.insert(asker, slot)
-                self.wish(desk, asker, (d, kind, x, z), at)
+                self.wish(asker, 0, (d, kind, x, z), at, Now.of(desk, d, kind, x, z))
             }
             return some(Reply.Kept(a))
         }
-        let begin = now.max(self.lines.get(client) ?? 0)
-        if self.lines.len() > 10000 { self.lines.clear() }
-        self.lines.insert(client.copy(), begin + APART * self.pace)
-        let step = (if kind == 0 { NEAR } else { COARSE }) * self.pace
+        let minute = minute_of(at).max(from).min(to)
+        let today = Now.of(desk, d, kind, x, z)
+        let cost = self.cost(client, d, kind, x, z, minute, today, now)
+        self.line.ask(client, asker, cost, now)
         slot.is_check = false
-        slot.due = begin + step
-        slot.step = step
+        slot.due = 0
+        slot.step = (if kind == 0 { NEAR } else { COARSE }) * self.pace
         self.slots.insert(asker, slot)
-        self.wish(desk, asker, (d, kind, x, z), at)
+        self.wish(asker, mark_of(client.to_bytes()).max(1), (d, kind, x, z), at, today)
         return none
     }
 
-    fn wish(mut self, desk: Desk, asker: u32, what: (usize, usize, i32, i32), at: i64) {
+    fn wish(mut self, asker: u32, who: u64, what: (usize, usize, i32, i32), at: i64, now: own Now) {
         let (d, kind, x, z) = what
-        self.out.send(Message.Ask(Wish { id: asker, dimension: d, kind: kind, x: x, z: z, at: at, parts: if kind == 0 { List<Shared<List<u8>>?>() } else { desk.known_parts(d, kind, x, z) } }))
+        self.out.send(Message.Ask(Wish { id: asker, who: who, dimension: d, kind: kind, x: x, z: z, at: at, parts: now.parts, today: now.whole }))
     }
 
     /// Takes an answer of the desk's if it stands for one of the past, and says whether it does. It goes out when it's time.
@@ -182,11 +332,13 @@ impl Slider {
     /// Lets go of something nobody wants any more.
     pub fn forget(mut self, asker: u32) {
         if self.slots.remove(asker) != none { self.out.send(Message.Drop(asker)) }
+        self.line.forget(asker)
     }
 
     // Takes down an answer until it's time.
     fn ready(mut self, asker: u32, reply: own Reply) {
         let now = self.clock()
+        self.reckon(now)
         var due: u64 = 0
         var is_late = false
         var checked: u64? = none
@@ -200,6 +352,11 @@ impl Slider {
             return
         }
         if let s = mut self.slots.find(asker) {
+            if s.due == 0 {
+                // It's there before its turn is over.
+                s.reply = some(reply)
+                return
+            }
             if now > s.due {
                 is_late = true
                 s.due += (now - s.due + s.step - 1) / s.step * s.step
@@ -210,6 +367,28 @@ impl Slider {
             return
         }
         self.going.push((due, asker))
+        self.note(is_late)
+    }
+
+    // Sets the time of everything whose turn is over by now.
+    fn reckon(mut self, now: u64) {
+        for (asker, at) in self.line.take(now) {
+            var due: u64 = 0
+            var is_there = false
+            if let s = mut self.slots.find(asker) {
+                s.due = at + s.step
+                due = s.due
+                is_there = s.reply != none
+            }
+            if is_there {
+                self.going.push((due, asker))
+                self.note(false)
+            }
+        }
+    }
+
+    // Goes slower if too many are late, and faster again once none is.
+    fn note(mut self, is_late: bool) {
         self.count += 1
         if is_late { self.late += 1 }
         self.lates.push_last(is_late)
@@ -250,7 +429,16 @@ impl Slider {
         var out: List<u32> = []
         while let w = self.words.next() {
             match w {
-                Range(from, to) => self.range = some((from, to)),
+                Range(from, to) => {
+                    // At a whole second after the start.
+                    if self.range == none { self.tells_at = (self.clock() / 1000000000 + 1) * 1000000000 }
+                    self.range = some((from, to))
+                },
+                Ages(all, is_warm) => {
+                    for (key, since, load) in all { if since == 0 { _ = self.ages.remove(key) } else { self.ages.insert(key, (since, load)) } }
+                    self.is_warm = is_warm
+                },
+                Speed(n) => self.slowness = n,
                 Then(id, body, raw) => self.ready(id, Reply.Ready(answer_of(body, raw))),
                 AsNow(id) => {
                     if self.slots.contains(id) { out.push(id) }
@@ -259,6 +447,8 @@ impl Slider {
                 Failed(id) => self.ready(id, Reply.Failed),
                 Say(text) => self.notes.push(text),
                 Stopped => {},
+                // More is known by now than when browsers had it.
+                Anew => self.had.forget(),
             }
         }
         return out
@@ -267,6 +457,7 @@ impl Slider {
     // The next answer whose time has come.
     fn take(mut self) -> (u32, Reply)? {
         let now = self.clock()
+        self.reckon(now)
         while let (due, asker) = self.going.peek() {
             if due > now { return none }
             _ = self.going.pop()
@@ -278,21 +469,11 @@ impl Slider {
         return none
     }
 
-    /// When the next one goes out, by its clock, or never.
+    /// When the next one goes out, or the next turn is over, by its clock, or never.
     pub fn wakes_at(self) -> u64 {
-        let (due, _) = self.going.peek() else return u64.MAX
-        return due
-    }
-
-    /// How many milliseconds to wait before calling `turn` again.
-    ///
-    /// A system that saves power ends a long wait late, by more the longer it is. Then an answer that was ready early would
-    /// go out later than one that was ready just in time. So it's a good half of what's left, again and again, and the last
-    /// of it is always as short.
-    pub fn patience(self) -> i64 {
-        let (due, now) = (self.wakes_at(), self.clock())
-        if due <= now { return 0 }
-        return i64.wrap((due - now).min(1000000000) / 8 * 5 / 1000000).max(1)
+        var at = self.line.wakes_at()
+        if let (due, _) = self.going.peek() { at = at.min(due) }
+        return at
     }
 }
 

@@ -1,6 +1,6 @@
 # The past
 
-The map can be shown as it was at any moment since the plugin first ran. This file says how the past is written down, how a tile of it is made, and what keeps it from telling what's hidden. [calcite.md](calcite.md) has the endpoints and the rule. Change this file together with `server/ledger.calx`, `record.calx`, `past.calx`, `rewind.calx`, `keeper.calx`, `slider.calx` and `had.calx`.
+The map can be shown as it was at any moment since the plugin first ran. This file says how the past is written down, how a tile of it is made, and what keeps it from telling what's hidden. [calcite.md](calcite.md) has the endpoints and the rule. Change this file together with `server/ledger.calx`, `record.calx`, `past.calx`, `rewind.calx`, `keeper.calx`, `slider.calx`, `line.calx`, `prints.calx`, `prover.calx` and `had.calx`.
 
 ## Which file does what
 
@@ -13,6 +13,8 @@ The map can be shown as it was at any moment since the plugin first ran. This fi
 | `server/keeper.calx` | The thread that owns the record, and knows what's asked and what's kept |
 | `server/orders.calx` | What those threads say to each other |
 | `server/slider.calx` | The main thread's side: it passes things on, and says when each answer goes out |
+| `server/line.calx` | The reckoned machine that it goes by |
+| `server/prints.calx`, `prover.calx` | Hold what the game saves against what the map was told, and find what's missing |
 | `server/had.calx` | What browsers have had, so that each can have it again at once |
 
 The main thread does no work that grows with what was changed. `server/link.calx` takes the plugin's words and leaves out what came twice, and `slide` in `server/sunstone.calx` hands the bytes of each `/link/changes` on as soon as they come.
@@ -27,33 +29,67 @@ The past is what's there now with the changes since taken back. For each place:
 - If there's none, it's what the last change before that time left.
 - Only a place with no change at all comes from the region file.
 
-So it doesn't matter when the game saved a chunk. A change that isn't saved yet is in the record, and one that's saved is in both.
+So it doesn't matter when the game saved a chunk. A change that isn't saved yet is in the record, and one that's saved is in both. The past takes a change back once it's saved, as it isn't on the map before that either. That takes some ten seconds from the save.
 
 **What comes twice is written once.** If the map's server ends before the plugin has its answer, the next one gets the same changes again, and the record may have them or not. So it's told that they may be there, and at each place it leaves out those up to the one that left what the record says is there. Without that, a change wouldn't follow from itself, and its place would have no past.
 
 **What doesn't fit is shown as it is now.** A place's changes must follow from each other, and the last must have left what's in the file, once the game has saved the chunk since or loaded it anew. If not, something is missing: changes were lost, the game crashed, the world was edited, or a backup was put back. Then that one block is as it is now at every time, and nothing that's only seen past it is shown as it was.
 
-**A world from a backup** is noticed ten seconds after the start. Up to 160 tiles are held against the world, first those that changed last. If more than one block in 25 isn't what the record left, the console says so, with the time of the earliest.
+**A world from a backup** is noticed soon after the start, by blocks that are what they were before their last change. If there are 40 or more, the console says so. Besides, up to 160 tiles are held against the world, first those that changed last. If more than one block in 25 isn't what the record left, the console says that, with the time of the earliest.
 
 ## The rule
 
 `Turner` in `server/past.calx` works from two things alone: what's sent of the tile today, and the past of those same places. It never looks at what's covered now, or at what's written of it.
 
 1. **Today's tile** is worked out as always. Places that are open or sent today are the only ones that go on.
-2. **Ground level** is found for each column, from what's sent. It's the height of the earth, sand or rock that shows there. Where someone has built, it's that of the nearest that shows, evened out in between. A flower bed on a roof isn't ground: that's fewer than 64 columns of earth with nothing but what's been built around them. A mound that somebody piled up on open land is.
-3. **Each place gets the block it had**, but for *covers*: blocks that close the way to something that isn't sent. A cover at ground level or under it is as it is now, all along. So is one that's set into higher ground, with some at least as high as it on two sides, as a door in a hill is. Above that, it's as it was until the first time it was opened, and as it is now from then on.
-4. **What showed then** is worked out by the usual rule, with everything that's covered now as rock. Only what shows by that may be sent as it was.
-5. **What isn't known is made up**: air above ground level, and ground under it. That's drawn only where the past would bare it.
-6. **The light** is worked out again, for today and for then. Where both are the same, the saved light is used, and otherwise the new.
-7. **Before it's sent**, every block is checked once more: it has to be sent today, or be one that step 3 or 5 put there. If one isn't, the tile is shown as it is now and the console says so. That has never happened.
+2. **Ground level** is found for each column, from what's sent. It's the height of the earth, sand or rock that shows there. Where someone has built, it's that of the nearest that shows, evened out in between. A floor that's level with the ground beside it, or one lower, is ground as far as it goes, also over the edge of a cliff. A flower bed on a roof isn't ground: that's fewer than 64 columns of earth with nothing but what's been built around them. A mound that somebody piled up on open land is.
+3. **Each place gets the block it had**, but for *covers*: blocks that close the way to something that isn't sent. A cover at ground level or under it is as it is now, all along. So is one that's set into higher ground, with some at least as high as it on two sides, as a door in a hill is. Above that, it's as it was until the first time it was opened, and as it is now from then on. Putting something there that can open, such as a trapdoor or a piston, counts as opening it. Something small that stands on a cover, such as a torch, is as it is now from the first time it was taken away.
+4. **Plants and snow** are always as they are now, as they go when somebody digs under them. Where what they stand on wasn't there yet, they aren't either.
+5. **What showed then** is worked out by the usual rule, with everything that's covered now as rock. Only what shows by that may be sent as it was.
+6. **What isn't known is made up**: air above ground level, and ground under it. That's drawn only where the past would bare it.
+7. **The light** is worked out again, for today and for then. Where both are the same, the saved light is used, and otherwise the new.
+8. **Before it's sent**, every block is checked once more: it has to be sent today, or be one that step 3 or 6 put there. If one isn't, the tile is shown as it is now and the console says so. That has never happened.
 
 What's only seen past a cover that's shown as it is now stays as it is now too, at every time. Otherwise the time it changed would show when that cover did.
 
-**Before changes were lost**, everything up to the highest ground within 15 columns is as it is now.
+**Where changes are missing** from a section of a chunk, all of that chunk and everything within 15 columns of it is as it is now, at every time before that was found. Nothing may be seen through any of it either, as there may have been a wall. That only counts if anything of the section shows today: what nobody ever sees may have changed as it liked.
 
-**A door that stood open** when changes were lost, or when the oldest book went, can't be told from a wall that wasn't built yet. So a cover that was closed within a day after that is taken for a door, and is as it is now. The same goes for the first ten minutes after the plugin ran for the first time.
+**What nobody knows** stops the view: a place that changed all day, in between, and one whose change nobody told of, since the last time it was known.
+
+**A door that stood open** when changes were missing, or when the oldest book went, can't be told from a wall that wasn't built yet. So whatever was put up within a day after that counts as there all along, whether it covers anything or not. If that only went for covers, a tower would show with its edges missing, as those hide nothing, and one could tell by that which of its blocks do. Each place goes by its own changes alone: if it went by those beside it, something put next to a secret door would tell when that was shut.
+
+**The first ten minutes** after the plugin ran for the first time are such a time as well. They're recorded, but nobody can ask for them: `/history.json` begins ten minutes later than the record, and until then there's no history to see.
 
 **Dimensions with a roof** have no past.
+
+### Finding what's missing
+
+The game keeps every change for the plugin, but some never come: those of the last quarter of a second before it stops, those it had no room for, and all of them while the plugin is away or the history is off. Sooner or later there'd be a roof that went with nobody to tell, and the past would show what was under it.
+
+So each section of a chunk, 16 × 16 × 16 blocks, has a sum: a number for each of its blocks, by the name of its state and its place, all added up. A change takes one number away and adds another. Whenever the game saves a chunk, the sums of what it saved have to be what they were at a moment that save can be from: not before what had surely happened by then, or a roof that was put up and went with nobody to tell would look like the moment before it. Often there are several such moments, as where water flows. Then it stays open which it was until a later save says. That needs no copy of the world, and finds whatever changed, for whatever reason. Plants, snow and what nothing on the map shows don't count.
+
+Some of it the changes say themselves: if one found something else in its place than the last one had left, that step is what's missing, and the sum takes it in.
+
+From the moment a save is read whose sums aren't right, those sections count as having changes missing. That's only for as long as nobody knows better: what the plugin is late to tell of takes it back, and then the past there is what it was. A tile that's asked for before the save has been looked at is held against it first.
+
+It's given up on once the plugin has been heard five seconds after the save or later, and ten more have gone by. If the chunk has changed since, it waits for its next save, for ten minutes at the most: a map that was started again while the game ran doesn't know every moment there was. **A server with nobody on pauses** after a minute and calls no plugins, though its console still works. What's changed and saved then is told of when it goes on, and counts as changed at that time. So as long as the plugin says nothing, there's nothing to give up on. If the server is stopped before anybody comes, its next start settles it: of what was saved before that, nothing more is ever told, and the sections it was in have lost their past.
+
+Then:
+
+1. **Places the record knows** are held against the chunk. Where one is something else, that explains a part of the difference. If it changed right around the save and has something it really had then, the save is just from a moment before, and nothing's missing there.
+2. **One or two others** are found by trying what each place may have been.
+3. If that explains all of it, those places are written down as having become what they are by now. What they were since their last change isn't known.
+4. If not, the section is marked. The console says how many chunks that was.
+
+All the game saved while the map was off is looked at as it starts, before there's any past to see, for 3.5 seconds at the most. If it takes longer, all of the past is as it is now until it's done. The same goes for ten minutes after the game says that it had no room for some changes: by then it has saved every chunk they were in.
+
+What the owner is told of is the number of chunks that something is missing in, once it's sure.
+
+**When the record begins** in a game that's been running, that game may have changes it hasn't saved yet, which nobody told of. So what's missing in a save from the first ten minutes costs nothing. It had all happened by any time that can be asked for.
+
+So **a normal restart, a hot restart and an update of the plugin cost next to nothing**. The plugin has Calcite keep what changes from the first tick on, whether the map is up yet or not, and Calcite keeps it through a reload. What's missing is the last quarter of a second before a stop and the first tick after it, and that's nearly always so little that it's worked out. What costs the past of a chunk is something bigger with nobody to tell: a house built while the plugin was off, or an edit with more blocks than the game keeps, 262,144. A backup that's put back is worked out too, as all that was changed since is in the record.
+
+The sums of each region are in `prints/`, some 100 KB for one that's full. The first time, every chunk of the world is read once, a region at a time, by a thread of its own that rests half of the time. Nothing else waits for it.
 
 ### Light, heights and biomes
 
@@ -70,8 +106,10 @@ Everything is in one folder, which only its owner may open.
 | File | What it is |
 | --- | --- |
 | `lock` | Held by the program that has the history, so that two never write it |
-| `about.json` | `from`, the minute it begins, `cut`, whether something older was let go of, and `limits`, for clocks that were set back |
-| `paused` | Only there while the owner has `history = false`. What changes until it's on again counts as lost |
+| `about.json` | `from`, the minute it begins, `cut`, whether something older was let go of, `missing`, the minute before which nothing is known for sure because a book is gone, and `limits`, for clocks that were set back |
+| `ages` | Since when each tile has looked as it does now. It's only there while the map doesn't run, and only if it ended as it should. Tiles with a chunk that has never been held against its sums aren't in it. What isn't in it is found out again |
+| `prints/…/r.0.-1` | What each section of that region's chunks should add up to |
+| `speed` | How much slower than usual this computer is taken to be, in hundredths |
 | `journal-000012` | What's new, in the order it came |
 | `book-000001-000011.past` | What was in those journals, sorted and packed |
 
@@ -95,6 +133,8 @@ It's written every 1.5 seconds, and put on the disk every 5. After a crash, fram
 
 A place that's written twice for one minute was written again as the minute went on, and the last counts.
 
+A change whose state before is `?` is one that nobody told of. At the heights 2046 and 2047, where no block can be, it's a mark: changes to a whole chunk, or to one section of it, are missing from before that minute. `mark_for` in `server/ledger.calx` has which.
+
 ### Books
 
 Once there are 65,536 changes, 8 MB of journal, or a day of it, a thread of its own binds them into a book. If it's the same day as the last book, that's bound into it, up to 16 MB, or an eighth of `history-megabytes` if that's less. So a year is some 370 books.
@@ -116,7 +156,7 @@ A tile in a page is three lengths, and then three lists, since each packs better
 - **Minutes**, each as it differs from the one before it in the list.
 - **States.** The first a place had, and what each change left, doubled. If it's odd, what was there before doesn't follow from the last change, and comes after it.
 
-Of a place that changed more than 16 times in one book, the first change is kept, and one for all the others: from what the first left to what it was in the end. That's a lamp on a clock, a door that's much used, or a field that grows. A book is a day's at most, so such a place goes on in steps of a day.
+Of a place that changed more than 16 times in one day, counted from midnight UTC, the first change is kept, and one for all the others: from `?` to what it was in the end. That's a lamp on a clock, or a door that's much used. In a book it's done once the day is over, and as a tile's past is made it's done for every day. So it comes to the same whenever a book is bound, which goes by how much is dug anywhere.
 
 A book is written under another name and gets its own once all of it is on the disk. Only then do the journals and the older book that are in it go. If the program stops anywhere in between, what's there twice is found by the numbers in the names, and the older goes.
 
@@ -131,24 +171,41 @@ A book is written under another name and gets its own once all of it is on the d
 | What | Becomes |
 | --- | --- |
 | The program or the machine stops | The last few seconds are lost at most |
-| The disk is full | It's kept in memory and tried again, up to 262,144 changes. Past that they count as lost |
-| A book is broken | It's left out, kept as `.broken`, and counts as a loss |
+| The disk is full | It's kept in memory and tried again, up to 262,144 changes. Past that, everything before is as it is now |
+| A page of a book is broken | The tiles in it count as having changes missing up to the end of that book |
+| All of a book is broken | It's left out, kept as `.broken`, and everything before the next one is as it is now |
+| A journal is broken | What's after the break is left out. The chunks that isn't right for are found by their sums |
 | The clock jumps ahead | It's believed |
 | The clock is set back a little | Up to 2 minutes count as the last minute there was |
 | The clock is set back further | The same, for half an hour. If it's still so then, it's believed, and whatever is later counts as of that minute |
 | The clock says it's before the record began | It's never believed, and the console says so |
-| It's too old, by `history-days` | The oldest book goes, one an hour at most, so that a wrong clock can't cost all of it |
-| It's too much, by `history-megabytes` | The oldest books go at once |
+| It's too old, by `history-days` | The history begins at the start of the first day that isn't. The oldest book goes, one an hour at most, so that a wrong clock can't cost all of it |
+| It's too much, by `history-megabytes` | The oldest books go at once, and the history begins at the start of the next day |
 
 ## Answers
 
-**What's kept:** for each tile, its answers with the minutes each is good for, and the changes at places that are sent today, packed, with what each of those places covers. Nothing is kept of the changes anywhere else, and there are far more of those. All of it goes when a chunk there is saved or something there changes, and after two minutes without anyone asking.
+**Since when each tile has looked as it does now** is known for all of them before anybody asks. It's worked out when something in a tile or beside it is saved, by going back until something would show that isn't there today. So for any later minute there's nothing to make, whether somebody has dug there or not: it's as it is now. Only for an earlier one, where the tile looked otherwise and everybody can see so, is there work to do. New ones hold from the next five seconds on, all at once.
+
+**What's kept:** for each tile, its answers with the minutes each is good for, and the changes at places that are sent today, packed, with what each of those places covers. Nothing is kept of the changes anywhere else, and there are far more of those. The answers go when something that shows has changed, and all of it after two minutes without anyone asking.
 
 What a place covers is only true of the chunks it was worked out from, so it's kept with a mark of them. If any has been saved since, it's worked out again. If it weren't, a cover could be taken for a wall like any other.
 
 This takes up to three eighths of `--memory`, on top of it. A third of that is for what browsers have had, as below. Of the rest, five eighths are for the changes, a quarter for the answers and an eighth for chunks.
 
-**When they go out:** by a timetable that's set when they're asked for. It isn't the beat that today's answers go by: that one grows with how long they take, and here that's what mustn't show. A visitor's answers are 4 ms apart, and each goes out 120 ms after its turn, or 240 for something coarser. One that isn't ready by then goes out some whole steps later. If more than 4 of the last 200 are late, everything takes twice as long, up to 8 times, and half as long again once 200 were in time.
+**When they go out:** by a machine that's only reckoned, in `server/line.calx`. It isn't the beat that today's answers go by: that one grows with how long they take, and here that's what mustn't show. Everything asked for goes through the reckoned machine and takes a time there that's known beforehand, by what anybody can see:
+
+| What | Takes a thread |
+| --- | --- |
+| Something that was as it is now, coarse or not | 4 ms |
+| A near tile that was another | 10 ms, and 0.2 µs for each change in the open that there is to go through |
+| A coarser tile of which any part was another | 8.5 ms for each part that was, and 0.13 µs for each of its changes, 5.5 ms for each that wasn't, and 6 ms |
+| An overview of which any part was another | The same for the parts that were, and 15 ms |
+
+A part that this visitor has just had made for the tile beside it costs them nearly nothing. What was as it is now costs nothing if today's is known, which it is where the page shows it: an overview is laid over today's, and a coarser tile takes today's parts. That one of those is old, as its chunk has been saved since, makes no difference. It would tell that something changed there, under ground too.
+
+The times have room for a tile of which nothing is in memory. They have to: how late something is would go by all that was ever changed there, under ground too. The machine has as many threads as the real one, and is as slow as this computer is at a piece of work that's always the same. That's kept in steps of about a third, changes only once it's clearly another, and is remembered from one start to the next. Otherwise everything would take now longer, now less, with whatever else the computer does. An answer goes out 120 ms after its turn there is over, or 240 for something coarser. What the real machine has to do besides, which goes by what was dug under ground, never comes into it: it just has to be faster. One that isn't ready by then goes out some whole steps later. If more than 4 of the last 200 are late, everything takes twice as long, up to 8 times, and half as long again once 200 were in time.
+
+**Visitors have equal shares**, of the reckoned machine and of the real one. Whoever asks for a lot waits for it, and nobody else does. Of a list, which is what the page asks for, only half a second's worth is begun at a time, and the rest waits for its turn however much it is. Only tiles that are asked for one by one are turned away, once a visitor waits for 64 of them or for fifteen seconds' worth of work, and a fifth list while four are open. A page has two of those open at the most.
 
 **What a browser has had it can have again at once**, so dragging back over the same days doesn't wait twice. Browsers are told apart by the same cookie as for today's answers. It goes by three things: that this browser had just this tile at just this minute, that this was less than 100 seconds ago, and that less else has been given of the past since, to everybody, than would push it out. It never goes by whether anything there has changed. What the keeper keeps is let go of when something changes, under ground too, and a browser that suddenly had to wait would know of it. So `server/had.calx` has answers of its own, which nothing in the world lets go of. One that's older than ten seconds is made again after it has gone out, and the next ask gets that.
 
@@ -158,11 +215,12 @@ This takes up to three eighths of `--memory`, on top of it. A third of that is f
 
 - **When something that shows today was built above ground**, and what stood there before. That's what the slider is for. It's also when a hill or a tower was built over something, if it isn't made of earth.
 - **That a place above ground covers something**, sometimes: a wall whose block was taken out and replaced turns into today's block early. It looks the same as any wall that was changed.
-- **That there was a hollow**, if it was there before the record began, and somebody laid a floor of something other than earth over it on a slope, where ground level can be a block or two off.
-- **What lay around a dig**, if it was in the open and still is, such as a heap of blocks or a ladder left beside a pit.
-- **What was in a building that's gone**, at a time before changes were lost, if both its roof's coming and its going are among them. Nothing says there was a roof. That's only of places that are open today. The same goes for a building whose roof came and went while the plugin wasn't there at all, as nothing tells the map of that.
-- **How busy the server is as a whole**, by how often answers are late.
-- **About how much is recorded in all**, once `history-megabytes` is reached: `from` then moves on as new changes come.
+- **That there was a hollow**, if it was there before the record began, and somebody laid a floor of something other than earth over it that isn't level with the ground beside it: one that's a block higher, or in steps down a slope. Ground level is evened out under what's built, so beside a cliff it can be off by as much as the cliff is high, up to where the next ground shows.
+- **What lay around a dig**, if it was in the open and still is, such as a heap of blocks or a ladder left beside a pit. And that a tree or a shed stood there and went, as with anything that's gone. Plants and snow don't tell that.
+- **That something changed while nobody told of it**, if it was in the same 16 × 16 × 16 blocks as anything that shows: everything within 15 columns of that chunk is then as it is now, at every time before. It doesn't say what it was.
+- **What was in a building that's gone**, if its roof went with nobody to tell before that chunk had ever been held against its sums. That's only so right after the history is turned on for the first time, until every chunk of the world has been read once.
+- **How busy the server is as a whole**: by how often answers are late, and by how slow it is at its piece of work.
+- **About how much is recorded in all**: once `history-megabytes` is reached, `from` moves on as new changes come, by whole days. And in the first seconds after the map wasn't stopped as it should be, by how long everything costs as much as a tile that was another.
 
 ## Tests
 

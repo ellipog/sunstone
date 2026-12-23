@@ -4,6 +4,7 @@
 ///     calx run --release tests/history/feed.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER
 ///
 /// WORLD is only read. The times it tells are ahead of the clock, which the record believes, so that minutes go by at once.
+/// What the past makes of a change is on the map some ten seconds after the game has saved it.
 module tests.history.feed
 
 import std.env.{args}
@@ -33,6 +34,7 @@ fn main() ! Error {
     try make_dir_all(a[3])
     try copy_dir_all(a[2], "{a[3]}/world")
     let game = try Game.new(a[0], a[1], "{a[3]}/world", "{a[3]}/sunstone", SETTINGS)
+    try game.begin_early()
     var r = Run { game: game, out: a[3].copy(), table: try read_table("data/blocks.json"), bad: 0 }
     let states = Shared(load_states("data/blocks.json")!)
     match r.go(states, states.value) {
@@ -45,6 +47,13 @@ fn main() ! Error {
 }
 
 const SETTINGS: str = "download-textures = false\npreviews = false\nhistory = true\n"
+
+// A level sheet of one block, ten deep and so many wide.
+fn sheet(x: i32, y: i32, z: i32, wide: i32, was: u16, is: u16) -> List<(i32, i32, i32, u16, u16)> {
+    var out: List<(i32, i32, i32, u16, u16)> = []
+    for dz in 0..10 { for dx in 0..wide { out.push((x + dx, y, z + dz, was, is)) } }
+    return out
+}
 
 fn usual(states: States, name: str) -> u16 {
     if let b = states.by_name.find("minecraft:{name}") { return u16.wrap(b.default) }
@@ -108,7 +117,11 @@ impl Run {
             unsafe { sleep(100000000) }
             let (t, _) = try self.tile(tx, tz, none)
             let got = if let b = t.find(place) { b.copy() } else { String() }
-            if got == want { return }
+            if got == want {
+                // And until the past goes by it.
+                unsafe { sleep(12000000000) }
+                return
+            }
         }
         fail "the map never saw what was saved"
     }
@@ -131,6 +144,13 @@ impl Run {
             if y > 63 and top == usual(states, "grass_block") and land.at(x, y + 1, z) == 0 and land.at(x + 6, beside, z) == 0 { break }
         }
         let (tx, tz) = (x >> 6, z >> 6)
+        // What's missing is only ever found in a chunk that has been read once. All of this is in one region.
+        let sums = "{self.game.folder}/history/prints/minecraft.overworld/r.{x >> 9}.{z >> 9}"
+        for _ in 0..600 {
+            if exists(sums) { break }
+            unsafe { sleep(200000000) }
+        }
+        if not exists(sums) { self.found("the world hasn't been read once after two minutes") }
         let grass = land.at(x, y, z)
         // Each step is some minutes after the last, all of them ahead of the clock.
         let base = (now() / 60000 + 30) * 60000
@@ -144,7 +164,7 @@ impl Run {
         try self.game.tell(first)
         try self.game.tell(body((base + 3 * 60000), [(x + 1, y + 1, z, 0, planks)]))
         try self.expect(tx, tz, some((base + 0 * 60000)), up, "", "before a block was put, and before it's saved")
-        try self.expect(tx, tz, some((base + 1 * 60000)), up, "bricks", "after a block was put, and before it's saved")
+        try self.expect(tx, tz, some((base + 1 * 60000)), up, "", "after a block was put, and before it's saved, as it's not on the map either")
         try self.expect(tx, tz, none, up, "", "today, before it's saved")
         let (_, tag_before) = try self.tile(tx, tz, some((base + 0 * 60000)))
         if tag_before != first_tag { self.found("the tile before anything changed has another tag than today's") }
@@ -256,14 +276,14 @@ impl Run {
         let three = (x, y + 10, z)
         let later = try self.game.link("changes?from=3&to=4&run={run}&log=3", body((base + 56 * 60000), [(three.0, three.1, three.2, 0, bricks)]))
         if (told, taken, again, later) != (200, 200, 200, 200) { self.found("changes with their numbers give {told}, {taken}, {again} and {later}") }
-        unsafe { sleep(3000000000) }
-        for (n, place, want) in [(51i64, one, ""), (53, one, "bricks"), (53, two, ""), (55, two, "oak_planks")] {
-            try self.expect(tx, tz, some((base + n * 60000)), place, want, "minute {n}, after the map started again while the game ran on")
-        }
         land.over.insert(one, bricks)
         land.over.insert(two, planks)
         land.over.insert(three, bricks)
+        // The past only has what the game has saved, as the map does.
         try self.save(land, states, tx, tz, one, "bricks")
+        for (n, place, want) in [(51i64, one, ""), (53, one, "bricks"), (53, two, ""), (55, two, "oak_planks")] {
+            try self.expect(tx, tz, some((base + n * 60000)), place, want, "minute {n}, after the map started again while the game ran on")
+        }
 
         // Some of what happens is lost: that the wall was taken down, though not that it's gone.
         try self.game.tell(lost((base + 60 * 60000), 5))
@@ -275,6 +295,10 @@ impl Run {
         try self.start()
         try self.expect(tx, tz, some((base + 10 * 60000)), (x, y + 2, z), "bricks", "after a loss, what still fits")
         try self.expect(tx, tz, none, up, "", "today, after a loss")
+
+        try self.unseen(mut land, states, base, (x, y, z), false)
+        try self.unseen(mut land, states, base + 300 * 60000, (x, y, z), true)
+        try self.paused(mut land, states, base + 300 * 60000, (x, y, z))
 
         // What can't be asked for.
         for (path, want) in [("/tile/0/0/{tx}/{tz}?at=soon", 400), ("/entities/0/{tx}/{tz}?at={(base + 1 * 60000)}", 404), ("/tile/0/0/{tx}/{tz}?at=0", 200), ("/tile/0/0/{tx}/{tz}?at=99999999999999", 200), ("/tile/0/0/{tx}/{tz}?at=-5", 200), ("/overview/0/{tx >> 3}/{tz >> 3}?at={(base + 1 * 60000)}", 200)] {
@@ -297,6 +321,136 @@ impl Run {
         try self.expect(tx, tz, some((base + 10 * 60000)), (x, y + 2, z), "bricks", "after some time without a history")
         let log = (try read_text("{self.game.folder}/log.txt")) ?? String()
         for bad in ["error", "mistake", "would have shown", "panic"] { if log.contains(bad) { self.found("the map's log says \"{bad}\"") } }
+    }
+
+    // Things that change while the map is off, so that nobody tells of them: one block, which is worked out, and the roof of a
+    // shed. The record knows each place of that, so it's worked out too, unless there's `more` in the same place that it doesn't
+    // know. In what was in the shed nobody may look either way, at any time before that was found.
+    fn unseen(mut self, land: mut Land, states: States, base: i64, near: (i32, i32, i32), more: bool) ! Error {
+        let (bricks, diamond) = (usual(states, "bricks"), usual(states, "diamond_block"))
+        // In the air over the next tile, so that no land is in the way, and a post in the one after that.
+        let (x, y, z) = (near.0 + 64, if more { 240 } else { 200 }, near.2)
+        let post = (near.0 + 128, y, near.2)
+        let before = self.missing().len()
+        var walls: List<(i32, i32, i32, u16, u16)> = []
+        var roof: List<(i32, i32, i32, u16, u16)> = []
+        for h in 0..6 {
+            for dz in 0..5 {
+                for dx in 0..5 {
+                    let is_wall = dx == 0 or dz == 0 or dx == 4 or dz == 4
+                    if h == 5 { roof.push((x + dx, y + h, z + dz, 0, bricks)) } else if h == 0 or is_wall { walls.push((x + dx, y + h, z + dz, 0, bricks)) }
+                }
+            }
+        }
+        var posts: List<(i32, i32, i32, u16, u16)> = []
+        for h in 0..5 { posts.push((post.0, post.1 + h, post.2, 0, bricks)) }
+        let treasure: List<(i32, i32, i32, u16, u16)> = [(x + 2, y + 1, z + 2, 0, diamond)]
+        var minute: i64 = 100
+        for all in [walls.copy(), treasure.copy(), roof.copy(), posts.copy()] {
+            try self.game.tell(body((base + minute * 60000), all))
+            for c in all { land.over.insert((c.0, c.1, c.2), c.4) }
+            minute += 5
+        }
+        try self.save(land, states, x >> 6, z >> 6, (x, y + 5, z), "bricks")
+        // Something far away, so that the record has come to a later minute when what's missing is found.
+        let far = (x, y - 30, z + 64)
+        try self.game.tell(body((base + 195 * 60000), [(far.0, far.1, far.2, 0, bricks)]))
+        land.over.insert(far, bricks)
+        // While it's off, and right before it's on again.
+        self.game.stop(dead: false)
+        for c in roof { land.over.insert((c.0, c.1, c.2), 0) }
+        if more { for k in 0..8 { land.over.insert((x + k % 2, y + 6 + k / 4, z + k / 2 % 2), bricks) } }
+        land.over.insert((post.0, post.1 + 2, post.2), diamond)
+        try save_over(land, "{self.out}/world/{REGIONS}", states)
+        unsafe { sleep(2000000000) }
+        try self.start()
+        // Then all of it goes, and that's told of.
+        for (k, all) in [walls.copy(), treasure.copy()].enumerate() {
+            try self.game.tell(body((base + (200 + i64.wrap(k) * 5) * 60000), all.map(|c| (c.0, c.1, c.2, c.4, 0u16))))
+            for c in all { land.over.insert((c.0, c.1, c.2), 0) }
+        }
+        try self.save(land, states, x >> 6, z >> 6, (x, y, z), "")
+        for at in [118i64, 150, 190] {
+            let (t, _) = try self.tile(x >> 6, z >> 6, some((base + at * 60000)))
+            for (place, b) in t { if b == "diamond_block" and place.0 == x + 2 { self.found("what was in a shed shows at minute {at}, as its roof came off with nobody to tell of it") } }
+        }
+        // The post is still there but for the one block, whose past isn't known.
+        try self.expect(post.0 >> 6, post.2 >> 6, some((base + 90 * 60000)), (post.0, post.1 + 1, post.2), "", "before the post was put")
+        try self.expect(post.0 >> 6, post.2 >> 6, some((base + 150 * 60000)), (post.0, post.1 + 1, post.2), "bricks", "the post, beside a block that nobody told of")
+        // It was put a moment before the map went off, and that it became another then is worked out all the same.
+        try self.expect(post.0 >> 6, post.2 >> 6, some((base + 90 * 60000)), (post.0, post.1 + 2, post.2), "", "before the post was put, where one of its blocks was swapped with nobody to tell")
+        try self.expect(post.0 >> 6, post.2 >> 6, some((base + 150 * 60000)), (post.0, post.1 + 2, post.2), "diamond_block", "a block that nobody told of")
+        // Its owner is told of what couldn't be worked out, and of nothing else.
+        let said = self.missing()
+        if more and (said.len() != before + 1 or not said[said.len() - 1].contains("changed in 1 chunk ")) { self.found("of what can't be worked out it says: {said}") }
+        if not more and said.len() != before { self.found("of what was worked out it says: {said}") }
+    }
+
+    // How many chunks its owner has been told of by now that something's missing in.
+    fn missing(self) -> List<String> {
+        var out: List<String> = []
+        let ok(text) = read_text("{self.game.folder}/log.txt") else return out
+        for line in (text ?? String()).lines() { if line.contains("wasn't told of") { out.push(line.copy()) } }
+        return out
+    }
+
+    // A server with nobody on pauses, and calls no plugins then. What's changed from its console meanwhile is saved, and only told
+    // of once it goes on. If it's stopped before that, nobody ever tells of it.
+    fn paused(mut self, land: mut Land, states: States, base: i64, near: (i32, i32, i32)) ! Error {
+        let (bricks, planks) = (usual(states, "bricks"), usual(states, "oak_planks"))
+        // In the air again. The third is where nothing's told of what happens, and the fourth beside it, two chunks away.
+        let (x, y, z) = (((near.0 >> 6) - 3) * 64 + 4, 200, (near.2 >> 6) * 64 + 20)
+        let (tx, tz) = (x >> 6, z >> 6)
+        let (first, second, third, fourth) = (sheet(x, y, z, 20, 0, bricks), sheet(x, y + 1, z, 25, 0, planks), sheet(x + 64, y, z, 10, 0, planks), sheet(x + 64 + 44, y, z, 10, 0, bricks))
+        try self.game.tell(body((base + 300 * 60000), first))
+        try self.game.tell(body((base + 305 * 60000), fourth))
+        for all in [first.copy(), fourth.copy()] { for c in all { land.over.insert((c.0, c.1, c.2), c.4) } }
+        try self.save(land, states, tx, tz, (x, y, z), "bricks")
+        try self.expect(tx, tz, some((base + 299 * 60000)), (x, y, z), "", "before a sheet was put")
+        let before = self.missing()
+
+        // Now it's paused.
+        for c in second { land.over.insert((c.0, c.1, c.2), c.4) }
+        try self.save(land, states, tx, tz, (x, y + 1, z), "oak_planks")
+        unsafe { sleep(12000000000) }
+        if self.missing().len() != before.len() { self.found("a pause counts as if something were missing for good") }
+        // Until it goes on, nobody knows what was there, so it's all as it is now.
+        try self.expect(tx, tz, some((base + 299 * 60000)), (x, y + 1, z), "oak_planks", "before a sheet that a paused server put, while it's paused")
+        try self.expect(tx + 1, tz, some((base + 299 * 60000)), (x + 64 + 44, y, z), "", "somewhere else while it's paused")
+        // It goes on, and tells. Something has to come after that, as the last minute there is only shows as it began.
+        try self.game.tell(body((base + 330 * 60000), second))
+        try self.game.tell(body((base + 340 * 60000), [(x + 30, y - 30, z, 0, bricks)]))
+        land.over.insert((x + 30, y - 30, z), bricks)
+        for _ in 0..25 {
+            unsafe { sleep(1000000000) }
+            _ = try self.game.link("changes", body((base + 330 * 60000), []))
+        }
+        let later = self.missing()
+        if later.len() != before.len() { self.found("what a paused server told of later counts as missing: {later}") }
+        try self.expect(tx, tz, some((base + 299 * 60000)), (x, y, z), "", "before both sheets")
+        try self.expect(tx, tz, some((base + 320 * 60000)), (x, y, z), "bricks", "between two sheets, the lower one")
+        try self.expect(tx, tz, some((base + 320 * 60000)), (x, y + 1, z), "", "between two sheets, the one that was put in a pause")
+        try self.expect(tx, tz, some((base + 335 * 60000)), (x, y + 1, z), "oak_planks", "after the server went on")
+
+        // The next pause ends with the server being stopped.
+        for c in third { land.over.insert((c.0, c.1, c.2), c.4) }
+        try self.save(land, states, tx + 1, tz, (x + 64, y, z), "oak_planks")
+        self.game.stop(dead: false)
+        try self.start()
+        for _ in 0..20 {
+            if self.missing().len() != before.len() { break }
+            unsafe { sleep(500000000) }
+        }
+        let said = self.missing()
+        if said.len() != before.len() + 1 or not said[said.len() - 1].contains("changed in 1 chunk ") { self.found("after a pause that ended with a stop it says: {said}") }
+        unsafe { sleep(6000000000) }
+        for n in [299i64, 320, 335] {
+            try self.expect(tx + 1, tz, some((base + n * 60000)), (x + 64, y, z), "oak_planks", "minute {n}, where a sheet was put that nobody told of")
+        }
+        // Nothing else has lost its past.
+        try self.expect(tx, tz, some((base + 299 * 60000)), (x, y, z), "", "before both sheets, after the stop")
+        try self.expect(tx, tz, some((base + 320 * 60000)), (x, y + 1, z), "", "between two sheets, after the stop")
+        try self.expect(tx + 1, tz, some((base + 299 * 60000)), (x + 64 + 44, y, z), "", "beside what nobody told of")
     }
 
     // Nobody but the plugin may tell of changes, or a visitor could make up a past.

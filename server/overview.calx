@@ -328,6 +328,27 @@ fn alike(floors: List<i32>, column: usize, height: i32) -> usize {
     return n
 }
 
+/// The overview of the past, laid over today's: the patches that were others then, and nothing for each that was as it is
+/// now. The biomes are today's at any time. It's the same as one made of all 64, or no bytes if that isn't an overview.
+pub fn overview_over(today: List<u8>, patches: List<Shared<List<u8>>?>) -> List<u8> {
+    if today.len() <= 4 + SIDE * SIDE * 6 { return [] }
+    var out = today.copy()
+    for (i, held) in patches.enumerate() {
+        let p = held else continue
+        let ok(b) = decompress(p.value, Format.Raw, 1 << 20) else continue
+        if b.len() <= PATCH_BYTES { continue }
+        for z in 0..TILE {
+            let (from, to) = (z * TILE, (i / ACROSS * TILE + z) * SIDE + i % ACROSS * TILE)
+            for x in 0..TILE * 2 {
+                out[4 + to * 2 + x] = b[from * 2 + x]
+                out[4 + SIDE * SIDE * 2 + to * 2 + x] = b[TILE * TILE * 2 + from * 2 + x]
+            }
+            for x in 0..TILE { out[4 + SIDE * SIDE * 4 + to + x] = b[TILE * TILE * 4 + from + x] }
+        }
+    }
+    return out
+}
+
 /// The overview made of a region's patches, in rows from its north-west corner, or no bytes if there
 /// are none.
 pub fn overview(patches: List<Shared<List<u8>>?>) -> List<u8> {
