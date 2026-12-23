@@ -51,6 +51,16 @@ export function stopsOf(from: number, to: number): number[] {
   return [first, ...inside, NOW];
 }
 
+/**
+ * The stops with one more for a moment that a link leads to, so that whoever opens it sees what was shared. How far
+ * apart the others are depends on how long the history has become since.
+ */
+export function withStop(stops: number[], moment: number): number[] {
+  const at = Math.max(stops[0], Math.floor(moment / MINUTE) * MINUTE);
+  if (stops.includes(at)) return stops;
+  return [...stops.slice(0, -1), at].sort((a, b) => a - b).concat(NOW);
+}
+
 /** Which stop is nearest to a share of the way from the first moment to now. */
 export function nearest(stops: number[], from: number, to: number, share: number): number {
   const at = from + (to - from) * share;

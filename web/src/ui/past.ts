@@ -6,7 +6,7 @@
 import { insist, json, Refused } from "../again";
 import type { MobLayer } from "../mobs";
 import { clamp } from "../math";
-import { DAY, daysAgo, HOUR, layersOf, MINUTE, named, nearest, NOW, shareOf, stepOf, stopsOf } from "./days";
+import { DAY, daysAgo, HOUR, layersOf, MINUTE, named, nearest, NOW, shareOf, stepOf, stopsOf, withStop } from "./days";
 import { $, type TheMap } from "./page";
 import { words } from "./words";
 
@@ -116,6 +116,10 @@ export class Past {
     this.onopen?.();
     this.draw();
     const there = moment !== NOW && moment >= this.from - MINUTE && moment < this.to;
+    if (there) {
+      this.stops = withStop(this.stops, moment);
+      this.slider.setAttribute("aria-valuemax", String(this.stops.length - 1));
+    }
     this.i = there ? nearest(this.stops, this.from, this.to, shareOf(moment, this.from, this.to)) : this.stops.length - 1;
     if (there) this.go(this.i);
     else this.tell();

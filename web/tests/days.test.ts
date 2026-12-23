@@ -1,6 +1,6 @@
 // Where the slider stops and what it calls the days, for histories from a few minutes to years long.
 import { expect, test } from "bun:test";
-import { DAY, daysAgo, HOUR, layersOf, MINUTE, named, nearest, NOW, shareOf, stepOf, stopsOf } from "../src/ui/days";
+import { DAY, daysAgo, HOUR, layersOf, MINUTE, named, nearest, NOW, shareOf, stepOf, stopsOf, withStop } from "../src/ui/days";
 
 process.env.TZ = "Europe/Oslo";
 const at = (text: string) => new Date(text).getTime();
@@ -52,5 +52,22 @@ test("layers are wide enough to see, whatever the history and the screen", () =>
       expect(cuts.length).toBeLessThan(wide / 5);
       expect(inner.every((w) => w > 5)).toBe(true);
     }
+  }
+});
+
+test("a link's moment is a stop of its own, whatever the others are", () => {
+  const to = at("2026-12-23T14:26:00+01:00");
+  for (const long of [9 * MINUTE, 3 * DAY, 400 * DAY]) {
+    const from = to - long;
+    const stops = stopsOf(from, to);
+    const moment = to - 2 * MINUTE;
+    const more = withStop(stops, moment + 31000);
+    expect(more.length).toBe(stops.length + 1);
+    expect(more[more.length - 1]).toBe(NOW);
+    expect(more.slice(0, -1)).toEqual([...more.slice(0, -1)].sort((a, b) => a - b));
+    expect(more[nearest(more, from, to, shareOf(moment, from, to))]).toBe(moment);
+    // One that's there already isn't there twice, and one from just before the first is the first.
+    expect(withStop(more, moment)).toEqual(more);
+    expect(withStop(stops, stops[0] - 30000)).toEqual(stops);
   }
 });
