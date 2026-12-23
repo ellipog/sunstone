@@ -1,5 +1,6 @@
 // The map: what's loaded, what's drawn, and where it's looked at from.
 import { bytes, insist, json, pauseBefore, Refused } from "./again";
+import { Blocked } from "./walk";
 import { Crew } from "./crew";
 import { FLUID, plainName, SOLID } from "./look";
 import { keyOf, Land, type LandLimits } from "./land";
@@ -278,6 +279,9 @@ const FADE = 280;
 const NO_GROUND = new Float32Array(16).fill(-Infinity);
 /** For a tile with nothing finer over any of its squares. */
 const NONE_OVER = new Float32Array(64);
+
+/** What stops someone and can be seen through. */
+const SHEER = /glass|bars$|fence|chain$|scaffolding$/;
 
 const shelfKey = (level: number, x: number, z: number, tag: string) => `${level},${x},${z},${tag}`;
 
@@ -964,6 +968,58 @@ export class SunMap {
   /** Whether the dimension has a roof over it. */
   get covered(): boolean {
     return this.roofed();
+  }
+
+  /** Whether another dimension is on its way to the screen, or has only just come. */
+  get crossing(): boolean {
+    return this.leaving !== null || performance.now() - this.arriving < 350;
+  }
+
+  private stops: Blocked | null = null;
+
+  /**
+   * Whether a place can be seen from where the map is looked at from, with nothing solid before it. Plants,
+   * water and glass aren't. It goes from there towards the eye, since from above nearly all of the way is air.
+   */
+  sees(x: number, y: number, z: number): boolean {
+    const { blocks, eye } = this;
+    if (!blocks) return true;
+    this.stops ??= new Blocked(this, blocks);
+    const [, high] = this.span();
+    const from = [x, y, z];
+    const way = from.map((v, k) => eye[k] - v);
+    const away = Math.hypot(...way);
+    const r = way.map((v) => v / (away || 1));
+    const at = from.map(Math.floor);
+    const step = r.map((v) => (v > 0 ? 1 : -1));
+    const each = r.map((v) => Math.abs(1 / (v || 1e-9)));
+    const next = [0, 1, 2].map((k) => (r[k] > 0 ? at[k] + 1 - from[k] : from[k] - at[k]) * each[k]);
+    let node: Node | null = null;
+    let tile = "";
+    for (let n = 0; n < 3000; n++) {
+      const k = next[0] < next[1] ? (next[0] < next[2] ? 0 : 2) : next[1] < next[2] ? 1 : 2;
+      // What they themselves stand in doesn't count, and neither does what the eye is in.
+      if (next[k] > away - 0.5) return true;
+      at[k] += step[k];
+      next[k] += each[k];
+      const [bx, by, bz] = at;
+      if (by > high && r[1] > 0) return true;
+      const [tx, tz] = [Math.floor(bx / TILE), Math.floor(bz / TILE)];
+      if (tile !== `${tx},${tz}`) {
+        tile = `${tx},${tz}`;
+        node = this.nodeAt(tx, tz);
+      }
+      if (!this.land.shows(bx, by, bz)) continue;
+      if (node?.tile && node.level === 0) {
+        const id = blockAt(node.tile, bx - node.x * TILE, by, bz - node.z * TILE);
+        if (id && this.stops.shapeOf(id).length && !SHEER.test(blocks.get(id).name)) return false;
+      } else {
+        // Coarser blocks are only about as high as what they stand for, and the land knows.
+        const h = this.ground(bx, bz);
+        if (h !== null && by <= h) return false;
+      }
+    }
+    return true;
   }
 
   /** Where the map is seen from now, as someone standing there would see it. */

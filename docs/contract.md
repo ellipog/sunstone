@@ -210,3 +210,6 @@ export interface MapLayer {
 - `refresh(tiles: [number, number][], regions: [number, number][]): void`, which fetches those again and swaps each in once it's ready, with no gap. Tiles that failed before are fetched too.
 - `quality: "low" | "medium" | "high"`, which can be set at any time. It covers shadows, sharpness and how far blocks are loaded. `shadows` and `reach` stay, and setting them overrides the quality's own.
 - `tally`, as it is now. Fields may be added.
+- `sees(x, y, z): boolean`, whether nothing solid is before a place, from where the map is looked at.
+
+Players' names are the page's, in `web/src/ui/names.ts`, so that no block, water or look can cover them. The mobs' layer says where players are through `onstep`, and draws the names of mobs itself, as part of the picture.

@@ -16,6 +16,9 @@
 //     /standin/stuck/1        as if they can't be had
 //     /standin/history/HOURS  how long the history is, or 0 for none
 //     /standin/end            ends every session, as /map signout does
+//     /standin/scene/NAME?X,Y,Z
+//         puts players around a place: `one`, `heap` for five close together, `cross` for two who walk through
+//         each other beside one who stands, or `crowd` for eight; and `walk` has them go their own way again
 //     /standin/fail/HOW/TIMES?PATH
 //         has the next TIMES requests whose path starts with PATH fail: 503 or 502, `cut` for an answer that
 //         stops halfway, or `html` for a page of someone else's. It goes by the name in the address, so pages
@@ -27,6 +30,7 @@ import std.http.server.{BodyStream, Request, Response, Server}
 import std.http.sse.{connect}
 import std.image.{Color, Image, Kind}
 import std.json.{Json, parse}
+import std.math.{cos, sin}
 import std.process.{Command, Stdio}
 import std.random.{Random}
 import std.thread
@@ -98,6 +102,8 @@ struct Site {
     history: i64
     count: usize
     steady: bool
+    scene: String
+    stage: List<f64>
     starts: f64
     began: f64
     stuck: bool
@@ -132,7 +138,7 @@ fn main() ! Error {
 
     let (hashes, skins) = try make_skins(args.jar)
     var site = Site {
-        server: try Server.listen(args.port), up: base, steps: steps, first: first, history: args.history, count: args.players, steady: false, starts: 0.0, began: 0.0, stuck: false, held: [], faults: [], listeners: [],
+        server: try Server.listen(args.port), up: base, steps: steps, first: first, history: args.history, count: args.players, steady: false, scene: String(), stage: [], starts: 0.0, began: 0.0, stuck: false, held: [], faults: [], listeners: [],
         crowd: [
             persona("Elliot", "wide/{hashes[0]}", "", 0.0, 90.0), persona("mirabelle_", "slim/{hashes[1]}", "", 0.0, 90.0), persona("Thorvald", "wide/steve", "", 0.0, 60.0),
             persona("Watcher", "wide/kai", "vanished", 0.0, 90.0), persona("Solveig", "slim/alex", "sneaking", 0.0, 90.0), persona("xX_DragonSlayerX", "wide/{hashes[2]}", "", 20.0, 55.0),
@@ -414,7 +420,8 @@ impl Site {
             if i >= self.crowd.len() { break }
             let c = self.crowd[i].copy()
             let turn = now % 90.0
-            let on = i < self.count and (self.steady or (turn >= c.from and turn < c.from + c.stays) or c.stays >= 90.0)
+            let place = self.placed(i, now)
+            let on = if not self.scene.is_empty() { place != none } else { i < self.count and (self.steady or (turn >= c.from and turn < c.from + c.stays) or c.stays >= 90.0) }
             // Who sneaks does so for a while, and then gets up.
             let hides = not c.hidden.is_empty() and (c.hidden != "sneaking" or now % 40.0 < 18.0)
             let shows = on and not hides
@@ -422,7 +429,8 @@ impl Site {
             if on and hides and c.id == 0 { self.crowd[i].id = self.random.next_u32() >> 1 }
             self.crowd[i].was = shows
             if not on { continue }
-            let (at, way, head, tilt) = (p.get("at") ?? Json.Null, p.get("turn") ?? Json.Null, p.get("head") ?? Json.Null, p.get("tilt") ?? Json.Null)
+            let (way, head, tilt) = (p.get("turn") ?? Json.Null, p.get("head") ?? Json.Null, p.get("tilt") ?? Json.Null)
+            let at = if let (x, y, z) = place { "[{x:.2},{y:.2},{z:.2}]" } else { "{p.get("at") ?? Json.Null}" }
             let pose = if hides and c.hidden == "sneaking" { "crouching" } else { "standing" }
             let one = "\"id\":{self.crowd[i].id},\"name\":\"{c.name}\",\"dimension\":0,\"at\":{at},\"turn\":{way},\"head\":{head},\"tilt\":{tilt},\"skin\":\"{c.skin}\",\"pose\":\"{pose}\""
             if shows {
@@ -434,6 +442,21 @@ impl Site {
         for l in self.listeners {
             let list = if l.session == "staff" { staff.join(",") } else if l.session == "member" { members.join(",") } else { plain_ones.join(",") }
             _ = self.server.write_body(l.stream, "event: players\ndata: [{list}]\n\n".to_bytes())
+        }
+    }
+
+    // Where a player stands in the scene that's on, if they're in it.
+    fn placed(self, i: usize, now: f64) -> (f64, f64, f64)? {
+        if self.stage.len() < 3 { return none }
+        let k = f64.nearest(i)
+        let (x, y, z) = (self.stage[0], self.stage[1], self.stage[2])
+        return match self.scene {
+            "one" => if i == 0 { some((x, y, z)) } else { none },
+            // Five who aren't hidden from anyone.
+            "heap" => if i < 3 or i == 5 or i == 7 { some((x + cos(k * 1.26) * 1.2 + sin(now * 0.5 + k) * 0.35, y, z + sin(k * 1.26) * 1.2 + cos(now * 0.4 + k * 2.0) * 0.35)) } else { none },
+            "crowd" => if i < 8 { some((x + cos(k * 0.79) * 1.5 + sin(now * 0.5 + k) * 0.4, y, z + sin(k * 0.79) * 1.5 + cos(now * 0.4 + k * 2.0) * 0.4)) } else { none },
+            "cross" => if i < 2 { some((x + (if i == 0 { 1.0 } else { -1.0 }) * cos(now * 0.35) * 12.0, y, z + k * 0.8)) } else if i == 2 { some((x + 0.5, y, z + 3.0)) } else { none },
+            _ => none,
         }
     }
 
@@ -450,6 +473,10 @@ impl Site {
                 self.starts = f64.nearest(n)
             },
             "end" => self.close("*"),
+            "scene" => {
+                self.scene = if parts.len() > 3 and parts[3] != "walk" { parts[3].copy() } else { String() }
+                self.stage = req.query.split(",").map(|v| f64.parse(v) ?? 0.0)
+            },
             "fail" => {
                 let host = req.header("Host") ?? String()
                 self.faults.retain(|f| f.host != host)

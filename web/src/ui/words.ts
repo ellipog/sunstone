@@ -73,6 +73,7 @@ export const words = {
     alsoHidden: "Hidden",
     /** Over the head of someone only staff see, so it's plain in a screenshot too. */
     tag: "hidden from others",
+    more: (n: number) => `and ${n} more`,
     some: (n: number) => (n === 1 ? "Only staff see 1 of them" : `Only staff see ${n} of them`),
     badge: (n: number) => `${n} hidden`,
   },

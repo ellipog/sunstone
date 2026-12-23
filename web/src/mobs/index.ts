@@ -14,7 +14,6 @@ import { CORNER, grow, type Mob, move, own, pose, type Poses, type Shape, type S
 import { Sheet, type Spot } from "./sheet";
 import { Skins } from "./skins";
 import { Letters, type Runs, type Style } from "./text";
-import { words } from "../ui/words";
 import { type Blocks, Things } from "./things";
 
 /** The map's field of view up and down, in radians, which says how big something is on the screen. */
@@ -149,6 +148,8 @@ export class MobLayer implements MapLayer {
   /** Whether mobs are drawn, and players. */
   shown = true;
   readonly players: Players;
+  /** Called with where the players are, for each picture and now and then in between. The page writes their names. */
+  onstep?: (players: readonly Stood[]) => void;
   private readonly skins: Skins;
 
   private gl!: WebGL2RenderingContext;
@@ -288,7 +289,10 @@ export class MobLayer implements MapLayer {
 
   update(map: SunMap, now: number): boolean {
     this.map = map;
-    if (!this.shapes || !this.shown) return false;
+    if (!this.shapes || !this.shown) {
+      this.onstep?.([]);
+      return false;
+    }
     if (map.dimension !== this.dimension) {
       for (const s of this.slots.values()) s.abort?.abort();
       this.slots.clear();
@@ -300,6 +304,7 @@ export class MobLayer implements MapLayer {
       this.load(map, now);
     }
     const walking = this.players.step(now, map.dimension);
+    this.onstep?.(this.players.all);
     // Breathing and swaying are drawn half as often as someone walking, and leave the shadows as they are.
     if (this.anyMoving && !this.calm && !walking && !this.breath) {
       this.breath = window.setTimeout(() => {
@@ -685,23 +690,19 @@ export class MobLayer implements MapLayer {
   private readonly names = new Map<string, Words | null>();
   private nameTag(s: Stood): Words | null {
     const name = s.mob.name!;
-    // Someone only staff see says so over their head, on a ground of its own.
-    const key = s.mob.hidden ? `\0${name}` : name;
-    let w = this.names.get(key);
+    let w = this.names.get(name);
     if (w === undefined) {
       if (performance.now() > this.until) {
         this.late = true;
         return null;
       }
       try {
-        w = s.mob.hidden
-          ? this.words([[name, "#ffffff", false], [`  ${words.people.tag}`, "#a9d3e6", false]], 0xf017384a, { single: true })
-          : this.words([[name, "white", false]], 0x40000000, { single: true });
+        w = this.words([[name, "white", false]], 0x40000000, { single: true });
       } catch (e) {
         this.say(s.mob.type, e);
         w = null;
       }
-      this.names.set(key, w);
+      this.names.set(name, w);
     }
     return w;
   }
@@ -739,9 +740,13 @@ export class MobLayer implements MapLayer {
       const d = s.dressed ?? this.wearing(s);
       if (!d) return;
       s.size = (d.tall * this.perBlock) / Math.max(s.off, 0.1);
-      if (s.size < DOT) return;
-      // Someone only staff see is never drawn without the tag that says so.
-      if (s.mob.hidden && (!this.letters.ready || s.size < MODEL)) return;
+      if (s.size < DOT) {
+        // Too small to see, so they may walk without a picture for each step.
+        s.seen = false;
+        return;
+      }
+      // Someone only staff see is never drawn without a name that says so.
+      if (s.mob.hidden && !this.onstep) return;
       if (s.size < MODEL) this.dots.push(s);
       else this.models.push(s);
       s.bones = d.still;
@@ -1000,8 +1005,8 @@ export class MobLayer implements MapLayer {
     if (this.letters.ready) {
       const up = -this.map!.view.tilt;
       for (const s of this.inSight) {
-        // A player's name shows for as long as the player does.
-        if (!s.mob.name || (s.size < TAG && s.mob.type !== "player")) continue;
+        // Players' names are the page's. See ui/names.ts.
+        if (!s.mob.name || s.size < TAG || s.mob.type === "player") continue;
         const at = this.movingEnd;
         if (count >= MOST_TAGS || at + 3 > BONES_WIDE * (STILL_ROWS + MOVING_ROWS)) break;
         const w = this.nameTag(s);
@@ -1009,12 +1014,10 @@ export class MobLayer implements MapLayer {
         count++;
         this.movingEnd += 3;
         const x = s.at[0] - frame.eye[0];
-        let y = s.at[1] + s.dressed!.high[1] + 0.4 - frame.eye[1];
+        const y = s.at[1] + s.dressed!.high[1] + 0.4 - frame.eye[1];
         const z = s.at[2] - frame.eye[2];
         // As big as in the game near by, and never too small to read while the mob can be told apart.
         const by = Math.max(1, (0.02 * Math.hypot(x, y, z) * 900) / this.high / 0.25);
-        // Over the others' names, so that nobody's lies before the word that this one is hidden.
-        if (s.mob.hidden) y += w.high * by * 1.15;
         const [c, n] = [Math.cos(up) * by, Math.sin(up) * by];
         this.boneData.set([by * w.wide, 0, 0, 0, 0, c * w.high, -n, 0, 0, n * w.high, c, 0], at * 4);
         tags.push(x, y, z, this.map!.view.turn, w.spot.u, w.spot.v, w.spot.w, w.spot.h, at, 15, 15, 1, 1, 1, 1, 1);

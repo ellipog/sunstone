@@ -97,6 +97,23 @@ button:not(.strong, [aria-expanded="true"]):active { background-color: var(--fac
 .choice label:has(:checked) { background: var(--ink); color: var(--spar); }
 .choice label:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; z-index: 1; }
 
+/* Players' names, over the map and under all else. One that something is before is fainter, and what only
+   staff see is dark, as everywhere. The tip points at whom it's for. */
+#names { --lit: rgb(233 241 243 / 0.96); --behind: rgb(233 241 243 / 0.68); position: fixed; inset: 0; overflow: hidden; pointer-events: none; transition: opacity 0.4s; }
+.night #names { --lit: rgb(207 221 227 / 0.96); --behind: rgb(207 221 227 / 0.74); }
+.loading #names { opacity: 0; }
+.name {
+  position: absolute; left: 0; top: 0; height: 25px; padding: 0 8px; font-size: 13px; font-weight: 600; line-height: 20px; white-space: pre;
+  background: var(--lit); transition: background-color 0.2s;
+  clip-path: polygon(0 0, calc(100% - 5px) 0, 100% 5px, 100% 20px, calc(var(--tip) + 5px) 20px, var(--tip) 25px, calc(var(--tip) - 5px) 20px, 0 20px);
+}
+.name.raised { clip-path: polygon(0 0, calc(100% - 5px) 0, 100% 5px, 100% 20px, 0 20px); }
+.name.faint { background: var(--behind); }
+.name.secret { background: rgb(23 56 74 / 0.97); color: #fff; }
+.name.secret.faint { background: rgb(23 56 74 / 0.76); }
+.name i { font-style: normal; font-weight: 500; color: #a9d3e6; }
+.name.more { font-weight: 500; color: var(--ink-soft); }
+
 /* Along the top: where you are, who's here, and under them what there is to say. */
 #top { position: fixed; top: var(--top); left: var(--left); right: var(--right); display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; pointer-events: none; }
 #place, #people, #notice, #told { pointer-events: auto; }
@@ -396,9 +413,10 @@ details[open] summary::after { rotate: 225deg; translate: 0 2px; }
   /* There's room for how many are on, and the name of who's signed in is in the list. */
   body:not(.meeting) #people:not(.alone) #people-name { display: none; }
   body:not(.meeting) #people.alone { max-width: 130px; }
+  /* Beside where you are there's no room for both in a line, but there is for two lines. */
+  body:not(.meeting) #show-people:has(#people-badge:not([hidden])) { flex-direction: column; justify-content: center; align-items: flex-end; gap: 0; padding: 0 9px 0 20px; line-height: 19px; }
   body:not(.meeting) #show-people:has(#people-badge:not([hidden])) svg { display: none; }
-  body:not(.meeting) #people-badge { font-size: 0; display: flex; }
-  body:not(.meeting) #people-badge::after { content: attr(data-n); font-size: 13px; line-height: 20px; }
+  body:not(.meeting) #people-badge { line-height: 18px; height: 18px; padding: 0 6px; }
   /* What's being changed must be seen, so only its own slider stays while it slides. */
   #looks { transition: background-color 0.15s; }
   #look-list, #knobs, #knobs > * { transition: opacity 0.15s; }

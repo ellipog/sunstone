@@ -11,6 +11,7 @@ import { keys, pointers } from "./ui/gestures";
 import { Hint } from "./ui/hint";
 import { Loading, Stuck } from "./ui/loading";
 import { Looks } from "./ui/looks";
+import { Names } from "./ui/names";
 import { $, calm, dimensions, HOME, type TheMap } from "./ui/page";
 import { Past } from "./ui/past";
 import { People } from "./ui/people";
@@ -52,6 +53,9 @@ async function begin() {
 
   const hint = new Hint();
   const card = new Card(map);
+  const names = new Names(map, mobs);
+  // A name is what's nearest to whoever looks, and pressing it is pressing the player.
+  const find = (x: number, y: number) => names.find(x, y) ?? map.find(x, y);
   const place = new Place(map, stone, () => {
     card.close();
     people.leave();
@@ -75,7 +79,7 @@ async function begin() {
     people.inPast(away);
     tellSoon();
   };
-  player.onpress = (x, y) => card.show(map.find(x, y));
+  player.onpress = (x, y) => card.show(find(x, y));
   player.onchange = () => {
     card.close();
     controls.show(false);
@@ -159,7 +163,7 @@ async function begin() {
   pointers(map, hint, (x, y) => {
     // On a phone the open panel covers half the map, so a press beside it only closes it.
     if ((controls.open || looks.open || people.open) && innerWidth <= 620) only(map);
-    else card.show(map.find(x, y));
+    else card.show(find(x, y));
   }, () => people.leave());
   keys(map, hint, () => people.leave());
   addEventListener("keydown", (e) => {

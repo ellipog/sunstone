@@ -99,7 +99,6 @@ export class People {
     $("people-name").hidden = !who;
     $("people-count").textContent = shown.length || this.open ? (shown.length ? words.people.count(shown.length) : words.people.nobody) : "";
     $("people-badge").textContent = words.people.badge(secret);
-    $("people-badge").dataset.n = String(secret);
     $("people-badge").hidden = !secret;
     $("people-some").textContent = words.people.some(secret);
     $("people-some").hidden = !secret;
