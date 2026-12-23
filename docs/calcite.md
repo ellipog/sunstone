@@ -113,7 +113,7 @@ What's after a `#` never reaches a server, so a link that's to have a preview ha
 
 ## History
 
-Calcite keeps every change of a block, with what was there before, for plugins that ask (`world_changes_watch`). The plugin passes them on, and the map's server writes them down. The past is what's there now with the changes since taken back, so no second copy of the world is needed.
+Calcite keeps every change of a block, with what was there before, for plugins that ask (`world_changes_watch`). The plugin passes them on, and the map's server writes them down. The past is what's there now with the changes since taken back, so no second copy of the world is needed. [history.md](history.md) has the files, the rule in full and what someone can still learn.
 
 - **It starts the first time the plugin runs**, whether or not anyone looks. What was before that can't be had.
 - **Only in `plugins/sunstone/history`**, never in the world's folder. It holds what's under ground too, as the world does, so it's as private as the world.
@@ -126,7 +126,7 @@ Calcite keeps so many changes for a plugin and drops the oldest past that. A bod
 
 | Path | Gives |
 | --- | --- |
-| `/history.json` | `{"from": ms, "to": ms}`, or 404 without one. Never how much changed when or where: that would tell of digging |
+| `/history.json` | `{"from": ms, "to": ms}`, 503 for up to five seconds after the start while the history opens, or 404 without one. Never how much changed when or where: that would tell of digging |
 | `/tile/D/L/X/Z?at=MS`, `/overview/D/X/Z?at=MS` | As it was then. `MS` is rounded down to whole minutes |
 | `POST /tiles?at=MS` | Many of them in one request, as [tiles.md](tiles.md) has it. With the tags the page has already, only what looks different is sent |
 
