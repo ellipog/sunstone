@@ -266,7 +266,8 @@ fn a_crash_while_a_book_is_bound_loses_nothing() {
     r.flush()
     // Every file there is before, and every one there is after. Whichever of the moves had been made, it's all there once.
     let before = temp_dir()!
-    for n in list(dir)! { copy("{dir}/{n}", "{before}/{n}")! }
+    // But for the lock, which nobody else may read on Windows.
+    for n in list(dir)! { if n != "lock" { copy("{dir}/{n}", "{before}/{n}")! } }
     bind_all(mut r, states.value)
     let new = list(dir)!.filter(|n| n.starts_with("book-"))
     assert(first.len() == 1 and new.len() == 1 and first != new)

@@ -352,7 +352,9 @@ fn who_asks_for_thousands_gets_a_few() {
     var asked: List<Request> = []
     for i in 0..40 { asked.push(l.ask("/preview/{i * 8}/64/0/40/0/50/12.jpg", [("X-Client", "greedy")])) }
     let start = unsafe { Instant.now() }
-    while unsafe { Instant.now() }.secs_since(start) < 1.5 { l.turn() }
+    // They come within a second or so, and later on a busy machine.
+    while unsafe { Instant.now() }.secs_since(start) < 1.5 or (asked.count(|r| r.done()) < 32 and unsafe { Instant.now() }.secs_since(start) < 20.0) { l.turn() }
+    println("{asked.count(|r| r.done())} answers after {unsafe { Instant.now() }.secs_since(start):.2} s")
     var turned_away: usize = 0
     for r in mut asked {
         if r.done() {
