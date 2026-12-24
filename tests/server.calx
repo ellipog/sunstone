@@ -1859,7 +1859,7 @@ fn dimensions_in_new_folders_and_old() {
     make_dir_all("{world}/datapacks/caves/data/sky_mod/dimension/far")!
     write_text("{world}/datapacks/caves/data/sky_mod/dimension/far/islands.json", "\{\"type\":\{\"has_ceiling\":true,\"min_y\":-32,\"logical_height\":96\}\}")!
     let all = find_dimensions(world, open_packs([], world)!)
-    let said = all.map(|d| "{d.id} {d.name} {d.folder[world.len() + 1..]} {d.shape.sky}")
+    let said = all.map(|d| "{d.id} {d.name} {d.folder[world.len() + 1..].replace("\\", "/")} {d.shape.sky}")
     assert(said == [
         String("minecraft:overworld Overworld region true"),
         String("minecraft:the_nether Nether DIM-1/region false"),
