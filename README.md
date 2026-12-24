@@ -1,6 +1,10 @@
+![Sunstone: the name in white blocks on the sea, beside an amber crystal with a village inside it](art/banner.jpg)
+
 # Sunstone
 
 A 3D map of a Minecraft world in the browser, read straight from the world's own files. It makes no second copy of the world, and never writes to it.
+
+![A village on the water in evening light, in the browser](art/store/2-evening.jpg)
 
 This runs beside a world folder, or on a [Calcite](https://github.com/ellipog/calcite) server as a plugin, with the players who are on.
 
