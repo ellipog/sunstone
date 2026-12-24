@@ -2,8 +2,8 @@
 ///
 ///     calx run --release tests/history/count.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [ROUNDS]
 ///
-/// WORLD is only read. In its history a closed box stood high in the air over each of three tiles for some hours, and is gone
-/// again. Over the first that's all. Under the second something went missing deep in the ground, in one section of each of its
+/// WORLD is only read. In its history a closed box that was always there stood high in the air over each of three tiles, and is
+/// gone now: one that stood for less than a day would never show. Over the first that's all. Under the second something went missing deep in the ground, in one section of each of its
 /// chunks, which nothing that's sent ever says. In the box over the third things came and went while it was shut, which isn't
 /// said either. In another history of the same world all of that is so but for what's hidden. So each tile's answers are alike in
 /// both at every minute, and they have to take as long. Each is asked for 512 times in one list, by turns. The three aren't
@@ -48,7 +48,7 @@ fn main() ! Error {
     if a.len() < 5 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER PORT, and may take ROUNDS" }
     let out = a[3].copy()
     if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
-    let rounds = if a.len() > 5 { usize.parse(a[5]) ?? 1 } else { 1 }
+    let rounds = if a.len() > 5 { usize.parse(a[5]) ?? 2 } else { 2 }
     let states = Shared(load_states("data/blocks.json")!)
     let begin = (unsafe { Timestamp.now() }.unix_ms / 60000 - 600) * 60000
     let url = "http://127.0.0.1:{a[4]}"
@@ -88,7 +88,6 @@ fn write_history(folder: String, begin: i64, secret: bool, states: Shared<States
             if x % 6 == 0 or y % 6 == 0 or z % 6 == 0 { walls.push((t.0 * 64 + 28 + x, HIGH + y, t.1 * 64 + 28 + z)) }
         } } }
     }
-    _ = record.take(body(begin + 20 * 60000, walls.map(|w| (w.0, w.1, w.2, 0u16, bricks))), 0)
     for k in 0i64..(if secret { 60 } else { 0 }) {
         let at = (TILES[2].0 * 64 + 29 + i32.wrap(k) % 5, HIGH + 1 + i32.wrap(k) / 25, TILES[2].1 * 64 + 29 + i32.wrap(k) / 5 % 5)
         _ = record.take(body(begin + (30 + k * 2) * 60000, [(at.0, at.1, at.2, 0u16, chest)]), 0)
@@ -134,7 +133,11 @@ fn go(url: String, begin: i64, rounds: usize) -> List<f64> ! Error {
     unsafe { sleep(6000000000) }
     let at = begin + 250 * 60000
     var tags: List<u64> = []
-    for t in TILES { tags.push((try list(url, t, at, 1, 0)).1) }
+    for t in TILES {
+        tags.push((try list(url, t, at, 1, 0)).1)
+        // Otherwise it's answered as today's is, and this checks nothing.
+        if tags[tags.len() - 1] == (try list(url, t, begin + 400 * 60000, 1, 0)).1 { fail "tile {t.0} {t.1} looked then as it does now, so this checks nothing" }
+    }
     var times: List<List<f64>> = [[], [], []]
     for _ in 0..rounds { for (k, t) in TILES.enumerate() { times[k].push((try list(url, t, at, LISTED, tags[k])).0) } }
     // The shortest, as all that gets in the way makes it longer.

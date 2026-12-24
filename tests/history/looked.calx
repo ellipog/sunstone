@@ -3,10 +3,10 @@
 ///
 ///     calx run --release tests/history/looked.calx -- SERVER CLIENT.jar WORLD FOLDER PORT [THREADS]
 ///
-/// FOLDER is one that year.calx made, as all it takes is some tiles of a region that looked otherwise once. Somebody looks at
-/// today's near tiles around one corner of the region. Somebody else, who has never been there, asks for the past of the
-/// coarser tile over that corner and of the one over the opposite corner, before that and after it, each time from another
-/// address. It wants a machine that isn't busy.
+/// FOLDER is one of the two that year.calx made in its own, such as FOLDER/0, as all it takes is some tiles of a region that
+/// looked otherwise once. Somebody looks at today's near tiles around one corner of the region. Somebody else, who has never
+/// been there, asks for the past of the coarser tile over that corner and of the one over the opposite corner, before that and
+/// after it, each time from another address. It wants a machine that isn't busy.
 module tests.history.looked
 
 import std.env.{args}

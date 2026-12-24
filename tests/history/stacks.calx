@@ -1,0 +1,83 @@
+/// What stands in a stack on a hidden lid and all goes when somebody opens it. tests/history/beside.calx has what touches the lid
+/// and what's beside that and no full cube. Each makes the same world twice, once with the lid used and once not, and the
+/// pasts of both have to be the same at every minute. From the project's folder:
+///
+///     calx test tests/history/stacks.calx --release
+module tests.history.stacks
+
+import server.states.{States}
+import tests.ground.{GROUND, sent, table}
+import tests.history.story.{START, Story, Teller}
+
+// How many minutes differ, which is the first, and how many blocks differ in it. Nothing if none does.
+fn difference(plain: Story, secret: Story, states: States) -> String {
+    var one = Teller.new(plain, states)
+    var two = Teller.new(secret, states)
+    assert(one.now(states) == two.now(states), "they aren't the same now, so this checks nothing")
+    var minutes = plain.minutes()
+    minutes.extend(secret.minutes())
+    minutes.sort()
+    var all: List<u32> = []
+    var first = String()
+    for m in minutes {
+        if all.contains(m - START) { continue }
+        let (a, b) = (one.at(m, states), two.at(m, states))
+        if a.bytes == b.bytes and a.parts == b.parts { continue }
+        all.push(m - START)
+        if not first.is_empty() { continue }
+        let (p, q) = (sent(a.bytes, states), sent(b.bytes, states))
+        var n: usize = 0
+        for (at, block) in q.blocks { if p.at(at.0, at.1, at.2) != block.0 { n += 1 } }
+        for (at, _) in p.blocks { if not q.blocks.contains(at) { n += 1 } }
+        first = "{n} blocks"
+    }
+    return if all.is_empty() { String() } else { "{first}, at minutes {all.map(|m| "{m}").join(" ")}" }
+}
+
+// A cellar under a lid in the ground with a stack on it. All of it goes when the lid is opened, and is put back after.
+fn stack(times: i32, all: List<str>) -> Story {
+    var s = Story.new()
+    s.had_all((22, 26), (58, 62), (22, 26), "air")
+    for (i, what) in all.enumerate() { s.had(24, 64 + i32.wrap(i), 24, what) }
+    s.wait(30)
+    for _ in 0..times {
+        for i in 0..all.len() { s.put(24, 64 + i32.wrap(i), 24, "air") }
+        s.put(24, GROUND, 24, "air")
+        s.wait(2)
+        s.put(24, GROUND, 24, "grass_block")
+        for (i, what) in all.enumerate() { s.put(24, 64 + i32.wrap(i), 24, what) }
+        s.wait(20)
+    }
+    s.wait(100 - u32.wrap(times) * 22)
+    return s
+}
+
+fn check(all: List<(str, List<str>)>) {
+    let states = table()
+    var found: List<String> = []
+    for (name, blocks) in all {
+        let d = difference(stack(0, blocks), stack(3, blocks), states)
+        if not d.is_empty() { found.push("{name} ({d})") }
+    }
+    assert(found.is_empty(), "when a lid was opened, at 30, 52 and 74, shows by {found.join("; ")}")
+}
+
+@test
+fn one_of_each_is_as_it_should_be() {
+    check([("sand", ["sand"]), ("gravel", ["gravel"]), ("scaffolding", ["scaffolding"])])
+}
+
+@test
+fn what_falls_when_the_lowest_is_taken() {
+    check([("two of sand", ["sand", "sand"]), ("three of gravel", ["gravel", "gravel", "gravel"])])
+}
+
+@test
+fn what_breaks_when_the_lowest_is_taken() {
+    check([("three of scaffolding", ["scaffolding", "scaffolding", "scaffolding"])])
+}
+
+@test
+fn what_somebody_stacked_there() {
+    check([("two bales", ["hay_block", "hay_block"]), ("a barrel on a bale", ["hay_block", "barrel"])])
+}

@@ -26,7 +26,7 @@ const DOWN: u8 = 1
 const UP: u8 = 2
 
 /// How far from open sky a block may be, in steps through air, and still be sent.
-const REACH: usize = 12
+pub const REACH: usize = 12
 /// The same under a roof, and how big a clear space there must be to count as open. A space is only seen
 /// whole if it's within the margin, so `INDOOR_REACH` and `ROOMY` - 1 come to no more than that.
 const INDOOR_REACH: usize = 8

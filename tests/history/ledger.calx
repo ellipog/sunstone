@@ -238,30 +238,33 @@ fn a_place_that_never_rests_is_kept_once_a_day() {
     // A lamp on a clock, for a day, and a block beside it that was put there once.
     for i in 0u32..1439 { all.push(Change { place: 7, minute: 6000 + i, before: u16.wrap(1 + i % 2), after: u16.wrap(2 - i % 2) }) }
     all.push(Change { place: 8, minute: 6005, before: 0, after: 9 })
-    let whole = all.copy()
     tidy(mut all)
     // That's from one day into the next, and of each the first is there, and what it had come to.
     let want: List<Change> = [
         Change { place: 7, minute: 6000, before: 1, after: 2 }, Change { place: 7, minute: 7199, before: UNKNOWN, after: 1 }, Change { place: 7, minute: 7200, before: 1, after: 2 },
-        Change { place: 7, minute: 7438, before: UNKNOWN, after: 2 }, Change { place: 8, minute: 6005, before: 0, after: 9 },
+        Change { place: 7, minute: 7201, before: 2, after: 1 }, Change { place: 7, minute: 7438, before: UNKNOWN, after: 2 }, Change { place: 8, minute: 6005, before: 0, after: 9 },
     ]
     assert(all == want, "{all}")
-    // Whatever part of it has been through that before, it comes to the same.
-    var r = Random.new(2)
-    for _ in 0..50 {
-        var parts: List<Change> = []
-        var at: usize = 0
-        while at < 1439 {
-            let end = (at + usize.wrap(r.range(1, 700))).min(1439)
-            var part: List<Change> = whole[at..end].copy()
-            if r.coin() { tidy(mut part) }
-            parts.extend(part)
-            at = end
-        }
-        parts.push(whole[1439])
-        tidy(mut parts)
-        assert(parts == want, "{parts}")
-    }
+    // Once it's done to a day, doing it again changes nothing, whatever else has come since.
+    tidy(mut all)
+    assert(all == want, "{all}")
+    let next = Change { place: 7, minute: 8000, before: 2, after: 3 }
+    all.push(next)
+    tidy(mut all)
+    assert(all.len() == want.len() + 1 and all.contains(next), "{all}")
+
+    // What was really changed on such a day keeps its minute, whatever went to and fro around it, and so has what was only once
+    // something else.
+    var busy: List<Change> = [Change { place: 9, minute: 7300, before: 1, after: 2 }, Change { place: 9, minute: 7340, before: 2, after: 1 }]
+    for i in 0u32..9 { busy.extend([Change { place: 9, minute: 7400 + i * 30, before: 1, after: 0 }, Change { place: 9, minute: 7402 + i * 30, before: 0, after: 1 }]) }
+    busy.push(Change { place: 9, minute: 7690, before: 1, after: 4 })
+    for i in 0u32..5 { busy.extend([Change { place: 9, minute: 7700 + i * 30, before: 4, after: 0 }, Change { place: 9, minute: 7702 + i * 30, before: 0, after: 4 }]) }
+    tidy(mut busy)
+    let real: List<Change> = [
+        Change { place: 9, minute: 7300, before: 1, after: 2 }, Change { place: 9, minute: 7642, before: UNKNOWN, after: 1 }, Change { place: 9, minute: 7690, before: 1, after: 4 },
+        Change { place: 9, minute: 7700, before: 4, after: 0 }, Change { place: 9, minute: 7822, before: UNKNOWN, after: 4 },
+    ]
+    assert(busy == real, "{busy}")
     // What's missing between two changes still shows.
     var broken: List<Change> = [Change { place: 1, minute: 5, before: 0, after: 1 }, Change { place: 1, minute: 5, before: 3, after: 4 }]
     tidy(mut broken)

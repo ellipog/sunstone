@@ -297,8 +297,8 @@ impl Run {
         try self.expect(tx, tz, none, up, "", "today, after a loss")
 
         try self.unseen(mut land, states, base, (x, y, z), false)
-        try self.unseen(mut land, states, base + 300 * 60000, (x, y, z), true)
-        try self.paused(mut land, states, base + 300 * 60000, (x, y, z))
+        try self.unseen(mut land, states, base + 2000 * 60000, (x, y, z), true)
+        try self.paused(mut land, states, base + 4000 * 60000, (x, y, z))
 
         // What can't be asked for.
         for (path, want) in [("/tile/0/0/{tx}/{tz}?at=soon", 400), ("/entities/0/{tx}/{tz}?at={(base + 1 * 60000)}", 404), ("/tile/0/0/{tx}/{tz}?at=0", 200), ("/tile/0/0/{tx}/{tz}?at=99999999999999", 200), ("/tile/0/0/{tx}/{tz}?at=-5", 200), ("/overview/0/{tx >> 3}/{tz >> 3}?at={(base + 1 * 60000)}", 200)] {
@@ -354,7 +354,7 @@ impl Run {
         try self.save(land, states, x >> 6, z >> 6, (x, y + 5, z), "bricks")
         // Something far away, so that the record has come to a later minute when what's missing is found.
         let far = (x, y - 30, z + 64)
-        try self.game.tell(body((base + 195 * 60000), [(far.0, far.1, far.2, 0, bricks)]))
+        try self.game.tell(body((base + 1695 * 60000), [(far.0, far.1, far.2, 0, bricks)]))
         land.over.insert(far, bricks)
         // While it's off, and right before it's on again.
         self.game.stop(dead: false)
@@ -364,13 +364,13 @@ impl Run {
         try save_over(land, "{self.out}/world/{REGIONS}", states)
         unsafe { sleep(2000000000) }
         try self.start()
-        // Then all of it goes, and that's told of.
+        // Then all of it goes, and that's told of. It stood for more than a day, as otherwise it would never show.
         for (k, all) in [walls.copy(), treasure.copy()].enumerate() {
-            try self.game.tell(body((base + (200 + i64.wrap(k) * 5) * 60000), all.map(|c| (c.0, c.1, c.2, c.4, 0u16))))
+            try self.game.tell(body((base + (1700 + i64.wrap(k) * 5) * 60000), all.map(|c| (c.0, c.1, c.2, c.4, 0u16))))
             for c in all { land.over.insert((c.0, c.1, c.2), 0) }
         }
         try self.save(land, states, x >> 6, z >> 6, (x, y, z), "")
-        for at in [118i64, 150, 190] {
+        for at in [118i64, 150, 1690] {
             let (t, _) = try self.tile(x >> 6, z >> 6, some((base + at * 60000)))
             for (place, b) in t { if b == "diamond_block" and place.0 == x + 2 { self.found("what was in a shed shows at minute {at}, as its roof came off with nobody to tell of it") } }
         }

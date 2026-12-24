@@ -5,10 +5,10 @@
 module tests.history.story
 
 import server.chunk.{Chunk}
-import server.ledger.{Change, mark_for, place_in}
+import server.ledger.{Change, mark_for, place_in, tidy}
 import server.levels.{summaries}
 import server.overview.{patch_then}
-import server.past.{Kin, Moment, Near, Turned, Turner}
+import server.past.{Kin, Limits, Moment, Near, Turned, Turner}
 import server.states.{States, UNKNOWN}
 import server.tile.{TILE, Volume}
 import tests.ground.{GROUND, Ground, SKY, entry}
@@ -136,6 +136,8 @@ impl Story {
                     }
                     mine.push(Change { place: place_in(at.0, at.1, at.2), minute: minute, before: ids[0], after: ids[1] })
                 }
+                // Of a place that changes all day only a part is written down.
+                tidy(mut mine)
                 for (i, s) in marks.enumerate() {
                     if (i > 0 and marks[i - 1] == s) or s.0 >> 2 != tx + dx or s.1 >> 2 != tz + dz { continue }
                     mine.push(Change { place: mark_for(s.0, s.1, some(s.2)), minute: self.minute, before: UNKNOWN, after: 0 })
@@ -193,6 +195,13 @@ impl Teller {
         for p in summaries(self.volume, states) { parts.push(p.copy()) }
         parts.push(patch_then(self.mine, self.volume, states, self.turner.kin.value.through))
         return Then { bytes: self.volume.shown.bytes(), parts: parts, turned: turned }
+    }
+
+    /// The same by other limits of what lasted than the server has.
+    pub fn within(own self, limits: Limits) -> Teller {
+        var out = self
+        out.turner.limits = limits
+        return out
     }
 
     /// The same for the present.

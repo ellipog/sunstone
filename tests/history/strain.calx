@@ -5,7 +5,7 @@
 ///     calx run --release tests/history/strain.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [THREADS] [EACH] [ROUNDS]
 ///
 /// WORLD is only read. In its history EACH blocks were dug out deep under each of the 36 tiles in the middle of a region and
-/// filled again. Nothing of that shows. But over each tile of both regions something stood in the air meanwhile, so there's
+/// filled again. Nothing of that shows. But over each tile of both regions something stood in the air until then, so there's
 /// work to do for all of them, and digging would add to it. Unlike in clock.calx no tile of the other region has any of it
 /// beside it, as a tile takes the changes of those around it as well. The two regions change places halfway, so the land
 /// isn't what tells them apart. It wants a machine that isn't busy.
@@ -85,7 +85,7 @@ fn write_history(s: Setup, folder: String, region: (i32, i32), each: usize, begi
     try make_dir_all(folder)
     var record = try Record.open(folder, states, 365, 2048, begin)
     var land = Land.new("{s.world}/{REGIONS}", states)
-    // Big enough to show in the coarsest tiles.
+    // Big enough to show in the coarsest tiles, and always there until they go: what comes and goes within a day never shows.
     var stones: List<(i32, i32, i32)> = []
     for o in PAIR {
         for t in 0..64 {
@@ -93,7 +93,6 @@ fn write_history(s: Setup, folder: String, region: (i32, i32), each: usize, begi
             for k in 0..256 { stones.push((x + k % 8, 180 + k / 64, z + k / 8 % 8)) }
         }
     }
-    _ = record.take(body(begin, stones.map(|p| (p.0, p.1, p.2, 0u16, 14u16))), 0)
     var r = Random.new(5)
     // As many as a body has room for at a time, one round of them a minute.
     let a_round = each.min(1500)
@@ -209,7 +208,7 @@ fn middle(all: List<f64>) -> f64 {
 }
 
 // The two other regions, where something that everyone can see changes in every tile each minute for an hour, long after
-// the digging. Whoever asks for those knows how much work they make.
+// the digging: of sixty stones that were always there one goes each minute. Whoever asks for those knows how much work they make.
 const BUSY: [(i32, i32); 2] = [(0, -1), (-1, 0)]
 const BUSY_FROM: i64 = 200
 
@@ -223,9 +222,8 @@ fn show_something(record: mut Record, land: mut Land, begin: i64) ! Error {
     }
     if spots.len() != 128 { fail "the regions around the middle aren't whole, so this checks nothing" }
     for k in 0i64..60 {
-        let (was, is) = if k % 2 == 0 { (0u16, 14u16) } else { (14u16, 0u16) }
-        // Over any tree, and never more than eight times in one place, or a book keeps only the last.
-        _ = record.take(body(begin + (BUSY_FROM + k) * 60000, spots.map(|p| (p.0, 180 + i32.wrap(k / 8), p.1, was, is))), 0)
+        // Over any tree.
+        _ = record.take(body(begin + (BUSY_FROM + k) * 60000, spots.map(|p| (p.0 + i32.wrap(k % 8), 180 + i32.wrap(k / 8), p.1, 14u16, 0u16))), 0)
     }
 }
 

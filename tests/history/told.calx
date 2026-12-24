@@ -7,6 +7,7 @@ module tests.history.told
 
 import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
 import std.fs.{read, remove_dir_all, temp_dir, write}
+import std.random.{Random}
 import server.chunk.{Chunk}
 import server.dimensions.{Dimension}
 import server.ledger.{Change, Pages, tidy, tile_key}
@@ -49,6 +50,57 @@ fn difference(plain: Story, secret: Story, states: States) -> String {
         return "at minute {m - START} {all.len()} blocks show only with the secret, from {low} to {high} up: {all[..all.len().min(6)].join(", ")}"
     }
     return String()
+}
+
+// A field where grass comes and goes and bricks are put up and taken away, a building over it, and something in that. Around one
+// moment any number of changes are lost. The past may have lost what was there, and then it's as it is now, but no block may show
+// that never was in its place. What's covered now is only ever made-up ground.
+@test
+fn whatever_is_lost_the_past_shows_nothing_that_never_was() {
+    let states = table()
+    for seed in 0u64..60 {
+        var r = Random.new(seed)
+        var s = Story.new()
+        let days = if seed % 2 == 0 { 1u32 } else { 700 }
+        s.wait(30)
+        s.fill((4, 9), (GROUND + 1, GROUND + 3), (4, 9), "stone_bricks")
+        s.fill((5, 8), (GROUND + 1, GROUND + 2), (5, 8), "air")
+        s.put(6, GROUND + 1, 6, "diamond_block")
+        for _ in 0..140 {
+            s.wait(1 + days * u32.wrap(r.below(4)))
+            let (x, z) = (i32.wrap(r.below(24)), i32.wrap(r.below(24)))
+            let y = if r.chance(0.7) { GROUND } else { GROUND + 1 + i32.wrap(r.below(4)) }
+            let here = s.at(x, y, z)
+            let next = if y == GROUND { if here == "dirt" { "grass_block" } else { "dirt" } } else if here == "air" { ["bricks", "oak_planks", "glass"][r.index(3)] } else { "air" }
+            s.put(x, y, z, String(next))
+        }
+        s.wait(30)
+        // All that ever was in each place.
+        var ever = Map<(i32, i32, i32), List<String>>()
+        for (at, _, before, after) in s.changes {
+            for name in [before.copy(), after.copy()] {
+                let b = name.split(" ")[0].copy()
+                if let had = mut ever.find(at) { had.push(b) } else { ever.insert(at, [b]) }
+            }
+        }
+        let minutes = s.minutes()
+        let middle = r.index(s.changes.len())
+        let (many, share) = (r.index(30), [0.1, 0.5, 1.0][r.index(3)])
+        var left: List<((i32, i32, i32), u32, String, String)> = []
+        for (k, c) in s.changes.enumerate() { if k < middle or k >= middle + many or not r.chance(share) { left.push(c.copy()) } }
+        s.changes = left
+        var t = Teller.new(s, states)
+        let now = sent(t.now(states), states)
+        for (k, m) in minutes.enumerate() {
+            if k % 5 != 0 { continue }
+            let was = sent(t.at(m, states).bytes, states)
+            for (at, b) in was.blocks {
+                if at.1 <= GROUND and now.at(at.0, at.1, at.2) == "" { continue }
+                let is_real = if let all = ever.find(at) { all.contains(b.0) } else { now.at(at.0, at.1, at.2) == b.0 }
+                assert(is_real, "{seed}: at minute {m - START} there's {b.0} at {at}, and there never was; {many} changes from the one numbered {middle} on, of which {share} were lost")
+            }
+        }
+    }
 }
 
 // A meadow with grass standing on every third place of it. Without the secret there has never been any in the middle.
@@ -288,9 +340,10 @@ fn a_part_of_a_book_that_is_broken_counts_as_lost() {
         }
     }
     _ = r.take(body(T + day, walls.map(|w| (w.0, w.1, w.2, 0u16, bricks))), 0)
-    _ = r.take(body(T + day + 7200000, walls.map(|w| (w.0, w.1, w.2, bricks, 0u16))), 0)
+    // Longer than a day, or it would never have been there.
+    _ = r.take(body(T + 3 * day, walls.map(|w| (w.0, w.1, w.2, bricks, 0u16))), 0)
     if let b = r.bind_now() { _ = r.bound(bind_one(b, states.value)) }
-    _ = r.take(body(T + 2 * day, [(22, 64, 22, gold, 0)]), 0)
+    _ = r.take(body(T + 4 * day, [(22, 64, 22, gold, 0)]), 0)
     if let b = r.bind_now() { _ = r.bound(bind_one(b, states.value)) }
     assert(r.books.len() == 3, "{r.books.len()} books")
 
@@ -350,15 +403,16 @@ fn a_tower_that_is_gone_does_not_depend_on_who_asked_before() {
     s.wait(20)
     // Higher than anything there is today.
     s.fill((30, 30), (64, 150), (30, 30), "bricks")
-    s.wait(20)
+    // Longer than a day, or it would never have been there.
+    s.wait(1520)
     s.fill((30, 30), (64, 150), (30, 30), "air")
     s.wait(20)
     var t = Teller.new(s, states)
     assert(sent(t.at(START + 30, states).bytes, states).at(30, 150, 30) == "bricks")
     // An answer is kept for as long as it says it's good, for whoever asks next.
     let before = t.at(START + 5, states).turned
-    let after = t.at(START + 50, states).turned
-    assert(before.to <= START + 21 and after.from >= START + 41, "before the tower it's good from {before.from} to {before.to}, and after it from {after.from} to {after.to}")
+    let after = t.at(START + 1550, states).turned
+    assert(before.to <= START + 21 and after.from >= START + 1541, "before the tower it's good from {before.from} to {before.to}, and after it from {after.from} to {after.to}")
 }
 
 @test
@@ -367,12 +421,12 @@ fn a_block_high_up_that_is_gone_does_not_depend_on_who_asked_before() {
     var s = Story.new()
     s.wait(20)
     s.put(30, 150, 30, "bricks")
-    s.wait(20)
+    s.wait(1520)
     s.put(30, 150, 30, "air")
     s.wait(20)
     var t = Teller.new(s, states)
     assert(sent(t.at(START + 30, states).bytes, states).at(30, 150, 30) == "bricks")
     let before = t.at(START + 5, states).turned
-    let after = t.at(START + 50, states).turned
-    assert(before.to <= START + 21 and after.from >= START + 41, "before it's there it's good from {before.from} to {before.to}, and after it from {after.from} to {after.to}")
+    let after = t.at(START + 1550, states).turned
+    assert(before.to <= START + 21 and after.from >= START + 1541, "before it's there it's good from {before.from} to {before.to}, and after it from {after.from} to {after.to}")
 }

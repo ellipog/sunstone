@@ -8,13 +8,16 @@ import std.nbt.{Tag}
 import std.nbt.region.{RegionFile}
 import std.random.{Random}
 import server.chunk.{Chunk}
-import server.ledger.{Namer}
+import server.ledger.{Change, Namer, place_in, tidy}
 import server.past.{Kin}
+import server.record.{minute_of}
 import server.states.{AIR, FLUID, LEAVES, PLAIN, SIZE, SOLID, States}
 import server.world.{Reader}
 
 pub const DAY: i64 = 86400000
 pub const REGIONS: str = "dimensions/minecraft/overworld/region"
+/// What they do.
+pub const DOINGS: [str; 7] = ["building", "mining", "trees", "farming", "gardens, paths and second thoughts", "doors, and a creeper", "machines"]
 /// How far from the middle people build, in blocks.
 const TOWN: i64 = 340
 
@@ -80,6 +83,9 @@ pub struct Town {
     /// The bodies as the link would bring them, with their times.
     pub bodies: List<(i64, List<u8>)>
     pub changes: u64
+    /// What was last being done at each place, by its number in `DOINGS`.
+    pub doings: Map<(i32, i32, i32), usize>
+    doing: usize
     // How fast time goes, in hundredths.
     pace: i64
     // Where each player builds and mines, and the fields and machines.
@@ -104,7 +110,7 @@ fn with(states: States, name: str, key: str, value: usize) -> u16 {
 
 impl Town {
     pub fn new(folder: String, states: Shared<States>, seed: u64, begin: i64) -> Town {
-        return Town { land: Land.new(folder, states), states: states.copy(), r: Random.new(seed), time: begin, waiting: [], sent_at: begin, edge: false, log: [], bodies: [], changes: 0, pace: 100, sites: [], fields: [], machines: [] }
+        return Town { land: Land.new(folder, states), states: states.copy(), r: Random.new(seed), time: begin, waiting: [], sent_at: begin, edge: false, log: [], bodies: [], changes: 0, doings: Map(), doing: 0, pace: 100, sites: [], fields: [], machines: [] }
     }
 
     fn put(mut self, x: i32, y: i32, z: i32, id: u16) {
@@ -113,6 +119,7 @@ impl Town {
         self.land.over.insert((x, y, z), id)
         self.waiting.push((x, y, z, was, id))
         self.log.push((self.time, (x, y, z), was))
+        self.doings.insert((x, y, z), self.doing)
         self.changes += 1
     }
 
@@ -191,7 +198,9 @@ impl Town {
             self.pace = length * 100 / 1800000
             let until = self.time + length * 9 / 10
             while self.time < until {
-                match self.r.below(12) {
+                let what = self.r.below(12)
+                self.doing = [0usize, 0, 0, 0, 1, 1, 1, 2, 3, 4, 4, 5][usize.wrap(what)]
+                match what {
                     0 | 1 | 2 | 3 => self.build(x, z, states.value),
                     4 | 5 | 6 => self.mine(x, z, states.value),
                     7 => self.fell(x, z, states.value),
@@ -201,12 +210,33 @@ impl Town {
                 }
             }
             self.pace = 100
+            self.doing = 6
             if self.edge { self.dig_cellar(k, states.value) }
             // They move on now and then.
             if self.r.chance(0.12) { self.sites[k % players] = self.somewhere() }
             self.run_machines(states.value, length)
         }
         self.tell()
+    }
+
+    /// Every change there was, by the tile it's in, as the server keeps them.
+    pub fn by_tile(self) -> Map<(i32, i32), List<Change>> {
+        var out = Map<(i32, i32), List<Change>>()
+        // What each place was made, from the last change back to the first.
+        var next = Map<(i32, i32, i32), u16>()
+        for k in 0..self.log.len() {
+            let (time, at, was) = self.log[self.log.len() - 1 - k]
+            let is = next.get(at) ?? self.land.over.get(at) ?? was
+            next.insert(at, was)
+            let c = Change { place: place_in(at.0, at.1, at.2), minute: minute_of(time), before: was, after: is }
+            let tile = (at.0 >> 6, at.2 >> 6)
+            if let all = mut out.find(tile) { all.push(c) } else { out.insert(tile, [c]) }
+        }
+        for all in mut out.values() {
+            all.reverse()
+            tidy(mut all)
+        }
+        return out
     }
 
     /// Takes back every change from a time on.

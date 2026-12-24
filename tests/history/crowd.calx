@@ -3,7 +3,7 @@
 ///     calx run --release tests/history/crowd.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [THREADS]
 ///
 /// WORLD is only read. In its history something that everyone can see changes in every tile of four regions each minute for an
-/// hour. One visitor asks for as many overviews at different minutes as they may have waiting, and for thousands of near tiles
+/// hour: a pile of stone that was always there goes block by block, as what comes and goes within a day never shows. One visitor asks for as many overviews at different minutes as they may have waiting, and for thousands of near tiles
 /// in lists besides, so that there are enough answers for the map to find that it doesn't keep up. Another asks for one near
 /// tile of the past again and again meanwhile, and for one of today. It wants a machine that isn't busy.
 module tests.history.crowd
@@ -76,6 +76,8 @@ fn go(url: String, begin: i64) -> bool ! Error {
     let near = "/tile/0/0/2/2"
     _ = try time_one(url, near)
     let calm = try time_one(url, "{near}?at={begin + 5 * 60000}")
+    // Otherwise it's answered as today's is, and this checks nothing.
+    if calm < 50.0 { fail "the past looked as it does now, so this checks nothing" }
     let calm_now = try time_one(url, "/tile/0/0/3/2")
     println("in peace: {calm:.0} ms for a near tile of the past, {calm_now:.0} for one of today")
     // As many as one visitor may, over four regions at sixteen minutes, all of which have the stone.
@@ -114,7 +116,7 @@ fn go(url: String, begin: i64) -> bool ! Error {
     return true
 }
 
-// A stone on the ground in every tile, there in one minute and gone in the next, for an hour.
+// Sixty stones in the air over every tile, of which one goes each minute, for an hour.
 fn write_history(folder: String, regions: String, begin: i64, states: Shared<States>) ! Error {
     try make_dir_all(folder)
     var record = try Record.open(folder, states, 365, 2048, begin)
@@ -135,12 +137,12 @@ fn write_history(folder: String, regions: String, begin: i64, states: Shared<Sta
         put_i64_le(mut b, begin + k * 60000)
         put_u32_le(mut b, u32.wrap(spots.len()))
         for (x, y, z) in spots {
-            // Never the same twice, and never more than sixteen times in one place, or a book keeps only the last.
-            put_i32_le(mut b, x)
+            // Never the same twice.
+            put_i32_le(mut b, x + i32.wrap(k % 8))
             put_i32_le(mut b, y + i32.wrap(k / 8))
             put_i32_le(mut b, z)
-            put_u32_le(mut b, if k % 2 == 0 { 0 } else { 14 })
-            put_u32_le(mut b, if k % 2 == 0 { 14 } else { 0 })
+            put_u32_le(mut b, 14)
+            put_u32_le(mut b, 0)
         }
         _ = record.take(b, 0)
     }

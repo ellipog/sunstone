@@ -262,12 +262,15 @@ A tag comes from what's in the answer and nothing else, so a tile that looks the
 - **What does the covering tells as much.** A roof of grass over a cellar is sent today, and the hole it closed would show where the cellar is. Call a block a *cover* if it's sent today and closes the way to a place that isn't:
   - At or under ground level it's shown as it is now, all along.
   - Above ground level it's shown as it was, so that houses rise as they were built, but only until the first time it was opened. From then on it's as it is now, or a hidden door would show for the minute it stood open.
+- **What didn't last isn't shown, anywhere.** Something that was gone for a while and came back was there all along, and something that was only there for a while never was. Otherwise what's moved or worked to open a hidden door would tell when that was. It's so in every place, whether there's a way in nearby or not. [history.md](history.md#only-what-lasted) has how long that may be.
+- **So the past may change afterwards.** Something put up this morning is in it, and if it's gone tonight, it never was. Whoever has an answer asks whether its tag is still good before showing it again, also for a moment long gone. Our page does that. The answer may be up to 100 seconds behind.
+- **Whoever asks for the same moment again and again** learns that something that can be seen at a place came back or went, and about when. Today's map tells those who keep looking at it the same, but for the very minute it began.
 - **So the past depends only on what's sent today, and on the past of those same places.** Tests check that byte for byte.
 - In a dimension with a roof, such as the Nether, the past is the present.
 - Before a time when changes went missing in a chunk, everything in it and around it is shown as it is now, since nothing says any more what covered what.
 - Mobs and players of the past aren't kept.
 
-What it costs: earth that was moved, such as a valley filled in, looks as it does now all along.
+What it costs: earth that was moved, such as a valley filled in, looks as it does now all along. Repairs, scaffolding and events that were soon over aren't in the past either: [history.md](history.md#only-what-lasted) has what counts as soon.
 
 ## Settings
 

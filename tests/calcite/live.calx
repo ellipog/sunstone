@@ -1853,19 +1853,26 @@ fn under(a: List<String>) ! Error {
     }
     c.is("while somebody digs under the grass the past stays what it is", flickers[0] == 0 and flickers[1] == 0, "{flickers[0]} of 240 answers were as it is now where they dug, and {flickers[1]} where nobody did")
     wait(12000)
-    for (k, how) in ["loaded again", "restarted hot", "stopped", "killed"].enumerate() {
+    // First with a second between the last change and the end, by which time all of it has been told of. Then with none, and the
+    // last quarter of a second is lost. That may cost the past of a chunk, and from then on it's as it is now there. So those come
+    // last, and all that's asked is that nothing's shown that never was.
+    let ends = ["loaded again", "restarted hot", "stopped", "killed", "restarted hot at once", "stopped at once", "killed at once"]
+    for (k, how) in ends.enumerate() {
+        let is_at_once = k > 3
+        let kind = if is_at_once { k - 3 } else { k }
         let ready = log_of(path.join(g.folder, "run.log")).split("Done (").len()
         // In lines that are handed over over the time of a second, a few for each tick.
         for n in 0..20 {
-            let (bx, bz) = (x + 1 + n % 5 * 6, z + 1 + i32.wrap(k) * 7 + n / 5 * 2)
-            try g.console("fill {bx} {top - 3} {bz} {bx + 5} {top - 3} {bz} minecraft:air")
+            let (bx, by, bz) = (x + 1 + n % 5 * 6, if is_at_once { top - 4 } else { top - 3 }, z + 1 + i32.wrap(k % 4) * 7 + n / 5 * 2)
+            try g.console("fill {bx} {by} {bz} {bx + 5} {by} {bz} minecraft:air")
             wait(50)
         }
-        if k == 0 { try g.console("plugin reload sunstone") } else if k == 1 {
+        if k > 0 and not is_at_once { wait(1000) }
+        if kind == 0 { try g.console("plugin reload sunstone") } else if kind == 1 {
             try g.console("restart")
             c.is("the server is there again once it's {how}", g.until("run.log", "Done (", 60000, ready) and g.up(60000))
         } else {
-            if k == 2 { try g.console("stop") } else {
+            if kind == 2 { try g.console("stop") } else {
                 try g.console("save-all flush")
                 wait(60)
                 g.server.kill_tree()
@@ -1881,9 +1888,20 @@ fn under(a: List<String>) ! Error {
         for t in [tx, tx + 2] { _ = try layers_at(g, t, tz, none, high, high) }
         wait(1500)
         let told = missing(g)
-        c.is("{how}: the bricks are there today over both", not (try layers_at(g, tx, tz, none, high, high)).is_empty() and not (try layers_at(g, tx + 2, tz, none, high, high)).is_empty())
-        c.is("{how}: where nobody dug the past is as it was", (try layers_at(g, tx + 2, tz, some(calm), high, high)) == other)
-        c.is("{how}: where somebody dug under the grass it is too", (try layers_at(g, tx, tz, some(calm), high, high)) == dug, told.join(" | "))
+        let (here, there) = ((try layers_at(g, tx, tz, none, high, high)), (try layers_at(g, tx + 2, tz, none, high, high)))
+        c.is("{how}: the bricks are there today over both", not here.is_empty() and not there.is_empty())
+        let (was_dug, was_other) = ((try layers_at(g, tx, tz, some(calm), high, high)), (try layers_at(g, tx + 2, tz, some(calm), high, high)))
+        if is_at_once {
+            // The numbers of a tile's blocks go by all it has, so only the places are held against each other: some of the bricks,
+            // as they're there today, or none.
+            for (what, was, is, then) in [("nobody dug", was_other, there, other.copy()), ("somebody dug under the grass", was_dug, here, dug.copy())] {
+                let all = is.split(" ")
+                c.is("{how}: where {what} the past is as it was or as it is now", was == then or was.split(" ").all(|b| all.contains(b)), "{was}; {told.join(" | ")}")
+            }
+        } else {
+            c.is("{how}: where nobody dug the past is as it was", was_other == other, "{was_other[..was_other.len().min(80)]}")
+            c.is("{how}: where somebody dug under the grass it is too", was_dug == dug, told.join(" | "))
+        }
     }
     g.end(c, has_crashed: true)
 }

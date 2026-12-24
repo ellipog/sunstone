@@ -21,7 +21,7 @@ const LEVEL: i32 = 12
 /// The most a page or a book's contents may unpack to.
 const MOST: u64 = 268435456
 /// A place that changes more often than this in one day has a machine there, or a door that's much used. Of its changes only
-/// the first is kept, and what all the others came to.
+/// some are kept: see `sum_up`.
 const BUSY: usize = 16
 /// How many minutes a day has.
 const A_DAY: u32 = 1440
@@ -253,13 +253,16 @@ pub struct Draft {
 
 /// Sorts a tile's changes by place, and leaves out what comes to nothing. Those of one place stay in the order they came.
 ///
-/// Of a place that changes all day, only the day's first change is kept, and one for all the others. What it was in between
-/// isn't known then, so that one goes from `UNKNOWN`. It's done by whole days, and it comes to the same whatever of a day
-/// has been through this before. So how a lamp blinks never depends on when something was bound, which goes by how much
-/// is dug anywhere.
+/// Of a place that changes all day, only what was there that day is kept, and of what came and went meanwhile the first change
+/// and one for all the others: see `sum_up`. It's done by whole days, and once it's been done to a day, doing it again changes
+/// nothing. In a book it's done when the day is over. So how a lamp blinks never depends on when something was bound, which goes
+/// by how much is dug anywhere.
 pub fn tidy(changes: mut List<Change>) {
     settle(mut changes, UNKNOWN, u32.MAX)
 }
+
+/// Whether two minutes are on the same day, as that's how places that change all day are summed up.
+pub fn is_same_day(a: u32, b: u32) -> bool { return a / A_DAY == b / A_DAY }
 
 // The same for the days before `until` alone, with the number that stands for `UNKNOWN`. A day that isn't over is left as it
 // is.
@@ -285,15 +288,91 @@ fn settle(changes: mut List<Change>, unknown: u16, until: u32) {
             }
             if c.before != c.after { out.push(c) }
         }
-        // How many there were, with one that stands for many as too many by itself.
-        var count: usize = 0
-        for k in start..out.len() { count += if out[k].before == unknown { BUSY + 1 } else { 1 } }
-        if count <= BUSY or out.len() < start + 3 or day >= until { continue }
-        let last = out[out.len() - 1]
-        while out.len() > start + 1 { _ = out.pop() }
-        out.push(Change { place: place, minute: last.minute, before: unknown, after: last.after })
+        if out.len() <= start + BUSY or day >= until { continue }
+        let short = sum_up(out[start..], unknown)
+        while out.len() > start { _ = out.pop() }
+        out.extend(short)
     }
     changes = out
+}
+
+// What the many changes of a place come to in one day. What was there between two times of the same thing goes, one thing or
+// several, the shortest first. So what was really built or taken away that day keeps its minute, however often something went to
+// and fro besides: if it didn't, that would say when a way in was used for the first or the last time that day. Of each stretch
+// in which things went to and fro the first change stays, and one for all the others, from `unknown`, as something was there
+// meanwhile.
+fn sum_up(day: List<Change>, unknown: u16) -> List<Change> {
+    let count = day.len() + 1
+    let first = day[0]
+    let last = day[count - 2]
+    let in_short: List<Change> = [first, Change { place: first.place, minute: last.minute, before: unknown, after: last.after }]
+    // What was there one after another, by the change that brought it. Of each that's left, the next one, and the first change
+    // away from it and the last one back, or 0.
+    var was: List<u16> = [first.before]
+    for (k, c) in day.enumerate() {
+        if c.before != was[k] { return in_short }
+        was.push(c.after)
+    }
+    var next: List<usize> = []
+    var back: List<usize> = []
+    var away: List<usize> = [0; count]
+    var again: List<usize> = [0; count]
+    var is_gone: List<bool> = [false; count]
+    for k in 0..count {
+        next.push(k + 1)
+        back.push(if k == 0 { count } else { k - 1 })
+    }
+    // From the end of one to the next that's the same. If two are as long, what was there before or after all of it stays.
+    var line = PriorityQueue<(u32, u8, u16, usize, usize)>()
+    for k in 0..count { if let turn = turn_after(day, was, next, k) { line.push(turn) } }
+    while let (long, _, _, p, q) = line.pop() {
+        if is_gone[p] { continue }
+        let now = turn_after(day, was, next, p) else continue
+        if (now.0, now.4) != (long, q) {
+            line.push(now)
+            continue
+        }
+        if away[p] == 0 { away[p] = next[p] }
+        again[p] = if again[q] > 0 { again[q] } else { q }
+        var k = next[p]
+        while k != next[q] {
+            is_gone[k] = true
+            k = next[k]
+        }
+        next[p] = k
+        if k < count { back[k] = p }
+        if let turn = turn_after(day, was, next, p) { line.push(turn) }
+        // The one before that's the same is as far from it as it was, unless it had one that's gone now in between.
+        var j = back[p]
+        while j != count and was[j] != was[p] { j = back[j] }
+        if j != count { if let turn = turn_after(day, was, next, j) { line.push(turn) } }
+    }
+    var out: List<Change> = []
+    var at: usize = 0
+    while at < count {
+        if at > 0 { out.push(day[at - 1]) }
+        if away[at] > 0 {
+            out.push(day[away[at] - 1])
+            let c = day[again[at] - 1]
+            out.push(if again[at] == away[at] + 1 { c } else { Change { place: c.place, minute: c.minute, before: unknown, after: c.after } })
+        }
+        at = next[at]
+    }
+    return if out.len() > BUSY { in_short } else { out }
+}
+
+// The next time that the same is there as after some change: how long it's gone until then, what says who goes first if that's the
+// same for two, which one it is, and the other.
+fn turn_after(day: List<Change>, was: List<u16>, next: List<usize>, k: usize) -> (u32, u8, u16, usize, usize)? {
+    let count = was.len()
+    let from = next[k]
+    var (q, is_end, most) = (from, 0u8, 0u16)
+    while q < count and was[q] != was[k] {
+        if was[q] == was[0] or was[q] == was[count - 1] { is_end = 1 }
+        most = most.max(was[q])
+        q = next[q]
+    }
+    return if q >= count { none } else { some((day[q - 1].minute - day[from - 1].minute, is_end, most, k, q)) }
 }
 
 // So that tiles beside each other are near each other in the file: the bits of both coordinates in turn.

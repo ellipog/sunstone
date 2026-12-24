@@ -1,0 +1,259 @@
+/// What the past shows of one place where things come and go: only what lasted. A place knows nothing of what's around it, so
+/// this is all there is to a lamp by a hidden door, however far from it. From the project's folder:
+///
+///     calx test tests/history/turns.calx --release
+module tests.history.turns
+
+import std.random.{Random}
+import server.ledger.{Change, place_in, tidy}
+import server.past.{Kin, LIMITS, Turner}
+import server.states.{States}
+import tests.ground.{entry, table}
+
+// When the first thing changes.
+const FROM: u32 = 100000
+const DAY: u32 = 1440
+
+// What it takes to ask the rule. Making it anew each time would take far longer than asking.
+struct Rule {
+    turner: Turner
+    states: States
+}
+
+fn rule() -> Rule {
+    let states = table()
+    return Rule { turner: Turner.new(Shared(Kin.new(states))), states: states }
+}
+
+// What was there one after another, and for how many minutes. The first was there before, and the last still is, whatever's said
+// of how long. Gives what's shown the same way.
+fn shown(all: List<(str, u32)>, r: Rule) -> List<(String, u32)> {
+    var changes: List<Change> = []
+    var minute = FROM
+    var known = Map<str, u16>()
+    for a in all { if known.get(a.0) == none { known.insert(a.0, r.states.of(entry(a.0))) } }
+    let id = |k: usize, of: Map<str, u16>, them: List<(str, u32)>| of.get(them[k].0) ?? 0
+    for k in 1..all.len() {
+        changes.push(Change { place: place_in(5, 70, 5), minute: minute, before: id(k - 1, known, all), after: id(k, known, all) })
+        minute += all[k].1
+    }
+    var when: List<(u32, u32)> = []
+    let left = r.turner.lasting(changes, 0, changes.len(), id(all.len() - 1, known, all), r.states, mut when)
+    var out: List<(String, u32)> = [(String(if left.is_empty() { all[all.len() - 1].0 } else { name_of(known, left[0].before) }), if left.is_empty() { 0 } else { left[0].minute - FROM })]
+    for (k, c) in left.enumerate() { out.push((String(name_of(known, c.after)), if k + 1 < left.len() { left[k + 1].minute - c.minute } else { 0 })) }
+    return out
+}
+
+fn name_of(known: Map<str, u16>, id: u16) -> str {
+    for (name, n) in known { if n == id { return name } }
+    return "something that never was there"
+}
+
+fn text(all: List<(String, u32)>) -> String { return all.map(|a| "{a.0} {a.1}").join(", ") }
+
+// The same things so many times over.
+fn often(before: str, turns: List<(str, u32)>, times: i32, after: str) -> List<(str, u32)> {
+    var out: List<(str, u32)> = [(before, 0)]
+    for _ in 0..times { out.extend(turns) }
+    out.push((after, 0))
+    return out
+}
+
+fn is(all: List<(str, u32)>, want: String, what: String, r: Rule) {
+    let got = text(shown(all, r))
+    assert(got == want, "{what}: it shows {got}, and not {want}")
+}
+
+@test
+fn what_works_by_itself_never_shows() {
+    let s = rule()
+    // For ten days, a minute each.
+    is(often("redstone_lamp lit=false", [("redstone_lamp lit=true", 1), ("redstone_lamp lit=false", 1)], 7200, "redstone_lamp lit=false"), "redstone_lamp lit=false 0", "a lamp on a clock", s)
+    is(often("redstone_lamp lit=false", [("redstone_lamp lit=true", 1), ("redstone_lamp lit=false", 1)], 7200, "redstone_lamp lit=true"), "redstone_lamp lit=true 0", "a lamp on a clock that's on just now", s)
+    is(often("oak_door open=false", [("oak_door open=true", 3), ("oak_door open=false", 1)], 3000, "oak_door open=true"), "oak_door open=true 0", "a door on a clock", s)
+    is(often("air", [("piston_head", 1), ("air", 1)], 7200, "air"), "air 0", "the pistons of a mob farm", s)
+    is(often("air", [("pumpkin", 20), ("air", 40)], 240, "air"), "air 0", "a farm that's harvested every hour", s)
+    is(often("air", [("pumpkin", 40), ("air", 20)], 20, "air"), "air 0", "one where there's mostly something, for most of a day", s)
+}
+
+// A lever, a wire and a lamp may be any distance from what they work. What they were at what time never shows.
+@test
+fn only_what_block_it_is_shows() {
+    let s = rule()
+    is([("lever face=floor,powered=false", 0), ("lever face=floor,powered=true", 5000), ("lever face=floor,powered=false", 0)], "lever face=floor,powered=false 0", "a lever that was pulled for days", s)
+    is([("redstone_wire power=0", 0), ("redstone_wire power=9", 0)], "redstone_wire power=9 0", "a wire that has power since", s)
+    is([("air", 0), ("oak_slab type=bottom", 3000), ("oak_slab type=double", 0)], "air 0, oak_slab type=double 0", "a slab that another was put on", s)
+}
+
+@test
+fn a_hidden_way_in_shows_by_nothing_around_it() {
+    let s = rule()
+    for (what, open) in [("gravel", 2u32), ("water", 30), ("anvil", 600), ("slime_block", 3), ("rail", 90)] {
+        is([(what, 0), ("air", open), (what, 700), ("air", open), (what, 9000), ("air", open), (what, 0)], "{what} 0", "{what} that goes three times", s)
+        is([("air", 0), (what, open), ("air", 700), (what, open), ("air", 9000), (what, open), ("air", 0)], "air 0", "{what} that comes three times", s)
+    }
+    // Something else where it was meanwhile, as when a piston pushes a row of blocks along.
+    is([("stone_bricks", 0), ("piston_head", 2), ("slime_block", 3), ("air", 1), ("stone_bricks", 0)], "stone_bricks 0", "a row that's pushed along", s)
+    // The same where there's nothing before and after, or something that hasn't been there for a day yet.
+    is([("air", 0), ("piston_head", 2), ("slime_block", 3), ("gravel", 700), ("air", 0)], "air 0", "a row that's pushed out into the open", s)
+    is([("air", 0), ("bricks", 1000), ("piston_head", 2), ("slime_block", 3), ("bricks", 1000), ("air", 0)], "air 0, bricks 2005, air 0", "a row that's pushed along where something was built", s)
+    is([("air", 0), ("bricks", 1000), ("stone", 1000), ("air", 0)], "air 0, bricks 1000, stone 1000, air 0", "two things that were there for more than a day together", s)
+}
+
+// Of two things that take turns.
+@test
+fn which_one_is_shown() {
+    let s = rule()
+    // The one that lasted before and after, though it was hardly there in between.
+    is([("chest", 0), ("air", 4000), ("chest", 20), ("air", 4000), ("chest", 20), ("air", 4000), ("chest", 0)], "chest 0", "a chest that was mostly gone", s)
+    // Otherwise the one that's there for longer at a time. A house with a door that's a block, used every five hours for a month.
+    is(often("air", [("oak_planks", 300), ("air", 2)], 150, "air"), "air 0, oak_planks 45298, air 0", "a wall with a way in through it that's gone now", s)
+    is(often("air", [("oak_planks", 300), ("air", 2)], 150, "oak_planks"), "air 0, oak_planks 0", "the same, and it's still there", s)
+    // And if that's about the same, the one that was there before or after all of it.
+    is(often("air", [("oak_planks", 100), ("air", 90)], 200, "stone"), "air 38000, stone 0", "two that take turns for a month before something else", s)
+    is(often("stone", [("air", 100), ("oak_planks", 90)], 200, "air"), "stone 0, air 0", "two that take turns for a month after something else", s)
+    // And if that was neither or both, the one that was there longer in all.
+    is(often("stone", [("oak_planks", 100), ("bricks", 90)], 200, "dirt"), "stone 0, oak_planks 37910, bricks 90, dirt 0", "two that take turns between two others", s)
+    is(often("stone", [("oak_planks", 90), ("bricks", 100)], 200, "dirt"), "stone 0, oak_planks 90, bricks 37910, dirt 0", "the same the other way round", s)
+}
+
+// Something that's built, and opened again for a while right after that, is there from the first time on. If it had only been there
+// for a moment before, next to how long it was gone then, that's nothing to do with it. An eighth is where the one ends and the
+// other begins, and it's the same the other way round, for something that's taken away for good.
+@test
+fn what_was_there_right_before_it_stayed_counts_from_an_eighth_on() {
+    let s = rule()
+    for there in [1u32, 5, 40, 180] {
+        let (just, over) = (there * 8, there * 8 + 1)
+        is([("air", 0), ("oak_planks", there), ("air", just), ("oak_planks", 0)], "air 0, oak_planks 0", "planks for {there} minutes, {just} before they stayed", s)
+        is([("air", 0), ("oak_planks", there), ("air", over), ("oak_planks", 0)], "air {there + over}, oak_planks 0", "planks for {there} minutes, {over} before they stayed", s)
+        is([("oak_planks", 0), ("air", just), ("oak_planks", there), ("air", 0)], "oak_planks {there + just}, air 0", "planks for {there} minutes, {just} after they'd gone", s)
+        is([("oak_planks", 0), ("air", over), ("oak_planks", there), ("air", 0)], "oak_planks 0, air 0", "planks for {there} minutes, {over} after they'd gone", s)
+        // The same if there was something else some days before.
+        is([("stone", 0), ("air", 3000), ("oak_planks", there), ("air", just), ("oak_planks", 0)], "stone 0, air 3000, oak_planks 0", "planks for {there} minutes, {just} before they stayed, where there was stone", s)
+        is([("stone", 0), ("air", 3000), ("oak_planks", there), ("air", over), ("oak_planks", 0)], "stone 0, air {3000 + there + over}, oak_planks 0", "planks for {there} minutes, {over} before they stayed, where there was stone", s)
+        // Something else that was there before it stayed is only something that came and went, however long it was.
+        is([("air", 0), ("redstone_lamp lit=false", there), ("air", just), ("oak_planks", 0)], "air {there + just}, oak_planks 0", "a lamp for {there} minutes, {just} before the planks", s)
+    }
+}
+
+// What was moved for a moment counts for what's made of the rest as if it hadn't been.
+@test
+fn a_use_changes_nothing_of_what_really_happened() {
+    let s = rule()
+    // Bricks that were there for more than a day by the end of it, and were moved in the middle of that. They're gone for some days,
+    // are back for two more days, and are taken away.
+    is([("air", 0), ("bricks", 2000), ("air", 6000), ("bricks", 2000), ("air", 0)], "air 0, bricks 10000, air 0", "bricks that were gone for some days", s)
+    is([("air", 0), ("bricks", 1000), ("air", 5), ("bricks", 995), ("air", 6000), ("bricks", 2000), ("air", 0)], "air 0, bricks 10000, air 0", "the same, moved for a moment", s)
+    is([("air", 0), ("bricks", 900), ("air", 2), ("bricks", 1), ("air", 2), ("bricks", 1095), ("air", 6000), ("bricks", 1200), ("air", 3), ("bricks", 797), ("air", 0)], "air 0, bricks 10000, air 0", "the same, moved a few times", s)
+    is([("air", 0), ("bricks", 2000), ("air", 3000), ("gravel", 4), ("air", 2996), ("bricks", 2000), ("air", 0)], "air 0, bricks 10000, air 0", "the same, with something else there for a moment", s)
+}
+
+// Of a place that's worked very often only a part is written down: server/ledger.calx. Whether something was really built there
+// that day or not, the past is the same as if nobody had been through.
+@test
+fn a_way_in_that_is_used_all_day_shows_no_more() {
+    let s = rule()
+    for (what, other) in [("gravel", "air"), ("air", "stone_bricks"), ("oak_planks", "air"), ("air", "gravel")] {
+        for open in [1u32, 4, 14] {
+            for changed_on in 0u32..4 {
+                // Each day, from seven in the morning on, twenty times, and on one of the days it became bricks in between. Days
+                // begin at midnight here too.
+                let midnight = FROM / DAY * DAY
+                var (real, all): (List<(u32, str)>, List<(u32, str)>) = ([], [])
+                var here = what
+                for day in 0u32..3 {
+                    for k in 0u32..20 {
+                        let minute = midnight + day * DAY + 420 + k * 30
+                        if k == 10 and day == changed_on {
+                            here = "bricks"
+                            real.push((minute - 10, here))
+                            all.push((minute - 10, here))
+                        }
+                        all.extend([(minute, other), (minute + open, here)])
+                    }
+                }
+                let (want, got) = (by_minute(what, real, s), by_minute(what, all, s))
+                assert(got == want, "{other} for {open} minutes where there's {what}, changed on day {changed_on}: it shows {got}, and {want} without")
+            }
+        }
+    }
+}
+
+// What's shown of a place, by the minutes it became something.
+fn by_minute(first: str, all: List<(u32, str)>, r: Rule) -> String {
+    var changes: List<Change> = []
+    var known = Map<str, u16>()
+    known.insert(first, r.states.of(entry(first)))
+    var here = first
+    for (minute, what) in all {
+        if known.get(what) == none { known.insert(what, r.states.of(entry(what))) }
+        changes.push(Change { place: place_in(5, 70, 5), minute: minute, before: known.get(here) ?? 0, after: known.get(what) ?? 0 })
+        here = what
+    }
+    if changes.is_empty() { return "" }
+    tidy(mut changes)
+    var when: List<(u32, u32)> = []
+    return r.turner.lasting(changes, 0, changes.len(), known.get(here) ?? 0, r.states, mut when).map(|c| "{c.minute} {name_of(known, c.after)}").join(", ")
+}
+
+@test
+fn the_limits_to_the_minute() {
+    let s = rule()
+    let (gone, there) = (LIMITS.gone, LIMITS.there)
+    assert(gone == 10080 and there == DAY)
+    is([("chest", 0), ("air", gone), ("chest", 0)], "chest 0", "something gone for a week", s)
+    is([("chest", 0), ("air", gone + 1), ("chest", 0)], "chest 0, air 10081, chest 0", "something gone for a minute more", s)
+    is([("air", 0), ("chest", there), ("air", 0)], "air 0", "something there for a day", s)
+    is([("air", 0), ("chest", there + 1), ("air", 0)], "air 0, chest 1441, air 0", "something there for a minute more", s)
+    is([("chest", 0), ("air", there), ("barrel", 0)], "chest 0, barrel 0", "something that made room within a day", s)
+    is([("chest", 0), ("air", there + 1), ("barrel", 0)], "chest 0, air 1441, barrel 0", "something that made room later", s)
+    // Something small is moved out of the way for as long as it takes.
+    is([("torch", 0), ("air", 90000), ("torch", 0)], "torch 0", "a torch that was gone for two months", s)
+}
+
+// Whichever end it's read from, it's the same: what comes and goes is shown alike if time ran the other way.
+@test
+fn it_is_the_same_from_either_end() {
+    let s = rule()
+    var r = Random.new(7)
+    for round in 0..3000 {
+        // All of a kind of times, from minutes to weeks, or mixed.
+        let kind = r.below(5)
+        let most = 1u64 << u32.wrap(r.range(1, 15))
+        var all: List<(str, u32)> = [(if r.coin() { "air" } else { "stone" }, 0)]
+        for _ in 0..r.range(1, 24) {
+            let long = match kind {
+                0 => 1 + r.below(4),
+                1 => 50 + r.below(50),
+                2 => 1000 + r.below(1000),
+                3 => 9000 + r.below(3000),
+                _ => 1 + r.below(most),
+            }
+            all.push((if all[all.len() - 1].0 == "air" { "stone" } else { "air" }, u32.wrap(long)))
+        }
+        // The last one is there still.
+        let end = all.len() - 1
+        all[end] = (all[end].0, 0)
+        var other: List<(str, u32)> = []
+        for k in 0..all.len() { other.push(all[end - k]) }
+        let (one, two) = (shown(all, s), shown(other, s))
+        // How long the first and the last were there says when the others begin and end, so those are held apart.
+        let whole = all.map(|a| u64(a.1)).sum()
+        var (here, there): (List<(String, u64)>, List<(String, u64)>) = ([], [])
+        var sum: u64 = 0
+        for (k, a) in one.enumerate() {
+            here.push((a.0.copy(), sum))
+            sum += u64(a.1)
+            if k + 1 == one.len() { break }
+        }
+        sum = 0
+        for (k, a) in two.enumerate() {
+            // Where it ended, from the other side.
+            sum += u64(a.1)
+            there.push((a.0.copy(), if k + 1 == two.len() { 0 } else { whole - sum }))
+        }
+        there.reverse()
+        assert(here == there, "round {round}: {text(one)}, and from the other end {text(two)}, of {all.map(|a| "{a.0} {a.1}").join(", ")}")
+    }
+}

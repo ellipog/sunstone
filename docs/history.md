@@ -42,9 +42,9 @@ So it doesn't matter when the game saved a chunk. A change that isn't saved yet 
 
 `Turner` in `server/past.calx` works from two things alone: what's sent of the tile today, and the past of those same places. It never looks at what's covered now, or at what's written of it.
 
-1. **Today's tile** is worked out as always. Places that are open or sent today are the only ones that go on.
+1. **Today's tile** is worked out as always. Places that are open or sent today are the only ones that go on, and each of them loses what didn't last: see [below](#only-what-lasted).
 2. **Ground level** is found for each column, from what's sent. It's the height of the earth, sand or rock that shows there. Where someone has built, it's that of the nearest that shows, evened out in between. A floor that's level with the ground beside it, or one lower, is ground as far as it goes, also over the edge of a cliff. A flower bed on a roof isn't ground: that's fewer than 64 columns of earth with nothing but what's been built around them. A mound that somebody piled up on open land is.
-3. **Each place gets the block it had**, but for *covers*: blocks that close the way to something that isn't sent. A cover at ground level or under it is as it is now, all along. So is one that's set into higher ground, with some at least as high as it on two sides, as a door in a hill is. Above that, it's as it was until the first time it was opened, and as it is now from then on. Putting something there that can open, such as a trapdoor or a piston, counts as opening it. *What touches a cover* on any side is in the way of whoever wants to open it. So if something there was taken away or changed and came back within a week, it's as it is now from the first time that happened until it goes for good. That goes for anything, from a chest on a lid to a banner on a hidden door, and also for what's beside or on top of such a thing and isn't a full cube: the other half of a double chest or a bed, a fence that's joined to it, a torch on it. Something small, such as a torch, a sign or a lever, is as it is now from the first time it was taken away, whether it came back or not. If what was there hid more than what's there now, nothing shows past it that's only seen that way.
+3. **Each place gets the block it had**, but for *covers*: blocks that close the way to something that isn't sent. A cover at ground level or under it is as it is now, all along. So is one that's set into higher ground, with some at least as high as it on two sides, as a door in a hill is. Above that, it's as it was until the first time it was opened, and as it is now from then on. Putting something there that can open, such as a trapdoor or a piston, counts as opening it. If a place once hid more than what's shown there instead, nothing shows past it that's only seen that way.
 4. **Plants and snow** are always as they are now, as they go when somebody digs under them. Where what they stand on wasn't there yet, they aren't either.
 5. **What showed then** is worked out by the usual rule, with everything that's covered now as rock. Only what shows by that may be sent as it was.
 6. **What isn't known is made up**: air above ground level, and ground under it. That's drawn only where the past would bare it.
@@ -52,6 +52,58 @@ So it doesn't matter when the game saved a chunk. A change that isn't saved yet 
 8. **Before it's sent**, every block is checked once more: it has to be sent today, or be one that step 3 or 6 put there. If one isn't, the tile is shown as it is now and the console says so. That has never happened.
 
 What's only seen past a cover that's shown as it is now stays as it is now too, at every time. Otherwise the time it changed would show when that cover did.
+
+### Only what lasted
+
+What stands on a hidden way in goes before anybody can get in, and is put back behind them. It needn't touch the lid: three blocks of gravel fall one after the other, scaffolding goes from the bottom up, and a wall that a piston pushes out drags others along. And what opens a door may be a lever at the other end of the base, with a lamp on the same wire. However far off, it all changes at the very minutes when somebody goes in or out. A rule about what's near a cover always has a next step that it misses, and what it leaves out would say where a cover is.
+
+So the rule asks nothing about covers. **What didn't last isn't shown, wherever it is:**
+
+- What was gone and came back within **a week** was there all along.
+- What appeared where there was nothing and went again within **a day** was never there, whether it was one thing or several in turn. Water and lava count as nothing.
+- What made room for something else within a day did so at once, so a block that's swapped for another leaves no gap.
+- A block that only became another state of itself is as it was in the end. That's a door, a lamp, a lever, a repeater, and a chest that became half of a double one.
+- Something small, such as a torch, a sign or a lever, was there all along however long it was gone, if there was nothing meanwhile or something else that's small.
+
+**Of two things that take turns, a block that lasted both before and after is shown all the while. Otherwise it's the one that's there for longer at a time. If that's about the same, it's the one that was there before or after all of it, and then the one that was there longer in all.** The shortest go first, so it comes to the same from whichever end it's read, and a lamp on a clock, a farm that's harvested every hour or a wall of pistons stands still in the past.
+
+Two things are done before that, and both go by **an eighth**:
+
+- What was only there or gone for a moment goes first: that's less than an eighth of how long it was before that and after it. So what's made of a place that's been moved is what would be made of it if it hadn't.
+- A block that lasted only after some gaps, or only before them, counts for the times next to that as well, as long as each was at least an eighth as long as the gap beside it. So a roof that's opened again right after it was built is there from the first time on. Otherwise that one block would show as built later than the rest, at the minute somebody last closed it.
+
+**What once hid more than what's shown instead** still counts. If something behind it changed in the very minutes when it stood there, nobody could see that then, and the past mustn't say when it was. So what's only seen past that place is as it is now, at every time. The same goes for a day on which a place was worked so often that not all of it is written down.
+
+**The past can change afterwards.** Something that stands since yesterday is in the past from its first minute on, as nobody knows yet how long it will stay. If it goes tonight, it was never there, and neither was the hour that a chest was gone once it's back. Nothing takes the past for settled: a tile is looked at again whenever something in it or beside it is saved, its tag comes from its bytes, and a page asks again for what it has. What a browser gets again at once is less than 100 seconds old. [Below](#what-someone-can-still-learn) is what somebody can learn by asking for the same moment twice.
+
+**From the past to today** there's no step that says anything. What's there now counts as lasting however new it is, in every place alike, so the last minute of the past has what today's map has but for what's covered, as at any other time.
+
+**What the two limits cost.** `tests/history/limits.calx` plays through what people do, and says how much of what could be seen then the past still shows. Repairs and buildings that didn't stay are what's lost. What stays looks the same whatever they are: a house that's built over an evening with a block in ten put right is there block by block, wrong ones and all.
+
+| How long something may be there and never have been | 10 minutes | An hour | 6 hours | A day |
+| --- | --- | --- | --- | --- |
+| Scaffolding that stood for 3 hours | All of it | All of it | Nothing | Nothing |
+| An arena that was cleared after 4 hours | All of it | All of it | Nothing | Nothing |
+| The same after 2 days | All of it | All of it | All of it | All of it |
+| Pumpkins that are harvested each day | All of it | All of it | All of it | 94% |
+| *A wall that a piston held out for 40 minutes* | *Shows* | Doesn't | Doesn't | Doesn't |
+| *For 5 hours* | *Shows* | *Shows* | Doesn't | Doesn't |
+| *Overnight, for 10 hours* | *Shows* | *Shows* | *Shows* | Doesn't |
+| *Over a weekend, for 60 hours* | *Shows* | *Shows* | *Shows* | *Shows* |
+
+| How long something may be gone and have been there all along | An hour | A day | A week |
+| --- | --- | --- | --- |
+| A creeper hole that was mended after half an hour | Nothing | Nothing | Nothing |
+| After 20 hours | All of it | Nothing | Nothing |
+| After 5 days | All of it | All of it | Nothing |
+| A tree that was felled and stood there again after 2 days | All of it | All of it | Nothing |
+| *A chest off its lid for 40 minutes* | Doesn't | Doesn't | Doesn't |
+| *For 5 hours, or overnight* | *Shows* | Doesn't | Doesn't |
+| *Over a weekend* | *Shows* | *Shows* | Doesn't |
+
+What a lever, a lamp or a door was at what time never shows, whatever the limits are, as those only become another state of themselves. In nine days of ten made-up players who build, mine and farm, 99% of all that looked otherwise than today still does with any of these, as they hardly ever tear anything down.
+
+The limits are `LIMITS` in `server/past.calx`, and nothing else goes by how long something lasted, but for the eighth above, which is `BRIEF`. A mark of them is in each sieve, so with other limits all tiles are looked at again.
 
 **Where changes are missing** from a section of a chunk, all of that chunk and everything within 15 columns of it is as it is now, at every time before that was found. Nothing may be seen through any of it either, as there may have been a wall. That only counts if anything of the section shows today: what nobody ever sees may have changed as it liked.
 
@@ -73,7 +125,9 @@ Some of it the changes say themselves: if one found something else in its place 
 
 From the moment a save is read whose sums aren't right, those sections count as having changes missing. That's only for as long as nobody knows better: what the plugin is late to tell of takes it back, and then the past there is what it was. A tile that's asked for before the save has been looked at is held against it first.
 
-It's given up on once the plugin has been heard five seconds after the save or later, and ten more have gone by. If the chunk has changed since, it waits for its next save, for ten minutes at the most: a map that was started again while the game ran doesn't know every moment there was. **A server with nobody on pauses** after a minute and calls no plugins, though its console still works. What's changed and saved then is told of when it goes on, and counts as changed at that time. So as long as the plugin says nothing, there's nothing to give up on. If the server is stopped before anybody comes, its next start settles it: of what was saved before that, nothing more is ever told, and the sections it was in have lost their past.
+It's given up on once the plugin has been heard five seconds after the save or later, and ten more have gone by. If the chunk has changed since, it waits for its next save, for ten minutes at the most: a map that was started again while the game ran doesn't know every moment there was. Where grass spreads or water flows, a chunk is saved every ten seconds, and a new save is no reason to wait again. What was missing in one is missing in the next, whatever else has changed, so once the last saves are off by the same it's sure, and only the first of those has to be so old. And if they never agree, as changes go on being lost, it's settled with what there is a minute after the first of them. Otherwise the past there would be as it is now for as long as anything goes on, digging under ground too, and that would tell of it.
+
+Until it's settled, that chunk and what's around it are as they are now, like one whose past begins anew. To say instead that it isn't known yet would point at the very chunks where something was changing as the server stopped, under ground too. Somebody who comes by learns nothing from today's land. **A server with nobody on pauses** after a minute and calls no plugins, though its console still works. What's changed and saved then is told of when it goes on, and counts as changed at that time. So as long as the plugin says nothing, there's nothing to give up on. If the server is stopped before anybody comes, its next start settles it: of what was saved before that, nothing more is ever told, and the sections it was in have lost their past.
 
 Then:
 
@@ -158,7 +212,7 @@ A tile in a page is three lengths, and then three lists, since each packs better
 - **Minutes**, each as it differs from the one before it in the list.
 - **States.** The first a place had, and what each change left, doubled. If it's odd, what was there before doesn't follow from the last change, and comes after it.
 
-Of a place that changed more than 16 times in one day, counted from midnight UTC, the first change is kept, and one for all the others: from `?` to what it was in the end. That's a lamp on a clock, or a door that's much used. In a book it's done once the day is over, and as a tile's past is made it's done for every day. So it comes to the same whenever a book is bound, which goes by how much is dug anywhere.
+Of a place that changed more than 16 times in one day, counted from midnight UTC, only a part is kept. That's a lamp on a clock, or a door that's much used. What was there between two times of the same thing goes, one thing or several, the shortest first. Then the changes between what's left are kept as they were, and of each stretch in which things went to and fro the first change, and one for all the others: from `?` to what it was in the end. So something that was built that day keeps its minute, however often a door beside it was used. If more than 16 are left even so, it's the day's first change and one for all the others. In a book it's done once the day is over, and as a tile's past is made it's done for every day. So it comes to the same whenever a book is bound, which goes by how much is dug anywhere.
 
 A book is written under another name and gets its own once all of it is on the disk. Only then do the journals and the older book that are in it go. If the program stops anywhere in between, what's there twice is found by the numbers in the names, and the older goes.
 
@@ -244,8 +298,10 @@ The times have room for a tile of which nothing is in memory, and for a game tha
 
 - **When something that shows today was built above ground**, and what stood there before. That's what the slider is for. It's also when a hill or a tower was built over something, if it isn't made of earth.
 - **That a place above ground covers something**, sometimes: a wall whose block was taken out and replaced turns into today's block early. It looks the same as any wall that was changed.
-- **When something beside a cover was first moved**, if it isn't there any more today: a chest that stood on a lid and was taken away for good is gone from the first time on. That it was put back in between, and when, never shows. It looks the same as any chest that was cleared away. And one that was swapped for something else, or was only put back after more than a week, shows as that.
-- **What appeared beside a cover for a while**, such as a ladder that was put up to a hatch, or a block that a piston pushes out. Everybody could see that then too.
+- **That a hidden way in stood open for long**, by whatever is moved or worked to open it, near or far: something that was gone for more than a week, or something that was put there and stayed for more than a day, such as a wall that a piston holds out over a weekend. It shows as any other change does, with the minutes it began and ended. Nothing says that there's a way in, but whoever knows that can tell when it was open. Something that's used for less than that never shows, however often.
+- **When something that stood on a way in was moved for good**: the last time it went, and not that it had come and gone before.
+- **That something once stood before a place for a while**, by whoever looked at that place then or keeps an answer from before. If something behind it changed just while it stood there, the past now has that place as it is today whenever it could only be seen past there, and not as they saw it. That gives no time: it's the same whenever something stood before it, and whenever the change was in that time. To anybody else it looks like a place that never changed.
+- **That something was undone**, by whoever keeps an answer and asks for the same moment again. What had begun by the first time and was undone by the second is in the first answer alone: gravel that's off its lid just now is gone in the past from the minute it went, and an hour later it never was. Today's map showed that it was gone at the same time, but not since when. So somebody who asks all day long learns no more ways in than somebody who watches today's map all day, but the minute each was opened.
 - **That there was a hollow**, if it was there before the record began, and somebody laid a floor of something other than earth over it that isn't level with the ground beside it: one that's a block higher, or in steps down a slope. Ground level is evened out under what's built, so beside a cliff it can be off by as much as the cliff is high, up to where the next ground shows.
 - **What lay around a dig**, if it was in the open and still is, such as a heap of blocks or a ladder left beside a pit. And that a tree or a shed stood there and went, as with anything that's gone. Plants and snow don't tell that.
 - **That something changed while nobody told of it**, if it was in the same 16 × 16 × 16 blocks as anything that shows: everything within 15 columns of that chunk is then as it is now, at every time before. It doesn't say what it was.

@@ -1,0 +1,456 @@
+/// What each choice of limits costs an ordinary visitor, and what it still shows of a hidden way in. The past shows only what
+/// lasted: server/past.calx has two limits for that. This plays through what people do on a server, and says how much of what
+/// was to be seen then the past shows as it was. Then it goes through hidden ways in and says whether their use shows. From the
+/// project's folder:
+///
+///     calx run --release tests/history/limits.calx
+///
+/// Given a world and a new folder, it has ten made-up players live on a copy of that world for some days as well, and says how
+/// much of what they did the past still shows, by what they were doing:
+///
+///     calx run --release tests/history/limits.calx -- WORLD NEW_FOLDER DAYS
+///
+/// It checks nothing. It's what the numbers in docs/history.md are from.
+module tests.history.limits
+
+import std.env.{args}
+import std.fs.{exists, make_dir_all}
+import std.random.{Random}
+import server.chunk.{Chunk}
+import server.ledger.{Change}
+import server.past.{Kin, Limits, Moment, Near, Turner}
+import server.record.{minute_of}
+import server.states.{States, load_states}
+import server.tile.{Volume}
+import server.work.{chunks_of}
+import server.world.{Reader}
+import tests.ground.{GROUND, SKY, table}
+import tests.history.story.{START, Story, Teller}
+import tests.history.town.{DAY as DAY_MS, DOINGS, REGIONS, Town, save}
+
+const HOUR: u32 = 60
+const DAY: u32 = 1440
+
+/// What's tried: how long something may be there and never have been, and how long it may be gone and have been there all along.
+const THERE: [(str, u32); 4] = [("10 minutes", 10), ("an hour", 60), ("6 hours", 360), ("a day", 1440)]
+const GONE: [(str, u32); 3] = [("an hour", 60), ("a day", 1440), ("a week", 10080)]
+
+// Something that happens on flat ground, and from when to when it's looked at. Every so many minutes a visitor looks back at it.
+struct Scene {
+    name: String
+    story: Story
+    from: u32
+    to: u32
+}
+
+type At = (i32, i32, i32)
+
+fn main() ! Error {
+    let a = args()
+    if a.len() > 2 {
+        try live(a[0], a[1], i64.parse(a[2]) ?? 10)
+        return
+    }
+    let states = table()
+    println("Of all places that would show otherwise than today without any limits, how many still do. In brackets those that show")
+    println("something that wasn't there just then, and isn't there today.")
+    let all = [house(), house_with_changes(), hole(30), hole(20 * HOUR), hole(5 * DAY), scaffolding(3 * HOUR), scaffolding(3 * DAY), field(), tree(), event(4 * HOUR), event(2 * DAY + 5 * HOUR)]
+    println("{pad("", 62)}{pad("gone", 12)}{THERE.map(|t| pad("there {t.0}", 18)).join("")}")
+    var found: List<List<String>> = []
+    for _ in all { found.push([]) }
+    parallel for k in 0..all.len() { found[k] = look(all[k], states) }
+    for (k, s) in all.enumerate() {
+        for (g, (name, _)) in GONE.enumerate() {
+            println("{pad(if g == 0 { s.name.copy() } else { String() }, 62)}{pad(String(name), 12)}{found[k][g * THERE.len()..(g + 1) * THERE.len()].map(|t| pad(t, 18)).join("")}")
+        }
+    }
+    println("")
+
+    println("Whether the use of a hidden way in shows, at the minutes it was used:")
+    println("{pad("", 58)}{THERE.map(|t| pad("there {t.0}", 22)).join("")}")
+    let ways = [("open for 2 minutes", 2u32), ("for 40 minutes", 40), ("for 5 hours", 300), ("left open overnight, 10 hours", 600), ("left open for a weekend, 60 hours", 3600)]
+    for (long, minutes) in ways {
+        for (name, gone) in GONE {
+            var line = pad("chest on a lid, {long}, gone {name}", 58)
+            for (_, there) in THERE { line.push_str(pad(used(lid(minutes), lid(0), Limits { gone: gone, there: there }, states), 22)) }
+            println(line)
+        }
+        var line = pad("piston that pushes a wall out, {long}", 58)
+        for (_, there) in THERE { line.push_str(pad(used(piston(minutes), piston(0), Limits { gone: 10080, there: there }, states), 22)) }
+        println(line)
+        line = pad("lamp at the other end of the wire, {long}", 58)
+        for (_, there) in THERE { line.push_str(pad(used(lamp(minutes), lamp(0), Limits { gone: 60, there: there }, states), 22)) }
+        println(line)
+        println("")
+    }
+}
+
+// Ten players for some days, and what the past shows of it by each choice.
+fn live(world: String, out: String, days: i64) ! Error {
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    let states = Shared(load_states("data/blocks.json")!)
+    let begin: i64 = 1700000040000
+    var town = Town.new("{world}/{REGIONS}", states, 1, begin)
+    for d in 0..days {
+        town.bodies.clear()
+        town.day(10, begin + d * DAY_MS)
+    }
+    println("{town.changes} changes in {days} days")
+    try make_dir_all(out)
+    try save(town.land, world, "{out}/world", states.value)
+    let changes = town.by_tile()
+    var tiles: List<(usize, (i32, i32))> = []
+    for (at, all) in changes { tiles.push((all.len(), at)) }
+    tiles.sort()
+    // A few of all kinds: those where a lot happened and those where little did.
+    let step = (tiles.len() / 60).max(1)
+    let kin = Shared(Kin.new(states.value))
+    var reader = Reader.new(states)
+    var v = Volume.new()
+    // For each thing that's done, how many places the past could show otherwise than today, and how many of them each choice does.
+    // The last one counts places where the ground or a wall shows only as something else is gone.
+    var could: [u64; 8] = [0; 8]
+    var does: List<[u64; 8]> = []
+    var wrong: List<u64> = []
+    for _ in 0..THERE.len() * GONE.len() {
+        does.push([0; 8])
+        wrong.push(0)
+    }
+    var looked = 0
+    for (k, (_, at)) in tiles.enumerate() {
+        if k % step != step / 2 { continue }
+        looked += 1
+        let wanted = chunks_of(at.0, at.1)
+        var known: List<Shared<Chunk>?> = []
+        for _ in wanted { known.push(none) }
+        let chunks = reader.chunks("{out}/world/{REGIONS}", wanted, known).chunks
+        var near: List<Near> = []
+        for i in 0i32..9 {
+            let (dx, dz) = (i % 3 - 1, i / 3 - 1)
+            let all: List<Change> = if let l = changes.find((at.0 + dx, at.1 + dz)) { l.copy() } else { [] }
+            near.push(Near { dx: dx, dz: dz, all: Shared(all), hides: [] })
+        }
+        let now = shown(mut v, chunks, near, 0, Limits { gone: 0, there: 0 }, kin, states.value)
+        for d in 1..days {
+            // At another time of each day, and never in its last hours, when nobody's on.
+            let minute = minute_of(begin + d * DAY_MS) + u32.wrap(d * 137 % 900)
+            let all = shown(mut v, chunks, near, minute, Limits { gone: 0, there: 0 }, kin, states.value)
+            let places = apart(all, now)
+            var kinds: List<usize> = []
+            for p in places {
+                let place = (at.0 * 64 + i32.wrap(p & 63), i32.wrap(p >> 12) + v.floor, at.1 * 64 + i32.wrap(p >> 6 & 63))
+                let kind = town.doings.get(place) ?? 7
+                kinds.push(kind)
+                could[kind] += 1
+            }
+            for (g, (_, gone)) in GONE.enumerate() {
+                for (t, (_, there)) in THERE.enumerate() {
+                    let some_of = shown(mut v, chunks, near, minute, Limits { gone: gone, there: there }, kin, states.value)
+                    let c = g * THERE.len() + t
+                    for (i, p) in places.enumerate() { if some_of.get(p) == all.get(p) { does[c][kinds[i]] += 1 } }
+                    // What's neither as it was nor as it is.
+                    for p in apart(some_of, now) { if some_of.get(p) != all.get(p) { wrong[c] += 1 } }
+                }
+            }
+        }
+    }
+    println("{looked} tiles at {days - 1} moments. Of all places that showed otherwise then than today, how many still do, in hundredths:")
+    println("{pad("", 40)}{pad("places", 10)}{GONE.map(|g| THERE.map(|t| pad("{g.0}/{t.0}", 20)).join("")).join("")}")
+    for kind in 0usize..9 {
+        var line = pad(if kind == 8 { String("all of it") } else if kind == 7 { String("what's behind something else") } else { String(DOINGS[kind]) }, 40)
+        var sum: u64 = 0
+        for (i, n) in could.enumerate() { if kind == 8 or i == kind { sum += n } }
+        line.push_str(pad("{sum}", 10))
+        for all in does {
+            var kept: u64 = 0
+            for (i, n) in all.enumerate() { if kind == 8 or i == kind { kept += n } }
+            line.push_str(pad(if sum == 0 { String("-") } else { "{kept * 100 / sum}" }, 20))
+        }
+        println(line)
+    }
+    var line = pad("neither as it was nor as it is, per 1000", 50)
+    var sum: u64 = 0
+    for n in could { sum += n }
+    for n in wrong { line.push_str(pad("{n * 1000 / sum.max(1)}", 20)) }
+    println(line)
+}
+
+// The blocks a tile shows at a minute, or now if that's 0, by their place in it.
+fn shown(v: mut Volume, chunks: List<Shared<Chunk>>, near: List<Near>, minute: u32, limits: Limits, kin: Shared<Kin>, states: States) -> Map<u32, u16> {
+    v.fill(chunks, states, SKY)
+    v.see(states, SKY)
+    if minute > 0 {
+        var turner = Turner.new(kin)
+        turner.limits = limits
+        _ = turner.turn(mut v, chunks, near, Moment { minute: minute, from: 1, cut: false, started: 0, losses: [] }, states, false)
+    }
+    v.look(states)
+    var out = Map<u32, u16>()
+    var i: usize = 0
+    for (y, n) in v.shown.rows.enumerate() {
+        for _ in 0..n {
+            out.insert(u32.wrap(y) << 12 | u32(v.shown.spots[i]), v.shown.palette[usize(v.shown.kinds[i])])
+            i += 1
+        }
+    }
+    return out
+}
+
+fn pad(text: String, long: usize) -> String {
+    var out = text.copy()
+    while out.len() < long { out.push_str(" ") }
+    return out
+}
+
+// What people do.
+
+// A house that's built from the floor up over an evening of three hours, and stays. A block in ten is wrong at first and put
+// right some minutes later, half of those with nothing there meanwhile.
+fn house() -> Scene {
+    var s = Story.new()
+    s.wait(100)
+    let from = s.minute
+    build(mut s, 3 * HOUR, 0.1, "oak_planks", "stone_bricks")
+    let to = s.minute
+    s.wait(20 * DAY)
+    return Scene { name: "a house built over an evening with mistakes put right", story: s, from: from, to: to + 2 * DAY }
+}
+
+// The same house, and a wall and the roof are changed two days later.
+fn house_with_changes() -> Scene {
+    var s = Story.new()
+    s.wait(100)
+    build(mut s, 3 * HOUR, 0.1, "oak_planks", "stone_bricks")
+    s.wait(2 * DAY)
+    let from = s.minute
+    for x in 20..29 { for y in 64..68 { s.put(x, y, 20, "bricks") } }
+    s.wait(HOUR)
+    for x in 20..29 { for z in 20..29 { s.put(x, 68, z, "air") } }
+    s.wait(40)
+    for x in 20..29 { for z in 20..29 { s.put(x, 68, z, "spruce_planks") } }
+    s.wait(HOUR)
+    let to = s.minute
+    s.wait(20 * DAY)
+    return Scene { name: "a wall and the roof of a house changed days later", story: s, from: from - DAY, to: to }
+}
+
+fn build(s: mut Story, long: u32, wrong: f64, walls: str, floor: str) {
+    var r = Random.new(3)
+    var all: List<(At, str)> = []
+    for x in 20..29 { for z in 20..29 { all.push(((x, GROUND, z), floor)) } }
+    for y in 64..68 { for x in 20..29 { for z in 20..29 { if x == 20 or x == 28 or z == 20 or z == 28 { all.push(((x, y, z), walls)) } } } }
+    for x in 20..29 { for z in 20..29 { all.push(((x, 68, z), walls)) } }
+    var later: List<(u32, At, str)> = []
+    for (k, (at, what)) in all.enumerate() {
+        let minute = START + 100 + long * u32.wrap(k) / u32.wrap(all.len())
+        for (when, there, right) in later.copy() {
+            if when > minute { continue }
+            s.minute = s.minute.max(when)
+            s.put(there.0, there.1, there.2, right)
+            later.retain(|l| l.0 != when or l.1 != there)
+        }
+        s.minute = s.minute.max(minute)
+        if r.chance(wrong) {
+            s.put(at.0, at.1, at.2, "cobblestone")
+            let fixed = minute + 1 + u32.wrap(r.below(20))
+            if r.coin() { later.push((fixed - (fixed - minute).min(2), at, "air")) }
+            later.push((fixed, at, what))
+            later.sort()
+        } else { s.put(at.0, at.1, at.2, what) }
+    }
+    for (when, there, right) in later {
+        s.minute = s.minute.max(when)
+        s.put(there.0, there.1, there.2, right)
+    }
+}
+
+// A creeper blows a hole into a house that stood for long, and it's mended with the same blocks.
+fn hole(long: u32) -> Scene {
+    var s = Story.new()
+    for y in 64..68 { for x in 20..29 { for z in 20..29 { if x == 20 or x == 28 or z == 20 or z == 28 { s.had(x, y, z, "stone_bricks") } } } }
+    for x in 20..29 { for z in 20..29 { s.had(x, 68, z, "stone_bricks") } }
+    s.wait(5 * DAY)
+    let from = s.minute
+    var gone: List<At> = []
+    for y in 64..69 { for x in 20..25 { if (x - 22) * (x - 22) + (y - 66) * (y - 66) < 6 and s.at(x, y, 20) != "air" { gone.push((x, y, 20)) } } }
+    for at in gone { s.put(at.0, at.1, at.2, "air") }
+    s.wait(long)
+    for at in gone { s.put(at.0, at.1, at.2, "stone_bricks") }
+    let to = s.minute
+    s.wait(20 * DAY)
+    return Scene { name: "a creeper hole that's mended after {time(long)}", story: s, from: from, to: to }
+}
+
+// Scaffolding around a house while it's built.
+fn scaffolding(long: u32) -> Scene {
+    var s = Story.new()
+    s.had_all((22, 26), (64, 72), (22, 26), "bricks")
+    s.wait(5 * DAY)
+    let from = s.minute
+    for y in 64..72 { for (x, z) in [(21, 21), (24, 21), (27, 21), (27, 24), (27, 27), (24, 27), (21, 27), (21, 24)] { s.put(x, y, z, "scaffolding") } }
+    s.wait(long)
+    for y in 64..72 { for (x, z) in [(21, 21), (24, 21), (27, 21), (27, 24), (27, 27), (24, 27), (21, 27), (21, 24)] { s.put(x, y, z, "air") } }
+    let to = s.minute
+    s.wait(20 * DAY)
+    return Scene { name: "scaffolding for {time(long)}", story: s, from: from, to: to }
+}
+
+// A field of wheat and one of pumpkins, harvested each day. Wheat is as it is now anyway.
+fn field() -> Scene {
+    var s = Story.new()
+    for x in 20..29 { for z in 20..29 { s.had(x, GROUND, z, "farmland moisture=7") } }
+    s.wait(5 * DAY)
+    let from = s.minute
+    var r = Random.new(9)
+    for _ in 0..4 {
+        for x in 20..29 {
+            for z in 20..29 {
+                s.put(x, 64, z, if z < 24 { "wheat age=7" } else if (x + z) % 3 == 0 { "pumpkin" } else { "air" })
+                s.wait(u32.wrap(r.below(12)))
+            }
+        }
+        s.wait(8 * HOUR)
+        for x in 20..29 { for z in 20..29 { s.put(x, 64, z, if z < 24 { "wheat age=0" } else { "air" }) } }
+    }
+    let to = s.minute
+    s.wait(20 * DAY)
+    return Scene { name: "pumpkins that grow and are harvested each day", story: s, from: from, to: to }
+}
+
+// A tree that's felled, planted again and grown again two days later, and one that's felled for good.
+fn tree() -> Scene {
+    var s = Story.new()
+    let grow = |x: i32| [(x, 64, 24), (x, 65, 24), (x, 66, 24), (x, 67, 24)]
+    let crown = |x: i32| [(x - 1, 67, 24), (x + 1, 67, 24), (x, 67, 23), (x, 67, 25), (x, 68, 24), (x - 1, 66, 24), (x + 1, 66, 24)]
+    for x in [20, 30] {
+        for at in grow(x) { s.had(at.0, at.1, at.2, "oak_log") }
+        for at in crown(x) { s.had(at.0, at.1, at.2, "oak_leaves") }
+    }
+    s.wait(5 * DAY)
+    let from = s.minute
+    for x in [20, 30] {
+        for at in grow(x) { s.put(at.0, at.1, at.2, "air") }
+        s.wait(5)
+        for at in crown(x) { s.put(at.0, at.1, at.2, "air") }
+    }
+    s.wait(2 * DAY)
+    for at in grow(20) { s.put(at.0, at.1, at.2, "oak_log") }
+    for at in crown(20) { s.put(at.0, at.1, at.2, "oak_leaves") }
+    let to = s.minute
+    s.wait(20 * DAY)
+    return Scene { name: "a tree that grows again after 2 days, and one that doesn't", story: s, from: from - DAY, to: to }
+}
+
+// An arena that's built for an event and cleared after it.
+fn event(long: u32) -> Scene {
+    var s = Story.new()
+    s.wait(100)
+    let from = s.minute
+    build(mut s, HOUR, 0.0, "white_wool", "red_concrete")
+    s.wait(long - HOUR)
+    for y in GROUND..69 { for x in 20..29 { for z in 20..29 { s.put(x, y, z, if y == GROUND { "grass_block" } else { "air" }) } } }
+    let to = s.minute
+    s.wait(20 * DAY)
+    return Scene { name: "an arena that's cleared after {time(long)}", story: s, from: from, to: to }
+}
+
+fn time(minutes: u32) -> String { return if minutes < HOUR { "{minutes} minutes" } else if minutes % DAY == 0 or minutes > 2 * DAY { "{(minutes + DAY / 2) / DAY} days" } else { "{minutes / HOUR} hours" } }
+
+// Ways in.
+
+// A chest on a lid in the ground, used once, for so many minutes, or never.
+fn lid(open: u32) -> Story {
+    var s = Story.new()
+    s.had_all((22, 26), (58, 62), (22, 26), "air")
+    s.had(24, 64, 24, "chest")
+    s.wait(10 * DAY)
+    if open > 0 {
+        s.put(24, 64, 24, "air")
+        s.put(24, GROUND, 24, "air")
+        s.wait(open)
+        s.put(24, GROUND, 24, "grass_block")
+        s.put(24, 64, 24, "chest")
+    } else { s.wait(open) }
+    s.wait(20 * DAY)
+    return s
+}
+
+// A wall in the open that comes forward by one while a door somewhere is open.
+fn piston(open: u32) -> Story {
+    var s = Story.new()
+    s.had_all((20, 24), (64, 66), (30, 30), "stone_bricks")
+    s.wait(10 * DAY)
+    if open > 0 {
+        for y in 64..67 { for x in 20..25 { s.put(x, y, 29, "stone_bricks") } }
+        s.wait(open)
+        for y in 64..67 { for x in 20..25 { s.put(x, y, 29, "air") } }
+    }
+    s.wait(20 * DAY)
+    return s
+}
+
+fn lamp(open: u32) -> Story {
+    var s = Story.new()
+    s.had(40, 64, 40, "redstone_lamp lit=false")
+    s.wait(10 * DAY)
+    if open > 0 {
+        s.put(40, 64, 40, "redstone_lamp lit=true")
+        s.wait(open)
+        s.put(40, 64, 40, "redstone_lamp lit=false")
+    }
+    s.wait(20 * DAY)
+    return s
+}
+
+// Whether the past differs in the middle of a use from one without it.
+fn used(with: Story, without: Story, limits: Limits, states: States) -> String {
+    let begun = with.changes[0].1
+    let over = with.changes[with.changes.len() - 1].1
+    var one = Teller.new(with, states).within(limits)
+    var two = Teller.new(without, states).within(limits)
+    for m in [begun + 1, (begun + over) / 2 + 1, over, over + 1] { if one.at(m, states).bytes != two.at(m, states).bytes { return String("shows") } }
+    return String("-")
+}
+
+// Of all places that would show otherwise than today without any limits, how many still do with these, in hundredths, and how many
+// show something that's neither how it was nor how it is.
+fn look(s: Scene, states: States) -> List<String> {
+    let kin = Shared(Kin.new(states))
+    let chunks = s.story.world_at(u32.MAX).chunks(states, 0, 0)
+    let near = s.story.near(states, 0, 0)
+    var v = Volume.new()
+    let now = shown(mut v, chunks, near, 0, Limits { gone: 0, there: 0 }, kin, states)
+    var all: u64 = 0
+    var (kept, wrong): (List<u64>, List<u64>) = ([], [])
+    for _ in 0..GONE.len() * THERE.len() {
+        kept.push(0)
+        wrong.push(0)
+    }
+    let step = ((s.to - s.from) / 24).max(1)
+    var m = s.from + 1
+    while m <= s.to + 1 {
+        let was = shown(mut v, chunks, near, m, Limits { gone: 0, there: 0 }, kin, states)
+        let places = apart(was, now)
+        all += u64(places.len())
+        for (g, (_, gone)) in GONE.enumerate() {
+            for (t, (_, there)) in THERE.enumerate() {
+                let is = shown(mut v, chunks, near, m, Limits { gone: gone, there: there }, kin, states)
+                let c = g * THERE.len() + t
+                for p in places { if is.get(p) == was.get(p) { kept[c] += 1 } }
+                for p in apart(is, now) { if is.get(p) != was.get(p) { wrong[c] += 1 } }
+            }
+        }
+        m += step
+    }
+    var out: List<String> = []
+    for c in 0..kept.len() { out.push(if all == 0 { String("-") } else { "{kept[c] * 100 / all}%{if wrong[c] == 0 { String() } else { " ({wrong[c] * 100 / all})" }}" }) }
+    return out
+}
+
+// The places where two of them differ.
+fn apart(a: Map<u32, u16>, b: Map<u32, u16>) -> List<u32> {
+    var out: List<u32> = []
+    for (p, id) in a { if b.get(p) != some(id) { out.push(p) } }
+    for (p, _) in b { if a.get(p) == none { out.push(p) } }
+    return out
+}

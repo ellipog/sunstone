@@ -58,7 +58,7 @@ fn main() ! Error {
                 for p in PROGRAMS { try t.make("tests/history/{p}.calx", "{out}/bin/{p}") }
             },
             "unit" => {
-                for p in ["ledger", "past", "record", "had", "held", "told", "line", "prints", "ages", "beside", "sieves"] {
+                for p in ["ledger", "past", "record", "had", "held", "told", "line", "prints", "ages", "beside", "stacks", "turns", "sieves"] {
                     let o = try Command.new(t.calx).args(["test", "tests/history/{p}.calx", "--release"]).dir(t.build).output()
                     try t.note(p, o)
                 }
@@ -67,6 +67,7 @@ fn main() ! Error {
                 for (first, count, lost) in [(1, 60, "0"), (1000, 30, "0.5"), (1040, 30, "0.9")] { try t.run("random", [world.copy(), "{first}", "{count}", String(lost)], "random from {first}") }
                 try t.run("sheds", [], "sheds")
                 try t.run("random", [world.copy(), "1", "40", "mouths"], "hollows")
+                try t.run("random", [world.copy(), "1", "20", "uses"], "hidden uses")
             },
             "whole" => {
                 try t.clear("whole")
@@ -97,7 +98,7 @@ fn main() ! Error {
                 try t.run("year", ["make", server.copy(), jar.copy(), world.copy(), "{out}/year", port.copy(), "100"], "a year")
                 try t.run("year", ["time", server.copy(), jar.copy(), world.copy(), "{out}/year", port.copy(), "2"], "year")
                 try t.run("year", ["rest", server.copy(), jar.copy(), world.copy(), "{out}/year", port.copy(), "1"], "a rest")
-                try t.run("looked", [server.copy(), jar.copy(), world.copy(), "{out}/year", port.copy()], "looked")
+                try t.run("looked", [server.copy(), jar.copy(), world.copy(), "{out}/year/0", port.copy()], "looked")
                 try t.run("count", [server.copy(), jar.copy(), world.copy(), "{out}/count", port.copy()], "count")
                 if (try list("{world}/dimensions/minecraft/overworld/region")).len() >= 9 { try t.run("cold", [server.copy(), jar.copy(), world.copy(), "{out}/cold", port.copy()], "cold") }
             },

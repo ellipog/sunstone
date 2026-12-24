@@ -59,6 +59,95 @@ fn what_stands_on_a_lid() {
     assert(all.is_empty(), "when a lid was taken off shows by what stood on it: {all.join("; ")}")
 }
 
+// A lid that's used so often in one day that only a part of what was done is written down: see `sum_up` in server/ledger.calx.
+// That same day something else was put on it and the chest in its place, before anybody went down, or the chest was taken away
+// for good after that. When it was used first or last mustn't show by when that seems to have been.
+fn busy_lid(times: u32, is_built: bool) -> Story {
+    let on = if is_built { "chest" } else { "barrel" }
+    var s = Story.new()
+    s.had_all((22, 26), (58, 62), (22, 26), "air")
+    if not is_built { s.had(24, 64, 24, on) }
+    // Half an hour after midnight.
+    s.minute = 1470
+    if is_built {
+        s.put(24, 64, 24, "hay_block")
+        s.wait(60)
+        s.put(24, 64, 24, on)
+    }
+    s.minute = 1600
+    for _ in 0..times {
+        s.put(24, 64, 24, "air")
+        s.put(24, GROUND, 24, "air")
+        s.wait(2)
+        s.put(24, GROUND, 24, "grass_block")
+        s.put(24, 64, 24, on)
+        s.wait(30)
+    }
+    s.minute = 2500
+    if not is_built { s.put(24, 64, 24, "bookshelf") }
+    s.wait(20000)
+    return s
+}
+
+@test
+fn a_lid_that_is_used_all_day() {
+    let states = table()
+    var all: List<String> = []
+    for (name, is_built) in [("something put on it that day", true), ("something taken away that day", false)] {
+        for times in [1u32, 6, 9, 25] {
+            let found = difference(busy_lid(0, is_built), busy_lid(times, is_built), states)
+            if not found.is_empty() { all.push("{name}, used {times} times ({found})") }
+        }
+    }
+    assert(all.is_empty(), "when a lid was used shows by {all.join("; ")}")
+}
+
+// A hut with an opening as large as a block, and a chest in it that becomes a barrel and then a bookshelf, some days apart. The
+// opening is closed for ten minutes, `times` times, from a minute on.
+fn hut(shut_at: u32, times: u32) -> Story {
+    var s = Story.new()
+    s.had_all((20, 24), (64, 68), (20, 24), "stone_bricks")
+    s.had_all((21, 23), (65, 67), (21, 23), "air")
+    s.had(22, 65, 20, "air")
+    s.had(22, 65, 22, "chest")
+    var steps: List<(u32, i32, String)> = [(5000, 22, "barrel"), (15000, 22, "bookshelf")]
+    for k in 0..times { steps.extend([(shut_at + k * 20, 20, String("stone_bricks")), (shut_at + k * 20 + 10, 20, String("air"))]) }
+    steps.sort()
+    for (minute, z, what) in steps {
+        s.minute = minute
+        s.put(22, 65, z, what)
+    }
+    s.minute = 40000
+    return s
+}
+
+// What changed in there while it was closed is as it is today at every minute, and never says when it changed. While nothing in
+// there changed it makes no difference that it was closed.
+@test
+fn what_changed_behind_something_else() {
+    let states = table()
+    let plain = hut(0, 0)
+    for times in [1u32, 12] {
+        let found = difference(plain, hut(8000, times), states)
+        assert(found.is_empty(), "that a hut was closed {times} times while nothing changed in it shows: {found}")
+        // In the middle of the first time it was closed, or of the last.
+        for shut_at in [4995u32, 5000 - (times - 1) * 20 - 5, 14995] {
+            let s = hut(shut_at, times)
+            var t = Teller.new(s, states)
+            var minutes = s.minutes()
+            minutes.extend([START, 4000, 8000, 30000])
+            for m in minutes {
+                let there = sent(t.at(m, states).bytes, states)
+                assert(there.at(22, 65, 22) == "bookshelf", "closed {times} times from {shut_at}: at {m} there's {there.at(22, 65, 22)} in the hut")
+                assert(there.at(22, 65, 20) == "" and there.at(20, 65, 22) == "stone_bricks")
+            }
+        }
+    }
+    // Without it, all of it is as it was.
+    var t = Teller.new(plain, states)
+    for (m, what) in [(4000u32, "chest"), (9000, "barrel"), (20000, "bookshelf")] { assert(sent(t.at(m, states).bytes, states).at(22, 65, 22) == what) }
+}
+
 // A house with a way in through its wall: a block that's taken out and put back, with something hung on it.
 fn wall(times: i32, on: String) -> Story {
     var s = Story.new()
@@ -173,26 +262,26 @@ fn a_lid_that_was_open_for_days() {
     }
 }
 
-// Once the things on a lid are gone for good, it looks as if they had gone the first time. Nobody can tell that they came
-// back, so nobody can tell it from anything else that was cleared away.
+// Once the things on a lid are gone for good, they're there until that last time, as if nobody had touched them before. So
+// nobody can tell it from anything else that was cleared away.
 @test
 fn what_stood_on_a_lid_and_is_gone() {
     let states = table()
     var all: List<String> = []
     for one in sets() {
-        let (first, last) = (covered(1, 2, true, one), covered(4, 2, true, one))
-        var (a, b) = (Teller.new(first, states), Teller.new(last, states))
-        assert(a.now(states) == b.now(states), "{one.name}: they aren't the same now, so this checks nothing")
-        // The first time it was left open all of it went, and what only changed with the rest still stood there.
-        for m in last.minutes() {
-            if m > START + 30 and m <= START + 32 { continue }
-            let (p, q) = (a.at(m, states), b.at(m, states))
-            if p.bytes == q.bytes and p.parts == q.parts { continue }
-            all.push("{one.name} (at minute {m - START})")
-            break
-        }
+        // The same things, cleared away in that very minute and never moved before.
+        var plain = Story.new()
+        plain.had_all((22, 26), (58, 62), (22, 26), "air")
+        for (at, what) in one.shut { plain.had(at.0, at.1, at.2, what) }
+        plain.wait(30 + 3 * 22)
+        for (at, what) in one.open { plain.put(at.0, at.1, at.2, what) }
+        plain.wait(2)
+        for (at, _) in one.shut { plain.put(at.0, at.1, at.2, "air") }
+        plain.wait(100)
+        let found = difference(plain, covered(4, 2, true, one), states)
+        if not found.is_empty() { all.push("{one.name} ({found})") }
     }
-    assert(all.is_empty(), "that a lid was used more than once shows by what stood on it: {all.join("; ")}")
+    assert(all.is_empty(), "that a lid was used before shows by what stood on it: {all.join("; ")}")
 }
 
 // A shop with a post on each side.
@@ -203,24 +292,25 @@ fn build(s: mut Story, walls: str, post: str) {
     for x in [18, 28] { s.fill((x, x), (64, 66), (18, 18), post) }
 }
 
-// What was cleared away for good is still seen, and so is what came after it. The rule is for what comes back.
+// What was cleared away for good is still seen, and so is what came after it. The rule is for what comes back, and for what
+// didn't stand for a day.
 @test
 fn one_shop_after_another() {
     let states = table()
     var s = Story.new()
     s.wait(30)
     build(mut s, "oak_planks", "oak_fence")
-    s.wait(30)
+    s.wait(800)
     let first = s.minute
-    s.wait(30)
+    s.wait(800)
     s.fill((18, 28), (64, 67), (18, 26), "air")
-    s.wait(30)
+    s.wait(800)
     let empty = s.minute
-    s.wait(30)
+    s.wait(800)
     build(mut s, "bricks", "cobblestone_wall")
-    s.wait(30)
+    s.wait(800)
     let second = s.minute
-    s.wait(30)
+    s.wait(800)
     s.fill((18, 28), (64, 67), (18, 26), "air")
     s.wait(30)
     var t = Teller.new(s, states)

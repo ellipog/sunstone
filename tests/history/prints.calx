@@ -268,6 +268,109 @@ fn what_never_stops_changing_is_not_missing() {
     if let err(_) = remove_dir_all(dir) {}
 }
 
+// Where grass spreads or water flows a chunk is saved every ten seconds, and each time it's another than the last. If one change
+// is lost there, that's known just as soon as where nothing goes on. If it weren't, the past there would be as it is now for as
+// long as something goes on, digging under ground too, and that would tell of it.
+@test
+fn a_lost_change_is_known_as_soon_where_something_goes_on() {
+    let states = table()
+    let dir = temp_dir()!
+    for seed in 0u64..30 {
+        // Nothing goes on, or a lot does and one change is lost, or none is. And sometimes another is lost after the first save.
+        let (goes_on, is_lost) = (seed % 3 != 0, seed % 3 != 2)
+        let is_lost_again = goes_on and is_lost and seed % 2 == 0
+        var p = play("{dir}/{seed}", states)
+        var r = Random.new(seed)
+        assert(p.save(none, states) and p.left(20).is_empty())
+        p.now += 60000
+        if is_lost { p.put((9, 20, 9), "air", false, states) }
+        let begun = p.now
+        var waiting: List<((i32, i32, i32), u16, u16)> = []
+        var known: i64 = 0
+        for step in 0i64..240 {
+            if goes_on and r.chance(0.4) {
+                let at = (i32.wrap(r.below(8)), 17 + i32.wrap(r.below(12)), i32.wrap(r.below(8)))
+                let had = p.what(at)
+                let was = p.id(had, states)
+                let name = ["dirt", "air", "stone", "water"][r.index(4)]
+                p.put(at, name, false, states)
+                waiting.push((at, was, p.id(name, states)))
+            }
+            // It's told of a little later.
+            if step % 3 == 2 {
+                for (at, was, is) in waiting { p.prints.change(0, at, was, is, p.now, none, none) }
+                waiting.clear()
+                _ = p.prints.explained(none)
+            }
+            if is_lost_again and step == 4 { p.put((9, 21, 9), "air", false, states) }
+            if step == 0 or (goes_on and (step == 8 or step % 40 == 0)) { _ = p.save(none, states) }
+            let odd = p.prints.overdue(p.now, 0, p.now, none)
+            if not odd.is_empty() {
+                assert(is_lost and known == 0, "{seed}: something's missing after {p.now - begun} ms, and nothing is")
+                assert(odd.len() == 1 and odd[0].sections.map(|s| s.0) == [1], "{seed}: {odd[0].sections.len()} sections")
+                known = p.now - begun
+                p.prints.settled(0, 0, 0, none)
+                assert(p.prints.unexplained(0, 0, 0) == none)
+            }
+            p.now += 250
+        }
+        // By the second save, two seconds after the first, all of it was lost that is.
+        let least = if is_lost_again { 17000i64 } else { 15000 }
+        if is_lost { assert(known >= least and known <= least + 1000, "{seed}: it takes {known} ms until it's known") }
+    }
+    if let err(_) = remove_dir_all(dir) {}
+}
+
+// Changes are lost at any moment, any number of them, right around a restart or for minutes on end, where grass goes on changing and
+// the chunk is saved every few seconds. However that comes out, it's settled within a minute and a half each time. If nothing
+// is lost, nothing's said to be missing.
+@test
+fn there_is_an_end_to_the_waiting_whatever_is_lost() {
+    let states = table()
+    let dir = temp_dir()!
+    for seed in 0u64..60 {
+        var p = play("{dir}/{seed}", states)
+        var r = Random.new(seed)
+        assert(p.save(none, states) and p.left(20).is_empty())
+        p.now += 60000
+        // For how many quarters of a second changes are lost, and how often.
+        let (upto, share) = match seed % 4 { 0 => (0i64, 0.0), 1 => (30, 0.3), 2 => (30, 0.8), _ => (900, 0.1) }
+        var waiting: List<((i32, i32, i32), u16, u16)> = []
+        var next_save: i64 = 0
+        var (odd_since, lost, given_up): (i64, i32, i32) = (0, 0, 0)
+        for step in 0i64..1200 {
+            if r.chance(0.3) {
+                let at = (i32.wrap(r.below(12)), GROUND, i32.wrap(r.below(12)))
+                let had = p.what(at)
+                let was = p.id(had, states)
+                let name = if had == "dirt" { "grass_block" } else { "dirt" }
+                p.put(at, name, false, states)
+                if step < upto and r.chance(share) { lost += 1 } else { waiting.push((at, was, p.id(name, states))) }
+            }
+            if step % 2 == 1 {
+                for (at, was, is) in waiting { p.prints.change(0, at, was, is, p.now, none, none) }
+                waiting.clear()
+                _ = p.prints.explained(none)
+            }
+            if step == next_save {
+                _ = p.save(none, states)
+                next_save += r.range(6, 44)
+            }
+            if not p.prints.overdue(p.now, 0, p.now, none).is_empty() {
+                assert(lost > 0, "{seed}: something's missing, and nothing was lost")
+                given_up += 1
+                p.prints.settled(0, 0, 0, none)
+                assert(p.prints.unexplained(0, 0, 0) == none)
+            }
+            if p.prints.unexplained(0, 0, 0) == none { odd_since = 0 } else if odd_since == 0 { odd_since = p.now }
+            assert(odd_since == 0 or p.now - odd_since <= 90000, "{seed}: after {p.now - odd_since} ms it's still not settled")
+            p.now += 250
+        }
+        assert(lost == 0 or given_up > 0 or p.prints.unexplained(0, 0, 0) == none, "{seed}: {lost} changes were lost, and nobody knows")
+    }
+    if let err(_) = remove_dir_all(dir) {}
+}
+
 // The map stops dead and starts again while the game goes on. What it was told of is in the journals, a few changes at a time, so
 // it doesn't know every moment there was. A chunk that was saved in between is saved again soon, and then it's sure.
 @test

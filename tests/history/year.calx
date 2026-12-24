@@ -6,10 +6,11 @@
 ///     calx run --release tests/history/year.calx -- time SERVER CLIENT.jar WORLD FOLDER PORT THREADS [ROUNDS] [MEMORY]
 ///     calx run --release tests/history/year.calx -- rest SERVER CLIENT.jar WORLD FOLDER PORT THREADS
 ///
-/// WORLD is only read. `make` writes a history in which EACH blocks were dug out and filled again under each of the 36 tiles in
-/// the middle of a region on each of DAYS days, and has the server look at the world once. `time` starts it anew each time, as
-/// nothing is in memory then. `rest` leaves it running and waits for two minutes instead, as anybody can. It wants a machine that
-/// isn't busy.
+/// WORLD is only read. `make` writes two histories, NEW_FOLDER/0 and NEW_FOLDER/1. In each EACH blocks were dug out and filled
+/// again under each of the 36 tiles in the middle of a region on each of DAYS days, in the first under one region and in the
+/// second under the other. Then it has the server look at the world once. So each region is held against itself, once with
+/// digging and once without, and it's not the land that tells them apart. `time` starts the server anew each time, as nothing is
+/// in memory then. `rest` leaves it running and waits for two minutes instead, as anybody can. It wants a machine that isn't busy.
 module tests.history.year
 
 import std.bytes.{put_i32_le, put_i64_le, put_u32_le, u32_le}
@@ -24,10 +25,12 @@ import server.record.{Record, bind_one}
 import server.states.{SOLID, States, load_states}
 import tests.history.town.{Land, REGIONS}
 
-// The region that's dug under, and the one that isn't. No tile of the one is beside any of the other.
-const DUG: (i32, i32) = (0, 0)
-const QUIET: (i32, i32) = (-1, -1)
+// The region that's dug under in the first history, and the one in the second. No tile of the one is beside any of the other.
+const PAIR: [(i32, i32); 2] = [(0, 0), (-1, -1)]
 const DAY: i64 = 86400000
+/// How much later answers may be over digging, in milliseconds. It's the same land by the same clock, so nothing's left but how
+/// well this machine keeps time. When much hidden digging did make answers late it was by a step of 120 at the least.
+const LATER: f64 = 5.0
 
 struct Setup {
     server: String
@@ -45,11 +48,17 @@ fn main() ! Error {
     let n = usize.parse(a[6]) ?? 1
     let more = if a.len() > 7 { usize.parse(a[7]) ?? 0 } else { 0 }
     if a[0] == "make" {
-        try make(s, n, if more == 0 { 350 } else { more })
+        if exists(s.out) { fail "{s.out} is there already; name a new folder, as this never overwrites one" }
+        for (k, dug) in PAIR.enumerate() { try make(s.of(k), dug, n, if more == 0 { 350 } else { more }) }
         return
     }
     let bad = if a[0] == "rest" { try rest(s, n) } else { try measure(s, n, if more == 0 { 5 } else { more }, if a.len() > 8 { a[8].copy() } else { String("192") }) }
     if bad { exit(1) }
+}
+
+impl Setup {
+    // The same for one of the two histories.
+    fn of(self, k: usize) -> Setup { return Setup { server: self.server.copy(), jar: self.jar.copy(), world: self.world.copy(), out: "{self.out}/{k}", port: self.port.copy(), url: self.url.copy() } }
 }
 
 fn body(time: i64, all: List<(i32, i32, i32, u16, u16)>) -> List<u8> {
@@ -76,8 +85,7 @@ fn is_buried(land: mut Land, at: (i32, i32, i32), states: States) -> bool {
     return true
 }
 
-fn make(s: Setup, each: usize, days: usize) ! Error {
-    if exists(s.out) { fail "{s.out} is there already; name a new folder, as this never overwrites one" }
+fn make(s: Setup, dug: (i32, i32), each: usize, days: usize) ! Error {
     try make_dir_all("{s.out}/history")
     let states = Shared(load_states("data/blocks.json")!)
     let begin = (unsafe { Timestamp.now() }.unix_ms / DAY - i64.wrap(days)) * DAY + DAY / 2
@@ -88,11 +96,11 @@ fn make(s: Setup, each: usize, days: usize) ! Error {
     var towers: List<(i32, i32)> = []
     for tz in 1..7 {
         for tx in 1..7 {
-            for region in [DUG, QUIET] { towers.push(((region.0 * 8 + tx) * 64 + 31, (region.1 * 8 + tz) * 64 + 33)) }
+            for region in PAIR { towers.push(((region.0 * 8 + tx) * 64 + 31, (region.1 * 8 + tz) * 64 + 33)) }
             var n: usize = 0
             for _ in 0..each * 20 {
                 if n == each { break }
-                let at = ((DUG.0 * 8 + tx) * 64 + i32.wrap(r.below(64)), -55 + i32.wrap(r.below(50)), (DUG.1 * 8 + tz) * 64 + i32.wrap(r.below(64)))
+                let at = ((dug.0 * 8 + tx) * 64 + i32.wrap(r.below(64)), -55 + i32.wrap(r.below(50)), (dug.1 * 8 + tz) * 64 + i32.wrap(r.below(64)))
                 if not is_buried(mut land, at, states.value) { continue }
                 out.push((at.0, at.1, at.2, land.at(at.0, at.1, at.2), 0))
                 n += 1
@@ -174,31 +182,47 @@ fn asked(kind: usize, region: (i32, i32)) -> (usize, List<(i32, i32)>) {
     }
 }
 
+// Has both histories take this machine for as fast as the first of them found it, or that would be all that's measured.
+fn same_speed(s: Setup) ! Error {
+    let file = "{s.out}/speed"
+    if not exists(file) {
+        var child = try start(s.of(0), "4", "192")
+        unsafe { sleep(3000000000) }
+        try stop(mut child)
+        try write_text(file, (try read_text("{s.out}/0/history/speed")) ?? String("130\n"))
+    }
+    for k in 0..2 { try write_text("{s.out}/{k}/history/speed", (try read_text(file)) ?? String()) }
+}
+
 fn measure(s: Setup, threads: usize, rounds: usize, memory: String) -> bool ! Error {
-    let at = i64.parse((try read_text("{s.out}/at.txt") ?? String()).trim()) ?? 0
+    let at = i64.parse((try read_text("{s.out}/0/at.txt") ?? String()).trim()) ?? 0
     println("{threads} threads, {memory} MB. In milliseconds, over digging and over none, and right after that for a tile that never changed:")
     var bad = false
     for (kind, name) in KINDS.enumerate() {
-        var times: List<List<f64>> = [[], []]
-        var after: List<List<f64>> = [[], []]
-        for k in 0..rounds * 2 {
-            let which = k % 2
-            var child = try start(s, "{threads}", memory)
-            var wrong = String()
-            match once(s, kind, if which == 0 { DUG } else { QUIET }, at) {
-                ok((ms, calm)) => {
-                    times[which].push(ms)
-                    after[which].push(calm)
-                },
-                err(e) => wrong = "{e}",
+        for (which, region) in PAIR.enumerate() {
+            // Of the one region, with digging under it and without.
+            var times: List<List<f64>> = [[], []]
+            var after: List<List<f64>> = [[], []]
+            for k in 0..rounds * 2 {
+                let history = (which + k) % 2
+                try same_speed(s)
+                var child = try start(s.of(history), "{threads}", memory)
+                var wrong = String()
+                match once(s, kind, region, at) {
+                    ok((ms, calm)) => {
+                        times[k % 2].push(ms)
+                        after[k % 2].push(calm)
+                    },
+                    err(e) => wrong = "{e}",
+                }
+                try stop(mut child)
+                if not wrong.is_empty() { fail "{wrong}" }
             }
-            try stop(mut child)
-            if not wrong.is_empty() { fail "{wrong}" }
+            // Later over digging more often than not, by more than chance makes of it.
+            let tells = middle(times[0]) > middle(times[1]) + LATER
+            bad = bad or tells
+            println("  {if tells { "PROBLEM: " } else { "" }}{name} of region {region.0} {region.1}: {times[0].map(|m| "{m:.1}").join(" ")} | {times[1].map(|m| "{m:.1}").join(" ")}    after it {after[0].map(|m| "{m:.0}").join(" ")} | {after[1].map(|m| "{m:.0}").join(" ")}")
         }
-        // Later over digging more often than not, by more than chance makes of it.
-        let tells = middle(times[0]) > middle(times[1]) + 50.0
-        bad = bad or tells
-        println("  {if tells { "PROBLEM: " } else { "" }}{name}: {times[0].map(|m| "{m:.0}").join(" ")} | {times[1].map(|m| "{m:.0}").join(" ")}    after it {after[0].map(|m| "{m:.0}").join(" ")} | {after[1].map(|m| "{m:.0}").join(" ")}")
     }
     return bad
 }
@@ -224,23 +248,45 @@ fn middle(all: List<f64>) -> f64 {
 // The same on one server that goes on running. What was asked for a moment ago is still in memory, so then both take as long. After
 // two minutes in which nobody asks for any of the past it isn't.
 fn rest(s: Setup, threads: usize) -> bool ! Error {
-    let at = i64.parse((try read_text("{s.out}/at.txt") ?? String()).trim()) ?? 0
-    var child = try start(s, "{threads}", "192")
-    var wrong = String()
-    var times: List<f64> = []
-    for r in [DUG, QUIET] { if let err(e) = list(s, 0, tiles(r), none) { wrong = "{e}" } }
-    // Another minute each time, so that none of it is an answer that was kept.
-    for k in 0i64..6 {
-        if k == 4 { unsafe { sleep(126000000000) } }
-        match list(s, 0, tiles(if k % 2 == 0 { DUG } else { QUIET }), some(at + k * 60000)) {
-            ok((ms, _)) => times.push(ms),
-            err(e) => wrong = "{e}",
-        }
-        unsafe { sleep(1000000000) }
+    let at = i64.parse((try read_text("{s.out}/0/at.txt") ?? String()).trim()) ?? 0
+    try same_speed(s)
+    // Both at once, as all they do for most of the time is wait. They're never asked at the same time.
+    let port = i32.parse(s.port) ?? 0
+    var both: List<Setup> = []
+    var running: List<Child> = []
+    for k in 0usize..2 {
+        var one = s.of(k)
+        one.port = "{port + i32.wrap(k)}"
+        one.url = "http://127.0.0.1:{one.port}"
+        running.push(try start(one, "{threads}", "192"))
+        both.push(one)
     }
-    try stop(mut child)
+    var wrong = String()
+    // For each history and each region: at first, right after, and once nobody has asked for two minutes.
+    var times: List<List<f64>> = [[], [], [], []]
+    for one in both { for r in PAIR { if let err(e) = list(one, 0, tiles(r), none) { wrong = "{e}" } } }
+    for turn in 0i64..3 {
+        if turn == 2 { unsafe { sleep(126000000000) } }
+        for (h, one) in both.enumerate() {
+            for (k, r) in PAIR.enumerate() {
+                // Another minute each time, so that none of it is an answer that was kept.
+                match list(one, 0, tiles(r), some(at + (turn * 4 + i64.wrap(h * 2 + k)) * 60000)) {
+                    ok((ms, _)) => times[h * 2 + k].push(ms),
+                    err(e) => wrong = "{e}",
+                }
+                unsafe { sleep(1000000000) }
+            }
+        }
+    }
+    for child in mut running { try stop(mut child) }
     if not wrong.is_empty() { fail "{wrong}" }
-    let tells = times[4] > times[5] + 50.0
-    println("{threads} threads. 36 near tiles, over digging and over none: at first {times[0]:.0} | {times[1]:.0} ms, right after {times[2]:.0} | {times[3]:.0}, and {if tells { "PROBLEM: " } else { "" }}once nobody has asked for two minutes {times[4]:.0} | {times[5]:.0}")
-    return tells
+    var bad = false
+    println("{threads} threads. 36 near tiles, over digging and over none, in milliseconds:")
+    for (k, r) in PAIR.enumerate() {
+        let (dug, quiet) = (times[k * 2 + k].copy(), times[(1 - k) * 2 + k].copy())
+        let tells = dug[2] > quiet[2] + LATER
+        bad = bad or tells
+        println("  {if tells { "PROBLEM: " } else { "" }}region {r.0} {r.1}: at first {dug[0]:.1} | {quiet[0]:.1}, right after {dug[1]:.1} | {quiet[1]:.1}, and once nobody has asked for two minutes {dug[2]:.1} | {quiet[2]:.1}")
+    }
+    return bad
 }
