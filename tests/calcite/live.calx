@@ -1280,7 +1280,7 @@ fn roofs(a: List<String>) ! Error {
         try g.console("{roof} minecraft:air")
         let took = visitor.until("Ann", true, 10000)
         c.is("  until the roof is gone", took != none)
-        c.is("  and she was there for staff all along", trusted.find("Ann") != none and not trusted.all.any(|t| not t.contains("Ann") and t != trusted.all[0]))
+        c.is("  and she was there for staff all along", trusted.find("Ann") != none and not trusted.all.any(|t| not t.contains("Ann") and t != trusted.all[0]), trusted.all.join(" | "))
         println("        after {took ?? 0} ms")
     }
     let its_log = log_of(path.join(g.folder, "plugins/sunstone/log.txt"))
