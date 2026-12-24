@@ -1,0 +1,140 @@
+# The packed plugin on a real Calcite server with bots, on Linux and Windows: each part of tests/calcite/live.calx.
+# The servers are only for these tests, on the machine's own address, and are gone when a job ends.
+name: Real game
+
+on:
+  push:
+    branches: [linux-windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: real-game-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CXX: clang++
+  CALX_LTO: "0"
+  CALX_CACHE_MB: "1024"
+  CALX_RELEASE: v0.1.0-nightly.202612221955
+  # Calcite with web pages for plugins, which no release has yet.
+  CALCITE: 6749b9296d8f34399d83291f2fd5d5637dbf548e
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kit:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ellipog/calcite
+          ref: ${{ env.CALCITE }}
+          path: calcite
+      - uses: ./calcite/.github/actions/setup-calx
+        with:
+          release: ${{ env.CALX_RELEASE }}
+          toolchain: "true"
+          calcite_dir: calcite
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - name: Keep Calcite's program between runs
+        id: kept
+        uses: actions/cache@v4
+        with:
+          path: kept
+          key: calcite-${{ runner.os }}-${{ env.CALCITE }}-${{ env.CALX_RELEASE }}-${{ hashFiles('tests/calcite/bots.calx') }}
+      - name: Build Calcite and the bots
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p kept
+          cp tests/calcite/bots.calx calcite/src/rig/mapbots.calx
+          cd calcite
+          calx build --release src/calcite.calx -o ../kept/calcite.exe
+          calx build --release src/rig/mapbots.calx -o ../kept/bots.exe
+      - name: Build the plugin and the tests
+        run: |
+          set -euo pipefail
+          mkdir -p kit
+          cp kept/calcite.exe kept/bots.exe kit/
+          calx run --release tools/pack.calx -- calcite/plugins/sdk out
+          cp out/sunstone.calcite kit/
+          calx build --release tests/calcite/live.calx -o kit/live.exe
+          calx build --release tests/calcite/recorder.calx -o kit/recorder.exe
+          # The plugin that hides somebody, packed by Calcite itself.
+          if [ "$RUNNER_OS" = Windows ]; then lib=windows-x64.dll; else lib=linux-x64.so; fi
+          mkdir -p vanish/src vanish/package/native
+          cp tests/calcite/vanish/vanish.calx vanish/src/
+          cp tests/calcite/vanish/plugin.toml vanish/package/
+          printf '[package]\nname = "vanish"\nversion = "0.1.0"\nallow_unsafe_modules = ["calcite.abi"]\n\n[dependencies]\ncalcite = { path = "../../calcite/plugins/sdk" }\n' > vanish/src/calx.toml
+          (cd vanish/src && calx build --plugin --release vanish.calx -o "../package/native/$lib")
+          kit/calcite.exe --pack-plugin vanish/package
+          cp vanish/package.calcite kit/vanish.calcite
+      - name: Make a world
+        run: |
+          set -euo pipefail
+          calx run --release tests/calcite/base.calx -- kit/calcite.exe kit/base 25600 agree
+          tar -czf kit.tgz kit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit-${{ runner.os }}
+          path: kit.tgz
+          retention-days: 2
+
+  part:
+    name: ${{ matrix.parts }} (${{ matrix.os }})
+    needs: kit
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        parts: [players, restarts pause, map hello burst, roofs, textures empty, page, history, asleep]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: kit-${{ runner.os }}
+      - name: Fetch the game's own pictures from Mojang
+        run: |
+          set -euo pipefail
+          tar -xzf kit.tgz
+          list=$(curl -fsS --retry 3 https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | jq -r '.versions[] | select(.id == "26.4.1") | .url')
+          about=$(curl -fsS --retry 3 "$list" | jq -r '.downloads.client | .url + " " + .sha1' | tr -d '\r')
+          curl -fsS --retry 3 -o client.jar "${about% *}"
+          echo "${about#* }  client.jar" | sha1sum -c -
+      - name: Play
+        env:
+          PARTS: ${{ matrix.parts }}
+        run: |
+          set -u
+          bad=""
+          port=25610
+          for part in $PARTS; do
+            echo "== $part"
+            kit/live.exe "$part" kit/calcite.exe kit/bots.exe kit/sunstone.calcite client.jar kit/base "run-$part" $port kit/vanish.calcite kit/recorder.exe || bad="$bad $part"
+            port=$((port + 1))
+          done
+          if [ -n "$bad" ]; then echo "::error::Failed:$bad"; exit 1; fi
+      - name: What the server and the map said
+        if: failure()
+        run: |
+          for d in run-*; do
+            for f in "$d/run.log" "$d/bots.log" "$d/plugins/sunstone/log.txt"; do
+              if [ -f "$f" ]; then echo "== $f"; tail -60 "$f" | cut -c1-400; fi
+            done
+          done

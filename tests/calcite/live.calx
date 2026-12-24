@@ -27,7 +27,7 @@
 // src/rig/mapbots.calx there and run `calx build --release src/rig/mapbots.calx -o BOTS`. VANISH.calcite is
 // tests/calcite/vanish packed, for the part that needs it. BASE is a server's folder with a world, its settings and an
 // accepted EULA, which is copied and never changed. The world has to be made around its spawn, 12 chunks each way.
-import std.env.{args}
+import std.env.{args, os}
 import std.fs.{absolute, copy, copy_dir_all, exists, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, write, write_text}
 import std.http.{Header, Response, request}
 import std.http.sse.{EventSource, connect}
@@ -614,7 +614,7 @@ fn burst(a: List<String>) ! Error {
     let (x, z) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
     // The recorder takes the place of the map's server.
     let folder = path.join(g.folder, "plugins/sunstone")
-    for name in try list(folder) { if name.starts_with("app-") { try copy(try absolute(a[9]), path.join(folder, "{name}/sunstone")) } }
+    for name in try list(folder) { if name.starts_with("app-") { try copy(try absolute(a[9]), path.join(folder, "{name}/sunstone{if os() == "windows" { ".exe" } else { "" }}")) } }
     let (pid, _) = g.run_json()
     try attach(u32.wrap(pid))!.kill()
     c.is("the recorder is started", waits_for(|| g.run_json().0 != pid and g.run_json().0 != 0, 15000))
@@ -763,7 +763,7 @@ fn hello(a: List<String>) ! Error {
 // Puts the recorder in the place of the map's server.
 fn record(g: Game, a: List<String>) ! Error {
     let folder = path.join(g.folder, "plugins/sunstone")
-    for name in try list(folder) { if name.starts_with("app-") { try copy(try absolute(a[9]), path.join(folder, "{name}/sunstone")) } }
+    for name in try list(folder) { if name.starts_with("app-") { try copy(try absolute(a[9]), path.join(folder, "{name}/sunstone{if os() == "windows" { ".exe" } else { "" }}")) } }
     let (pid, _) = g.run_json()
     try attach(u32.wrap(pid))!.kill()
     if not waits_for(|| hellos(g) > 0, 20000) { fail "the recorder heard no hello" }

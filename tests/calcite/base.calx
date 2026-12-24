@@ -1,0 +1,69 @@
+// Makes the BASE folder for live.calx: a server's folder with a world that's made around its spawn, 12 chunks each way.
+//
+//     calx run --release tests/calcite/base.calx -- CALCITE NEW_FOLDER PORT agree
+//
+// `agree` says that you agree to Minecraft's EULA (https://aka.ms/MinecraftEULA), as no server starts without that. Don't
+// put this server on the internet: anyone could join by any name.
+import std.env.{args}
+import std.fs.{absolute, exists, make_dir_all, read, read_text, write_text}
+import std.path
+import std.process.{Command, Stdio}
+import std.thread
+import std.time.{Instant}
+
+const SETTINGS: str = "difficulty=peaceful\nlevel-seed=sunstone\nmotd=Sunstone test\nonline-mode=false\npause-when-empty-seconds=60\nserver-ip=127.0.0.1\nsimulation-distance=4\nspawn-protection=0\nview-distance=4\n"
+/// How many chunks each way.
+const FAR: i32 = 12
+
+fn wait(ms: u64) { unsafe { thread.sleep(ms * 1000000) } }
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 4 or a[3] != "agree" { fail "it takes CALCITE NEW_FOLDER PORT agree, and `agree` is to Minecraft's EULA" }
+    let folder = try absolute(a[1])
+    if exists(folder) { fail "{folder} is there already; name a new folder" }
+    try make_dir_all(folder)
+    try write_text(path.join(folder, "eula.txt"), "eula=true\n")
+    try write_text(path.join(folder, "calcite.properties"), "heartbeat=false\nauto-update=off\nprofile-upload=false\n")
+    try write_text(path.join(folder, "server.properties"), "{SETTINGS}server-port={a[2]}\n")
+    let log = path.join(folder, "run.log")
+    var server = try Command.new(try absolute(a[0])).arg("--nogui").dir(folder.copy()).stdin(Stdio.Pipe).stdout(Stdio.File(log.copy())).stderr(Stdio.Stdout).ends_with_this().spawn()
+    let begun = unsafe { Instant.now() }
+    while not ((try read_text(log)) ?? String()).contains("Done (") {
+        if unsafe { Instant.now() }.secs_since(begun) > 120.0 { fail "the server didn't start: {(try read_text(log)) ?? String()}" }
+        wait(200)
+    }
+    // No more than 256 chunks can be named at once.
+    let b = FAR * 16
+    for (x, z) in [(-b, -b), (0, -b), (-b, 0), (0, 0)] { try server.write_text("forceload add {x} {z} {x + b - 1} {z + b - 1}\n") }
+    var made: usize = 0
+    while made < usize.wrap(4 * FAR * FAR) {
+        if unsafe { Instant.now() }.secs_since(begun) > 600.0 { fail "only {made} chunks were made in ten minutes" }
+        wait(3000)
+        try server.write_text("save-all flush\n")
+        wait(2000)
+        made = chunks_in(folder)
+    }
+    // A chunk may be saved before it's done, so they're all given a moment more.
+    wait(8000)
+    try server.write_text("forceload remove all\nsave-all flush\nstop\n")
+    _ = server.wait()
+    println("{chunks_in(folder)} chunks after {unsafe { Instant.now() }.secs_since(begun):.0} s, in {folder}")
+}
+
+// How many of the chunks wanted are in the region files.
+fn chunks_in(folder: String) -> usize {
+    var n: usize = 0
+    for (rx, rz) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+        let ok(bytes) = read(path.join(folder, "world/dimensions/minecraft/overworld/region/r.{rx}.{rz}.mca")) else continue
+        if bytes.len() < 4096 { continue }
+        for z in rz * 32..rz * 32 + 32 {
+            for x in rx * 32..rx * 32 + 32 {
+                if x < -FAR or x >= FAR or z < -FAR or z >= FAR { continue }
+                let at = usize.wrap((x & 31) + (z & 31) * 32) * 4
+                if bytes[at] != 0 or bytes[at + 1] != 0 or bytes[at + 2] != 0 { n += 1 }
+            }
+        }
+    }
+    return n
+}
