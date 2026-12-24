@@ -18,7 +18,8 @@ env:
   CXX: clang++
   CALX_LTO: "0"
   CALX_CACHE_MB: "1024"
-  CALX_RELEASE: v0.1.0-nightly.202612221955
+  CALX_RELEASE: v0.1.0-nightly.202612240800
+  CALX_NO_INCR: "1"
   # Calcite with web pages for plugins, which no release has yet.
   CALCITE: 6749b9296d8f34399d83291f2fd5d5637dbf548e
 
