@@ -39,7 +39,7 @@ fn chrome() -> String {
 impl Browser {
     pub fn start(folder: String, port: String) -> Browser ! Error {
         let begun = unsafe { Instant.now() }
-        let options: List<String> = ["--headless=new", "--remote-debugging-port={port}", "--user-data-dir={folder}", "--no-first-run", "--mute-audio", "--use-angle={if os() == "macos" { "metal" } else { "default" }}", "about:blank"]
+        let options: List<String> = ["--headless=new", "--remote-debugging-port={port}", "--user-data-dir={folder}", "--no-first-run", "--mute-audio", "--use-angle={if os() == "macos" { "metal" } else { "default" }}", "--enable-unsafe-swiftshader", "about:blank"]
         let child = try Command.new(chrome()).args(options).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).own_group().ends_with_this().spawn()
         for _ in 0..300 {
             unsafe { thread.sleep(100000000) }
