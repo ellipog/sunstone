@@ -5,9 +5,9 @@
 /// remembered is in records the game keeps, and whatever could take long happens in the map's server.
 import calcite.abi
 import calcite.{AbiError, AsyncOp, CALL_KIND_ASYNC, CAP_ACTION_AUDIT, CAP_NET_HTTP, CAP_WEB, FEATURE_WEB, GAME_MODE_SPECTATOR, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Player, RegionCtx, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Uuid, World}
-import calcite.attrs.{Access, Owner, every, export_fn, export_service, io, nbt, on, permission, plugin, save, service_fn, session}
-import calcite.kit.{CommandInput, Event, IoResult, Part, PartTargets, Text, TickCtx, command_spec, from_bytes, is_command, log, reply, result, tell, to_bytes, u64_le}
-import near.{Spot, around}
+import calcite.attrs.{Access, Owner, Priority, every, export_fn, export_service, io, message, nbt, on, permission, plugin, save, service_fn, session}
+import calcite.kit.{CommandInput, Delivery, Event, IoResult, Part, PartTargets, Text, TickCtx, To, command_spec, from_bytes, is_command, log, reply, result, tell, to_bytes, u64_le}
+import near.{Spot, around, papers}
 import care.{PAUSES, STEADY, Stopwatch, end, has_world, is_alive, key, last_words, let_go, now_ms, own_pid, running, settings, start, starting, world_folder}
 import std.bytes.{base64_url, from_base64, i32_le, i64_le, put_u16_be, put_u32_be, put_u32_le, put_u64_le}
 import std.crypto.{random_bytes}
@@ -35,8 +35,12 @@ const REFUSALS: i32 = 8
 const PATIENCE: i64 = 10000
 /// How long a link that's on its way may put off the end of its player's sessions, in milliseconds.
 const COMING: i64 = 2000
-/// How old what's known of someone may be, in beats. Past that they aren't told of.
+/// How old what's known of someone may be, in beats and in milliseconds. Past that they aren't told of.
 const STALE: i64 = 12
+/// How many times in a row it may be stopped while looking round players, and for how many beats it leaves that after them.
+const TRIES: i64 = 3
+const RESTS: i64 = 1300
+const OLD: i64 = 1500
 /// How often a player's skin is looked at again, in beats.
 const SKIN: i64 = 600
 /// How many changes are read at a time at most, how many go in one body, and for how long a tick may be spent on passing
@@ -66,7 +70,9 @@ pub struct Sunstone {
     sure: Sure
     arrive: Arrive
     beat: Beat
-    look_round: LookRound
+    round: Round
+    turn: Turn
+    begin_near: BeginNear
     look_near: LookNear
     told_near: ToldNear
     swung: Swung
@@ -92,7 +98,7 @@ pub struct UseMap {}
 
 // What's remembered.
 
-/// The number of the beat, apart from the rest as every region reads it each tick.
+/// The number of the beat, apart from the rest as every region reads it four times a second.
 @session(per: Owner.Global)
 pub struct Beats {
     pub n: i64 = 0
@@ -124,6 +130,8 @@ pub struct Watched {
     /// this one has had all there was to tell since it said hello.
     pub heard: i64 = 0
     pub fresh: bool = false
+    /// The last beat in which all that had changed until then was read, and is on its way at least.
+    pub whole: i64 = 0
     /// How many went without an answer and can't be read again, and the number of the change after them. The map's server may
     /// have them all the same, so it's asked. And whether that's what is on its way.
     pub unsure: i64 = 0
@@ -155,6 +163,8 @@ pub struct State {
     pub told: i64 = 0
     pub told_at: i64 = 0
     pub last_on: i64 = 0
+    /// A player from each region that players are in.
+    pub asks: List<i64> = []
     /// The word that someone's sessions have to end, while it's on its way.
     pub owing: i64 = 0
     pub worlds: List<Watched> = []
@@ -173,6 +183,8 @@ pub struct Owed {
 @session(per: Owner.Player)
 pub struct Look {
     pub n: i64 = 0
+    /// The same as a time. While the game is behind it calls no plugin, and then it can be long ago after a single beat.
+    pub at: i64 = 0
     pub since: i64 = 0
     pub world: i64 = 0
     pub x: f64 = 0.0
@@ -182,9 +194,11 @@ pub struct Look {
     pub pitch: f64 = 0.0
     pub flags: i32 = 0
     pub health: f64 = 20.0
-    /// When they died, if they have, and how often they've swung an arm while the map was looked at.
+    /// When they died, if they have, and how often they've swung an arm since they came on.
     pub died: i64 = 0
     pub swings: i64 = 0
+    /// Which player their region was asked for as it saw them.
+    pub by: i64 = 0
 }
 
 /// Whose surroundings the map wants to be told of, which is nobody's while nobody looks at any, and which entities there it
@@ -195,6 +209,26 @@ pub struct Near {
     pub port: i32 = 0
     pub uuids: List<String> = []
     pub wants: List<i64> = []
+}
+
+/// Asks the region that has a player to look at all who are in it. A message gets there as the tick begins. `tick_end` comes
+/// after all the mobs, and the game leaves that out as soon as those take longer than half a tick: then nobody would be on the
+/// map.
+@message(region: "look_round")
+pub struct Round {
+    pub player: i64
+}
+
+/// How far a region has come with what the map wants to know of what's round its players. The first of them has it.
+@session(per: Owner.Player)
+pub struct Turn {
+    /// The beat of the last look round them, and that of the map's last word of which entities to describe that has been seen to.
+    pub looked: i64 = 0
+    pub told: i64 = 0
+    /// How many times in a row that was begun and not finished, and until which beat it isn't begun any more. The game stops a
+    /// plugin that takes too long, and turns it off after five times in a minute, and the whole map with it.
+    pub tries: i64 = 0
+    pub rests: i64 = 0
 }
 
 @session(per: Owner.Player)
@@ -298,11 +332,13 @@ pub fn beat(ctx: GlobalCtx) ! AbiError {
     if s.port != 0 {
         if let err(e) = hear(ctx, mut s, mut mail, b.n) { tell_once(ctx, mut s, "The map's server can't be heard: {e.name()}.") }
         if s.greeted {
-            // Someone may have built a roof while there was no map, so those changes go first.
-            if b.n % TELL == 2 and s.worlds.all(|w| w.fresh) { if let err(e) = tell_players(ctx, mut s, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the players: {e.name()}.") } }
+            // Someone may have built a roof over themselves, so what has changed goes first, all of it up to now. If not all could be
+            // read, the map is told so, and leaves everybody in that dimension where they were.
             if let err(e) = pass_on(ctx, mut s, mut mail, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the blocks that change: {e.name()}.") }
+            if b.n % TELL == 2 { if let err(e) = tell_players(ctx, mut s, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the players: {e.name()}.") } }
         }
     }
+    if b.n % TELL == 1 { if let err(e) = ask_round(ctx, s) { tell_once(ctx, mut s, "The players can't be looked at: {e.name()}.") } }
     if mail.all.len() != letters { try mail.put(ctx) }
     try s.put(ctx)
 }
@@ -586,7 +622,7 @@ fn put_off(s: mut State, now: i64) {
 fn note_near(ctx: GlobalCtx, port: i32, said: Json, n: i64) ! AbiError {
     let (near, wants) = (said.get("near") ?? Json.Null, said.get("wants") ?? Json.Null)
     if near.len() == 0 {
-        if not (try Near.of(ctx)).uuids.is_empty() { try Near.clear(ctx) }
+        if not (try Near.of(ctx)).uuids.is_empty() { try (Near { n: n }).put(ctx) }
         return
     }
     var all = Near { n: n, port: port }
@@ -595,14 +631,74 @@ fn note_near(ctx: GlobalCtx, port: i32, said: Json, n: i64) ! AbiError {
     try all.put(ctx)
 }
 
-/// Tells the map what's round the players it asked about, right after `look_round` has seen where they are. It's apart from
-/// that, so that if this ever takes too long, the players are still where they are.
+// Asks each region to look at its players. All that a region has are seen to by one of them: whoever it was the last time, and
+// those nobody has seen since are asked for themselves.
+fn ask_round(ctx: GlobalCtx, s: State) ! AbiError {
+    let here = (try ctx.server_players()).map(|p| i64.wrap(p.player))
+    if here.is_empty() { return }
+    var asked = s.asks.filter(|p| here.contains(p))
+    if asked.is_empty() { asked.push(here[0]) }
+    for raw in asked {
+        // Someone who has just left can't be asked any more, and that's nobody's loss.
+        let round = Round { player: raw }
+        if let err(_) = round.send(ctx, To.Player(Player { raw: u64.wrap(raw) }), Delivery()) {}
+    }
+}
+
+// What's to be done for the map in this region in this tick: who has the region's `Turn`, and whether it's looking round the
+// players, once in a round, or else describing what the map has asked for since. Never both in one tick: how long looking took is
+// nothing that may show in when a mob is described.
+fn due_near(ctx: RegionCtx, near: Near, n: i64) -> (Player, Turn, bool)? ! AbiError {
+    if near.uuids.is_empty() or n - near.n > STALE { return none }
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        let ok(_) = ctx.player_location(p) else continue
+        let turn = try Turn.of(ctx, p)
+        if n < turn.rests { return none }
+        if turn.looked < n - (n - 1) % TELL { return some((p, turn, true)) }
+        return if near.n > turn.told and not near.wants.is_empty() { some((p, turn, false)) } else { none }
+    }
+    return none
+}
+
+/// Notes that what's next is begun. It's apart, since nothing is kept of a call that's stopped.
+@on("tick_end", priority: Priority.Early)
+pub fn begin_near(ctx: RegionCtx, _e: Event) ! AbiError {
+    let n = (try Beats.of(ctx)).n
+    let (p, had, _) = (try due_near(ctx, try Near.of(ctx), n)) else return
+    var turn = had
+    if turn.tries >= TRIES {
+        turn.tries = 0
+        turn.rests = n + RESTS
+    } else { turn.tries += 1 }
+    try turn.put(ctx, p)
+}
+
+/// Tells the map what's round the players it asked about, or more of the entities it asked about. That's after the mobs have had
+/// their turn: the game has just been through all of them then, and reading them costs a tenth of what it does as a tick begins.
+/// If they took more than half of the tick it isn't called at all. Then the next tick will do, and if none does, the mobs on the
+/// map stand still: a server that has so much to do has nothing to spare for that.
 @on("tick_end")
 pub fn look_near(ctx: RegionCtx, _e: Event) ! AbiError {
     let n = (try Beats.of(ctx)).n
-    if n % TELL != 1 { return }
     let near = try Near.of(ctx)
-    if near.uuids.is_empty() or n - near.n > STALE { return }
+    let (first, had, is_look) = (try due_near(ctx, near, n)) else return
+    var turn = had
+    turn.tries = 0
+    if is_look {
+        try look_round_them(ctx, near, n)
+        turn.looked = n
+    } else {
+        turn.told = near.n
+        if let ok(at) = ctx.player_location(first) {
+            let name = try ctx.world_name(World { raw: at.world })
+            for body in papers(ctx, name, now_ms(), near.wants) { _ = try post(ctx, near.port, "near", "application/octet-stream", body, ToldNear.callback()) }
+        }
+    }
+    try turn.put(ctx, first)
+}
+
+fn look_round_them(ctx: RegionCtx, near: Near, n: i64) ! AbiError {
     let round = n / TELL
     var spots: List<Spot> = []
     for (i, info) in (try ctx.server_players()).enumerate() {
@@ -620,7 +716,7 @@ pub fn look_near(ctx: RegionCtx, _e: Event) ! AbiError {
     while not turned.is_empty() {
         let world = turned[0].world
         let ok(name) = ctx.world_name(World { raw: world }) else return
-        _ = try post(ctx, near.port, "near", "application/octet-stream", around(ctx, name, now_ms(), turned.filter(|s| s.world == world), near.wants), ToldNear.callback())
+        for body in around(ctx, name, now_ms(), turned.filter(|s| s.world == world)) { _ = try post(ctx, near.port, "near", "application/octet-stream", body, ToldNear.callback()) }
         turned.retain(|s| s.world != world)
     }
 }
@@ -629,11 +725,10 @@ pub fn look_near(ctx: RegionCtx, _e: Event) ! AbiError {
 @io
 pub fn told_near(_ctx: RegionCtx, _r: IoResult) ! AbiError {}
 
-/// Counts how often someone has swung an arm, while there's anybody who could see it.
+/// Counts how often someone has swung an arm, whether or not anybody looks: a count that stood still would say that nobody does.
 @on("player_swing")
 pub fn swung(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
-    if (try Near.of(ctx)).uuids.is_empty() { return }
     var look = try Look.of(ctx, p)
     look.swings += 1
     try look.put(ctx, p)
@@ -641,10 +736,10 @@ pub fn swung(ctx: RegionCtx, e: Event) ! AbiError {
 
 /// Notes what each region sees of the players in it: only it can tell who sneaks or can't be seen, and which way
 /// they look.
-@on("tick_end")
-pub fn look_round(ctx: RegionCtx, _e: Event) ! AbiError {
+pub fn look_round(ctx: RegionCtx, m: Round) ! AbiError {
     let n = (try Beats.of(ctx)).n
-    if n % TELL != 1 { return }
+    // It has been done for someone else who's here.
+    if (try Look.of(ctx, Player { raw: u64.wrap(m.player) })).n == n { return }
     for info in try ctx.server_players() {
         let p = Player { raw: info.player }
         // One in another region is that one's to look at, and one who's dead or on the way isn't anywhere.
@@ -665,6 +760,8 @@ pub fn look_round(ctx: RegionCtx, _e: Event) ! AbiError {
         look.health = f64(e.health)
         if look.since == 0 { look.since = n }
         look.n = n
+        look.at = now_ms()
+        look.by = m.player
         look.world = i64.wrap(at.world)
         look.x = at.x
         look.y = at.y
@@ -690,11 +787,15 @@ fn tell_players(ctx: GlobalCtx, s: mut State, n: i64, now: i64) ! AbiError {
     if s.told != 0 and now - s.told_at < 2000 { return }
     var out: List<String> = []
     var names = Map<u64, String>()
+    s.asks.clear()
     for info in all {
         let p = Player { raw: info.player }
         let look = try Look.of(ctx, p)
+        // A round can come a tick late, so it's only after two of them that they aren't in the same region any more.
+        let one = if look.by != 0 and look.n >= n - 1 - TELL { look.by } else { i64.wrap(info.player) }
+        if not s.asks.contains(one) { s.asks.push(one) }
         // Without a fresh look nobody knows whether they're hiding, so they're left out.
-        if look.since == 0 or n - look.n > STALE or n - look.since < NEW or look.world != i64.wrap(info.world) { continue }
+        if look.since == 0 or n - look.n > STALE or now - look.at > OLD or n - look.since < NEW or look.world != i64.wrap(info.world) { continue }
         if not names.contains(info.world) {
             let ok(name) = ctx.world_name(World { raw: info.world }) else continue
             names.insert(info.world, name)
@@ -709,8 +810,14 @@ fn tell_players(ctx: GlobalCtx, s: mut State, n: i64, now: i64) ! AbiError {
         let yaw = look.yaw
         out.push("\{\"uuid\":\"{dashed(Uuid { most: info.uuid_most, least: info.uuid_least })}\",\"name\":{quoted(name)},\"dimension\":{quoted(names[info.world])},\"at\":[{look.x:.3},{look.y:.3},{look.z:.3}],\"turn\":{yaw:.1},\"head\":{yaw:.1},\"tilt\":{look.pitch:.1},\"skin\":{quoted(try skin_of(ctx, p, n))},\"pose\":\"{if look.flags & SNEAKS != 0 { "crouching" } else { "standing" }}\",\"health\":{look.health:.1},\"dying\":{look.died != 0},\"swings\":{look.swings},\"hidden\":[{why.join(",")}]\}")
     }
+    // Which changes have to be in before anybody's place is gone by, and in which dimensions there are more of them that haven't
+    // been passed on.
+    var (after, unsure) = (List<String>(), List<String>())
+    for w in s.worlds { if w.whole != n { unsure.push(quoted(w.name)) } else if w.op != 0 { after.push("{quoted(w.name)}:\{\"log\":{w.world},\"to\":{w.then}\}") } }
+    // One that's new may not be watched yet.
+    if not s.worlds.is_empty() { for (_, name) in names { if not s.worlds.any(|w| w.name == name) { unsure.push(quoted(name)) } } }
     s.told_at = now
-    s.told = i64.wrap((try post_json(ctx, s.port, "players", "\{\"at\":{now},\"players\":[{out.join(",")}]\}", DELIVERED)).raw)
+    s.told = i64.wrap((try post_json(ctx, s.port, "players", "\{\"at\":{now},\"after\":\{{after.join(",")}\},\"unsure\":[{unsure.join(",")}],\"players\":[{out.join(",")}]\}", DELIVERED)).raw)
 }
 
 /// A player's skin as `wide/HASH` or `slim/HASH`, or nothing for one who has none of their own.
@@ -823,8 +930,8 @@ fn pass_on(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64, now: i64) ! Abi
             }
         }
         // A few times a second is often enough, unless many are waiting.
-        if w.op == 0 and now >= w.wait and (w.more or w.lost > 0 or w.unsure > 0 or not w.fresh or n % TELL == 3) and begun.gone() < READING {
-            if let err(e) = send_changes(ctx, s.port, s.started, mut w, now, begun) {
+        if w.op == 0 and now >= w.wait and (w.more or w.lost > 0 or w.unsure > 0 or not w.fresh or n % TELL == 2) and begun.gone() < READING {
+            if let err(e) = send_changes(ctx, s.port, s.started, mut w, n, now, begun) {
                 // A dimension that isn't loaded any more is watched anew if it comes back.
                 if e.code == STATUS_NOT_FOUND or e.code == STATUS_STALE_HANDLE {
                     w.world = 0
@@ -841,7 +948,7 @@ fn pass_on(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64, now: i64) ! Abi
     s.worlds.retain(|w| w.world != 0)
 }
 
-fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, now: i64, begun: Stopwatch) ! AbiError {
+fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, n: i64, now: i64, begun: Stopwatch) ! AbiError {
     let name = w.name.to_bytes()
     let kind = "application/octet-stream"
     if w.unsure > 0 or w.lost > 0 {
@@ -872,7 +979,10 @@ fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, now: i64, b
     loop {
         let turn = Stopwatch.start()
         let p = try ctx.world_changes_read(World { raw: u64.wrap(w.world) }, at, w.page)
-        if p.len() < 40 { break }
+        if p.len() < 40 {
+            waiting = 1
+            break
+        }
         // The page starts with where to go on from, its first change's number, how many were dropped before that, and
         // how many are waiting after it. Then come its changes, 56 bytes each.
         let (next, start_at, count) = (i64_le(p, 0), i64_le(p, 8), usize.wrap(i32_le(p, 32)))
@@ -911,6 +1021,7 @@ fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, now: i64, b
         if waiting == 0 or not w.sure or changes.len() / 20 + usize.wrap(PAGE) > MOST or begun.gone() / pages * (pages + 1) * 3 / 2 > READING { break }
     }
     w.more = waiting > 0
+    if not w.more and w.lost == 0 { w.whole = n }
     if changes.is_empty() {
         w.from = at
         if not w.more and w.lost == 0 and w.unsure == 0 { w.fresh = true }

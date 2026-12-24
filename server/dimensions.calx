@@ -17,6 +17,8 @@ pub struct Dimension {
     pub folder: String
     /// The folder of its mobs, if it isn't the one beside that. On a Calcite server it's the shepherd's.
     pub herds: String = ""
+    /// The key that the numbers of its mobs in lists are made with, on a Calcite server.
+    pub key: List<u8> = []
     pub shape: Shape
 }
 

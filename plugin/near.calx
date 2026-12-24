@@ -8,13 +8,22 @@ import std.bytes.{f64_le, put_i32_le, put_u16_le, put_u32_le, put_u64_le, u64_le
 
 /// How far round a player to look, in blocks. An animal further than that from everybody stands still in the game.
 const REACH: f64 = 32.0
-/// How long a tick may be spent on what's round players, and on that and describing entities together, in nanoseconds.
-const LOOKING: u64 = 2500000
-const DESCRIBING: u64 = 4000000
-/// How long the game's record of an entity is, and the most that's sent of an item or an entity.
+/// How long looking round players may take before the rest is left for the next time, in nanoseconds. It keeps the plugin from
+/// being stopped in the middle of a tick, and nothing else: it goes by all there is, also what's shut in, so it may never be
+/// what decides which mobs are told of. It takes tens of thousands of them, and the game itself is slow by then.
+const LOOKING: u64 = 5000000
+/// After how long nothing more is shared out if it doesn't fit in one body. Those who get nothing are first the next time.
+const SHARING: u64 = 6500000
+/// How long describing may take. Only what stands in the open is ever asked for, so this goes by that alone.
+const DESCRIBING: u64 = 2500000
+/// How long the game's record of an entity is, and the most that's sent of an item.
 const SNAPSHOT: usize = 96
 const LARGEST: usize = 65536
-const FULLEST: usize = 1048576
+/// After how many bytes another body is begun. The map's server takes 1,400,000, and a player's things and one description of a
+/// megabyte have to fit in beside this. It's some 9,900 entities, and more than that round a single player aren't told of.
+const FULL: usize = 950000
+/// The most that's sent of all descriptions at a time.
+const FULLEST: usize = 4194304
 /// The slots of what a player has on, from the feet up, and of the other hand.
 const WORN: [u32; 4] = [36, 37, 38, 39]
 const OTHER: u32 = 40
@@ -68,6 +77,20 @@ impl Piece {
         return both.size() <= self.size() + o.size() and i64(both.most[0] - both.least[0] + 32) * i64(both.most[2] - both.least[2] + 32) < 1000 * 256
     }
 
+    // Which of these entities are in it.
+    fn has(self, page: List<u8>) -> List<bool> {
+        var out: List<bool> = []
+        for k in 0..page.len() / SNAPSHOT {
+            var is_in = true
+            for i in 0usize..3 {
+                let v = f64_le(page, k * SNAPSHOT + 32 + i * 8)
+                is_in = is_in and v >= f64(self.least[i]) and v < f64(self.most[i]) + 1.0
+            }
+            out.push(is_in)
+        }
+        return out
+    }
+
     fn read(self, ctx: RegionCtx, out: mut List<u8>) -> bool {
         var b: List<u8> = []
         for v in self.least { put_i32_le(mut b, v) }
@@ -76,9 +99,120 @@ impl Piece {
     }
 }
 
-/// The body of a `/link/near` for the players in `spots`, who are all in one world. `wants` has the entities to describe.
-pub fn around(ctx: RegionCtx, name: String, now: i64, spots: List<Spot>, wants: List<i64>) -> List<u8> {
+// What goes in one body.
+struct Body {
+    players: List<u8>
+    count: u16
+    found: List<u8>
+    kinds: Map<u64, String>
+    papers: List<u8>
+    told: u16
+}
+
+impl Body {
+    fn new() -> Body { return Body { players: [], count: 0, found: [], kinds: Map(), papers: [], told: 0 } }
+
+    fn len(self) -> usize { return self.players.len() + self.found.len() + self.papers.len() }
+
+    // A player with what they hold and wear, and whether all that's round them is here.
+    fn add_player(mut self, s: Spot, items: List<(u8, List<u8>)>, is_whole: bool) {
+        self.count += 1
+        put_u64_le(mut self.players, s.most)
+        put_u64_le(mut self.players, s.least)
+        self.players.push((if is_whole { 1u8 } else { 0u8 }) | (if s.dresses { 2u8 } else { 0u8 }))
+        self.players.push(u8.wrap(items.len()))
+        for (place, item) in items {
+            self.players.push(place)
+            put_u32_le(mut self.players, u32.wrap(item.len()))
+            self.players.extend(item)
+        }
+    }
+
+    fn add_page(mut self, ctx: RegionCtx, page: List<u8>) {
+        self.found.extend(page)
+        var last: u64 = 0
+        for k in 0..page.len() / SNAPSHOT {
+            let kind = u64_le(page, k * SNAPSHOT + 8)
+            if kind == last or self.kinds.contains(kind) { continue }
+            last = kind
+            self.kinds.insert(kind, if let ok(id) = ctx.id_name(RegistryEntry { raw: kind }) { id } else { String() })
+        }
+    }
+
+    fn close(self, name: String, now: i64) -> List<u8> {
+        var out: List<u8> = [1, u8.wrap(name.len())]
+        out.reserve(self.len() + 4096)
+        out.extend(name.to_bytes())
+        put_u64_le(mut out, u64.wrap(now))
+        put_u16_le(mut out, self.count)
+        out.extend(self.players)
+        put_u32_le(mut out, u32.wrap(self.found.len() / SNAPSHOT))
+        out.extend(self.found)
+        put_u16_le(mut out, self.told)
+        out.extend(self.papers)
+        put_u16_le(mut out, u16.wrap(self.kinds.len()))
+        for (kind, id) in self.kinds {
+            put_u64_le(mut out, kind)
+            out.push(u8.wrap(id.len()))
+            out.extend(id.to_bytes())
+        }
+        return out
+    }
+}
+
+// Some of the players whose surroundings are too much for one body, and which of the entities are round them.
+struct Share {
+    who: List<usize>
+    has: List<bool>
+    size: usize
+    is_whole: bool
+}
+
+// Shares out what's round the players of a box among as few bodies as will do. Those who stand together have the same round
+// them, so they share. `things` has how much each holds and wears.
+fn shares(page: List<u8>, spots: List<Spot>, who: List<usize>, things: List<usize>, begun: Stopwatch) -> List<Share> {
+    var out: List<Share> = []
+    for (k, i) in who.enumerate() {
+        if k > 0 and begun.gone() > SHARING { break }
+        let mine = Piece.round(spots[i], i).has(page)
+        let count = mine.count(|m| m)
+        // More than fits for one alone isn't told of.
+        if count * SNAPSHOT > FULL {
+            out.push(Share { who: [k], has: [], size: 0, is_whole: false })
+            continue
+        }
+        var at = out.len()
+        for (n, s) in out.enumerate() {
+            if not s.is_whole { continue }
+            var more: usize = 0
+            for (m, is_in) in mine.enumerate() { if is_in and not s.has[m] { more += 1 } }
+            if s.size + more * SNAPSHOT + things[k] > FULL { continue }
+            at = n
+            break
+        }
+        if at == out.len() {
+            out.push(Share { who: [k], has: mine, size: count * SNAPSHOT + things[k], is_whole: true })
+            continue
+        }
+        for (m, is_in) in mine.enumerate() {
+            if is_in and not out[at].has[m] {
+                out[at].has[m] = true
+                out[at].size += SNAPSHOT
+            }
+        }
+        out[at].size += things[k]
+        out[at].who.push(k)
+    }
+    return out
+}
+
+/// The bodies of a `/link/near` for the players in `spots`, who are all in one world. That's one, but for the largest crowds.
+/// They have all there is in the boxes round the players, as the game gives it. The map's server sorts it, off the thread that
+/// answers anybody, since how long that takes says how much there is.
+pub fn around(ctx: RegionCtx, name: String, now: i64, spots: List<Spot>) -> List<List<u8>> {
     let begun = Stopwatch.start()
+    var out: List<List<u8>> = []
+    var body = Body.new()
     var boxes: List<Piece> = []
     for (i, s) in spots.enumerate() {
         var b = Piece.round(s, i)
@@ -88,63 +222,77 @@ pub fn around(ctx: RegionCtx, name: String, now: i64, spots: List<Spot>, wants: 
         }
         boxes.push(b)
     }
-    var seen = Set<u64>()
-    var found: List<u8> = []
-    var count: u32 = 0
-    var whole = Set<usize>()
     var page: List<u8> = []
     while let b = boxes.pop() {
-        if begun.gone() > LOOKING { break }
-        if not b.read(ctx, mut page) {
+        let is_read = begun.gone() <= LOOKING and b.read(ctx, mut page)
+        let is_whole = is_read and page.len() <= FULL
+        var size = if is_read { page.len() } else { 0 }
+        var things: List<List<(u8, List<u8>)>> = []
+        var sizes: List<usize> = []
+        for i in b.who {
+            let items = held(ctx, spots[i])
+            var all: usize = 0
+            for item in items { all += item.1.len() }
+            size += all
+            sizes.push(all)
+            things.push(items)
+        }
+        if b.who.len() > 1 and not is_read {
             // One of them is at the edge of what's loaded, and the others needn't go without for that.
-            if b.who.len() > 1 { for i in b.who { boxes.push(Piece.round(spots[i], i)) } }
+            for i in b.who { boxes.push(Piece.round(spots[i], i)) }
             continue
         }
-        for i in b.who { whole.insert(i) }
-        for k in 0..page.len() / SNAPSHOT {
-            let r = k * SNAPSHOT
-            let at = [f64_le(page, r + 32), f64_le(page, r + 40), f64_le(page, r + 48)]
-            if not b.who.any(|i| is_near(spots[i].at, at)) { continue }
-            let entity = u64_le(page, r)
-            if seen.contains(entity) { continue }
-            seen.insert(entity)
-            found.extend(page[r..r + SNAPSHOT])
-            count += 1
+        if b.who.len() > 1 and size > FULL {
+            // It's too much for one body. Reading the parts anew would take as long again.
+            var had: List<usize> = []
+            for s in shares(page, spots, b.who, sizes, begun) {
+                if body.count > 0 { out.push(body.close(name, now)) }
+                body = Body.new()
+                var part: List<u8> = []
+                for (r, is_in) in s.has.enumerate() { if is_in { part.extend(page[r * SNAPSHOT..(r + 1) * SNAPSHOT]) } }
+                body.add_page(ctx, part)
+                for k in s.who {
+                    body.add_player(spots[b.who[k]], things[k], s.is_whole)
+                    had.push(k)
+                }
+            }
+            // Whoever has to wait for the next time is told of all the same, or it would seem that there was no answer.
+            for (k, i) in b.who.enumerate() { if not had.contains(k) and body.len() + sizes[k] <= FULL { body.add_player(spots[i], things[k], false) } }
+            continue
         }
-    }
-    var out: List<u8> = [1, u8.wrap(name.len())]
-    out.reserve(found.len() + 4096)
-    out.extend(name.to_bytes())
-    put_u64_le(mut out, u64.wrap(now))
-    put_u16_le(mut out, u16.wrap(spots.len()))
-    for (i, s) in spots.enumerate() {
-        put_u64_le(mut out, s.most)
-        put_u64_le(mut out, s.least)
-        out.push((if whole.contains(i) { 1u8 } else { 0u8 }) | (if s.dresses { 2u8 } else { 0u8 }))
-        let items = held(ctx, s)
-        out.push(u8.wrap(items.len()))
-        for (place, item) in items {
-            out.push(place)
-            put_u32_le(mut out, u32.wrap(item.len()))
-            out.extend(item)
+        if body.count > 0 and body.len() + size > FULL {
+            out.push(body.close(name, now))
+            body = Body.new()
         }
+        if is_whole { body.add_page(ctx, page) }
+        for (k, i) in b.who.enumerate() { body.add_player(spots[i], things[k], is_whole) }
     }
-    put_u32_le(mut out, count)
-    out.extend(found)
-    var told: u16 = 0
-    var papers: List<u8> = []
-    for w in wants {
-        if begun.gone() > DESCRIBING or papers.len() > FULLEST { break }
-        if describe(ctx, u64.wrap(w), mut papers) { told += 1 }
-    }
-    put_u16_le(mut out, told)
-    out.extend(papers)
+    if body.count > 0 { out.push(body.close(name, now)) }
     return out
 }
 
-fn is_near(a: [f64; 3], b: [f64; 3]) -> bool {
-    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-    return x * x + y * y + z * z <= (REACH + 1.0) * (REACH + 1.0)
+/// The bodies of a `/link/near` with nothing but what the map has asked for: the entities in `wants` that are in this region, each
+/// with all that's saved of it.
+pub fn papers(ctx: RegionCtx, name: String, now: i64, wants: List<i64>) -> List<List<u8>> {
+    var out: List<List<u8>> = []
+    var body = Body.new()
+    let describing = Stopwatch.start()
+    var sent: usize = 0
+    for w in wants {
+        if describing.gone() > DESCRIBING or sent > FULLEST { break }
+        var paper: List<u8> = []
+        if not describe(ctx, u64.wrap(w), mut paper) { continue }
+        // Neither may what one carries be the reason that nothing else arrives.
+        if body.len() > 0 and body.len() + paper.len() > FULL {
+            out.push(body.close(name, now))
+            body = Body.new()
+        }
+        body.papers.extend(paper)
+        body.told += 1
+        sent += paper.len()
+    }
+    if body.told > 0 { out.push(body.close(name, now)) }
+    return out
 }
 
 // What someone has in their hands, and on if that's wanted, each with the number of its place.
@@ -167,12 +315,9 @@ fn describe(ctx: RegionCtx, handle: u64, out: mut List<u8>) -> bool {
     let e = Entity { raw: handle }
     let ok(s) = ctx.entity_snapshot(e) else return false
     let ok(kind) = ctx.id_name(RegistryEntry { raw: s.kind }) else return false
-    var saved = match ctx.entity_nbt_read(e) {
-        ok(b) => b,
-        err(_) => return false,
-    }
-    // It's known then, and isn't asked about over and over.
-    if saved.len() > LARGEST { saved = [] }
+    // What it carries can make this large. It's sent whatever its size, up to the megabyte the game gives, and passed over there:
+    // one that came without its look would say that it carries much.
+    let saved = if let ok(b) = ctx.entity_nbt_read(e) { b } else { List<u8>() }
     put_u64_le(mut out, s.uuid_most)
     put_u64_le(mut out, s.uuid_least)
     out.push(u8.wrap(kind.len()))

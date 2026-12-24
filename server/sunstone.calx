@@ -20,15 +20,15 @@ import std.random.{Random}
 import std.process.{exit}
 import std.thread.{Task, sleep}
 import std.time.{Instant, Timestamp}
-import std.zlib.{Format, compress, decompress}
+import std.zlib.{Format, compress}
 import server.alive.{Told, View}
 import server.assets.{gather}
 import server.beat.{Alarm}
-import server.desk.{Changes, Desk, MEMORY, MOBS, Reply, answer_of, network_of, to_keep}
+import server.desk.{Changes, Desk, MEMORY, MOBS, Reply, network_of, to_keep}
 import server.dimensions.{Dimension, find_dimensions, open_packs, regions_in}
 import server.front.{Front}
 import server.jar.{Jar}
-import server.shepherd.{Kept, Say, Shepherd, herds_in}
+import server.shepherd.{Kept, Say, Shepherd, herds_in, key_of}
 import server.levels.{COARSEST}
 import server.link.{LARGEST, Link, Stage, Step, beside}
 import server.preview.{Previews}
@@ -404,10 +404,11 @@ impl Task for Starter {
 }
 
 // A dimension whose mobs come from the shepherd's folder, if there's one.
-fn with_herds(d: Shared<Dimension>, folder: String) -> Shared<Dimension> {
+fn with_herds(d: Shared<Dimension>, folder: String, key: List<u8>) -> Shared<Dimension> {
     if folder.is_empty() { return d.copy() }
     var out = d.value.copy()
     out.herds = herds_in(folder, out.id)
+    out.key = key.copy()
     return Shared(out)
 }
 
@@ -431,7 +432,8 @@ fn main() ! Error {
     let (states, jars, finished, front) = (ready.states, ready.jars, ready.finished, ready.front)
     // With a game there, whose saves would tell where somebody is, the mobs come from a copy that tells nothing.
     let herds = if let folder = args.linked { path.join(folder, "mobs") } else { String() }
-    let dimensions = ready.dimensions.map(|d| with_herds(d, herds))
+    let key = if herds.is_empty() { List<u8>() } else { key_of("{herds}.key") }
+    let dimensions = ready.dimensions.map(|d| with_herds(d, herds, key))
     let says = Receiver<Say>()
     var kept = Receiver<Kept>()
     let to_shepherd: Sender<Say>? = if herds.is_empty() { none } else { some(says.sender()) }
@@ -532,7 +534,7 @@ fn main() ! Error {
         while let p = players.next() { site.send("event: players\ndata: {p}\n\n") }
         while let seen = news.next() {
             let n = match seen {
-                News.Found(d) => News.Found(with_herds(d, herds)),
+                News.Found(d) => News.Found(with_herds(d, herds, key)),
                 _ => seen.copy(),
             }
             if let s = mut site.slider { s.hear(n) }
@@ -560,6 +562,7 @@ fn main() ! Error {
             match k {
                 Kept.Ready => site.has_herds = true,
                 Kept.Changed(d, x, z, chunks) => site.desk.hear(News.Moved { dimension: d, x: x, z: z, chunks: chunks }),
+                Kept.Near(stock) => if let l = mut site.link { l.keep(stock) },
                 Kept.Trouble(line) => tell_owner(mut site.link, line),
             }
         }
@@ -864,27 +867,6 @@ impl Site {
         if let k = mut self.shepherd { if let l = mut self.link { if let all = l.take_here() { k.send(Say.Here(now, all)) } } }
     }
 
-    // A tile's list of mobs with those that are live where they are now, and anything else as it is. Where nobody is whom
-    // everybody is shown, or was, that's what was made for it, to the byte.
-    fn put_right(mut self, req: Request, reply: Reply) -> Reply {
-        let parts = req.path.split("/")
-        if parts.len() < 4 or parts[1] != "entities" { return reply.copy() }
-        let found = match reply {
-            Ready(a) => a.copy(),
-            Kept(a) => a.copy(),
-            _ => return reply.copy(),
-        }
-        let d = if parts.len() == 5 { i64.parse(parts[2]) ?? 0 } else { self.overworld() }
-        let (tx, tz) = (i32.wrap(i64.parse(parts[parts.len() - 2]) ?? 0), i32.wrap(i64.parse(parts[parts.len() - 1]) ?? 0))
-        if let l = mut self.link {
-            if not l.has_moves(usize.wrap(d), tx, tz) { return reply.copy() }
-            var saved = String("[]")
-            if not found.value.body.is_empty() { if let ok(b) = decompress(found.value.body, Format.Gzip, 1 << 26) { saved = String.from_utf8(b) ?? String("[]") } }
-            if let text = l.list(usize.wrap(d), tx, tz, saved, found.value.who) { return Reply.Kept(answer_of(compress(text.to_bytes(), Format.Gzip, 1), text.len())) }
-        }
-        return reply.copy()
-    }
-
     // Sends what someone's waited for.
     fn reply(mut self, asker: u32, reply: Reply) {
         let a = self.waiting.remove(asker) else {
@@ -895,8 +877,7 @@ impl Site {
         match a.who {
             Alone(req, client) => {
                 self.waits_less(client)
-                let now = self.put_right(req, reply)
-                let res = answer_safely(req, now, self.timings)
+                let res = answer_safely(req, reply, self.timings)
                 self.give(req, client, res)
             },
             Listed(number, i) => {
@@ -1282,13 +1263,15 @@ impl Site {
         for l in mut self.listeners {
             if gone.contains(l.stream) { continue }
             var said = String()
-            let who = if let k = self.link { k.players(l.who, l.look, mut l.worn) } else { String() }
+            var view: (View, i64)? = none
+            if let k = self.link { if let since = k.looks_since(l.herds) { if let v = l.look { view = some((v, since)) } } }
+            let who = if let k = self.link { k.players(l.who, view, mut l.worn) } else { String() }
             let mark = mark_of(who.to_bytes())
             if mark != l.told { said.push_str("event: players\ndata: {who}\n\n") }
             l.told = mark
             // The mobs go along with the players they're near, so nothing says that one of the two took longer.
             if moved {
-                if let k = self.link {
+                if let k = mut self.link {
                     let text = k.mobs(mut l.herds, l.look)
                     if not text.is_empty() { said.push_str("event: mobs\ndata: {text}\n\n") }
                 }

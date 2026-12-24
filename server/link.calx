@@ -15,11 +15,11 @@ import std.net.{Ip, Waker}
 import std.path
 import std.process.{Process, attach, current_exe}
 import std.time.{Instant, Timestamp}
-import server.alive.{Gear, Herds, Shown, Told, View, read_around}
+import server.alive.{Around, Gear, Heap, Herds, Shown, Sorter, Stock, Told, View}
 import server.dimensions.{Dimension}
 import server.journal.{Begun, Journal, clear}
-import server.people.{People, Rules, is_picture, read_people}
-import server.places.{Ask, Heard, Numbers, Places, Scout, Start, Word, read_body}
+import server.people.{People, Person, Rules, is_picture, read_people}
+import server.places.{Ask, Glimpse, Heard, Numbers, Places, Scout, Start, Word, read_body}
 import server.sessions.{May, Player, Session, Sessions, write_private}
 import server.settings.{Settings, settings_text}
 import server.skins.{Skins}
@@ -34,6 +34,8 @@ const OTHERS_MOST: usize = 65536
 const QUIET: f64 = 60.0
 /// After how many seconds without a list of players nobody is shown.
 const SILENT: f64 = 10.0
+/// For how long someone is still shown where they were while it isn't sure that their place is open, in milliseconds.
+const STAYS: i64 = 3000
 /// How long after the plugin's word visitors are told of it, in microseconds. More players take longer to go through,
 /// and how long it took would say how many there are who aren't told of.
 const BEAT: u64 = 5000
@@ -63,6 +65,13 @@ pub enum Step<T: Send> {
     Done(T)
 }
 
+// What someone has in their hands and on, each as it's sent, and when all of what they have on was last known.
+struct Dress {
+    hands: String
+    clothes: String
+    at: i64
+}
+
 struct Waiting {
     picture: String
     trusted: bool
@@ -77,10 +86,24 @@ pub struct Link {
     sessions: Sessions
     people: People
     places: Places?
-    // The mobs near players, whom every visitor is shown just now, and what players hold and wear: in their hands, and on them.
+    // The mobs near players, whom every visitor is shown just now, and what players hold and wear.
     herds: Herds
     shown: List<Shown>
-    gear: Map<String, (String, String)>
+    gear: Map<String, Dress>
+    // What the plugin says of the mobs round players goes to a thread of its own, and comes back without those that nobody is
+    // told of. How long that takes says how many they are, so nobody's answer may wait for it.
+    to_sorter: Sender<Heap>
+    sorted: Receiver<Around>
+    // What's kept of the mobs round those who are shown, as it's in the lists, also of those that are shut in.
+    stock: List<(usize, Shared<List<Stock>>)>
+    // How many times the plugin has been asked whom to look round, for when they take turns.
+    turns: u64
+    // Who was on at the last word, and whether every visitor was shown them.
+    were: Map<String, bool>
+    // Where each was as every visitor was last shown them, with the number of the dimension, and when.
+    last: Map<String, (Person, usize, i64)>
+    // A list of players that came before the changes it goes by.
+    early: Json?
     /// Where each visitor who's here looks.
     pub views: List<View>
     words: Receiver<Word>
@@ -177,9 +200,13 @@ impl Link {
         let text = settings_text(folder)
         let (settings, wrong) = Settings.read(text)
         let skins = if settings.download_textures { path.join(path.join(folder, "cache"), "skins") } else { String() }
+        let bodies = Receiver<Heap>()
+        let to_sorter = bodies.sender()
+        let sorted = Receiver<Around>()
+        _ = unsafe { Thread.spawn(Sorter { asked: bodies, out: sorted.sender(), waker: waker }) }
         var link = Link {
             folder: folder.copy(), key: sha256(key.to_bytes()), settings: settings, text: text, sessions: Sessions.open(path.join(folder, "sessions.json"), now_ms()),
-            people: People.new(), places: none, herds: Herds.new(), shown: [], gear: Map(), views: [], words: Receiver(), numbers: Map(), skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
+            people: People.new(), places: none, herds: Herds.new(), shown: [], gear: Map(), to_sorter: to_sorter, sorted: sorted, stock: [], turns: 0, were: Map(), last: Map(), early: none, views: [], words: Receiver(), numbers: Map(), skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
             heard_at: unsafe { Instant.now() }, game: none, had_people: false, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), world: String(), lines: [], said: Set(), closing: [], heard: Heard.new(), laid: Heard.new(), sent: Map(), is_greeted: false, follows: none, begins: 0, journal: none, changes: [], has_news: false, has_moved: false, has_here: false, is_over: false,
         }
         for w in wrong { link.tell(w) }
@@ -211,7 +238,7 @@ impl Link {
     pub fn follow(mut self, states: Shared<States>, table: String, dimensions: List<Shared<Dimension>>, world: String) {
         for d in dimensions { self.numbers.insert(d.value.id.copy(), self.numbers.len()) }
         let asks = Receiver<Ask>()
-        self.places = some(Places.new(asks.sender()))
+        self.places = some(Places.new(asks.sender(), states))
         self.table_version = version_in(table)
         self.world = world.copy()
         self.world_version = version_of(world) ?? String()
@@ -346,25 +373,31 @@ impl Link {
             if not for_places.is_empty() {
                 if body.lost > 0 { println("{body.lost} changes to {body.dimension} are missing, as the game had no room for them or they never arrived.") }
                 // It's written down before the answer says that it's here, since the game doesn't send it again after that.
-                if let j = mut self.journal { if let p = mut self.places { p.changed(j.add(n.log, if body.lost > 0 { 0 } else { n.to ?? 0 }, for_places, now)) } }
+                let d = self.numbers.get(body.dimension)
+                if let j = mut self.journal { if let p = mut self.places { p.changed(j.add(n.log, if body.lost > 0 { 0 } else { n.to ?? 0 }, for_places, now), d, now) } }
             }
+            // A list of players may have been waiting for these.
+            if let root = self.early.copy() { if self.has_all(root) { self.hear_players(root, now) } }
             let for_the_past = self.heard.new_in(req.body, body, n)
             if not for_the_past.is_empty() { self.changes.push((for_the_past, may_be_known)) }
             return self.answer(viewers, String())
         }
         if req.path == "/link/near" {
-            let a = read_around(req.body) else return Response.error(400)
-            for g in a.gear { self.hear_gear(g) }
-            self.herds.hear(a, now)
+            let round = self.shown.map(|s| (s.d, s.at))
+            var known: Glimpse? = none
+            if let p = self.places { known = some(p.glimpse(round, self.numbers, now)) }
+            if let g = known { self.to_sorter.send(Heap { body: req.body.copy(), known: g, stock: self.stock.copy() }) }
             return self.answer(viewers, String())
         }
         let ok(root) = parse(req.text() ?? String()) else return Response.error(400)
         match req.path {
             "/link/hello" => self.hear_hello(root),
             "/link/players" => {
-                self.hear_players(root, now)
+                // Nobody's place is gone by before all that has changed until then is in.
+                if self.has_all(root) { self.hear_players(root, now) } else { self.early = some(root) }
                 // Whose surroundings to tell of, and which entities to describe. Without a visitor who looks there's neither.
-                let near = self.watched().map(|p| quoted(p.uuid)).join(",")
+                self.turns += 1
+                let near = Herds.turn(self.watched(), self.turns).map(|p| quoted(p.uuid)).join(",")
                 let wants = self.herds.wants().map(|h| "{i64.wrap(h)}").join(",")
                 return self.answer(viewers, ",\"near\":[{near}],\"wants\":[{wants}]")
             },
@@ -433,7 +466,18 @@ impl Link {
         return Rules { show: s.show_players, sneaking: s.hide_sneaking, invisible: s.hide_invisible, spectators: s.hide_spectators }
     }
 
+    // Whether the changes that a list of players says went before it have come.
+    fn has_all(self, root: Json) -> bool {
+        let after = root.get("after") ?? Json.Null
+        for name in after.keys() {
+            let one = after.get(name) ?? Json.Null
+            if not self.laid.has_upto(name, (one.get("log") ?? Json.Null).as_i64() ?? 0, (one.get("to") ?? Json.Null).as_i64() ?? 0) { return false }
+        }
+        return true
+    }
+
     fn hear_players(mut self, root: Json, now: i64) {
+        self.early = none
         // One that was held up on the way is older than what's known, and could show someone who has hidden since. A clock
         // that has been set back by more than a minute is another matter.
         let at = (root.get("at") ?? Json.Null).as_i64() ?? 0
@@ -446,42 +490,84 @@ impl Link {
         var on = Set<String>()
         for p in all { on.insert(p.uuid.copy()) }
         self.sessions.see(on, now)
+        self.take_sorted(now)
         let rules = self.rules()
-        var where: List<(usize, [f64; 3])> = []
+        // Whoever isn't shown, or wasn't, keeps nobody else waiting for a word of where they are.
+        var (where, hidden) = (List<(usize, [f64; 3])>(), List<(usize, [f64; 3])>())
+        var were = Map<String, bool>()
         var place: List<(usize, bool)?> = []
+        // Dimensions of which not all changes have been passed on.
+        var unsure: List<String> = []
+        let behind = root.get("unsure") ?? Json.Null
+        for i in 0..behind.len() { unsure.push((behind.at(i) ?? Json.Null).as_str() ?? String()) }
+        var (last, stay) = (Map<String, (Person, usize, i64)>(), List<(Person, usize)>())
         self.shown = []
         for p in mut all {
             let n = self.numbers.get(p.dimension) else {
                 place.push(none)
                 continue
             }
-            where.push((n, p.at))
-            var is_open = false
+            if p.hidden.is_empty() and (self.were.get(p.uuid) ?? true) { where.push((n, p.at)) } else { hidden.push((n, p.at)) }
+            were.insert(p.uuid.copy(), false)
+            var (is_open, is_sure) = (false, false)
             if let known = self.places {
-                if let here = known.look(n, p.at, now) {
-                    is_open = here.open
-                    if is_open { p.light = i64(here.light) }
+                if not unsure.contains(p.dimension) {
+                    if let here = known.look(n, p.at, now) {
+                        is_sure = true
+                        is_open = here.open
+                        if is_open { p.light = i64(here.light) }
+                    }
                 }
             }
             place.push(some((n, is_open)))
+            if not is_sure {
+                // Something may just have been built over them. They stay where they were as that was last sure, for a moment.
+                if let had = self.last.find(p.uuid) {
+                    if now - had.2 <= STAYS {
+                        stay.push((had.0.copy(), had.1))
+                        last.insert(p.uuid.copy(), (had.0.copy(), had.1, had.2))
+                    }
+                }
+            }
             if not People.is_for_anyone(p, rules, is_open) { continue }
-            if p.pose == "standing" and self.herds.sits(p.uuid, p.at) { p.pose = "sitting" }
+            were.insert(p.uuid.copy(), true)
             self.shown.push(Shown { uuid: p.uuid.copy(), d: n, at: p.at })
+            last.insert(p.uuid.copy(), (p.copy(), n, now))
         }
+        self.were = were
+        self.last = last
         self.has_here = true
-        // What they hold and wear is only known of those whom somebody looks at.
+        // What they hold and wear, and whether they sit, is only known while somebody looks. So it's told to those alone who have
+        // looked for long enough, and only what was found out since.
         let near = self.watched()
         for p in mut all {
             if not near.any(|n| n.uuid == p.uuid) { continue }
-            if let (hands, clothes) = self.gear.find(p.uuid) { p.wears = "\{{hands}{if hands.is_empty() or clothes.is_empty() { "" } else { "," }}{clothes}\}" }
+            p.sits = p.pose == "standing" and self.herds.sits(p.uuid, p.at)
+            if let g = self.gear.find(p.uuid) {
+                p.wears = "\{{g.hands}{if g.hands.is_empty() or g.clothes.is_empty() { "" } else { "," }}{g.clothes}\}"
+                p.dressed_at = g.at
+            }
         }
-        self.people.take(all, rules, self.settings.download_textures, now, place)
+        self.people.take(all, rules, self.settings.download_textures, now, place, stay)
         self.move_herds(now)
-        if let known = mut self.places { known.follow(where, near.map(|p| (p.d, p.at))) }
-        if self.gear.len() > MOST_GEAR { self.gear.clear() }
+        if let known = mut self.places { known.follow(where, hidden, near.map(|p| (p.d, p.at))) }
+        if near.is_empty() or self.gear.len() > MOST_GEAR { self.gear.clear() }
     }
 
-    // Those whom every visitor is shown at this moment, and whom somebody looks at.
+    // Takes in what the plugin said of the mobs round players, as far as it may be told.
+    fn take_sorted(mut self, now: i64) {
+        while let a = self.sorted.next() {
+            for g in a.gear { self.hear_gear(g, now) }
+            self.herds.hear(a, now)
+        }
+    }
+
+    /// What's kept of the mobs round those whom every visitor is shown, as it's in the lists.
+    pub fn keep(mut self, stock: own List<(usize, Shared<List<Stock>>)>) {
+        self.stock = stock
+    }
+
+    // Those whom every visitor is shown at this moment, if anybody looks at all.
     fn watched(self) -> List<Shown> {
         return Herds.near(self.shown, self.views)
     }
@@ -495,12 +581,18 @@ impl Link {
         self.has_moved = true
     }
 
-    fn hear_gear(mut self, g: Gear) {
-        var clothes = String()
-        if let had = self.gear.find(g.uuid) { clothes = had.1.copy() }
-        if g.is_all { clothes = g.items.filter(|i| not i.0.ends_with("hand")).map(|i| "\"{i.0}\":{i.1}").join(",") }
+    fn hear_gear(mut self, g: Gear, now: i64) {
+        var (clothes, at) = (String(), 0i64)
+        if let had = self.gear.find(g.uuid) {
+            clothes = had.clothes.copy()
+            at = had.at
+        }
+        if g.is_all {
+            clothes = g.items.filter(|i| not i.0.ends_with("hand")).map(|i| "\"{i.0}\":{i.1}").join(",")
+            at = now
+        }
         let hands = g.items.filter(|i| i.0.ends_with("hand")).map(|i| "\"{i.0}\":{i.1}").join(",")
-        self.gear.insert(g.uuid.copy(), (hands, clothes))
+        self.gear.insert(g.uuid.copy(), Dress { hands: hands, clothes: clothes, at: at })
     }
 
     /// Where all are whom every visitor is shown, if the plugin has said so since this was last asked.
@@ -519,18 +611,13 @@ impl Link {
 
     /// What `/events` sends as `mobs` to someone who looks at `view`, or nothing if there's nothing new. It's the same for
     /// everybody, staff too.
-    pub fn mobs(self, told: mut Told, view: View?) -> String {
+    pub fn mobs(mut self, told: mut Told, view: View?) -> String {
         return self.herds.tell(mut told, view)
     }
 
-    /// A tile's list of mobs, put right where some of them are live, or `none` if it's as it was saved.
-    pub fn list(mut self, d: usize, tx: i32, tz: i32, saved: String, who: List<(u64, u64)>) -> String? {
-        return self.herds.list(d, tx, tz, saved, who)
-    }
-
-    /// Whether some of a tile's mobs may be live, or may have been.
-    pub fn has_moves(self, d: usize, tx: i32, tz: i32) -> bool {
-        return self.settings.live_mobs and (self.herds.is_known() or self.shown.any(|p| p.d == d and (p.at[0] / 64.0 - f64(tx) - 0.5).abs() < 2.0 and (p.at[2] / 64.0 - f64(tz) - 0.5).abs() < 2.0))
+    /// Since when someone has looked, once that's long enough for them to be told of what's only known while somebody looks.
+    pub fn looks_since(self, told: Told) -> i64? {
+        return told.looks_since(self.herds)
     }
 
     // Who's asking.
@@ -554,8 +641,8 @@ impl Link {
         return s.may(now_ms()).hidden
     }
 
-    /// What `/events` sends as `players` to someone who looks there.
-    pub fn players(self, who: String, view: View?, worn: mut Map<i64, String>) -> String {
+    /// What `/events` sends as `players` to someone who has looked at `view` since then.
+    pub fn players(self, who: String, view: (View, i64)?, worn: mut Map<i64, String>) -> String {
         let s = self.sessions.find(who) else return self.people.told_to(false, String(), view, mut worn)
         return self.people.told_to(s.may(now_ms()).hidden, s.player.uuid, view, mut worn)
     }
@@ -692,6 +779,8 @@ impl Link {
             let rules = self.rules()
             self.people.take([], rules, self.settings.download_textures, now, [])
             self.shown = []
+            self.last = Map()
+            self.early = none
             self.move_herds(now)
             self.has_news = true
         }

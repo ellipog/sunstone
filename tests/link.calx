@@ -8,9 +8,10 @@ import std.bytes.{put_i32_le, put_u32_le, put_u64_le}
 import std.fs.{metadata, read_text, remove_dir_all, separator, temp_dir, write_text}
 import std.json.{Json, parse}
 import server.alive.{View}
+import server.journal.{Begun, Note}
 import server.mobs.{spot_of}
 import server.people.{People, Person, Rules, is_picture, picture_of, plain_skin, read_people}
-import server.places.{Heard, Numbers, Seen, Unsaved, read_body, without_first}
+import server.places.{Ask, Heard, Numbers, Places, Seen, Start, Unsaved, Word, read_body, without_first}
 import server.sessions.{MORE_FOR, May, Player, SESSION_FOR, Sessions, TOKEN_FOR}
 import server.settings.{FIRST, Settings}
 import server.skins.{is_skin}
@@ -249,8 +250,9 @@ fn what_someone_wears_is_for_whoever_looks_there() {
     var ann_now = person("Ann")
     ann_now.at = [1000.0, 64.0, 0.0]
     ann_now.wears = "\{\"head\":\{\"id\":\"minecraft:golden_helmet\"\}\}"
+    ann_now.dressed_at = NOW
     p.take([ann_now.copy()], RULES, true, NOW, [some((0usize, true))])
-    let view = |x: f64, d: usize| some(View { d: d, x: x, z: 0.0, reach: 200.0 })
+    let view = |x: f64, d: usize| some((View { d: d, x: x, z: 0.0, reach: 200.0 }, NOW))
     var worn = Map<i64, String>()
     assert(not p.told(false, "").contains("wears") and not p.told_to(false, "", view(0.0, 0), mut worn).contains("wears") and not p.told_to(false, "", view(1000.0, 1), mut worn).contains("wears"))
     assert(p.told_to(false, "", view(900.0, 0), mut worn).contains("golden_helmet"))
@@ -261,6 +263,26 @@ fn what_someone_wears_is_for_whoever_looks_there() {
     ann_now.wears = "\{\}"
     p.take([ann_now], RULES, true, NOW, [some((0usize, true))])
     assert(p.told_to(false, "", view(900.0, 0), mut worn).contains("\"wears\":\{\}") and not p.told_to(false, "", view(900.0, 0), mut worn).contains("wears"))
+}
+
+@test
+fn what_is_only_known_while_somebody_looks_is_for_whoever_has_looked_since() {
+    // Somebody else has looked before, so it's known what Ann wears and that she sits. One who looks now is told once it was
+    // found out anew, as they'd be if nobody had.
+    var p = People.new()
+    var ann_now = person("Ann")
+    ann_now.at = [1000.0, 64.0, 0.0]
+    ann_now.wears = "\{\"head\":\{\"id\":\"minecraft:golden_helmet\"\}\}"
+    ann_now.dressed_at = NOW
+    ann_now.sits = true
+    p.take([ann_now.copy()], RULES, true, NOW, [some((0usize, true))])
+    let view = View { d: 0, x: 1000.0, z: 0.0, reach: 200.0 }
+    var worn = Map<i64, String>()
+    for told in [p.told(false, ""), p.told_to(true, "", none, mut worn)] { assert(told.contains("\"pose\":\"standing\"") and not told.contains("sitting") and not told.contains("wears"), told) }
+    let early = p.told_to(false, "", some((view, NOW + 1)), mut worn)
+    assert(not early.contains("wears"), early)
+    let now = p.told_to(false, "", some((view, NOW)), mut worn)
+    assert(now.contains("golden_helmet") and now.contains("\"pose\":\"sitting\""), now)
 }
 
 @test
@@ -514,6 +536,8 @@ fn a_body_that_comes_twice_is_taken_once() {
     assert(h.new_in(ten, b, Numbers { from: some(1), to: some(11) }) == ten and h.new_in(ten, b, Numbers { from: some(1), to: some(11) }).is_empty())
     // Some of the next one has come before, and none of the one after that, nor of another log's.
     assert(h.has_some(b, Numbers { from: some(10), to: some(16) }) and not h.has_some(b, Numbers { from: some(11), to: some(21) }) and not h.has_some(b, Numbers { from: some(1), to: some(11), log: 2 }))
+    // Whatever names the last of them can go on, and nothing that names one after it or another log.
+    assert(h.has_upto("minecraft:overworld", 0, 11) and not h.has_upto("minecraft:overworld", 0, 12) and not h.has_upto("minecraft:overworld", 5, 11) and not h.has_upto("minecraft:the_end", 0, 1))
     // Half of it is new, and that's the later half.
     let half = h.new_in(ten, b, Numbers { from: some(6), to: some(16) })
     assert(blocks(half) == 5 and half[half.len() - 100..].copy() == ten[ten.len() - 100..].copy())
@@ -570,6 +594,97 @@ fn only_who_is_shown_changes_without_a_new_start() {
     let (lax, _) = Settings.read("hide-sneaking = false\nhide-invisible = false\nhide-spectators = false\nshow-players = false")
     let (small, _) = Settings.read("memory = 64")
     assert(not usual.needs_start(lax) and usual.needs_start(small) and lax != usual)
+}
+
+// What the main thread knows of tile 0 0, worked out with all changes up to `upto`.
+fn known_of(s: Seen, upto: u64) -> (Places, Receiver<Ask>) {
+    let asks = Receiver<Ask>()
+    var p = Places.new(asks.sender(), Shared(table()))
+    p.begin(Start { id: 1, folder: String(), run: 1, sent: Map(), knows: true })
+    p.hear(Word.Begun(Begun { id: 1, run: 1, heard: Map(), last: 0, number: 1, size: none }, false, String()), NOW)
+    p.follow([(0usize, [32.5, 65.0, 32.5])])
+    p.hear(Word.Known(0, 0, 0, Shared(s.copy()), upto), NOW)
+    return (p, asks)
+}
+
+fn note(number: u64, changes: List<((i32, i32, i32), u32)>) -> Note { return Note { number: number, at: NOW, log: 1, to: 0, body: body(changes) } }
+
+@test
+fn what_was_just_built_counts_before_it_is_worked_out() {
+    let g = Ground.new()
+    let y = GROUND + 1
+    let stone = state("stone")
+    let (here, beside, far) = ([30.5, f64(y), 30.5], [31.5, f64(y), 30.5], [50.5, f64(y), 50.5])
+    let open = |p: Places, at: [f64; 3]| p.open_now(0, at, NOW)
+    var (p, _) = known_of(seen_with(g, []), 0)
+    assert(open(p, here) == some(true) and open(p, far) == some(true))
+    // A block over someone: from then on nobody knows. Beside it there's still nothing but the sky over them.
+    p.changed(note(1, [((30, y + 9, 30), stone)]), some(0), NOW)
+    assert(open(p, here) == none and open(p, beside) == some(true) and open(p, far) == some(true))
+    // One under their feet, one beside them, and flowers and water close nothing.
+    var (q, _) = known_of(seen_with(g, []), 0)
+    q.changed(note(1, [((30, y - 1, 30), stone), ((31, y, 30), stone), ((30, y, 30), state("poppy")), ((30, y + 1, 30), state("water")), ((30, y + 2, 30), 0)]), some(0), NOW)
+    assert(open(q, here) == some(true))
+    // Once it's worked out it's known again, but only what came before that.
+    p.changed(note(2, [((50, y + 3, 50), stone)]), some(0), NOW)
+    p.hear(Word.Known(0, 0, 0, Shared(seen_with(g, [((30, y + 9, 30), stone)])), 1), NOW)
+    assert(open(p, here) == some(true) and open(p, far) == none)
+    p.hear(Word.Known(0, 0, 0, Shared(seen_with(g, [((30, y + 9, 30), stone)])), 2), NOW)
+    assert(open(p, far) == some(true))
+    // Whoever doesn't know what the numbers mean takes each for a wall. And so many at once are too much to go through.
+    var many: List<((i32, i32, i32), u32)> = []
+    for i in 0i32..300 { many.push(((i % 20, y, i / 20), stone)) }
+    p.changed(note(3, many), some(0), NOW)
+    assert(open(p, far) == none)
+    p.hear(Word.Known(0, 0, 0, Shared(seen_with(g, [])), 3), NOW)
+    assert(open(p, far) == some(true))
+}
+
+@test
+fn a_door_that_was_just_shut_counts_for_who_is_behind_it() {
+    // Under a roof that's open on one side someone is seen from there. A wall in that opening, blocks away, takes them away.
+    let g = Ground.new()
+    let y = GROUND + 1
+    let stone = state("stone")
+    var hut: List<((i32, i32, i32), u32)> = []
+    for x in 26..35 {
+        for z in 28..33 {
+            hut.push(((x, y + 3, z), stone))
+            if x == 34 or z == 28 or z == 32 { for up in 0..3 { hut.push(((x, y + up, z), stone)) } }
+        }
+    }
+    let at = [32.5, f64(y), 30.5]
+    var (p, _) = known_of(seen_with(g, hut), 0)
+    assert(p.open_now(0, at, NOW) == some(true))
+    p.changed(note(1, [((26, y, 30), stone)]), some(0), NOW)
+    assert(p.open_now(0, at, NOW) == none)
+    // Whoever stands outside is where they were, and what happens far away is nothing to anybody here.
+    assert(p.open_now(0, [22.5, f64(y), 30.5], NOW) == some(true))
+    var (q, _) = known_of(seen_with(g, hut), 0)
+    q.changed(note(1, [((60, y, 30), stone)]), some(0), NOW)
+    assert(q.open_now(0, at, NOW) == some(true))
+    // A block that goes only opens, and that can wait.
+    var (r, _) = known_of(seen_with(g, hut), 0)
+    r.changed(note(1, [((34, y, 30), 0)]), some(0), NOW)
+    assert(r.open_now(0, at, NOW) == some(true))
+}
+
+@test
+fn someone_of_whose_place_nobody_is_sure_stays_where_they_were() {
+    var p = People.new()
+    let open: (usize, bool)? = some((0usize, true))
+    var ann_now = person("Ann")
+    p.take([ann_now.copy()], RULES, true, NOW, [open])
+    let first = p.told(false, "")
+    // She goes on, and it isn't sure that she's in the open there.
+    let was = ann_now.copy()
+    ann_now.at = [500.5, 64.0, 500.5]
+    p.take([ann_now.copy()], RULES, true, NOW, [some((0usize, false))], [(was.copy(), 0usize)])
+    assert(p.told(false, "") == first and p.told(true, "").contains("500.5"))
+    // If she hides she's gone at once, wherever that is.
+    ann_now.hidden = ["sneaking"]
+    p.take([ann_now.copy()], RULES, true, NOW, [some((0usize, false))], [(was.copy(), 0usize)])
+    assert(p.told(false, "") == "[]")
 }
 
 @test

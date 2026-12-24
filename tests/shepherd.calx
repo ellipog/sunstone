@@ -4,11 +4,12 @@
 ///     calx test tests/shepherd.calx
 module tests.shepherd
 
-import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir, write}
-import std.nbt.{Tag, parse_snbt}
+import std.fs.{exists, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import std.nbt.{Tag, encode_named, parse_snbt}
 import std.nbt.region.{RegionFile}
+import std.zlib.{Format, compress}
 import server.dimensions.{Dimension}
-import server.shepherd.{Kept, Pen, herds_in}
+import server.shepherd.{Kept, Pen, herds_in, key_of}
 import server.watch.{News}
 import tests.ground.{Ground, SKY}
 
@@ -35,11 +36,23 @@ impl Farm {
 
     // Starts anew, as after a restart.
     fn wake(mut self) {
+        self.begin()
+        assert(self.pen.notes.is_empty(), self.pen.notes.join(" | "))
+    }
+
+    // The world gets this seed.
+    fn seed(self, n: i64) {
+        var bytes: List<u8> = []
+        encode_named(String(), parse_snbt("\{Data:\{WorldGenSettings:\{seed:{n}L\}\}\}")!, mut bytes)
+        write("{self.dir}/world/level.dat", compress(bytes, Format.Gzip, 6))!
+    }
+
+    // The same with whatever goes wrong at it.
+    fn begin(mut self) {
         self.pen = Pen.new("{self.dir}/mobs")
         self.pen.begin("{self.dir}/world")
-        self.pen.add(Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{self.dir}/world/region", shape: SKY }))
+        self.pen.add(Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{self.dir}/world/region", shape: SKY, key: "a key".to_bytes() }))
         while self.pen.has_unread() { _ = self.pen.read_land() }
-        assert(self.pen.notes.is_empty(), self.pen.notes.join(" | "))
     }
 
     fn land(self, cx: i32, cz: i32) {
@@ -94,6 +107,21 @@ impl Farm {
         return out
     }
 
+    // Each mob's number in the lists, with where it is, from the one furthest west on.
+    fn numbers(self) -> List<(f64, i64)> {
+        var out: List<(f64, i64)> = []
+        for s in self.pen.stocked() { out.push((s.at[0], s.id)) }
+        out.sort_by(|a, b| a.0.total_cmp(b.0))
+        return out
+    }
+
+    // A mob in the next region to the east.
+    fn save_far(self, n: i32, x: f64, z: f64) {
+        var r = RegionFile.open("{self.dir}/world/entities/r.1.0.mca")!
+        r.write(40, 1, parse_snbt("\{DataVersion:5141,Position:[I;40,1],Entities:[\{id:\"minecraft:cow\",UUID:[I;7,7,7,{n}],Pos:[{x}d,64d,{z}d],Rotation:[0f,0f]\}]\}")!)!
+        r.close()!
+    }
+
     // All the bytes of it, to tell whether anything has been written at all.
     fn bytes(self) -> List<u8> { return read("{herds_in("{self.dir}/mobs", "minecraft:overworld")}/r.0.0.mca")! }
 
@@ -130,20 +158,99 @@ fn a_save_near_someone_who_is_shown_puts_right_what_they_see() {
 }
 
 @test
-fn a_mob_is_never_in_two_places() {
-    var f = Farm.new([(1, 70.5, 10.5)])
+fn a_mob_that_is_brought_stays_where_it_was_too() {
+    // Somebody hidden brings a cow to Ann from where nobody shown has been, or another cow comes that nobody knows.
+    var places: List<List<(f64, f64)>> = []
+    for n in [1, 2] {
+        var f = Farm.new([(1, 80.5, 10.5)])
+        f.pen.here = [(0, [8.0, 64.0, 8.0])]
+        _ = f.saves(if n == 1 { [(1, 10.5, 10.5)] } else { [(1, 80.5, 10.5), (2, 10.5, 10.5)] })
+        var all = f.kept().map(|k| (k.1, k.2))
+        all.sort_by(|a, b| a.0.total_cmp(b.0))
+        places.push(all)
+        // It goes on near her, as one mob.
+        _ = f.saves([(1, 20.5, 10.5)])
+        if n == 1 { assert(f.kept().len() == 2 and f.kept().any(|k| k.1 == 20.5), "{f.kept()}") }
+        // And even over into another chunk, in the shade of the first.
+        // Ann comes by its old place, where it isn't any more.
+        f.pen.here = [(0, [75.0, 64.0, 8.0])]
+        _ = f.saves([(1, 20.5, 10.5)])
+        assert(not f.kept().any(|k| k.1 == 80.5), "{f.kept()}")
+        f.end()
+    }
+    assert(places[0] == places[1] and places[0].len() == 2, "{places[0]} if it's that cow, and {places[1]} if it's another")
+}
+
+@test
+fn a_mob_near_someone_is_in_one_place() {
+    var f = Farm.new([(1, 10.5, 10.5)])
     f.pen.here = [(0, [8.0, 64.0, 8.0])]
-    // From where nobody sees it to where somebody does.
-    _ = f.saves([(1, 10.5, 10.5)])
-    assert(f.kept() == [(1, 10.5, 10.5)])
-    // And out of sight again: it stays where it was seen last, and doesn't come up elsewhere.
+    for x in [14.5, 17.5, 30.5, 15.5] {
+        _ = f.saves([(1, x, 10.5)])
+        assert(f.kept() == [(1, x, 10.5)], "{f.kept()}")
+    }
+    // Out of sight of her it isn't there any more, as she'd see, whether it lives on beside or not.
     _ = f.saves([(1, 41.5, 10.5)])
-    _ = f.saves([(1, 17.5, 60.5)])
-    assert(f.kept().len() <= 1)
-    f.pen.here = []
-    let before = f.kept()
-    _ = f.saves([(1, 90.5, 10.5)])
-    assert(f.kept() == before)
+    assert(f.kept().is_empty(), "{f.kept()}")
+    f.end()
+}
+
+@test
+fn a_number_in_a_list_says_nothing_of_whose_it_is() {
+    var f = Farm.new([(1, 10.5, 10.5), (2, 80.5, 10.5)])
+    let first = f.numbers()
+    assert(first.len() == 2 and first[0].1 != first[1].1 and first.all(|n| n.1 > 0 and n.1 < 1099511627776))
+    // The same after a start, and another for the one that has moved.
+    f.wake()
+    assert(f.numbers() == first)
+    f.pen.here = [(0, [8.0, 64.0, 8.0])]
+    _ = f.saves([(1, 12.5, 10.5), (2, 80.5, 10.5)])
+    let then = f.numbers()
+    assert(then[0].1 != first[0].1 and then[1] == first[1])
+    f.end()
+}
+
+@test
+fn what_is_round_those_who_are_shown_is_said_when_it_changes() {
+    var f = Farm.new([(1, 10.5, 10.5), (2, 90.5, 10.5)])
+    assert(f.pen.round_them() == none or f.pen.here.is_empty())
+    f.pen.here = [(0, [8.0, 64.0, 8.0])]
+    let near = f.pen.round_them()!
+    assert(near.len() == 1 and near[0].1.value.len() == 1 and near[0].1.value[0].at == [10.5, 64.0, 10.5])
+    assert(f.pen.round_them() == none)
+    _ = f.saves([(1, 12.5, 10.5), (2, 90.5, 10.5)])
+    assert(f.pen.round_them()![0].1.value[0].at == [12.5, 64.0, 10.5])
+    f.end()
+}
+
+@test
+fn land_from_while_the_map_was_away_brings_its_mobs_at_the_start() {
+    var f = Farm.new([(1, 10.5, 10.5)])
+    // Another region, and another chunk of this one, both new.
+    f.land(6, 1)
+    f.land(40, 1)
+    _ = f.save([(1, 10.5, 10.5), (2, 100.5, 20.5)])
+    f.save_far(3, 645.5, 20.5)
+    f.wake()
+    assert(f.kept() == [(1, 10.5, 10.5), (2, 100.5, 20.5)] and f.pen.count() == 3, "{f.kept()} {f.pen.count()}")
+    // One whose word on which of its land is known was cut short brings nothing, as all of it may be.
+    write("{f.dir}/mobs/minecraft/overworld/land.1.0", [1, 2, 3])!
+    f.save_far(5, 640.5, 20.5)
+    f.wake()
+    assert(f.pen.count() == 3, "{f.pen.count()}")
+    // Nor does one that nothing can be written down of, or it would be new at every start.
+    remove_file("{f.dir}/mobs/minecraft/overworld/land.1.0")!
+    make_dir_all("{f.dir}/mobs/minecraft/overworld/land.1.0.new")!
+    f.begin()
+    assert(f.pen.count() == 3 and f.pen.notes.len() == 1, "{f.pen.count()} {f.pen.notes.join(" | ")}")
+    remove_dir_all("{f.dir}/mobs/minecraft/overworld/land.1.0.new")!
+    write("{f.dir}/mobs/minecraft/overworld/land.1.0", [])!
+    // One whose word on which land was there is lost brings nothing, as nobody can tell.
+    remove_file("{f.dir}/mobs/minecraft/overworld/land.1.0")!
+    remove_file("{f.dir}/mobs/minecraft/overworld/regions")!
+    f.save_far(4, 650.5, 20.5)
+    f.wake()
+    assert(f.pen.count() == 3)
     f.end()
 }
 
@@ -181,9 +288,49 @@ fn new_land_brings_its_mobs_once_and_old_land_none() {
 @test
 fn another_world_begins_anew() {
     var f = Farm.new([(1, 10.5, 10.5)])
+    // It has been seen that it's this one, at a start when that could be told.
+    f.seed(12345)
+    f.wake()
     _ = f.save([(1, 14.5, 10.5)])
-    write("{f.dir}/mobs/world", "the mark of another\n".to_bytes())!
+    f.wake()
+    assert(f.kept() == [(1, 10.5, 10.5)])
+    f.seed(54321)
     f.wake()
     assert(f.kept() == [(1, 14.5, 10.5)])
     f.end()
+}
+
+@test
+fn the_very_first_start_marks_whose_the_copy_is() {
+    let dir = temp_dir()!
+    var f = Farm { dir: dir.copy(), pen: Pen.new("{dir}/mobs"), now: NOW }
+    make_dir_all("{dir}/world/region")!
+    make_dir_all("{dir}/world/entities")!
+    f.seed(12345)
+    _ = f.save([(1, 10.5, 10.5)])
+    f.wake()
+    f.seed(54321)
+    _ = f.save([(2, 14.5, 10.5)])
+    f.wake()
+    assert(f.kept() == [(2, 14.5, 10.5)], "{f.kept()}")
+    // What's no text at all doesn't say that it's another one.
+    write("{dir}/mobs/world", [255, 254, 0, 200])!
+    _ = f.save([(2, 18.5, 10.5)])
+    f.wake()
+    assert(f.kept() == [(2, 14.5, 10.5)], "{f.kept()}")
+    f.end()
+}
+
+@test
+fn the_numbers_in_lists_are_made_with_one_key_for_good() {
+    let dir = temp_dir()!
+    let file = "{dir}/mobs.key"
+    let first = key_of(file)
+    assert(first.len() == 64 and exists(file) and key_of(file) == first)
+    // One that was cut short is made anew, and stays then.
+    write(file, "abc\n".to_bytes())!
+    let second = key_of(file)
+    assert(second.len() == 64 and second != first and key_of(file) == second)
+    assert(key_of("{dir}/others.key") != second)
+    remove_dir_all(dir)!
 }

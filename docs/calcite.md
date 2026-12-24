@@ -61,6 +61,10 @@ An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lin
 
 - `/link/players` has `"at"`, the time in milliseconds. A list that's older than the last one is dropped.
 - **Nobody is shown after 10 seconds without a list**, since nobody knows any more who's hiding.
+- **What has changed goes first.** Right before each list the plugin sends all the blocks that have changed until then. `"after"` has which of those have to be in before the list is gone by, and one that comes too early waits for them: `{"minecraft:overworld": {"log": 1, "to": 8123}}`. `"unsure"` names the dimensions of which not all could be read yet, as in the middle of a large edit.
+- **A new roof counts at once.** A place is open if it was as its tile was last worked out, and if nothing that was put since may have closed it. Under the open sky only a block straight above can do that. Under a tree or beside a cave's mouth it's any within 16 blocks. As long as that isn't sure, a player is shown where they last were for sure, for 3 seconds at most, and then not at all.
+- **Whoever hides is gone at once.** Sneaking, being invisible and where they are come from one look, and game mode, vanishing and what other plugins say from after it. A look that's older than 1.5 seconds doesn't count, so nobody is shown at an old place as the game catches up.
+- **The plugin looks at players as a tick begins**, before the mobs have their turn. The game calls no plugin in the second half of a tick, and none at all while it's behind. So on a server that can't keep up for more than 10 seconds, nobody is shown until it can.
 - When changes were lost, nobody is shown in that dimension for 10 minutes: a new roof may have been among them.
 
 **What isn't saved yet.** The game passes each change on once, so the map's server keeps those that the game may not have saved, in `plugins/sunstone/unsaved`. One that starts while the game runs on, after a crash or for a new setting, reads them first, and until then it shows nobody.
@@ -76,7 +80,7 @@ An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lin
 
 A `PLAYER` is what `/events` sends for one, but with the name of its dimension and no `id`, and with `uuid` and `hidden` added: a list of why they shouldn't show, from `sneaking`, `invisible`, `spectator`, `vanished` and `asked`.
 
-`skin` is `wide/NAME` or `slim/NAME` for one of the jar's own, and `wide/HASH` or `slim/HASH` for a player's own, where `HASH` is the hex name of its picture at Mojang. `health` is what they have left, `swings` counts how often they've swung an arm while the map was looked at, and `dying` is true for the second in which someone who has died lies there.
+`skin` is `wide/NAME` or `slim/NAME` for one of the jar's own, and `wide/HASH` or `slim/HASH` for a player's own, where `HASH` is the hex name of its picture at Mojang. `health` is what they have left, `swings` counts how often they've swung an arm, and `dying` is true for the second in which someone who has died lies there.
 
 ## While it starts
 
@@ -104,43 +108,62 @@ A player in `/events` has more than a place, for anyone who's told of them:
 | `light` | The light where they stand, as a mob's |
 | `swing`, `hurt` | How often they've swung an arm and lost health. It counts from 0 with each new `id`, so it says nothing of the time before |
 | `dying` | `true` for the second in which they fall over |
-| `wears` | What they hold and have on, laid out as a mob's. It's only sent to whoever looks there, and only when it isn't what they were told last |
-| `pose` | Also `sitting`, for one who rides something |
+| `wears` | What they hold and have on, laid out as a mob's. It's only sent to whoever has looked there for a moment, and only when it isn't what they were told last |
+| `pose` | Also `sitting`, for one who rides something, to whoever has looked there for a moment |
 
 Nobody is told how much health someone has, nor who hit whom.
 
 ## Mobs that move
 
-Mobs come from the last save, and those near a player come from the game. `server/alive.calx` decides which, in one place.
+Mobs come from a copy that tells nothing (see "Mobs that stand still"), and those near a player come from the game. `server/alive.calx` decides which, in one place.
 
 **The rule.** An animal that moves says that its chunk is loaded, and so that somebody is near. So a mob is live only while all of this holds, and it's the same for every visitor, staff too:
 
-- it's within 32 blocks of **a player whom every visitor is shown at that moment**,
+- it's within 32 blocks of **a player whom every visitor is shown at that moment**, and in the same dimension,
 - it stands where a mob is sent, by the last save with the changes since, as players do,
-- it isn't invisible, and it's one of the nearest 200 to that player and 1,000 in all.
+- something of it can be seen, and it's one of the nearest 200 of those to that player, and one of 1,000 in all.
 
 **Why 32 blocks.** The game lets an animal with nobody within 32 blocks stand still after five seconds. Within that, the player who's shown is reason enough for all it does. Further off, one that strolls would say that somebody else is there.
 
+**What's shut in decides nothing.** Mobs in caves and closed rooms are left out before anything is counted, sorted or asked about. The plugin sends all there is round a player, as the game gives it, and a thread of its own sorts that (`Sorter`), so no answer waits for it. The plugin's own limit on the time for that is there only so that the game doesn't stop it: it takes tens of thousands of entities round the shown players.
+
 **When it no longer holds:**
 
-- If the player hides, leaves or walks away, the mob stays where it was last shown. Nothing is said of it any more, and its tile's list has it at that place too, for whoever comes later, whatever is saved meanwhile.
-- If it walks into a closed room, dies or becomes invisible, it's gone, from the list as well.
-- Once a shown player is near again, it goes on from where it is by then, as a new one.
+- If the player hides, leaves or walks away, the mob stays where each visitor was last shown it, and nothing is said of it any more.
+- If it isn't there any more though a shown player would see it, it's gone: it has died, walked into a closed room or become invisible.
+- Once a shown player is near again, it goes on from where it is by then, as a new one: the old one is `gone`, and the new one has another `n` and another `id`.
 
-**Nothing is read while nobody looks.** The page says where it looks, and the answer to `/link/players` names whom the plugin is to look round: `"near": ["UUID"…]`, the players who are shown to everybody, as long as any visitor looks at mobs at all. It's all of them, and not only those in somebody's view, since that would tell everyone else where others look. With more than 40 it's the 40 nearest to the middle of a view. `"wants": [HANDLE…]` has the entities the map doesn't know yet, by the game's own handles, at most 25 at a time. The plugin tells of nobody else, and what it tells is held against the rule once more when it comes.
+**Nobody can tell whether, or where, others look:**
+
+- Lists of mobs are the same whether anybody looks or not. They never have a live mob in them, or where one was.
+- The answer to `/link/players` names whom the plugin is to look round: `"near": ["UUID"…]`, the players who are shown to everybody, as long as any visitor looks at mobs at all. With more than 40 they take turns, in the order of their UUIDs. While nobody looks it's empty, and nothing is read.
+- Whoever begins to look is told of the first mobs after eight rounds, some two seconds, and of 24 more in each round after that, the nearest to the middle of their view first. That's as long as it takes if nobody has looked before. Each mob is described anew for them, so nothing they're told is from before.
+- `wears` and `sitting` are only known while somebody looks, so they're told by the same rule.
+- Arm swings are always counted.
+
+`"wants": [HANDLE…]` in that answer has the entities to describe, by the game's own handles, at most 26 at a time: those that somebody waits for, and one or two whose description is old. All of them stand in the open. Those that can't be seen come last, as only their description says whether they wear anything.
 
 **`/link/near`** is little-endian. `u8` 1, the `u8` length and name of the dimension, the `i64` time in milliseconds. Then:
 
 - the `u16` count of players, and for each the two `u64` halves of the UUID, `u8` flags (1: all that's round them is here; 2: what they have on is here, and not only what they hold), the `u8` count of items, and for each the `u8` place (0 and 1 for the hands, 2 to 5 from the feet to the head), the `u32` length and the item's NBT,
-- the `u32` count of entities, and for each the 96 bytes of the game's own record of it (`EntitySnapshot`), players among them, whom the map passes over,
-- the `u16` count of entities that are described, and for each the two halves of its UUID, the `u8` length and name of its type, the `u32` length and all that's saved of it.
+- the `u32` count of entities, and for each the 96 bytes of the game's own record of it (`EntitySnapshot`). It's all there is in the boxes round these players, and may have one twice. Players are among them, and say where each was at that moment: what was round someone before they went far says nothing of where they are now,
+- the `u16` count of entities that are described, and for each the two halves of its UUID, the `u8` length and name of its type, the `u32` length and all that's saved of it,
+- the `u16` count of types, and for each the game's `u64` number for it, and the `u8` length and its name.
+
+The map takes 1,400,000 bytes in one body, so the plugin begins another one before that. Each has some of the players with all that's round them, or only descriptions: those are made in another tick, so how long looking took shows in nothing. More than some 9,900 entities round a single player don't fit, and then no mob near them is told of.
+
+The plugin looks round players at the end of a tick, when the game has just been through all mobs: at its beginning that takes several times as long. If the mobs took more than half of the tick, the game leaves the plugin out, and the next tick will do. **On a server where they always take that long, animals stand still on the map.** Players don't: where they are is looked at as the tick begins.
+
+If the game stops the plugin three times in a row while it looks round players, it leaves that for 65 seconds. The game turns off a plugin that's stopped five times in a minute.
+
+A word counts for 0.9 seconds, or for three times as long as from one word to the next if the game is slow, up to 8 seconds.
 
 **To the page.** The first event of a stream is `you`, a random name that only this stream is given. With it the page says where it looks, and again whenever that changes: `POST /look` with `{"you": NAME, "at": [DIMENSION, X, Z], "reach": BLOCKS}`. A reach of 0 is for a page in the background. The answer is always 204, whether or not there's such a name. Then `mobs` events come with the `players`, and only when something has changed:
 
 ```json
-{ "new": [{ "n": 0, "dimension": 0, "id": 90071992, "type": "minecraft:cow", "at": [160.5, 71, 800.5], "turn": 90 }],
+{ "new": [{ "n": 0, "dimension": 0, "id": 1099511700000, "type": "minecraft:cow", "at": [160.5, 71, 800.5], "turn": 90 }],
   "go": [[0, 25, 0, -3], [1, 0, 0, 0, 90, 0], [2, 4, 0, 0, 90, 0, 240]],
-  "still": [3], "gone": [4], "hurt": [0], "dying": [5], "away": [[158.5, 71, 800.5]] }
+  "still": [3], "gone": [4], "hurt": [0], "dying": [5], "copy": [[0, 712345678901]], "away": [712345678902] }
 ```
 
 | Part | Has |
@@ -150,30 +173,37 @@ Mobs come from the last save, and those near a player come from the game. `serve
 | `still` | Those that stay where they are from now on, or are out of view |
 | `gone` | Those that aren't there any more |
 | `hurt`, `dying` | Those that lost health, and those that fall over |
-| `away` | Where the last save has a mob that's known to be elsewhere now, or gone: the page drops it |
+| `copy` | Which mob in the lists is one that's told of here: `n`, and its `id` there. The page leaves that one out |
+| `away` | The `id` of each mob in the lists that isn't there any more, though a shown player would see it. The page leaves it out |
 
-An `id` is random, says nothing of the game's own number or UUID, and is another one after the mob was gone or the map's server started anew.
+`copy` and `away` are only about places in the open near a shown player. An `id` in an event is random and for this visitor alone. It says nothing of the game's own number or UUID.
 
 **What someone can still learn:**
 
-- What a mob does because of somebody hidden close to somebody shown. It may follow the food they hold, look at them, attack them, or be hit, pushed or killed with nobody there to see. The same goes for a player who's shown.
+- What a mob does because of somebody hidden close to somebody shown. It may follow the food they hold, attack them, or be hit, pushed or killed with nobody there to see. The same goes for a player who's shown.
 - When a shown player comes back to a place, animals that have moved since say that somebody was near meanwhile.
 - The first time a shown player is near a place, animals there may have changed since the plugin first ran, which says that somebody was near at some time.
+- That something is being built near a shown player who's under a tree, a roof or in the Nether, even by somebody hidden: they and the animals there move once a second instead of four times. So they do while a very large edit is made anywhere in their dimension.
+- That the game itself is slow, as everybody who plays there can tell. Thousands of mobs in one place make it so, shut in or not. Animals stand still on the map from half a tick on, which players can't tell yet.
+- That there are more than some 9,900 entities within 32 blocks of somebody, as no mob near them is told of then.
+- Whether another visitor began to look within the same few seconds, if both have more than a hundred mobs in view: they're described 24 at a time for all. And whether somebody else has looked for long, if the mobs in the open carry so much that describing all of them takes more than ten seconds: after that long a mob is told of as it was last described.
 
 ## Mobs that stand still
 
 The game saves the mobs of chunks that are loaded, so lists made from its saves would tell where somebody is, hidden or not, to whoever asks after each save. On a Calcite server they come from a copy of the game's files instead, in `plugins/sunstone/mobs`, which `server/shepherd.calx` keeps:
 
 - **It's taken whole as the plugin first starts**, and kept on the disk. So no list is read at a time that somebody's asking picks, and a restart is no way to look again. Until it has been taken, `/entities` answers 503.
-- **A mob changes in it only within 31 blocks of a player whom every visitor is shown** at the moment a save is read. The place it goes from and the one it comes to count each by themselves. All other saves change nothing: not a byte, nor a tag, nor when an answer is made.
-- **No mob is ever in two places.** It goes by its UUID, which stays in the server. One that has gone where nobody is shown stays where it was last seen. One that isn't in any chunk round there any more, by somebody shown, has died, and goes.
+- **A mob changes in it only within 31 blocks of a player whom every visitor is shown** at the moment a save is read. What's kept there is put as it is now, and all else stays. All other saves change nothing: not a byte, nor a tag, nor when an answer is made.
+- **A mob that somebody hidden brings is there twice.** It stays at its old place until a shown player comes near that, and is at the new one as well. That it's the same one would say where they came from, where nobody who's shown has been.
+- **One that a shown player would see isn't there any more goes**, whether it died or walked on out of their sight.
 - **Land that's new brings its mobs along once**, within a minute of the land itself, which visitors see anyway. What comes to be in older land later doesn't show, or it would say that somebody's there.
 - Land that was explored while the map wasn't running brings its mobs along as the map starts, and not when somebody next goes there.
-- Another world, by its seed, begins a copy of its own, and what was kept of the last is put aside.
+- Another world, by its seed, begins a copy of its own, and what was kept of the last is put aside. **If the seed, or anything else, can't be read at a start, the copy stays as it is.** If it can't be written down that the copy was taken, there are no mobs in that dimension, as the next start would take it again.
+- **A mob's `id` in a list** is worked out from its UUID and its place with a key of the server's own, in `plugins/sunstone/mobs.key`. It's the same after every start, and another one as soon as the mob is kept elsewhere.
 
 What it costs: far from everybody who's shown, animals stand where they were when the plugin first ran, whatever has become of them. The copy is as large as the world's `entities` folder. It's as private as the world.
 
-Beside a plain world folder nobody is hidden, and the lists are the game's own.
+Beside a plain world folder nobody is hidden, and the lists are the game's own, with ids that count from 1.
 
 ## Signing in
 

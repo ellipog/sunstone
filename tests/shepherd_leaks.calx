@@ -1,0 +1,84 @@
+/// Whether the private copy of mobs is ever taken anew when it shouldn't be, which is a way to look again. From the project's
+/// folder:
+///
+///     calx test tests/shepherd_leaks.calx
+module tests.shepherd_leaks
+
+import std.fs.{make_dir_all, remove_dir_all, remove_file, temp_dir, write}
+import std.nbt.{encode_named, parse_snbt}
+import std.nbt.region.{RegionFile}
+import std.zlib.{Format, compress}
+import server.dimensions.{Dimension}
+import server.shepherd.{Pen, herds_in}
+import tests.ground.{Ground, SKY}
+
+fn save(dir: String, x: f64) {
+    var r = RegionFile.open("{dir}/world/entities/r.0.0.mca")!
+    r.write(0, 0, parse_snbt("\{DataVersion:5141,Position:[I;0,0],Entities:[\{id:\"minecraft:cow\",UUID:[I;7,7,7,1],Pos:[{x}d,64d,8.5d],Rotation:[0f,0f]\}]\}")!)!
+    r.close()!
+}
+
+fn start(dir: String) -> Pen {
+    var pen = Pen.new("{dir}/mobs")
+    pen.begin("{dir}/world")
+    pen.add(Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{dir}/world/region", shape: SKY }))
+    while pen.has_unread() { _ = pen.read_land() }
+    return pen
+}
+
+fn kept(dir: String) -> f64 {
+    var r = RegionFile.open_read("{herds_in("{dir}/mobs", "minecraft:overworld")}/r.0.0.mca")!
+    let x = r.read(0, 0)!!.get("Entities")!.at(0)!.get("Pos")!.at(0)!.as_float()!
+    r.close()!
+    return x
+}
+
+fn level(dir: String) {
+    var b: List<u8> = []
+    encode_named(String(), parse_snbt("\{Data:\{WorldGenSettings:\{seed:12345L\}\}\}")!, mut b)
+    write("{dir}/world/level.dat", compress(b, Format.Gzip, 6))!
+}
+
+fn farm() -> String {
+    let dir = temp_dir()!
+    make_dir_all("{dir}/world/region")!
+    make_dir_all("{dir}/world/entities")!
+    var r = RegionFile.open("{dir}/world/region/r.0.0.mca")!
+    r.write(0, 0, Ground.new().chunk(0, 0))!
+    r.close()!
+    save(dir, 4.5)
+    return dir
+}
+
+@test
+fn a_start_at_which_the_seed_cant_be_read_takes_nothing_anew() {
+    let dir = farm()
+    level(dir)
+    assert(start(dir).count() == 1 and kept(dir) == 4.5)
+    // The cow goes on where nobody is shown, and the map starts again while the file with the seed can't be read.
+    save(dir, 9.5)
+    remove_file("{dir}/world/level.dat")!
+    _ = start(dir)
+    let first = kept(dir)
+    // And once more when it can.
+    level(dir)
+    save(dir, 12.5)
+    _ = start(dir)
+    let second = kept(dir)
+    remove_dir_all(dir)!
+    assert(first == 4.5 and second == 4.5, "a cow that nobody saw move is told of at {first} after one start, and at {second} after the next")
+}
+
+@test
+fn a_start_after_a_file_was_cut_short_takes_nothing_anew() {
+    let dir = farm()
+    level(dir)
+    _ = start(dir)
+    save(dir, 9.5)
+    // The machine went down as the mark of the world was written.
+    write("{dir}/mobs/world", [])!
+    _ = start(dir)
+    let x = kept(dir)
+    remove_dir_all(dir)!
+    assert(x == 4.5, "a cow that nobody saw move is told of at {x}")
+}

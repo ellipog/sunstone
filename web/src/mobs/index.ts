@@ -29,8 +29,8 @@ const TOO_FAR = 520;
 const AT_ONCE = 6;
 /** How long a tile's mobs are good for, in milliseconds. Mobs move without anything telling of it. */
 const AGAIN = 60000;
-/** The numbers of mobs from the last save are lower than this, and those of mobs that are live, or were, higher. */
-const SAVED = 2 ** 32;
+/** How often it's looked whether mobs that were left standing are too far off by now, in milliseconds. */
+const LOOKS = 1000;
 
 /** Sizes on the screen, in pixels high: when a mob is a dot, when it's a model, and when it moves. */
 const DOT = 1.6;
@@ -130,8 +130,6 @@ interface Slot {
   mobs: Stood[];
   again: number;
   abort?: AbortController;
-  /** Whether something has come to stay here since it was asked for. */
-  late?: boolean;
 }
 
 /** All that's drawn at once: one model, however many mobs have it on. */
@@ -161,9 +159,8 @@ export class MobLayer implements MapLayer {
   /** Whether mobs are drawn, and players. */
   shown = true;
   readonly players: Players;
-  private readonly live = new Live((mob) => this.stand(mob), (stood, dimension) => this.stays(stood, dimension));
-  /** Which mobs aren't where the last save has them, and since when, for lists that were made before that. */
-  private readonly over = new Map<string | number, number>();
+  private readonly live = new Live((mob) => this.stand(mob));
+  private cleared = 0;
   /** Called with where the players are, for each picture and now and then in between. The page writes their names. */
   onstep?: (players: readonly Stood[]) => void;
   private readonly skins: Skins;
@@ -242,7 +239,7 @@ export class MobLayer implements MapLayer {
       if (told) this.hear(told);
       else this.live.stop();
       const { x, z, far } = map.view;
-      if (this.shown && far <= TOO_FAR && (told?.gone || told?.away || this.live.near(x, z, far * 1.5 + 150))) map.wake();
+      if (this.shown && far <= TOO_FAR && (told?.gone || told?.away || told?.copy || this.live.near(x, z, far * 1.5 + 150))) map.wake();
     });
     this.open(map).catch((e) => console.warn(`Mobs can't be drawn: ${e instanceof Error ? e.message : e}`));
   }
@@ -383,28 +380,20 @@ export class MobLayer implements MapLayer {
     return { x: (v.x - Math.sin(v.turn) * back) / TILE, z: (v.z + Math.cos(v.turn) * back) / TILE, reach: clamp((v.far + 130) / TILE, 2, REACH) };
   }
 
-  // What the server says of the mobs that move. Whatever stands here from the last save and is known to be elsewhere goes.
+  // What the server says of the mobs that move. What the tiles' lists have of them goes.
   private hear(told: Told) {
-    const now = performance.now();
-    if (this.over.size > 5000) for (const [k, at] of this.over) if (now - at > 60000) this.over.delete(k);
-    this.live.take(told, now);
-    for (const at of told.away ?? []) this.over.set(at.join(), now);
-    const drops = new Set((told.away ?? []).map((at) => at.join()));
-    if (!drops.size && !told.new) return;
-    for (const s of this.slots.values()) s.mobs = s.mobs.filter(({ mob }) => !this.live.has(mob.id) && !(mob.id < SAVED && drops.has(mob.at.join())));
-  }
-
-  // One that's told of no more stays where it was, with its tile's others.
-  private stays(stood: Stood, dimension: number) {
-    const slot = dimension === this.dimension && this.slots.get(`${Math.floor(stood.at[0] / TILE)},${Math.floor(stood.at[2] / TILE)}`);
-    if (!slot) return;
-    slot.mobs.push(stood);
-    slot.late = true;
+    this.live.take(told);
+    if (!told.away && !told.copy && !told.gone) return;
+    for (const s of this.slots.values()) if (s.mobs.some((m) => this.live.hides(m.mob.id))) s.mobs = s.mobs.filter((m) => !this.live.hides(m.mob.id));
   }
 
   private load(map: SunMap, now: number) {
     if (map.view.far > TOO_FAR) return;
     const { x: cx, z: cz, reach } = this.middle(map);
+    if (now - this.cleared > LOOKS) {
+      this.cleared = now;
+      this.live.clear((dimension, x, z) => dimension !== this.dimension || Math.hypot(x / TILE - cx, z / TILE - cz) > Math.max(KEEP, reach + 1) + 1);
+    }
     for (const [k, s] of this.slots) {
       if (Math.hypot(s.x + 0.5 - cx, s.z + 0.5 - cz) <= Math.max(KEEP, reach + 1)) continue;
       s.abort?.abort();
@@ -432,8 +421,6 @@ export class MobLayer implements MapLayer {
     const before = this.slots.get(key);
     const slot: Slot = before ?? { x, z, state: "waiting", mobs: [], again: Infinity };
     slot.state = "waiting";
-    slot.late = false;
-    const asked = performance.now();
     slot.abort = new AbortController();
     this.slots.set(key, slot);
     this.flying++;
@@ -443,8 +430,8 @@ export class MobLayer implements MapLayer {
       const mobs = res.status === 204 ? [] : ((await res.json()) as Mob[]);
       if (this.slots.get(key) !== slot) return;
       slot.mobs = mobs.flatMap((mob) => {
-        // It moves by now, or has gone from there since this was asked for.
-        if (this.live.has(mob.id) || (mob.id < SAVED && (this.over.get(mob.at.join()) ?? 0) >= asked)) return [];
+        // It's shown as it moves, or isn't there any more.
+        if (this.live.hides(mob.id)) return [];
         try {
           return [this.stand(mob)];
         } catch (e) {
@@ -453,7 +440,7 @@ export class MobLayer implements MapLayer {
         }
       });
       slot.state = "ready";
-      slot.again = performance.now() + (slot.late ? 0 : AGAIN);
+      slot.again = performance.now() + AGAIN;
       this.map?.wake();
     } catch (e) {
       if (slot.abort?.signal.aborted) return;

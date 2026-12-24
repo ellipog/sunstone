@@ -42,6 +42,9 @@ pub struct Person {
     pub light: i64 = -1
     /// What they hold and wear, as JSON, or nothing if that isn't known.
     pub wears: String = ""
+    /// When all of that was last known, and whether they sit on something. Both are only known while somebody looks.
+    pub dressed_at: i64 = 0
+    pub sits: bool = false
 }
 
 /// Which reasons count, as the owner has it.
@@ -218,7 +221,7 @@ impl Crowd {
             if p.is_dying { more.push_str(",\"dying\":true") }
             let why = if with_reasons and not p.hidden.is_empty() { ",\"hidden\":[{p.hidden.map(|r| quoted(r)).join(",")}]" } else { String() }
             let part = "\{\"id\":{id},\"name\":{quoted(p.name)},\"dimension\":{dimension},\"at\":[{round(p.at[0])},{round(p.at[1])},{round(p.at[2])}],\"turn\":{round(p.turn)},\"head\":{round(p.head)},\"tilt\":{round(p.tilt)},\"skin\":{quoted(skin)},\"pose\":\"{p.pose}\"{more}{why}"
-            self.told.push(Line { id: id, uuid: p.uuid.copy(), text: part, wears: p.wears.copy(), d: dimension, x: p.at[0], z: p.at[2] })
+            self.told.push(Line { id: id, uuid: p.uuid.copy(), text: part, wears: p.wears.copy(), dressed_at: p.dressed_at, sits: p.sits, d: dimension, x: p.at[0], z: p.at[2] })
         }
         // In the order of numbers that mean nothing. In the order they joined, someone who's back in an old place
         // would say that they never left.
@@ -231,13 +234,15 @@ impl Crowd {
     }
 
     // `worn` has what whoever this is for was last told that each of them wears, by their numbers. Only what's new is said.
-    fn text(self, you: String, view: View?, worn: mut Map<i64, String>) -> String {
+    // `view` has where they look and since when, if that's long enough ago for what's only known while somebody does.
+    fn text(self, you: String, view: (View, i64)?, worn: mut Map<i64, String>) -> String {
         var out: List<String> = []
         for t in self.told {
             var text = t.text.copy()
-            if let v = view {
+            if let (v, since) = view {
+                if t.sits and v.has(t.d, t.x, t.z, 0.0) { text = text.replace("\"pose\":\"standing\"", "\"pose\":\"sitting\"") }
                 let is_new = if let had = worn.find(t.id) { had != t.wears } else { t.wears != "\{\}" }
-                if not t.wears.is_empty() and is_new and v.has(t.d, t.x, t.z, 0.0) {
+                if not t.wears.is_empty() and t.dressed_at >= since and is_new and v.has(t.d, t.x, t.z, 0.0) {
                     text.push_str(",\"wears\":{t.wears}")
                     worn.insert(t.id, t.wears.copy())
                 }
@@ -254,6 +259,8 @@ struct Line {
     uuid: String
     text: String
     wears: String
+    dressed_at: i64
+    sits: bool
     d: usize
     x: f64
     z: f64
@@ -299,19 +306,18 @@ impl People {
     }
 
     /// Takes in who's on. `place` gives the number of a player's dimension, or `none` for one that isn't on the
-    /// map, and whether where they stand may be shown.
-    pub fn take(mut self, all: own List<Person>, rules: Rules, own_skins: bool, now: i64, place: List<(usize, bool)?>) {
+    /// map, and whether where they stand may be shown. `stay` has those of whose place that isn't sure just now, as
+    /// they were when it last was: visitors are still told of that.
+    pub fn take(mut self, all: own List<Person>, rules: Rules, own_skins: bool, now: i64, place: List<(usize, bool)?>, stay: List<(Person, usize)> = []) {
         self.all = all
-        self.sort_out(rules, own_skins, now, place)
-    }
-
-    /// Decides anew for those who are on, once more is known of where they stand.
-    pub fn sort_out(mut self, rules: Rules, own_skins: bool, now: i64, place: List<(usize, bool)?>) {
         var open: List<(Person, usize)> = []
         var every: List<(Person, usize)> = []
         for (i, p) in self.all.enumerate() {
+            // Whoever hides is gone at once, wherever that is.
+            let was = stay.position(|s| s.0.uuid == p.uuid)
+            if let k = was { if People.is_for_anyone(p, rules, true) { open.push(stay[k].copy()) } }
             let (dimension, is_open) = place[i] else continue
-            if People.is_for_anyone(p, rules, is_open) { open.push((p.copy(), dimension)) }
+            if was == none and People.is_for_anyone(p, rules, is_open) { open.push((p.copy(), dimension)) }
             if rules.show { every.push((p.copy(), dimension)) }
         }
         self.anyone.take(open, false, own_skins, now)
@@ -327,7 +333,7 @@ impl People {
 
     /// The same for someone who looks at `view`, with what the players there hold and wear, if that's not what `worn` has. That's
     /// what they've been told already, and what's told now is added to it.
-    pub fn told_to(self, trusted: bool, you: String, view: View?, worn: mut Map<i64, String>) -> String {
+    pub fn told_to(self, trusted: bool, you: String, view: (View, i64)?, worn: mut Map<i64, String>) -> String {
         if worn.len() > MOST { worn.clear() }
         return if trusted { self.trusted.text(you, view, mut worn) } else { self.anyone.text(you, view, mut worn) }
     }

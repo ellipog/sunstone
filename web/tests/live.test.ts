@@ -21,10 +21,7 @@ function draw(of: { step(now: number, dimension: number): boolean }, from: numbe
 }
 
 describe("a mob near someone", () => {
-  const herd = () => {
-    const left: Stood[] = [];
-    return { live: new Live(stand, (s) => left.push(s)), left };
-  };
+  const herd = () => ({ live: new Live(stand) });
 
   test("glides to where it's told to be, and comes to rest there", () => {
     const { live } = herd();
@@ -61,26 +58,58 @@ describe("a mob near someone", () => {
   });
 
   test("stays where it was told to be last when nobody tells of it any more", () => {
-    const { live, left } = herd();
-    live.take({ new: [cow()] }, 0);
+    const { live } = herd();
+    live.take({ new: [cow()], copy: [[0, 77]] }, 0);
     live.take({ go: [[0, 100, 0, 0]] }, 1000);
     live.step(1100, 0);
     live.take({ still: [0] }, 1120);
-    expect(live.has(5e9)).toBe(false);
-    expect(left).toHaveLength(1);
-    expect(left[0].at).toEqual([11, 64, 10]);
-    expect(left[0].mob.at).toEqual([11, 64, 10]);
-    live.step(1200, 0);
+    expect(draw(live, 1130, 4000)).toBe(false);
+    expect(live.all[0].at).toEqual([11, 64, 10]);
+    // What the lists have of it is still left out, and it goes once somebody has seen that it isn't there.
+    expect(live.hides(77)).toBe(true);
+    live.take({ gone: [0] }, 5000);
+    live.step(5010, 0);
     expect(live.all).toHaveLength(0);
+    expect(live.hides(77)).toBe(true);
+  });
+
+  test("is what the lists have again once it was left and is too far off to be seen", () => {
+    const { live } = herd();
+    live.take({ new: [cow(), cow({ n: 1, id: 6e9, at: [500, 64, 0] })], copy: [[0, 77], [1, 78]], away: [79] }, 0);
+    live.clear(() => true);
+    live.take({ still: [0] }, 250);
+    live.clear((_, x) => x < 100);
+    live.step(260, 0);
+    expect(live.all).toHaveLength(1);
+    expect([77, 78, 79].map((id) => live.hides(id))).toEqual([false, true, true]);
+    // Somebody comes by there later, and it isn't there.
+    live.take({ gone: [0] }, 500);
+    expect(live.hides(77)).toBe(true);
   });
 
   test("is taken off the map when it has gone, and isn't left standing once it has died", () => {
-    const { live, left } = herd();
+    const { live } = herd();
     live.take({ new: [cow(), cow({ n: 1, id: 6e9 })] }, 0);
     live.take({ gone: [0], dying: [1] }, 250);
-    live.stop();
-    expect(left).toHaveLength(0);
-    expect(live.has(5e9) || live.has(6e9)).toBe(false);
+    live.stop(300);
+    live.step(310, 0);
+    expect(live.all).toHaveLength(0);
+  });
+
+  test("stays while another stream begins, until that one has a word or has none for long", () => {
+    const { live } = herd();
+    live.take({ new: [cow()], copy: [[0, 77]] }, 0);
+    live.stop(1000);
+    live.step(3000, 0);
+    expect([live.all.length, live.hides(77)]).toEqual([1, true]);
+    // The next one counts from the start again.
+    live.take({ new: [cow({ id: 7e9, at: [20, 64, 20] })] }, 3100);
+    live.step(3110, 0);
+    expect(live.all.map((s) => s.mob.id)).toEqual([7e9]);
+    expect(live.hides(77)).toBe(false);
+    live.stop(4000);
+    live.step(13000, 0);
+    expect(live.all).toHaveLength(0);
   });
 
   test("shows that it has been hurt, for half a second", () => {
@@ -98,7 +127,7 @@ describe("a mob near someone", () => {
     live.take({ new: [cow()] }, 0);
     live.step(10, 0);
     const [one] = live.all;
-    live.take({ new: [cow({ look: { shorn: true } })] }, 250);
+    live.take({ new: [cow({ id: 8e9, look: { shorn: true } })] }, 250);
     live.step(260, 0);
     expect(live.all[0]).toBe(one);
     expect(one.changes).toBe(true);

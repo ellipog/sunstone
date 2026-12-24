@@ -8,6 +8,13 @@
 //     pause     an empty server that has paused: the map stays, and ends once the game is gone
 //     map       /map, /map signout, and a permission that's taken away
 //     mobs      animals near someone who's shown, near someone who hides, and in a closed house, and blows and who gets them
+//     shut      whether 250 or 2,000 mobs in a shut box under somebody who's shown delay or drop anything in the open, or any other
+//               answer. It wants a machine that isn't busy
+//     crowd     2,000 mobs in a shut box, and 4,000, which take most of each tick, five ticks a second, 16,000 entities round two players,
+//               and a sheep that carries almost a megabyte
+//     busy      someone who builds a roof over herself, vanishes, sneaks and looks on, many times, while mobs take up 30 to 45 ms
+//               of each tick. No visitor may ever hear of a place she's only at while she hides. It takes VANISH, and four minutes
+//     stall     the game stands still for twelve seconds and catches up: nobody is shown where they were before that
 //     saves     what the game saves while somebody hidden is alone among animals changes no list, and near somebody shown it does
 //     roofs     someone under a roof the game hasn't saved, with saving turned off, while the map's server is killed, starts for
 //               a new setting and is killed in the middle of a burst, and while the game crashes and starts again
@@ -25,6 +32,16 @@
 //               on. If it's stopped or killed before that, only what that was about has lost its past. It takes five minutes
 //     under     somebody digs a little right under the grass just as the server is stopped, restarted or killed, and as the plugin is
 //               loaded again: whether the past over it goes, which would tell where they dug. It takes five minutes
+//     radar     whether how long a visitor waits for a sheep in the open says how many mobs are in a shut box under somebody
+//               who's shown. It takes four minutes
+//     worlds    whether what's in a shut box in the Overworld shows in the End once somebody who's shown goes there
+//     others    whether a list of mobs says that somebody else looks at the map
+//     flood     how long everybody else waits while one visitor asks for one list of mobs over and over. It wants a machine that
+//               isn't busy
+//     newborn   whether a world that's just been made has its mobs copied once, and not again at the next start. BASE is a
+//               folder with settings and an accepted EULA here, and no world
+//     seam      whether answers of the past take as long and are the same while somebody watches animals that move. It wants a
+//               machine that isn't busy
 //     show      starts everything with one bot who walks about, and stays up until NEW_FOLDER/stop is there
 //
 // CALCITE is the server's program. BOTS is tests/calcite/bots.calx, built in a Calcite checkout: copy it to
@@ -33,7 +50,7 @@
 // accepted EULA, which is copied and never changed. The world has to be made around its spawn, 12 chunks each way.
 import std.env.{args}
 import std.fs.{absolute, copy, copy_dir_all, exists, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, write, write_text}
-import std.http.{Header, Response, request}
+import std.http.{Header, Request, Response, get, request}
 import std.hash.{sha256}
 import std.http.sse.{EventSource, connect}
 import std.image.{Image}
@@ -168,7 +185,7 @@ impl Game {
         _ = g.server.wait()
         _ = g.bots.wait()
         if map_server > 1 { if let left = attach(u32.wrap(map_server)) { if let err(_) = left.kill() {} } }
-        let faults = log_of(path.join(g.folder, "run.log")).lines().filter(|l| (l.contains("fault") and not l.contains("Default")) or (l.contains("disabled") and not l.contains("saving is now disabled")) or l.contains("panic"))
+        let faults = log_of(path.join(g.folder, "run.log")).lines().filter(|l| (l.contains("fault") and not l.contains("Default") and not l.contains(" 0 faults")) or (l.contains("disabled") and not l.contains("saving is now disabled")) or l.contains("panic"))
         c.is("the plugin had no faults", faults.is_empty() and (has_crashed or not exists(path.join(g.folder, "crash-reports"))), faults.join(" | "))
         let own_log = log_of(path.join(g.folder, "plugins/sunstone/log.txt"))
         c.is("the map had no errors", not own_log.contains("error:") and not own_log.contains("mistake"), own_log)
@@ -241,9 +258,19 @@ fn main() ! Error {
         "pause" => try pause(a),
         "map" => try map(a),
         "mobs" => try mobs(a),
+        "shut" => try shut(a),
+        "crowd" => try crowd(a),
+        "busy" => try busy_ticks(a),
+        "stall" => try stall(a),
         "saves" => try saves(a),
         "roofs" => try roofs(a),
         "show" => try show(a),
+        "radar" => try radar(a),
+        "worlds" => try worlds(a),
+        "others" => try others(a),
+        "flood" => try flood(a),
+        "newborn" => try newborn(a),
+        "seam" => try seam(a),
         "burst" => try burst(a),
         "history" => try history(a),
         "asleep" => try asleep(a),
@@ -385,6 +412,8 @@ struct Pasture {
     // What came since it was last asked for: the mobs' events, and the players'.
     mobs: List<String>
     players: List<String>
+    // The numbers of those in the lists that it's to leave out.
+    out: Set<i64> = Set<i64>()
 }
 
 impl Pasture {
@@ -426,7 +455,24 @@ impl Pasture {
                 let all = j.get(word) ?? Json.Null
                 for i in 0..all.len() { _ = self.at.remove(i64.round(number(all.at(i)))) }
             }
+            let away = j.get("away") ?? Json.Null
+            for i in 0..away.len() { self.out.insert(i64.round(number(away.at(i)))) }
+            let twins = j.get("copy") ?? Json.Null
+            for i in 0..twins.len() { self.out.insert(i64.round(number((twins.at(i) ?? Json.Null).at(1)))) }
         }
+    }
+
+    // Whether all of a kind in a list, up here on the floor in the sky, are to be left out, and there's one at all.
+    fn leaves_out(self, told: String, kind: str) -> bool {
+        let ok(all) = parse(told) else return false
+        var n = 0
+        for i in 0..all.len() {
+            let one = all.at(i) ?? Json.Null
+            if (one.get("type") ?? Json.Null).as_str() != some(String(kind)) or ((one.pointer("/at/1") ?? Json.Null).as_f64() ?? 0.0) < 140.0 { continue }
+            n += 1
+            if not self.out.contains((one.get("id") ?? Json.Null).as_i64() ?? 0) { return false }
+        }
+        return n > 0
     }
 
     // Waits until one that moves is within a tenth of a block of a place, or, with `is_there` false, until none is.
@@ -566,14 +612,349 @@ fn saves(a: List<String>) ! Error {
     g.end(c)
 }
 
-// Whether a list has a mob of this kind on the floor in the sky, and not on the ground.
-fn has_up_here(told: String, kind: str) -> bool {
-    let ok(all) = parse(told) else return true
-    for i in 0..all.len() {
-        let one = all.at(i) ?? Json.Null
-        if (one.get("type") ?? Json.Null).as_str() == some(String(kind)) and ((one.pointer("/at/1") ?? Json.Null).as_f64() ?? 999.0) > 140.0 { return true }
+// How many mobs are shut in under somebody who's shown, held against when anything in the open is told of, whether any of it is
+// left out, and how long everybody else waits for the plainest answer there is.
+fn shut(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    try g.console("fill {bx - 12} 130 {bz - 12} {bx + 12} 136 {bz + 12} minecraft:stone hollow")
+    try g.console("gamerule max_entity_cramming 0")
+    try g.console("summon minecraft:pig {bx + 5}.5 150 {bz}.5 \{NoAI:1b,Tags:[\"m\"]\}")
+    try g.console("save-all flush")
+    wait(3000)
+    var eye = try Eye.open(g)
+    var there: usize = 0
+    var rows: List<(usize, u64, u64, u64, usize, u64, u64)> = []
+    for want in [0usize, 250, 2000, 0] {
+        if want == 0 and there > 0 {
+            try g.console("kill @e[type=minecraft:armor_stand]")
+            there = 0
+        }
+        while there < want {
+            try g.console("summon minecraft:armor_stand {bx - 11 + i32.wrap(there) % 22}.5 131 {bz - 11 + i32.wrap(there) / 22 % 22}.5 \{NoGravity:1b,Invulnerable:1b\}")
+            there += 1
+            if there % 250 == 0 { wait(200) }
+        }
+        wait(2000)
+        // When a sheep that has just come is told of to someone who begins to look.
+        var firsts: List<u64> = []
+        for k in 0..5 {
+            try eye.look(0, 0.0, 0.0, 0)
+            try g.console("kill @e[type=minecraft:sheep]")
+            wait(1500)
+            try g.console("summon minecraft:sheep {bx + 26}.5 150 {bz}.5 \{NoAI:1b\}")
+            wait(300 + u64.wrap(k) * 53)
+            eye.catch_up()
+            eye.mobs.clear()
+            try eye.look(0, f64(bx), f64(bz), 200)
+            firsts.push(eye.until("minecraft:sheep", 8000) ?? 99999)
+        }
+        // How long after it moves the pig is told of there, 40 times.
+        var late: List<u64> = []
+        var missed: usize = 0
+        for k in 0..40 {
+            eye.catch_up()
+            eye.mobs.clear()
+            try g.console("tp @e[tag=m] {bx + 5}.5 150 {bz + 1 + k % 2}.5")
+            if let ms = eye.until("\"go\"", 1200) { late.push(ms) } else { missed += 1 }
+            wait(37 + u64.wrap(k) * 13 % 200)
+        }
+        let plain = time_plain(g, 400, 2)
+        firsts.sort()
+        late.sort()
+        rows.push((want, firsts[2], late[late.len() / 2], late[late.len() - 1], missed, plain[plain.len() / 2], plain[plain.len() * 95 / 100]))
+        let r = rows[rows.len() - 1]
+        println("{r.0} shut in: a sheep outside after {firsts.map(|m| "{m}").join(" ")} ms; a pig that moves after {r.2} ms, {r.3} at most, {r.4} of 40 missed; /world.json takes {f64(u32.wrap(r.5)) / 100.0:.2} ms, {f64(u32.wrap(r.6)) / 100.0:.2} for the slowest twentieth")
+        c.is("  nothing is said of what's in there", not eye.mobs.any(|t| t.contains("armor_stand")))
     }
-    return false
+    let bare = (rows[0].1.max(rows[3].1), rows[0].2.max(rows[3].2), rows[0].5.max(rows[3].5), rows[0].6.max(rows[3].6))
+    for r in rows {
+        c.is("with {r.0} shut in a sheep outside is told of as soon as with none", r.1 <= bare.0 + 250, "{r.1} ms, and {bare.0}")
+        c.is("  one that moves too, and each time", r.2 <= bare.1 + 60 and r.4 == 0, "{r.2} ms, and {bare.1}, {r.4} missed")
+        c.is("  and other answers take as long", r.5 <= bare.2 + 10 and r.6 <= bare.3 + 40, "{r.5} and {r.6} hundredths of a ms, and {bare.2} and {bare.3}")
+    }
+    g.end(c)
+}
+
+// So many mobs in one place that they take most of each tick, a game that runs slowly by itself, and then so much round two
+// players that it can't come in one piece. What's in the open is told of all the same.
+fn crowd(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    try g.console("fill {bx - 12} 130 {bz - 12} {bx + 12} 136 {bz + 12} minecraft:stone hollow")
+    try g.console("gamerule max_entity_cramming 0")
+    try g.console("summon minecraft:pig {bx + 5}.5 150 {bz}.5 \{NoAI:1b,Tags:[\"m\"]\}")
+    try g.console("save-all flush")
+    wait(4000)
+    var eye = try Eye.open(g)
+    try eye.look(0, f64(bx), f64(bz), 200)
+    c.is("a pig near Ann is told of", eye.until("minecraft:pig", 8000) != none)
+    for k in 0..250 { try g.console("summon minecraft:armor_stand {bx - 11 + k % 22}.5 131 {bz - 11 + k / 22}.5 \{NoGravity:1b,Invulnerable:1b\}") }
+    try g.console("profile start --local")
+    var there = 250
+    for step in 0..4 {
+        try g.console("execute as @e[type=minecraft:armor_stand] at @s run summon minecraft:armor_stand ~ ~ ~ \{NoGravity:1b,Invulnerable:1b\}")
+        there *= 2
+        wait(5000)
+        eye.catch_up()
+        eye.mobs.clear()
+        try g.console("tp @e[tag=m] {bx + 5}.5 150 {bz + 1 + step % 2}.5")
+        // After a pause it comes back as another, at the place where it is by then.
+        let late = eye.until("\"go\"", 15000, "minecraft:pig")
+        let plain = time_plain(g, 100, 2)
+        // The game leaves a plugin out once the mobs take more than half a tick. Animals stand still on the map then, and that's all.
+        let is_full = there > 2000
+        println("{there} shut in: a pig that moves after {if let ms = late { "{ms} ms" } else { "never" }}; /world.json takes {f64(u32.wrap(plain[50])) / 100.0:.2} ms; {try pace(g)}")
+        if is_full { c.is("with {there} shut in it stands still, or it's told of where it is", eye.mobs.all(|t| t.starts_with("\{\"still\":[") or t.contains("\"go\"") or t.contains("minecraft:pig")), eye.mobs.join(" | ")) } else { c.is("with {there} shut in a pig that moves is still told of", late != none, eye.mobs.join(" | ")) }
+    }
+    c.is("nothing is said of what's shut in", not eye.mobs.any(|t| t.contains("armor_stand")))
+    // The players were there all along, though the game only has time for a plugin in the first half of a tick.
+    c.is("nor has Ann ever gone", not eye.is_alone)
+    try g.console("kill @e[type=minecraft:armor_stand]")
+    wait(5000)
+    // Five ticks a second: a word of the players comes once a second then.
+    try g.console("tick rate 5")
+    wait(4000)
+    var slowest: u64 = 0
+    for k in 0..5 {
+        eye.catch_up()
+        eye.mobs.clear()
+        try g.console("tp @e[tag=m] {bx + 5}.5 150 {bz + 1 + k % 2}.5")
+        slowest = slowest.max(eye.until("\"go\"", 8000) ?? 99999)
+    }
+    c.is("with five ticks a second it's told of each time", slowest < 3000, "{slowest} ms")
+    try g.console("tick rate 20")
+    wait(3000)
+    eye.catch_up()
+    eye.mobs.clear()
+    try g.console("tp @e[tag=m] {bx + 5}.5 150 {bz + 4}.5")
+    c.is("once they're gone it's told of as soon as ever", (eye.until("\"go\"", 15000) ?? 99999) < 1000, eye.mobs.join(" | "))
+
+    // Ben is 28 blocks away, and each has 8,000 markers round them that the other hasn't. Those cost the game nothing.
+    try g.bot("join Ben")
+    c.is("Ben joins", g.until("bots.log", "Ben is in", 10000))
+    try g.console("tp Ben {bx + 28}.5 150 {bz}.5")
+    try g.console("summon minecraft:cow {bx + 26}.5 150 {bz}.5 \{NoAI:1b,Tags:[\"n\"]\}")
+    for (tag, x) in [("a", bx - 20), ("b", bx + 45)] {
+        for _ in 0..250 { try g.console("summon minecraft:marker {x} 131 {bz} \{Tags:[\"{tag}\"]\}") }
+        for _ in 0..5 { try g.console("execute as @e[type=minecraft:marker,tag={tag}] at @s run summon minecraft:marker ~ ~ ~ \{Tags:[\"{tag}\"]\}") }
+    }
+    c.is("a cow near Ben is told of", eye.until("minecraft:cow", 15000) != none)
+    wait(3000)
+    for (name, tag, x) in [("Ann", "m", bx + 5), ("Ben", "n", bx + 26)] {
+        eye.catch_up()
+        eye.mobs.clear()
+        try g.console("tp @e[tag={tag}] {x}.5 150 {bz + 2}.5")
+        let late = eye.until("\"go\"", 15000) ?? 99999
+        c.is("what moves near {name} is told of at once with 16,000 round both", late < 1000, "{late} ms, {eye.mobs.join(" | ")}")
+    }
+    println("with 16,000 markers round two players {try pace(g)}")
+    // A sheep that carries some 900 KB: with all that's round them it's more than comes in one piece.
+    try g.console("kill @e[type=minecraft:marker,tag=b]")
+    var words: List<String> = []
+    for i in 0..110 { words.push("\"{i:03}{"-".repeat(95)}\"") }
+    try g.console("data merge storage t:t \{l:[{words.join(",")}]\}")
+    for _ in 0..6 { try g.console("data modify storage t:t l append from storage t:t l[]") }
+    try g.console("summon minecraft:sheep {bx - 5}.5 150 {bz}.5 \{NoAI:1b,Tags:[\"h\"]\}")
+    try g.console("data modify entity @e[tag=h,limit=1] data.l set from storage t:t l")
+    try g.console("data get entity @e[tag=h,limit=1] data.l[7000]")
+    c.is("a sheep carries as much as that", g.until("run.log", "has the following entity data: \"", 5000))
+    // Everything's described again within some seconds.
+    wait(8000)
+    var most: u64 = 0
+    for k in 0..20 {
+        eye.catch_up()
+        eye.mobs.clear()
+        try g.console("tp @e[tag=m] {bx + 5}.5 150 {bz + 3 + k % 2}.5")
+        most = most.max(eye.until("\"go\"", 5000) ?? 99999)
+        wait(300)
+    }
+    c.is("what moves beside it is told of each time", most < 1000, "{most} ms")
+    println("with a sheep that carries much {try pace(g)}")
+    try g.console("profile cancel")
+    g.end(c)
+}
+
+// How long the plugin has taken since this was last asked, by the game's own count.
+fn pace(g: Game) -> String ! Error {
+    let before = log_of(path.join(g.folder, "run.log")).len()
+    for line in ["profile plugins", "mspt", "profile cancel", "profile start --local"] { try g.console(line) }
+    wait(1500)
+    let lines = log_of(path.join(g.folder, "run.log"))[before..]
+    var out: List<String> = []
+    for l in lines.lines() { if l.contains("sunstone 0.") or l.contains("10s avg") { if let (_, rest) = l.split_once("chat:") { out.push(rest.trim()) } } }
+    return out.join("; ")
+}
+
+// Where a `players` event has someone, or nothing if they aren't in it.
+fn place_in(data: String, name: str) -> (f64, f64)? {
+    let ok(all) = parse(data) else return none
+    for i in 0..all.len() {
+        let p = all.at(i) ?? Json.Null
+        if (p.get("name") ?? Json.Null).as_str() != some(String(name)) { continue }
+        let at = p.get("at") ?? Json.Null
+        return some(((at.at(0) ?? Json.Null).as_f64() ?? 0.0, (at.at(2) ?? Json.Null).as_f64() ?? 0.0))
+    }
+    return none
+}
+
+impl Watch {
+    // In how many of the words since the one with number `from` Ann is at a place.
+    fn times(mut self, from: usize, x: f64, z: f64) -> usize {
+        self.catch_up()
+        return self.all[from.min(self.all.len())..].count(|t| if let at = place_in(t, "Ann") { (at.0 - x).abs() < 0.3 and (at.1 - z).abs() < 0.3 } else { false })
+    }
+
+    // Waits until Ann is at a place.
+    fn sees(mut self, x: f64, z: f64, ms: u64) -> bool {
+        let begun = unsafe { Instant.now() }
+        loop {
+            self.catch_up()
+            if let at = place_in(self.now, "Ann") { if (at.0 - x).abs() < 0.3 and (at.1 - z).abs() < 0.3 { return true } }
+            if unsafe { Instant.now() }.nanos_since(begun) / 1000000 > ms { return false }
+            wait(10)
+        }
+    }
+}
+
+// How long a tick has taken in the last ten seconds, in milliseconds.
+fn tick_time(g: Game) -> f64 ! Error {
+    let before = log_of(path.join(g.folder, "run.log")).len()
+    try g.console("mspt")
+    wait(700)
+    let (_, rest) = log_of(path.join(g.folder, "run.log"))[before..].split_once("10s avg ") else return 0.0
+    return f64.parse(rest.split(" ")[0].trim()) ?? 0.0
+}
+
+// A server whose ticks the mobs take up, as they do where many play. The game has no time for a plugin in the second half of a
+// tick then. Ann is shown all the same, and whenever she hides, in one of four ways, she goes on to a place that no visitor may
+// ever hear of: not one tick too late, whatever comes first.
+fn busy_ticks(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    try g.console("fill {bx - 12} 130 {bz - 12} {bx + 12} 136 {bz + 12} minecraft:stone hollow")
+    try g.console("gamerule max_entity_cramming 0")
+    for k in 0..250 { try g.console("summon minecraft:armor_stand {bx - 11 + k % 22}.5 131 {bz - 11 + k / 22}.5 \{NoGravity:1b,Invulnerable:1b\}") }
+    for _ in 0..4 { try g.console("execute as @e[type=minecraft:armor_stand] at @s run summon minecraft:armor_stand ~ ~ ~ \{NoGravity:1b,Invulnerable:1b\}") }
+    try g.console("save-all flush")
+    var eye = Watch.on(try g.listen())
+    let (x, z) = (f64(bx) + 0.5, f64(bz) + 0.5)
+    try g.console("tp Ann {x} 150 {z}")
+    var ticks: List<f64> = []
+    let ways = ["a roof", "vanishing", "sneaking", "spectating"]
+    var (shown, told, gone) = ([0; 4], [0; 4], [0; 4])
+    var first = String()
+    let each = 12
+    for k in 0..each * 4 {
+        let way = usize.wrap(k % 4)
+        if k % 16 == 15 { ticks.push(try tick_time(g)) }
+        if not eye.sees(x, z, 6000) { continue }
+        shown[way] += 1
+        wait(u64.wrap(k) * 37 % 250)
+        eye.catch_up()
+        let from = eye.all.len()
+        // Two places for each time that she's never at while she's shown.
+        var hut = "{bx + 6} 150 {bz - 3} {bx + 12} 153 {bz + 3}"
+        var sx = x - 8.0 - f64(k / 4)
+        var sz = z + 7.0
+        if way == 0 {
+            // Either one is built and she goes in, or it's built round her.
+            sx = x + 7.0 + f64(k / 4 % 5)
+            sz = z - 1.0
+            if k / 4 % 2 == 1 {
+                hut = "{bx - 3} 150 {bz - 3} {bx + 3} 153 {bz + 3}"
+                sx = x - 2.0 + f64(k / 8 % 3) * 2.0
+                sz = z + 1.0
+            }
+        }
+        let go = "tp Ann {sx} 150 {sz}"
+        match way {
+            0 => try g.console("fill {hut} minecraft:stone hollow\n{go}"),
+            1 => try g.console("vanish Ann\n{go}"),
+            2 => {
+                try g.bot("sneak Ann on")
+                wait(120)
+                try g.console(go)
+            },
+            _ => try g.console("gamemode spectator Ann\n{go}"),
+        }
+        // A new roof has to hold for as long as it takes to work it out, which is a second. All else is known with the next look.
+        wait(if way == 0 { 1200 } else { 600 })
+        try g.console("tp Ann {sx} 150 {sz + 1.0}")
+        wait(350)
+        let times = eye.times(from, sx, sz) + eye.times(from, sx, sz + 1.0)
+        if times > 0 {
+            told[way] += 1
+            if first.is_empty() { first = "{ways[way]}, time {k}: {eye.all[from..].join(" | ")}" }
+        }
+        if eye.until("Ann", false, 4000) != none { gone[way] += 1 }
+        let home = "tp Ann {x} 150 {z}"
+        match way {
+            0 => try g.console("{home}\nfill {hut} minecraft:air"),
+            1 => try g.console("{home}\nunvanish Ann"),
+            2 => {
+                try g.console(home)
+                wait(120)
+                try g.bot("sneak Ann off")
+            },
+            _ => try g.console("{home}\ngamemode survival Ann"),
+        }
+    }
+    for (i, way) in ways.enumerate() {
+        c.is("she's shown before each time that she hides by {way}", shown[i] == each, "{shown[i]} of {each}")
+        c.is("  where she goes then isn't told of once", told[i] == 0, "{told[i]} of {each}; {first[..first.len().min(700)]}")
+        c.is("  and she's gone", gone[i] == shown[i], "{gone[i]} of {shown[i]}")
+    }
+    println("a tick took {ticks.map(|t| "{t:.1}").join(", ")} ms")
+    c.is("the mobs took more than half of each tick, and not all of it", ticks.len() == 3 and ticks.all(|t| t > 26.0 and t < 49.0), ticks.map(|t| "{t:.1}").join(", "))
+    g.end(c)
+}
+
+// The game is stopped for a while, as if it hung, and catches up. Whoever has moved meanwhile, or just before, isn't shown where
+// they were, nor under a roof that has come at the same moment.
+fn stall(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    try g.console("save-all flush")
+    wait(3000)
+    // The game itself is the child of the program that was started.
+    let found = try Command.new("pgrep").args(["-P", "{g.server.id()}"]).output()
+    let pid = (String.from_utf8(found.stdout.copy()) ?? String()).lines()[0].trim()
+    var eye = Watch.on(try g.listen())
+    let (x, z) = (f64(bx) + 0.5, f64(bz) + 0.5)
+    let hut = "{bx + 6} 150 {bz - 3} {bx + 12} 153 {bz + 3}"
+    try g.console("tp Ann {x} 150 {z}")
+    for k in 0..6 {
+        c.is("Ann is shown, time {k + 1}", eye.sees(x, z, 10000))
+        wait(600)
+        let (nx, nz) = (x - 6.0 - f64(k), z + 5.0)
+        // The plugin looks at players in one tick and tells of them in the next, five ticks after the last time. She goes on right
+        // after a look, and the game stands still before that's told. A word of her, a step aside, says when that is.
+        eye.catch_up()
+        let had = eye.all.len()
+        try g.console("tp Ann {x + 0.1} 150 {z}")
+        let asked = unsafe { Instant.now() }
+        while eye.all.len() == had and unsafe { Instant.now() }.secs_since(asked) < 5.0 {
+            wait(1)
+            eye.catch_up()
+        }
+        let told = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.nanos_since(told) < 172000000 + u64.wrap(k) * 4000000 { wait(1) }
+        try g.console("tp Ann {nx} 150 {nz}")
+        while unsafe { Instant.now() }.nanos_since(told) < 212000000 + u64.wrap(k) * 4000000 { wait(1) }
+        _ = try Command.new("kill").args(["-STOP", pid.copy()]).output()
+        wait(11000)
+        eye.catch_up()
+        c.is("  while the game stands still nobody is shown", eye.find("Ann") == none, eye.now)
+        let from = eye.all.len()
+        if k % 2 == 1 { try g.console("fill {hut} minecraft:stone hollow\ntp Ann {x + 8.0} 150 {z}") }
+        _ = try Command.new("kill").args(["-CONT", pid.copy()]).output()
+        if k % 2 == 0 { c.is("  then she is, where she is by now", eye.sees(nx, nz, 15000), eye.now) } else { wait(4000) }
+        c.is("  and never where she was before", eye.times(from, x, z) == 0, eye.all[from..].join(" | "))
+        c.is("  nor under a roof", eye.times(from, x + 8.0, z) == 0, eye.all[from..].join(" | "))
+        try g.console("tp Ann {x} 150 {z}\nfill {hut} minecraft:air")
+    }
+    g.end(c)
 }
 
 fn mobs(a: List<String>) ! Error {
@@ -610,7 +991,13 @@ fn mobs(a: List<String>) ! Error {
     // From here on nothing is saved, and whatever changes on the map comes from the plugin.
     try g.console("save-off")
     var v = try Pasture.on(g, x + 80.0, z)
+    _ = try v.lists(x, z)
+    wait(700)
+    let first = try v.lists(x, z)
     c.is("a cow near someone who's shown is live", v.until(x + 4.0, z, 6000))
+    wait(600)
+    v.catch_up()
+    c.is("  and what the lists have of it is told of as the same", v.leaves_out(try v.list(x + 4.0, z), "minecraft:cow"), try v.list(x + 4.0, z))
     var is_told = false
     for (_, at) in v.at { if at[0] > i64.round(far * 100.0) - 4000 { is_told = true } }
     c.is("the sheep near Eve isn't, who's invisible", not is_told)
@@ -619,6 +1006,7 @@ fn mobs(a: List<String>) ! Error {
         try g.console("tp @e[tag=a] {x + 4.0 + f64(step)} 150 {z}")
         c.is("  it goes a block on", v.until(x + 4.0 + f64(step), z, 1500))
     }
+    c.is("the lists are the same whether anything moves or not", (try v.lists(x, z)) == first)
     c.is("nothing the game calls it by is told", not v.mobs.any(|t| t.contains("uuid") or t.contains("UUID") or t.contains("Tags")))
 
     // Blows, and who gets them.
@@ -649,15 +1037,20 @@ fn mobs(a: List<String>) ! Error {
     try g.console("tp Ann {x} 150 {z}")
     wait(1200)
 
-    // A house with no way in, some steps off.
+    // A house with no way in, some steps off, full of armour stands. Nothing may say so.
     try g.console("fill {bx - 12} 150 {bz + 6} {bx - 8} 153 {bz + 10} minecraft:stone hollow")
+    // What's changed is worked out again within a second or so, and it's gone by as it was until then.
+    wait(4000)
+    for k in 0..240 { try g.console("summon minecraft:armor_stand {x - 11.0 + f64(k % 9) * 0.25} 151 {z + 7.0 + f64(k / 9 % 9) * 0.25} \{NoGravity:1b,Invulnerable:1b\}") }
     wait(700)
     v.forget()
     try g.console("tp @e[tag=b] {x - 10.0} 151 {z + 8.0}")
     c.is("a pig in a closed house is gone", v.until(x - 4.0, z, 3000, false) and v.says("\"gone\":[", 3000))
-    // The world has pigs of its own, far below on the ground, and those may be in a list from before they were killed.
-    let there = try v.list(x - 10.0, z + 8.0)
-    c.is("  and isn't in the lists either", not has_up_here(there, "minecraft:pig"), there)
+    let there = try v.list(x - 4.0, z)
+    c.is("  and what the lists have of it is left out", v.leaves_out(there, "minecraft:pig"), there)
+    var after = try Pasture.on(g, x + 80.0, z)
+    c.is("  also by whoever comes now", after.until(x + 9.0, z, 6000) and after.says("\"away\":[", 1000) and after.leaves_out(there, "minecraft:pig"), after.mobs.join(" | "))
+    c.is("  nobody is told of what's in the house", not v.mobs.any(|t| t.contains("armor_stand")) and not after.mobs.any(|t| t.contains("armor_stand")))
     v.forget()
     for k in 0..4 {
         try g.console("tp @e[tag=b] {x - 10.0 - 0.3 * f64(k % 2):.1} 151 {z + 8.0}")
@@ -672,7 +1065,7 @@ fn mobs(a: List<String>) ! Error {
     wait(300)
     v.forget()
     let before = try v.lists(x, z)
-    c.is("  where it was seen last", (try v.list(x + 9.0, z)).contains("\"at\":[{x + 9.0},150,{z}]"), try v.list(x + 9.0, z))
+    c.is("  and the lists are what they were all along", before == first)
     for step in 1..6 {
         try g.console("tp @e[tag=a] {x + 9.0} 150 {z + f64(step)}")
         wait(300)
@@ -685,7 +1078,7 @@ fn mobs(a: List<String>) ! Error {
     c.is("  nor do the lists change", (try v.lists(x, z)) == before)
     let late = try Pasture.on(g, x, z)
     var newcomer = late
-    wait(700)
+    wait(3500)
     newcomer.catch_up()
     c.is("  and whoever comes now is told of none", newcomer.mobs.is_empty())
 
@@ -1752,4 +2145,381 @@ fn assets_of(g: Game) -> String {
     let ok(j) = parse(String.from_utf8(bytes) ?? "") else return String()
     let all = j.get("assets") ?? Json.Null
     return ["blocks", "textures", "moving", "models"].map(|k| (all.get(k) ?? Json.Null).as_str() ?? "").join(" ")
+}
+
+// What tests/alive_leaks.calx finds, on a real game. Someone who looks at the map, with the name of their stream.
+struct Eye {
+    s: EventSource
+    url: String
+    you: String
+    // What came as `mobs` since this was last emptied.
+    mobs: List<String>
+    // Whether there was ever a word of nobody being on.
+    is_alone: bool
+}
+
+impl Eye {
+    fn open(g: Game) -> Eye ! Error {
+        var e = Eye { s: try g.listen(), url: g.url(), you: String(), mobs: [], is_alone: false }
+        let begun = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(begun) < 5.0 {
+            let ok(some(one)) = e.s.next() else break
+            if one.event != "you" { continue }
+            e.you = one.data.copy()
+            return e
+        }
+        fail "the stream didn't say who we are"
+    }
+
+    fn look(self, d: usize, x: f64, z: f64, reach: i32) ! Error {
+        let r = try ask("POST", "{self.url}/look", [("Content-Type", "application/json")], "\{\"you\":{self.you},\"at\":[{d},{x:.0},{z:.0}],\"reach\":{reach}\}")
+        if r.status != 204 { fail "/look gave {r.status}" }
+    }
+
+    fn catch_up(mut self) {
+        while let ok(true) = self.s.ready() {
+            let ok(some(e)) = self.s.next() else return
+            if e.event == "mobs" { self.mobs.push(e.data.copy()) }
+            if e.event == "players" and not e.data.contains("\"name\"") { self.is_alone = true }
+        }
+    }
+
+    // How many milliseconds it takes until a word is in what's told of the mobs, or another one, or nothing if neither comes.
+    fn until(mut self, word: String, ms: u64, other: str = "no such word") -> u64? {
+        let begun = unsafe { Instant.now() }
+        loop {
+            self.catch_up()
+            let gone = unsafe { Instant.now() }.nanos_since(begun) / 1000000
+            if self.mobs.any(|t| t.contains(word) or t.contains(other)) { return some(gone) }
+            if gone > ms { return none }
+            wait(5)
+        }
+    }
+}
+
+// Starts a game with Ann on a floor in the sky, and says where that is.
+fn with_ann(a: List<String>, c: mut Check, begun: bool = false) -> (Game, i32, i32) ! Error {
+    let g = try Game.start(a, begun: begun)
+    c.is("the map comes up", g.up())
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (bx, bz) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
+    for line in [String("gamerule spawn_mobs false"), "gamerule spawn_monsters false", "kill @e[type=!player]", "fill {bx - 30} 149 {bz - 30} {bx + 30} 149 {bz + 30} minecraft:stone", "tp Ann {bx}.5 150 {bz}.5"] { try g.console(line) }
+    wait(2500)
+    try g.console("kill @e[type=!player]")
+    wait(500)
+    return (g, bx, bz)
+}
+
+// Someone who's shown stands over a shut box of stone. How long a visitor waits for a sheep that's just come may not say how
+// many there are in it.
+fn radar(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    try g.console("fill {bx - 6} 130 {bz - 6} {bx + 6} 136 {bz + 6} minecraft:stone hollow")
+    try g.console("save-all flush")
+    wait(3000)
+    var eye = try Eye.open(g)
+    var there: usize = 0
+    var medians: List<(usize, u64)> = []
+    for want in [0usize, 50, 100, 150, 190, 250, 0] {
+        if want == 0 and there > 0 {
+            try g.console("kill @e[type=minecraft:armor_stand]")
+            there = 0
+        }
+        while there < want {
+            try g.console("summon minecraft:armor_stand {bx - 4 + i32.wrap(there) % 9}.5 131 {bz - 4 + i32.wrap(there) / 9 % 9}.5 \{NoGravity:1b,Invulnerable:1b\}")
+            there += 1
+        }
+        wait(1500)
+        var all: List<u64> = []
+        for k in 0..7 {
+            // Nobody looks, and a new sheep comes, 26 blocks off in the open.
+            try eye.look(0, 0.0, 0.0, 0)
+            try g.console("kill @e[type=minecraft:sheep]")
+            wait(1700)
+            try g.console("summon minecraft:sheep {bx + 26}.5 150 {bz}.5 \{NoAI:1b\}")
+            wait(300 + u64.wrap(k) * 37)
+            eye.catch_up()
+            eye.mobs.clear()
+            try eye.look(0, f64(bx), f64(bz), 200)
+            all.push(eye.until("minecraft:sheep", 6000) ?? 99999)
+            c.is("  nothing is said of what's in the box", not eye.mobs.any(|t| t.contains("armor_stand")), eye.mobs.join(" | "))
+        }
+        println("{want} in the shut box: the sheep is told of after {all.map(|m| if m == 99999 { String("never") } else { "{m}" }).join(" ")} ms")
+        all.sort()
+        medians.push((want, all[3]))
+    }
+    let bare = medians[0].1.max(medians[medians.len() - 1].1)
+    for (n, m) in medians { c.is("with {n} in a shut box a sheep outside is told of as soon as with none", m <= bare + 250, "{m} ms, and {bare} with none") }
+    g.end(c)
+}
+
+fn number_of(g: Game, id: str) -> usize? {
+    let ok(r) = ask("GET", "{g.url()}/world.json", []) else return none
+    var body = text(r)
+    if r.body.len() > 2 and r.body[0] == 0x1F { if let ok(b) = decompress(r.body, Format.Gzip, 1 << 24) { body = String.from_utf8(b) ?? String() } }
+    let ok(j) = parse(body) else return none
+    let all = j.get("dimensions") ?? Json.Null
+    for i in 0..all.len() { if ((all.at(i) ?? Json.Null).get("id") ?? Json.Null).as_str() == some(String(id)) { return some(i) } }
+    return none
+}
+
+// Someone who's shown goes to the End and back, to the same place in each. What's in a shut box by them in the Overworld may
+// not show in the End, where there's only air.
+fn worlds(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    try g.console("fill {bx - 6} 138 {bz - 6} {bx + 6} 144 {bz + 6} minecraft:stone hollow")
+    for k in 0..5 { try g.console("summon minecraft:pig {bx - 2 + k}.5 139 {bz}.5 \{NoAI:1b\}") }
+    let to_end = "execute in minecraft:the_end run tp Ann {bx}.5 150 {bz}.5"
+    let back = "execute in minecraft:overworld run tp Ann {bx}.5 150 {bz}.5"
+    // Or she's kicked for flying, as there's nothing under her there at first.
+    try g.console("gamemode creative Ann")
+    try g.console(to_end)
+    wait(4000)
+    try g.console("execute in minecraft:the_end run fill {bx - 3} 149 {bz - 3} {bx + 3} 149 {bz + 3} minecraft:stone")
+    wait(1000)
+    try g.console("save-all flush")
+    var end: usize? = none
+    for _ in 0..60 {
+        end = number_of(g, "minecraft:the_end")
+        if end != none { break }
+        wait(500)
+    }
+    c.is("the End is on the map", end != none)
+    let d = end ?? 0
+    var eye = try Eye.open(g)
+    try eye.look(d, f64(bx), f64(bz), 200)
+    // How soon she's told of in the End says whether this could have caught anything: what was round her counts for 900 ms.
+    var visitor = Watch.on(try g.listen())
+    var soon: List<u64> = []
+    var seen: usize = 0
+    var last = String()
+    for k in 0..24 {
+        try g.console(back)
+        wait(3000 + u64.wrap(k) * 41)
+        eye.catch_up()
+        eye.mobs.clear()
+        try g.console(to_end)
+        let went = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.nanos_since(went) / 1000000 < 2500 {
+            if let one = visitor.find("Ann") { if one.dimension == i64.wrap(d) {
+                soon.push(unsafe { Instant.now() }.nanos_since(went) / 1000000)
+                break
+            } }
+            wait(10)
+        }
+        wait(2500 - (unsafe { Instant.now() }.nanos_since(went) / 1000000).min(2500))
+        eye.catch_up()
+        for t in eye.mobs { if t.contains("minecraft:pig") {
+            seen += 1
+            last = t.copy()
+            break
+        } }
+    }
+    println("Ann was told of in the End after {soon.map(|m| "{m}").join(" ")} ms")
+    c.is("Ann was there all along", not log_of(path.join(g.folder, "bots.log")).contains("Ann is gone"))
+    c.is("she was told of there while what was round her before still counted", soon.any(|m| m < 900))
+    println("pigs from a shut box in the Overworld were shown in the End in {seen} of 24 trips")
+    c.is("nothing from the Overworld shows in the End", seen == 0, last)
+    g.end(c)
+}
+
+// Whoever asks for a list, and never says where they look, may not learn from it that somebody else looks at the map.
+fn others(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    try g.console("summon minecraft:cow {bx + 4}.5 150 {bz}.5 \{NoAI:1b,Tags:[\"a\"]\}")
+    wait(500)
+    try g.console("save-all flush")
+    wait(3000)
+    try g.console("save-off")
+    let v = Pasture { s: try g.listen(), url: g.url(), at: Map(), mobs: [], players: [] }
+    _ = try v.list(f64(bx) + 4.0, f64(bz))
+    wait(700)
+    var follows: List<usize> = []
+    let eye = try Eye.open(g)
+    // Nobody looks, then somebody looks at a place 5,000 blocks off, then nobody again.
+    for reach in [0, 50, 0] {
+        try eye.look(0, 5000.0, 5000.0, reach)
+        wait(1500)
+        var n: usize = 0
+        for k in 0..10 {
+            let z = "{bz + k % 5}.5"
+            try g.console("tp @e[tag=a] {bx + 4}.5 150 {z}")
+            wait(700)
+            _ = try v.list(f64(bx) + 4.0, f64(bz))
+            wait(200)
+            if (try v.list(f64(bx) + 4.0, f64(bz))).contains("\"at\":[{bx + 4}.5,150,{z}]") { n += 1 }
+        }
+        follows.push(n)
+    }
+    println("the list had the cow where it was in {follows[0]} of 10 with nobody looking, in {follows[1]} with somebody looking 5,000 blocks away, and in {follows[2]} after that")
+    c.is("a list doesn't say whether somebody else looks", follows[0].max(follows[2]) + 3 > follows[1])
+    // Nor does how long someone who begins to look waits for the first mobs.
+    var waits: List<(String, List<u64>)> = []
+    for (what, reach) in [("nobody else", 0), ("somebody else", 50)] {
+        try eye.look(0, 5000.0, 5000.0, reach)
+        wait(4000)
+        var took: List<u64> = []
+        for k in 0..7 {
+            var me = try Eye.open(g)
+            wait(100 + u64.wrap(k) * 41)
+            try me.look(0, f64(bx), f64(bz), 200)
+            took.push(me.until("minecraft:cow", 8000) ?? 99999)
+        }
+        took.sort()
+        println("with {what} looking it takes {took.map(|m| "{m}").join(" ")} ms until the cow is told of")
+        waits.push((String(what), took))
+    }
+    let (one, two) = (waits[0].1[3], waits[1].1[3])
+    c.is("nor does how long the first mob takes", one.max(two) - one.min(two) <= 130 and one < 5000, "{one} and {two} ms")
+    g.end(c)
+}
+
+// How long everybody else waits for the plainest answer there is while one visitor asks for one list of mobs over and over.
+fn flood(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    for k in 0..600 { try g.console("summon minecraft:armor_stand {bx - 12 + k % 25}.5 150 {bz - 12 + k / 25}.5 \{NoGravity:1b,Invulnerable:1b\}") }
+    wait(3000)
+    try g.console("save-all flush")
+    wait(4000)
+    let eye = try Eye.open(g)
+    try eye.look(0, f64(bx), f64(bz), 200)
+    wait(6000)
+    let url = "{g.url()}/entities/0/{bx >> 6}/{bz >> 6}"
+    let say = |l: List<u64>| if l.is_empty() { String("none came") } else { "{f64(u32.wrap(l[l.len() / 2])) / 100.0:.1} ms, and {f64(u32.wrap(l[l.len() * 9 / 10])) / 100.0:.1} for the slowest tenth" }
+    var medians: List<u64> = []
+    for is_live in [true, false] {
+        if not is_live {
+            try write_text(path.join(g.folder, "plugins/sunstone/sunstone.toml"), "live-mobs = false\n")
+            wait(4000)
+            c.is("the map is still there", g.up())
+            wait(2000)
+        }
+        let calm = time_plain(g, 60)
+        let stop = path.join(g.folder, "stop-flood")
+        if exists(stop) { try remove_file(stop) }
+        _ = unsafe { Thread.spawn(Flood { url: url.copy(), stop: stop.copy() }) }
+        wait(1500)
+        let busy = time_plain(g, 100)
+        try write_text(stop, "")
+        wait(3000)
+        println("{if is_live { "with live mobs" } else { "without" }}: /world.json takes {say(calm)} in peace, and {say(busy)} while one visitor asks for a list of 600")
+        medians.push(if busy.is_empty() { u64.MAX } else { busy[busy.len() / 2] })
+    }
+    c.is("one visitor who asks for lists slows nobody else more than without live mobs", medians[0] <= medians[1] * 2 + 500, "{medians[0]} and {medians[1]} hundredths of a ms")
+    g.end(c)
+}
+
+struct Flood {
+    url: String
+    stop: String
+}
+
+impl thread.Task for Flood {
+    fn run(own self) {
+        while not exists(self.stop) {
+            var all: List<Request> = []
+            for _ in 0..48 { all.push(get(self.url, [], 20000, 1 << 26)) }
+            for r in mut all { if let err(_) = r.wait() {} }
+        }
+    }
+}
+
+// How long /world.json takes, in hundredths of a millisecond, so many times, the shortest first, with a pause in between.
+fn time_plain(g: Game, n: usize, rest: u64 = 20) -> List<u64> {
+    var all: List<u64> = []
+    for _ in 0..n {
+        let begun = unsafe { Instant.now() }
+        if let ok(_) = ask("GET", "{g.url()}/world.json", []) { all.push(unsafe { Instant.now() }.nanos_since(begun) / 10000) }
+        wait(rest)
+    }
+    all.sort()
+    return all
+}
+
+// A world that's just been made. The private copy of its mobs is taken once, and not again at the next start: BASE is a folder
+// with an accepted EULA and settings, and no world.
+fn newborn(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up", g.up(120000))
+    wait(3000)
+    let mark = path.join(g.folder, "plugins/sunstone/mobs/world")
+    let first = log_of(mark).trim()
+    let has_seed = exists(path.join(g.folder, "world/data/minecraft/world_gen_settings.dat"))
+    println("the copy's mark is {first}, and the file with the seed {if has_seed { "is" } else { "isn't" }} there")
+    c.is("the copy goes by the world's seed", first != "unknown" and not first.is_empty(), first)
+    try g.console("save-all flush")
+    wait(4000)
+    let (pid, _) = g.run_json()
+    try attach(u32.wrap(pid))!.kill()
+    c.is("the map's server is started again", another(g, pid) and g.up(60000))
+    wait(3000)
+    let second = log_of(mark).trim()
+    let aside = (try list(path.join(g.folder, "plugins/sunstone"))).filter(|n| n.starts_with("mobs-before-"))
+    println("after another start it's {second}, and {aside.len()} copies were put aside")
+    c.is("another start takes no new copy", second == first and aside.is_empty(), aside.join(" "))
+    g.end(c)
+}
+
+// How long a tile of the past takes, in milliseconds, at so many minutes from one on, the shortest first, and the tags it had.
+fn time_past(g: Game, tile: String, from: i64, count: i64) -> (List<u64>, List<String>) ! Error {
+    var times: List<u64> = []
+    var tags: List<String> = []
+    for k in 0i64..count {
+        let begun = unsafe { Instant.now() }
+        let r = try ask("GET", "{g.url()}{tile}?at={from + k * 60000}", [])
+        times.push(unsafe { Instant.now() }.nanos_since(begun) / 1000000)
+        let tag = "{r.status} {r.header("ETag") ?? String()}"
+        if not tags.contains(tag) { tags.push(tag) }
+        wait(40)
+    }
+    times.sort()
+    return (times, tags)
+}
+
+// The slider and live animals at once. Somebody goes back in time, before the floor in the sky was there, while nobody looks at
+// the animals on it, then while somebody does, and then while nobody does again.
+fn seam(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c, true)
+    for k in 0..80 { try g.console("summon minecraft:cow {bx - 10 + k % 10 * 2}.5 150 {bz - 8 + k / 10 * 2}.5") }
+    try g.console("save-all flush")
+    let tile = "/tile/0/0/{bx >> 6}/{bz >> 6}"
+    let now = unsafe { Timestamp.now() }.unix_ms / 60000 * 60000
+    // Until the past is there, and the tile looks otherwise in it.
+    var is_there = false
+    for k in 0i64..120 {
+        let today = try ask("GET", "{g.url()}{tile}", [])
+        let then = try ask("GET", "{g.url()}{tile}?at={now - 50 * 60000 + k % 2 * 60000}", [])
+        is_there = today.status == 200 and (then.status == 200 or then.status == 204) and then.header("ETag") != today.header("ETag")
+        if is_there { break }
+        wait(500)
+    }
+    c.is("the past has no floor in the sky", is_there)
+    let herd = try ask("GET", "{g.url()}/entities/0/{bx >> 6}/{bz >> 6}?at={now - 30 * 60000}", [])
+    c.is("there are no animals of the past to ask for", herd.status == 404, "{herd.status}")
+    var eye = try Eye.open(g)
+    var medians: List<u64> = []
+    var all: List<String> = []
+    for (i, reach) in [0, 200, 0].enumerate() {
+        try eye.look(0, f64(bx), f64(bz), reach)
+        wait(2500)
+        eye.catch_up()
+        eye.mobs.clear()
+        let (times, tags) = try time_past(g, tile, now - (48 - i64.wrap(i) * 13) * 60000, 12)
+        eye.catch_up()
+        println("{["nobody looks", "somebody watches 80 cows", "nobody looks again"][i]}: {times.map(|m| "{m}").join(" ")} ms, {tags.len()} different answers, {eye.mobs.len()} words of mobs meanwhile")
+        medians.push(times[times.len() / 2])
+        for t in tags { if not all.contains(t) { all.push(t.copy()) } }
+        if reach > 0 { c.is("the cows moved meanwhile", eye.mobs.len() > 3) }
+    }
+    c.is("the past is the same all along", all.len() == 1, all.join(" "))
+    c.is("and takes as long", medians.max()! - medians.min()! <= 5, "{medians.map(|m| "{m}").join(" ")} ms")
+    g.end(c)
 }

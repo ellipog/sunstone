@@ -1,0 +1,116 @@
+/// What live mobs cost the thread that answers everybody, in milliseconds. From the project's folder:
+///
+///     calx run --release tests/alive_cost.calx
+///
+/// It says what a beat takes with so many mobs and streams. It wants a machine that isn't busy.
+module tests.alive_cost
+
+import std.bytes.{put_f32_le, put_f64_le, put_u16_le, put_u32_le, put_u64_le}
+import std.nbt.{encode_any, parse_snbt}
+import std.time.{Instant}
+import server.alive.{Herds, Shown, Told, View, read_around}
+import server.places.{Place}
+
+const NOW: i64 = 1800000000000
+
+fn body(all: List<(u64, f64, f64)>, papers: bool, now: i64) -> List<u8> {
+    var b: List<u8> = [1, 19]
+    b.extend("minecraft:overworld".to_bytes())
+    put_u64_le(mut b, u64.wrap(now))
+    put_u16_le(mut b, 1)
+    put_u64_le(mut b, 0x1111111100004000)
+    put_u64_le(mut b, 0x8000000000000001)
+    b.push(1)
+    b.push(0)
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for a in all {
+        put_u64_le(mut b, a.0)
+        put_u64_le(mut b, 0)
+        put_u64_le(mut b, 7)
+        put_u64_le(mut b, a.0)
+        for v in [a.1, 64.0, a.2, 0.0, 0.0, 0.0] { put_f64_le(mut b, v) }
+        put_f32_le(mut b, 0.0f32)
+        put_f32_le(mut b, 0.0f32)
+        put_f32_le(mut b, 10.0f32)
+        put_u32_le(mut b, 64)
+    }
+    if not papers {
+        put_u16_le(mut b, 0)
+        return b
+    }
+    var nbt: List<u8> = []
+    encode_any(parse_snbt("\{equipment:\{head:\{id:\"minecraft:iron_helmet\"\},mainhand:\{id:\"minecraft:iron_sword\"\}\}\}")!, mut nbt)
+    put_u16_le(mut b, u16.wrap(all.len()))
+    for a in all {
+        put_u64_le(mut b, 7)
+        put_u64_le(mut b, a.0)
+        b.push(16)
+        b.extend("minecraft:zombie".to_bytes())
+        put_u32_le(mut b, u32.wrap(nbt.len()))
+        b.extend(nbt)
+    }
+    return b
+}
+
+fn ground(_d: usize, _at: [f64; 3]) -> Place? { return some(Place { open: true, light: 240, wet: false }) }
+
+fn mobs(count: usize, shift: f64) -> List<(u64, f64, f64)> {
+    var out: List<(u64, f64, f64)> = []
+    for i in 0..count { out.push((u64(i) + 1, f64(u32.wrap(i % 40)) - 20.0 + shift, f64(u32.wrap(i / 40)) - 12.0)) }
+    return out
+}
+
+fn ms(begun: Instant) -> f64 { return unsafe { Instant.now() }.secs_since(begun) * 1000.0 }
+
+fn main() {
+    let ann = Shown { uuid: "11111111-0000-4000-8000-000000000001", d: 0, at: [0.0, 64.0, 0.0] }
+    for (count, streams) in [(200usize, 16usize), (200, 1000), (1000, 16)] {
+        var herds = Herds.new()
+        var near: List<Shown> = [ann.copy()]
+        // No more than 200 go live round one player, so it takes some that stand together for more.
+        for i in 1usize..count / 200 { near.push(Shown { uuid: "11111111-0000-4000-8000-{i + 1:012}", d: 0, at: [f64(u32.wrap(i)), 64.0, 0.0] }) }
+        var told: List<Told> = []
+        for _ in 0..streams { told.push(Told.new()) }
+        let view = View { d: 0, x: 0.0, z: 0.0, reach: 300.0 }
+        herds.hear(read_around(body(mobs(count, 0.0), false, NOW))!, NOW)
+        herds.update(near, NOW, ground)
+        herds.hear(read_around(body(mobs(count, 0.0), true, NOW + 1))!, NOW + 1)
+        var (update, tell, bytes) = (0.0, 0.0, 0usize)
+        for r in 1i64..11 {
+            let now = NOW + r * 250
+            let b = body(mobs(count, f64(i32.wrap(r)) * 0.1), false, now)
+            var begun = unsafe { Instant.now() }
+            herds.hear(read_around(b)!, now)
+            herds.update(near, now, ground)
+            update += ms(begun) / 10.0
+            begun = unsafe { Instant.now() }
+            for t in mut told { bytes += herds.tell(mut t, some(view)).len() }
+            tell += ms(begun) / 10.0
+        }
+        println("{herds.count()} live mobs and {streams} streams: {update:.2} ms to take in a beat, {tell:.2} to tell them all, {bytes / 10 / 1024} KB a beat")
+    }
+    // A server that's been up for long: that many have been live and are gone, and each of them is still remembered.
+    for rounds in [0i64, 10, 40] {
+        var herds = Herds.new()
+        var near: List<Shown> = []
+        for i in 0u32..5 { near.push(Shown { uuid: "11111111-0000-4000-8000-{i + 1:012}", d: 0, at: [f64(i), 64.0, 0.0] }) }
+        for r in 0..rounds {
+            let now = NOW + r * 1000
+            let some_of = mobs(1000, 0.0).map(|m| (m.0 + u64.wrap(r) * 1000, m.1, m.2))
+            for (step, papers) in [(0i64, false), (250, true), (500, false)] {
+                for i in 0..5 {
+                    var b = body(some_of, papers and i == 0, now + step)
+                    // The lower half of the UUID, which says whose surroundings these are.
+                    b[21 + 10 + 8] = u8.wrap(i + 1)
+                    herds.hear(read_around(b)!, now + step)
+                }
+                herds.update(near, now + step, ground)
+            }
+        }
+        let after = NOW + rounds * 1000
+        let begun = unsafe { Instant.now() }
+        for k in 0i64..20 { herds.update(near, after + k * 250, ground) }
+        let update = ms(begun) / 20.0
+        println("after {rounds * 1000} mobs have come and gone: {update:.2} ms for a beat with none")
+    }
+}

@@ -5,6 +5,8 @@
 /// or a closed room is left out before it's given a number, so nothing shows that it was there.
 module server.mobs
 
+import std.bytes.{put_f64_le, put_u64_le, u64_le}
+import std.hash.{sha256}
 import std.json.{Json, parse}
 import std.math.{atan2, cos, hypot, sin}
 import std.nbt.{Tag, parse_snbt}
@@ -39,19 +41,39 @@ pub fn entities_beside(regions: String) -> String {
     return "{regions.trim_suffix("region")}entities"
 }
 
-/// The JSON for a tile's mobs, from the entity files in `folder`, and whether all of them could be read. `volume` must hold the tile, seen. The UUIDs, in the same order, are
-/// for this program alone: nobody is ever sent one.
-pub fn mobs_in(volume: Volume, folder: String, tx: i32, tz: i32) -> (List<u8>, List<(u64, u64)>, bool) {
+/// The JSON for a tile's mobs, from the entity files in `folder`, and whether all of them could be read. `volume` must hold the
+/// tile, seen. With a `key` each has a number of its own by `listed_id`, and without one they're counted.
+pub fn mobs_in(volume: Volume, folder: String, key: List<u8>, tx: i32, tz: i32) -> (List<u8>, bool) {
     let (chunks, is_whole) = read_chunks(folder, tx, tz)
     var out: List<String> = []
-    var who: List<(u64, u64)> = []
     for c in chunks {
         for f in c.herd {
             // One that isn't in the open is left at that, whatever it has with it.
-            if spot_of(volume, tx, tz, f.place) != Spot.Unseen { add(volume, unpack_mob(c.bytes, f), tx, tz, f.depth, mut out, mut who) }
+            if spot_of(volume, tx, tz, f.place) != Spot.Unseen { add(volume, unpack_mob(c.bytes, f), tx, tz, f.depth, key, mut out) }
         }
     }
-    return ("[{out.join(",")}]".to_bytes(), who, is_whole)
+    return ("[{out.join(",")}]".to_bytes(), is_whole)
+}
+
+/// The number of a mob in the lists of a Calcite server. It's worked out from whose it is and where it stands, with a key that
+/// stays in the server, so it's the same after every start and another one as soon as the mob is kept elsewhere: nobody can tell
+/// from it that it's the same mob.
+pub fn listed_id(key: List<u8>, who: (u64, u64), at: [f64; 3]) -> i64 {
+    var b = key.copy()
+    put_u64_le(mut b, who.0)
+    put_u64_le(mut b, who.1)
+    for v in at { put_f64_le(mut b, v) }
+    return i64.wrap(u64_le(sha256(b), 0) >> 24)
+}
+
+/// Whether nothing is ever seen of mobs of this type.
+pub fn is_unseen(id: String) -> bool {
+    return UNSEEN.any(|u| id == u)
+}
+
+/// Whether something of a mob of this type is seen even when it's invisible.
+pub fn shows_unseen(id: String) -> bool {
+    return id == "minecraft:armor_stand" or id == "minecraft:item_frame" or id == "minecraft:glow_item_frame"
 }
 
 // A chunk's entities as they're saved, and where each mob is among them.
@@ -168,7 +190,7 @@ impl Portrait {
 
     /// Whether something of it is seen even when it's invisible.
     pub fn shows_unseen(self) -> bool {
-        return self.id == "minecraft:armor_stand" or self.id == "minecraft:item_frame" or self.id == "minecraft:glow_item_frame"
+        return shows_unseen(self.id)
     }
 
     /// Whether it's drawn another way in water.
@@ -194,7 +216,7 @@ pub fn uuid_of(parts: LinkedMap<String, Tag>) -> (u64, u64) {
     return (u64.wrap(number(parts, "UUIDMost", 0)), u64.wrap(number(parts, "UUIDLeast", 0)))
 }
 
-fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, out: mut List<String>, who: mut List<(u64, u64)>) {
+fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, key: List<u8>, out: mut List<String>) {
     if out.len() >= MOST { return }
     let Compound(parts) = e else { return }
     let at = numbers(parts, "Pos")
@@ -223,8 +245,8 @@ fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, out: mut List<Str
     let turns = numbers(parts, "Rotation")
     let turn = if turns.len() == 2 { turns[0] } else { 0.0 }
     let tilt = if turns.len() == 2 { turns[1] } else { 0.0 }
-    out.push("{mob.entry(i64.wrap(out.len()) + 1, [at[0], at[1], at[2]], turn, tilt, light, wet, depth > 0)}\}")
-    who.push(uuid_of(parts))
+    let place = [at[0], at[1], at[2]]
+    out.push("{mob.entry(if key.is_empty() { i64.wrap(out.len()) + 1 } else { listed_id(key, uuid_of(parts), place) }, place, turn, tilt, light, wet, depth > 0)}\}")
 }
 
 // How big it is next to others of its kind, if it isn't as big: its `scale` attribute, put together as

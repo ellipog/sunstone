@@ -6,7 +6,7 @@ module tests.alive
 import std.bytes.{put_f32_le, put_f64_le, put_u16_le, put_u32_le, put_u64_le}
 import std.json.{Json, parse}
 import std.nbt.{encode_any, parse_snbt}
-import server.alive.{Herds, Shown, Told, View, read_around}
+import server.alive.{Herds, LISTED, Shown, Stock, Told, View, read_around}
 import server.places.{Place}
 
 const NOW: i64 = 1800000000000
@@ -80,22 +80,28 @@ fn ann(x: f64 = 0.0) -> Shown { return Shown { uuid: ANNS, d: 0, at: [x, 64.0, 0
 
 fn cow(n: u64, x: f64) -> Beast { return Beast { n: n, at: [x, 64.0, 0.0] } }
 
-fn open(_d: usize, _at: [f64; 3]) -> Place? { return some(Place { open: true, light: 240, wet: false }) }
-
 fn everywhere() -> View { return View { d: 0, x: 0.0, z: 0.0, reach: 300.0 } }
 
-/// One round after another, with Ann in it unless `near` says otherwise.
+fn count(j: Json, word: str) -> usize { return (j.get(word) ?? Json.Null).len() }
+
+/// One round after another, with a visitor who has looked for long enough to be told of what's there.
 struct Pen {
     herds: Herds
     now: i64
+    t: Told
 }
 
+fn look_at(_d: usize, at: [f64; 3]) -> Place? { return some(Place { open: at[1] >= 64.0, light: 240, wet: false }) }
+
 impl Pen {
-    /// A pen in which all of these are known already.
-    fn new(all: List<Beast>) -> Pen {
-        var p = Pen { herds: Herds.new(), now: NOW }
-        p.round(all, [ann()])
-        p.herds.hear(read_around(body([ANN], all, all.map(|a| (a.n, "minecraft:cow", String("\{\}"))), p.now))!, p.now)
+    /// A pen with a visitor who knows of all of these that they can be told of. `kept` is what the lists have.
+    fn new(all: List<Beast>, kept: List<Stock> = []) -> Pen {
+        var p = Pen { herds: Herds.new(), now: NOW, t: Told.new() }
+        p.herds.keep(kept.map(|k| (0usize, k)))
+        for _ in 0..24 {
+            p.round(all, [ann()])
+            _ = p.told()
+        }
         return p
     }
 
@@ -104,234 +110,318 @@ impl Pen {
         self.now += 250
         var players: List<Who> = [ANN]
         if let o = other { players.push(o) }
-        self.herds.hear(read_around(body(players, all, [], self.now))!, self.now)
-        self.herds.update(near, self.now, open)
+        let papers = self.herds.wants().map(|n| (n, "minecraft:cow", String("\{\}")))
+        self.herds.hear(read_around(body(players, all, papers, self.now))!, self.now)
+        self.herds.update(near, self.now, look_at)
     }
 
-    fn told(self, t: mut Told) -> Json {
-        let text = self.herds.tell(mut t, some(everywhere()))
-        return if text.is_empty() { Json.Null } else { parse(text)! }
-    }
+    fn told(mut self) -> String { return self.herds.tell(mut self.t, some(everywhere())) }
 }
-
-fn count(j: Json, word: str) -> usize { return (j.get(word) ?? Json.Null).len() }
 
 @test
 fn what_the_plugin_tells_is_read_back() {
     let b = body([ANN, BEN], [cow(1, 3.0), Beast { n: 2, at: [1.0, 2.0, 3.0], flags: 128 }], [(1, "minecraft:cow", "\{Age:-5\}")], NOW)
     let a = read_around(b)!
-    assert(a.dimension == "minecraft:overworld" and a.at == NOW and a.players == [String(ANNS), String(BENS)])
+    assert(a.dimension == "minecraft:overworld" and a.at == NOW and a.players == [String(ANNS), String(BENS)] and a.count() == 1)
     // Whatever's cut short, or has more than it says, is nothing at all.
     for n in 0..b.len() { assert(read_around(b[..n].copy()) == none, "{n}") }
     var more = b.copy()
     more.push(0)
     assert(read_around(more) == none)
+    // The types come last, each with the game's number for it.
+    var typed = b.copy()
+    put_u16_le(mut typed, 1)
+    put_u64_le(mut typed, 0)
+    typed.push(16)
+    typed.extend("minecraft:marker".to_bytes())
+    assert(read_around(typed)!.count() == 1 and read_around(typed[..typed.len() - 1].copy()) == none)
     assert(read_around(body([ANN], [], [], NOW, false))!.players.is_empty(), "it isn't all that's there")
+    // What's never seen, or isn't in the open, goes no further.
+    var sorted = read_around(typed)!
+    sorted.only_open(|_at| true)
+    assert(sorted.count() == 0, "a marker")
+    var shut = read_around(b)!
+    shut.only_open(|at| at[0] > 5.0)
+    assert(shut.count() == 0, "a cow that's shut in")
 }
 
 @test
 fn a_mob_near_someone_moves() {
-    var p = Pen.new([cow(1, 5.0)])
-    var t = Told.new()
-    assert(p.told(mut t) == Json.Null, "nobody knew what it is yet")
+    var p = Pen { herds: Herds.new(), now: NOW, t: Told.new() }
+    var first = String()
+    var rounds = 0
+    while first.is_empty() and rounds < 60 {
+        p.round([cow(1, 5.0)], [ann()])
+        first = p.told()
+        rounds += 1
+    }
+    let one = parse(first)!
+    assert(rounds < 12 and count(one, "new") == 1 and one.pointer("/new/0/type") == some(Json.Str("minecraft:cow")) and one.pointer("/new/0/n") != none, "{rounds}: {first}")
     p.round([cow(1, 5.0)], [ann()])
-    let first = p.told(mut t)
-    assert(count(first, "new") == 1 and first.pointer("/new/0/type") == some(Json.Str("minecraft:cow")) and first.pointer("/new/0/n") != none, "{first}")
-    p.round([cow(1, 5.0)], [ann()])
-    assert(p.told(mut t) == Json.Null, "it hasn't moved")
+    assert(p.told().is_empty(), "it hasn't moved")
     p.round([cow(1, 5.25)], [ann()])
-    let went = p.told(mut t)
-    assert("{went}" == "\{\"go\":[[0,25,0,0]]\}", "{went}")
+    let went = p.told()
+    assert(went == "\{\"go\":[[0,25,0,0]]\}", went)
     p.round([Beast { n: 1, at: [5.25, 65.0, 0.0], turn: 90.0f32 }], [ann()])
-    assert("{p.told(mut t)}" == "\{\"go\":[[0,0,100,0,90,0]]\}")
+    assert(p.told() == "\{\"go\":[[0,0,100,0,90,0]]\}")
 }
 
 @test
 fn nothing_of_the_games_own_is_told() {
-    var p = Pen.new([cow(0xABCDEF, 5.0)])
-    var t = Told.new()
-    p.round([cow(0xABCDEF, 5.0)], [ann()])
-    let a = "{p.told(mut t)}"
-    for secret in ["{0xABCDEF}", "abcdef", ANNS, "uuid", "UUID"] { assert(not a.contains(secret), a) }
-    // Another run of the map's server gives it another number.
-    var q = Pen.new([cow(0xABCDEF, 5.0)])
-    var u = Told.new()
-    q.round([cow(0xABCDEF, 5.0)], [ann()])
-    let (x, y) = (parse(a)!.pointer("/new/0/id")!, q.told(mut u).pointer("/new/0/id")!)
-    assert(x != y and x.as_i64()! > 4294967296)
+    var ids: List<i64> = []
+    for _ in 0..2 {
+        var p = Pen { herds: Herds.new(), now: NOW, t: Told.new() }
+        var all = String()
+        for _ in 0..14 {
+            p.round([cow(0xABCDEF, 5.0)], [ann()])
+            all.push_str(p.told())
+        }
+        for secret in ["{0xABCDEF}", "abcdef", ANNS, "uuid", "UUID"] { assert(not all.contains(secret), all) }
+        ids.push(parse(all)!.pointer("/new/0/id")!.as_i64()!)
+    }
+    // Another run of the map's server gives it another number, and none that a list could have.
+    assert(ids[0] != ids[1] and ids[0] >= LISTED and ids[1] >= LISTED)
 }
 
 @test
 fn a_mob_stops_when_its_player_hides_and_nothing_is_said_of_it_after_that() {
     var p = Pen.new([cow(1, 5.0)])
-    var t = Told.new()
-    p.round([cow(1, 5.0)], [ann()])
-    _ = p.told(mut t)
     p.round([cow(1, 6.0)], [ann()])
-    _ = p.told(mut t)
+    _ = p.told()
     // The plugin's word on it may still come.
     p.round([cow(1, 9.0)], [])
-    assert("{p.told(mut t)}" == "\{\"still\":[0]\}")
-    let saved = "[\{\"id\":1,\"type\":\"minecraft:cow\",\"at\":[2,64,0]\}]"
-    let list = p.herds.list(0, 0, 0, saved, [who(1)])!
-    assert(list.contains("[6,64,0]") and not list.contains("[2,64,0]"), list)
+    assert(p.told() == "\{\"still\":[0]\}")
     for x in [10.0, 20.0, 30.0] {
         p.round([cow(1, x)], [])
-        assert(p.told(mut t) == Json.Null and p.herds.list(0, 0, 0, saved, [who(1)])! == list, "it went on")
+        assert(p.told().is_empty(), "it went on")
     }
-    assert(p.herds.wants().is_empty())
+    assert(p.herds.wants().is_empty() and p.herds.count() == 0)
 }
 
 @test
 fn only_mobs_near_someone_are_live() {
     let all: List<Beast> = [cow(1, 5.0), cow(2, 40.0), Beast { n: 3, at: [0.0, 100.0, 0.0] }]
     var p = Pen.new(all)
-    var t = Told.new()
-    p.round(all, [ann()])
-    assert(count(p.told(mut t), "new") == 1 and p.herds.count() == 1)
+    assert(p.herds.count() == 1)
     // One that walks off stops at the edge, where it was seen last.
     p.round([cow(1, 31.5)], [ann()])
-    assert(count(p.told(mut t), "go") == 1)
+    assert(count(parse(p.told())!, "go") == 1)
     p.round([cow(1, 32.5)], [ann()])
-    assert("{p.told(mut t)}" == "\{\"still\":[0]\}")
+    assert(p.told() == "\{\"still\":[0]\}")
     // And comes back as another once it's well inside.
-    p.round([cow(1, 31.5)], [ann()])
-    assert(p.told(mut t) == Json.Null)
-    p.round([cow(1, 30.5)], [ann()])
-    assert(count(p.told(mut t), "new") == 1)
+    for _ in 0..8 {
+        p.round([cow(1, 31.5)], [ann()])
+        assert(p.told().is_empty())
+    }
+    var said = String()
+    for _ in 0..4 {
+        p.round([cow(1, 30.5)], [ann()])
+        said.push_str(p.told())
+    }
+    assert(said.contains("\"n\":1") and said.contains("\"gone\":[0]"), said)
 }
 
 @test
 fn a_mob_that_is_shut_in_is_gone() {
     var p = Pen.new([cow(1, 5.0)])
-    var t = Told.new()
-    p.round([cow(1, 5.0)], [ann()])
-    _ = p.told(mut t)
-    p.now += 250
-    p.herds.hear(read_around(body([ANN], [cow(1, 6.0)], [], p.now))!, p.now)
-    p.herds.update([ann()], p.now, |_, at| some(Place { open: at[0] < 5.5, light: 240, wet: false }))
-    assert("{p.told(mut t)}" == "\{\"gone\":[0]\}")
-    let saved = "[\{\"id\":1,\"type\":\"minecraft:cow\",\"at\":[2,64,0]\}]"
-    assert(p.herds.list(0, 0, 0, saved, [who(1)])! == "[]", "the last save says where it was")
-    // As long as nobody knows what the place is like, nothing is said of one that isn't on the map.
+    p.round([Beast { n: 1, at: [6.0, 60.0, 0.0] }], [ann()])
+    assert(p.told() == "\{\"gone\":[0]\}")
+    // As long as nobody knows what the places there are like, nothing is said of one that isn't on the map, nor that one's gone.
+    // For three seconds it's left as it was, and then it stands still.
     var q = Pen.new([cow(1, 5.0)])
-    var u = Told.new()
-    q.herds.update([ann()], q.now, |_d, _at| none)
-    assert(q.told(mut u) == Json.Null and q.herds.count() == 0)
+    var said: List<String> = []
+    for _ in 0..16 {
+        q.now += 250
+        q.herds.hear(read_around(body([ANN], [cow(1, 9.0)], [], q.now))!, q.now)
+        q.herds.update([ann()], q.now, |_d, _at| none)
+        said.push(q.told())
+    }
+    assert(said[..12].all(|s| s.is_empty()) and said[12] == "\{\"still\":[0]\}" and said[13..].all(|s| s.is_empty()) and q.herds.count() == 0, said.join(" | "))
 }
 
 @test
-fn what_the_last_save_has_of_a_live_mob_goes() {
-    var p = Pen.new([cow(1, 5.0)])
-    var t = Told.new()
-    let saved = "[\{\"id\":1,\"type\":\"minecraft:cow\",\"at\":[2.5,64,0]\},\{\"id\":2,\"type\":\"minecraft:cow\",\"at\":[60,64,60]\}]"
-    // Before anything is known of it the list is as it was, to the byte.
-    var nobody = Herds.new()
-    assert(nobody.list(0, 0, 0, saved, [who(1), who(2)]) == none)
-    _ = p.herds.list(0, 0, 0, saved, [who(1), who(2)])
+fn what_the_lists_have_of_a_mob_near_someone_goes() {
+    let kept: List<Stock> = [Stock { who: who(1), id: 71, at: [2.5, 64.0, 0.0] }, Stock { who: who(2), id: 72, at: [60.0, 64.0, 60.0] }, Stock { who: who(3), id: 73, at: [3.5, 64.0, 0.0] }]
+    var p = Pen { herds: Herds.new(), now: NOW, t: Told.new() }
+    p.herds.keep(kept.map(|k| (0usize, k)))
+    var said: List<String> = []
+    for _ in 0..14 {
+        p.round([cow(1, 5.0)], [ann()])
+        let text = p.told()
+        if not text.is_empty() { said.push(text) }
+    }
+    // One is told of as it moves, one isn't there any more, and of the one far off nothing is said.
+    let all = said.join("")
+    assert(all.contains("\"copy\":[[0,71]]") and all.contains("\"away\":[73]") and all.split("\"away\"").len() == 2 and all.split("\"copy\"").len() == 2, all)
+    // Kept anew somewhere else near by, it's the same mob again. A visitor who comes later is told all of it too.
+    p.herds.keep([(0usize, Stock { who: who(1), id: 74, at: [4.5, 64.0, 0.0] })])
     p.round([cow(1, 5.0)], [ann()])
-    assert("{p.told(mut t).get("away") ?? Json.Null}" == "[[2.5,64,0]]")
-    let list = p.herds.list(0, 0, 0, saved, [who(1), who(2)])!
-    assert(parse(list)!.len() == 2 and list.contains("[60,64,60]") and list.contains("[5,64,0]"), list)
-    // One that was saved near her and isn't there any more is out of date as well.
-    var q = Pen.new([])
-    _ = q.herds.list(0, 0, 0, saved, [who(1), who(2)])
-    q.round([], [ann()])
-    var u = Told.new()
-    assert("{q.told(mut u)}" == "\{\"away\":[[2.5,64,0]]\}")
+    assert(p.told() == "\{\"copy\":[[0,74]]\}")
 }
 
 @test
 fn someone_hidden_among_animals_changes_nothing() {
-    // Ben is among the animals and Ann isn't there. Whatever the plugin says of him, it's as if nobody was.
-    var p = Pen.new([])
-    var q = Pen.new([])
-    let saved = "[\{\"id\":1,\"type\":\"minecraft:cow\",\"at\":[302,64,0]\}]"
-    var (t, u) = (Told.new(), Told.new())
-    for x in 0..10 {
-        p.round([cow(1, 302.0 + f64(x))], [ann()], some(BEN))
-        q.round([], [ann()])
-        assert(p.herds.tell(mut t, some(everywhere())) == q.herds.tell(mut u, some(everywhere())))
-        assert(p.herds.list(0, 4, 0, saved, [who(1)]) == q.herds.list(0, 4, 0, saved, [who(1)]))
-        assert(p.herds.wants() == q.herds.wants())
+    // Ben is hidden, close to Ann. Mobs follow him about in the caves under her, and others are born and die there. Whatever the
+    // plugin says of him, and of them, it's as if nobody was there.
+    var p = Pen.new([cow(500, 5.0)])
+    var q = Pen.new([cow(500, 5.0)])
+    for x in 0..40 {
+        var all: List<Beast> = [cow(500, 5.0 + f64(x) * 0.1)]
+        let bare = all.copy()
+        for i in 0u64..300 { all.push(Beast { n: i + 1 + u64(u32.wrap(x / 10)) * 1000, at: [f64(u32.wrap(i % 20)) - 10.0 + f64(x) * 0.1, 40.0, f64(u32.wrap(i / 20))], health: if x % 7 == 0 { 10.0f32 } else { 6.0f32 } }) }
+        p.round(all, [ann()], some(BEN))
+        q.round(bare, [ann()])
+        assert(p.told() == q.told(), "round {x}")
+        assert(p.herds.wants() == q.herds.wants() and p.herds.count() == q.herds.count())
     }
 }
 
 @test
 fn being_hurt_and_dying_are_told_once() {
     var p = Pen.new([cow(1, 5.0)])
-    var t = Told.new()
-    p.round([cow(1, 5.0)], [ann()])
-    _ = p.told(mut t)
     p.round([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 6.0f32 }], [ann()])
-    assert("{p.told(mut t)}" == "\{\"hurt\":[0]\}")
+    assert(p.told() == "\{\"hurt\":[0]\}")
     p.round([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 6.0f32 }], [ann()])
-    assert(p.told(mut t) == Json.Null)
+    assert(p.told().is_empty())
     p.round([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 0.0f32 }], [ann()])
-    assert("{p.told(mut t)}" == "\{\"dying\":[0]\}")
+    assert(p.told() == "\{\"dying\":[0]\}")
     p.round([], [ann()])
-    assert("{p.told(mut t)}" == "\{\"gone\":[0]\}")
+    assert(p.told() == "\{\"gone\":[0]\}")
     // Something that never lived can't be hurt.
-    var q = Pen.new([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 0.0f32, flags: 0 }])
-    var u = Told.new()
-    q.round([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 0.0f32, flags: 0 }], [ann()])
-    assert(q.told(mut u).pointer("/new/0/dying") == none)
+    var q = Pen { herds: Herds.new(), now: NOW, t: Told.new() }
+    for _ in 0..14 {
+        q.round([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 0.0f32, flags: 0 }], [ann()])
+        assert(not q.told().contains("dying"))
+    }
 }
 
 @test
 fn a_visitor_is_told_of_what_they_look_at_alone() {
     var p = Pen.new([cow(1, 5.0)])
-    p.round([cow(1, 5.0)], [ann()])
     let away = View { d: 0, x: 500.0, z: 0.0, reach: 100.0 }
     let below = View { d: 1, x: 0.0, z: 0.0, reach: 100.0 }
     let views: List<View?> = [none, some(away), some(below)]
     for v in views {
         var t = Told.new()
-        assert(p.herds.tell(mut t, v).is_empty())
+        for _ in 0..14 {
+            p.round([cow(1, 5.0)], [ann()])
+            assert(p.herds.tell(mut t, v).is_empty())
+        }
     }
     // Whoever turns away is told that it stays, and of nothing more.
-    var t = Told.new()
-    _ = p.told(mut t)
-    assert(p.herds.tell(mut t, none) == "\{\"still\":[0]\}" and p.herds.tell(mut t, none).is_empty())
+    assert(p.herds.tell(mut p.t, none) == "\{\"still\":[0]\}" and p.herds.tell(mut p.t, none).is_empty())
     // Whom the plugin is asked about says nothing of where somebody looks, only that somebody does.
-    assert(Herds.near([ann()], []).is_empty() and Herds.near([ann()], [away, below]).len() == 1 and Herds.near([ann()], [everywhere()]).len() == 1)
-    var crowd: List<Shown> = []
-    for i in 0..60 { crowd.push(ann(f64(i) * 100.0)) }
-    let most = Herds.near(crowd, [View { d: 0, x: 5900.0, z: 0.0, reach: 100.0 }])
-    assert(most.len() == 40 and most.all(|m| m.at[0] >= 2000.0))
+    assert(Herds.near([ann()], []).is_empty())
+    let crowd: List<Shown> = [Shown { uuid: BENS, d: 1, at: [9000.0, 64.0, 0.0] }, ann()]
+    let sorted = Herds.near(crowd, [everywhere()])
+    for v in [away, below, everywhere()] { assert(Herds.near(crowd, [v]) == sorted and sorted.len() == 2) }
 }
 
 @test
 fn an_invisible_mob_is_gone() {
     var p = Pen.new([cow(1, 5.0)])
-    var t = Told.new()
-    p.round([cow(1, 5.0)], [ann()])
-    _ = p.told(mut t)
     p.round([Beast { n: 1, at: [5.0, 64.0, 0.0], flags: LIVING | UNSEEN }], [ann()])
-    assert("{p.told(mut t)}" == "\{\"gone\":[0]\}")
+    assert(p.told() == "\{\"gone\":[0]\}")
+    // It's there again once that ends.
+    var said = String()
+    for _ in 0..6 {
+        p.round([cow(1, 5.0)], [ann()])
+        said.push_str(p.told())
+    }
+    assert(said.contains("\"n\":1"), said)
 }
 
 @test
 fn what_was_said_too_long_ago_moves_nothing() {
     var p = Pen.new([cow(1, 5.0)])
-    var t = Told.new()
-    p.round([cow(1, 5.0)], [ann()])
-    _ = p.told(mut t)
-    p.herds.update([ann()], p.now + 2000, open)
-    assert("{p.told(mut t)}" == "\{\"still\":[0]\}")
+    p.herds.update([ann()], p.now + 2000, look_at)
+    assert(p.told() == "\{\"still\":[0]\}")
+}
+
+// The same, but nobody is sure of what's in one strip.
+fn unsure(d: usize, at: [f64; 3]) -> Place? { return if at[0] < 10.0 and at[0] > 0.0 { none } else { look_at(d, at) } }
+
+@test
+fn a_mob_under_what_was_just_built_stays_where_it_was_for_a_moment() {
+    let shed = [Beast { n: 1, at: [5.0, 64.0, 0.0] }, Beast { n: 2, at: [20.0, 64.0, 0.0] }]
+    var p = Pen.new(shed.to_list())
+    // Nobody is sure of what's round the one.
+    for r in 0i64..12 {
+        p.now += 250
+        let x = 6.0 + f64(i32.wrap(r)) * 0.1
+        p.herds.hear(read_around(body([ANN], [cow(1, x), cow(2, 20.0)], [], p.now))!, p.now)
+        p.herds.update([ann()], p.now, unsure)
+        let said = p.told()
+        assert(said.is_empty(), "{r}: {said}")
+    }
+    // After three seconds it stands still, and isn't said to be gone: nobody knows that either.
+    var said = String()
+    for _ in 0..4 {
+        p.now += 250
+        p.herds.hear(read_around(body([ANN], [cow(1, 9.0), cow(2, 20.0)], [], p.now))!, p.now)
+        p.herds.update([ann()], p.now, unsure)
+        said.push_str(p.told())
+    }
+    assert(said == "\{\"still\":[0]\}", said)
+}
+
+@test
+fn a_slow_game_is_told_of_all_the_same() {
+    // Its ticks take 200 ms, so a word comes once a second and is nearly as old as that when it's gone by.
+    var p = Pen.new([cow(1, 5.0)])
+    for r in 1i64..30 {
+        p.now += 1000
+        let papers = p.herds.wants().map(|n| (n, "minecraft:cow", String("\{\}")))
+        p.herds.hear(read_around(body([ANN], [cow(1, 5.0 + f64(i32.wrap(r % 2)))], papers, p.now - 950))!, p.now)
+        p.herds.update([ann()], p.now, look_at)
+        let said = p.told()
+        // At first nobody can tell a slow game from a word that was late, so the cow stands still for a moment.
+        if r > 3 { assert(said == "\{\"go\":[[1,{if r % 2 == 1 { "100" } else { "-100" }},0,0]]\}", "{r}: {said}") }
+    }
+    // As soon as the next words don't come it's over.
+    p.herds.update([ann()], p.now + 3000, look_at)
+    assert(p.told() == "\{\"still\":[1]\}", p.told())
+}
+
+@test
+fn what_is_round_players_may_come_in_pieces() {
+    // The plugin begins another body before one gets too large: one for each player, and one with descriptions alone.
+    var p = Pen.new([cow(1, 5.0)])
+    let ben = Shown { uuid: BENS, d: 0, at: [40.0, 64.0, 0.0] }
+    var said = String()
+    for _ in 0..12 {
+        p.now += 250
+        let papers = p.herds.wants().map(|n| (n, "minecraft:cow", String("\{\}")))
+        for (whose, one) in [(ANN, cow(1, 5.0)), (BEN, cow(2, 42.0))] { p.herds.hear(read_around(body([whose], [one], [], p.now))!, p.now) }
+        p.herds.hear(read_around(body([], [], papers, p.now))!, p.now)
+        p.herds.update([ann(), ben.copy()], p.now, look_at)
+        said.push_str(p.told())
+    }
+    assert(p.herds.count() == 2 and said.split("\"new\"").len() == 2 and not said.contains("still"), said)
 }
 
 @test
 fn there_are_no_more_live_mobs_than_there_may_be() {
     var all: List<Beast> = []
     for i in 0u64..500 { all.push(cow(i + 1, 1.0 + f64(u32.wrap(i)) * 0.05)) }
-    var p = Pen.new([])
-    p.round(all, [ann()])
-    assert(p.herds.wants().len() == 24, "{p.herds.wants().len()}")
-    p.herds.hear(read_around(body([ANN], all, all.map(|a| (a.n, "minecraft:cow", String("\{\}"))), p.now))!, p.now)
-    p.round(all, [ann()])
-    assert(p.herds.count() == 200)
-    var t = Told.new()
-    let told = p.told(mut t)
-    for i in 0..200 { assert(told.pointer("/new/{i}/at/0")!.as_f64()! < 11.1, "not the nearest") }
+    // As many again are shut in right under her feet, nearer than any of those. They take nobody's place.
+    let bare = all.copy()
+    for i in 0u64..500 { all.push(Beast { n: 1000 + i, at: [0.0, 63.0, f64(u32.wrap(i)) * 0.001] }) }
+    for some_of in [bare, all] {
+        var p = Pen { herds: Herds.new(), now: NOW, t: Told.new() }
+        var most = 0usize
+        var nearest = 0
+        for _ in 0..30 {
+            p.round(some_of, [ann()])
+            most = most.max(p.herds.wants().len())
+            let text = p.told()
+            if text.is_empty() { continue }
+            let told = parse(text)!
+            for i in 0..count(told, "new") {
+                assert(told.pointer("/new/{i}/at/0")!.as_f64()! < 11.1, "not the nearest")
+                nearest += 1
+            }
+        }
+        assert(p.herds.count() == 200 and nearest == 200 and most <= 25, "{p.herds.count()} {nearest} {most}")
+    }
 }

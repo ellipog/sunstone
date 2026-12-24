@@ -17,7 +17,7 @@ import server.chunk.{Chunk, Span, bits_for, longs_for}
 import server.dimensions.{Dimension}
 import server.journal.{Begun, Note, highest, read_back, write_whole}
 
-import server.states.{AIR, FLUID, SOLID, States, UNKNOWN}
+import server.states.{AIR, CLOSER, FLUID, SOLID, States, UNKNOWN}
 import server.tile.{LAYER, MARGIN, TILE, Volume, WIDE, any_inside}
 import server.work.{chunks_of}
 import server.world.{Reader, written}
@@ -31,6 +31,10 @@ const AROUND: f64 = 44.0
 const REST: i64 = 1000
 const LOOK_AGAIN: i64 = 5000
 const GOOD_FOR: i64 = 5000
+/// How far a block that's put somewhere can reach with what it closes, in blocks to a side, and how many of those are gone
+/// through one by one before nothing's sure in a tile. A tile's own margin is as wide, so nothing further off ever counts.
+const REACHES: i32 = 16
+const MOST_NEW: usize = 256
 /// How long nobody's shown in a dimension after changes to it were lost, in milliseconds. By then the game has
 /// saved it, and the save has them.
 pub const LOST_FOR: i64 = 600000
@@ -48,8 +52,9 @@ const AT_ONCE: usize = 32
 
 /// What to do, for the thread.
 pub enum Ask {
-    /// These tiles are wanted from now on, and no others: the dimension's number, and where each is.
-    Near(List<(usize, i32, i32)>)
+    /// These tiles are wanted from now on, and no others: the dimension's number, and where each is. Those that say so are for
+    /// players who may be shown, and come first: who hides may keep nobody waiting.
+    Near(List<((usize, i32, i32), bool)>)
     /// The body of a `/link/changes`.
     Changed(Note)
     /// There's one more dimension, which goes last.
@@ -76,8 +81,8 @@ pub struct Start {
 
 /// What it says.
 pub enum Word {
-    /// What may be shown of a tile.
-    Known(usize, i32, i32, Shared<Seen>)
+    /// What may be shown of a tile, with all changes up to the one with this number.
+    Known(usize, i32, i32, Shared<Seen>, u64)
     /// Something in or beside these tiles has changed.
     Changed(List<(usize, i32, i32)>)
     /// Changes to a dimension were lost, and nothing's known of it until this time.
@@ -113,12 +118,17 @@ pub struct Seen {
     there: u32
     // Under this height a dimension with a roof shows nobody.
     roof: i32?
+    // From which height on there's nothing between a place and the sky, column by column, or `NO_SKY` for all.
+    bare: List<i16>
 }
+
+const NO_SKY: i32 = 32767
 
 impl Seen {
     /// What may be shown of the tile that `volume` holds, seen.
     pub fn of(volume: Volume, roof: i32?) -> Seen {
-        var s = Seen { floor: volume.floor, high: 0, low: [], tall: [], wet: [], light: [], there: 0, roof: roof }
+        var s = Seen { floor: volume.floor, high: 0, low: [], tall: [], wet: [], light: [], there: 0, roof: roof, bare: [] }
+        if roof == none { for z in 0usize..TILE { for x in 0usize..TILE { s.bare.push(i16.wrap(volume.floor + i32.wrap(volume.sky_ends((z + MARGIN) * WIDE + x + MARGIN)))) } } }
         // A bit for each column that's there, row by row.
         var columns: [u64; 64] = [0; 64]
         for c in 0usize..16 {
@@ -236,6 +246,11 @@ impl Seen {
     pub fn seat(self, at: [f64; 3]) -> [f64; 3] {
         if at[1] - at[1].floor() < 0.5 or self.is_open(at) { return at }
         return [at[0], at[1].floor() + 1.0, at[2]]
+    }
+
+    // From which height on nothing is over a place but the sky.
+    fn bare_from(self, z: usize, x: usize) -> i32 {
+        return if self.bare.is_empty() { NO_SKY } else { i32(self.bare[z * TILE + x]) }
     }
 
     /// Whether someone at a place in the tile may be told of.
@@ -403,6 +418,12 @@ impl Heard {
         let (log, last) = self.all.get(body.dimension) ?? (0i64, 0i64)
         let from = n.from else return false
         return log == n.log and from < last
+    }
+
+    /// Whether the changes to a dimension have come as far as that number, in that log of the game's.
+    pub fn has_upto(self, dimension: String, log: i64, to: i64) -> bool {
+        let (from_log, last) = self.all.get(dimension) ?? (0i64, 0i64)
+        return from_log == log and last >= to
     }
 
     /// What's new in a body, as a body, or nothing if none of it is. One whose answer got lost comes twice.
@@ -603,43 +624,96 @@ fn laid_over(c: Chunk, news: List<(u32, u16)>) -> Chunk {
     return out
 }
 
+/// What was known at a moment of the places round some players.
+pub struct Glimpse {
+    names: Map<String, usize>
+    tiles: Map<(usize, i32, i32), Shared<Seen>>
+}
+
+impl Glimpse {
+    /// The number of a dimension, if it's on the map.
+    pub fn number(self, name: String) -> usize? {
+        return self.names.get(name)
+    }
+
+    /// Whether a place is known to be open.
+    pub fn is_open(self, d: usize, at: [f64; 3]) -> bool {
+        let seen = self.tiles.find((d, i32.saturate(at[0].floor()) >> 6, i32.saturate(at[2].floor()) >> 6)) else return false
+        return seen.value.is_open(seen.value.seat(at))
+    }
+}
+
+fn tiles_round(d: usize, at: [f64; 3], steps: List<f64>) -> List<(usize, i32, i32)> {
+    var out: List<(usize, i32, i32)> = []
+    for dz in steps {
+        for dx in steps { out.push((d, i32.saturate((at[0] + dx).floor()) >> 6, i32.saturate((at[2] + dz).floor()) >> 6)) }
+    }
+    return out
+}
+
+// What's known of a tile, and since when something in it has changed, or 0.
+struct Ground {
+    seen: Shared<Seen>
+    changed: i64
+    // Blocks that were put since, which may have closed something, each with the number of the change it came in. And up to which
+    // number there were too many to go through.
+    news: List<(u64, i32, i32, i32)>
+    many: u64
+}
+
+impl Ground {
+    // Whether a place that was open as the tile was worked out still is, whatever was put since.
+    fn is_sure(self, at: [f64; 3]) -> bool {
+        if self.many != 0 { return false }
+        if self.news.is_empty() { return true }
+        let (x, y, z) = (i32.saturate(at[0].floor()), i32.saturate(at[1].floor()), i32.saturate(at[2].floor()))
+        // Whoever is sunk into what they stand on is in the place over it.
+        let from = if at[1] - at[1].floor() >= 0.8 { y + 1 } else { y }
+        let is_bare = from >= self.seen.value.bare_from(usize.wrap(z & 63), usize.wrap(x & 63))
+        for (_, nx, ny, nz) in self.news {
+            // With nothing but the sky over them it takes a block in their own column. Anywhere else it can be the way in.
+            if is_bare { if nx == x and nz == z and ny >= y { return false } } else if (nx - x).abs() <= REACHES and (nz - z).abs() <= REACHES { return false }
+        }
+        return true
+    }
+}
+
 /// The main thread's side: what's known, and what may be shown by it.
 pub struct Places {
-    known: Map<(usize, i32, i32), (Shared<Seen>, i64)>
+    known: Map<(usize, i32, i32), Ground>
+    states: Shared<States>
+    // Whether the game's numbers for block states are the ones the map has, and which dimensions have a sky.
+    knows: bool
     lost: Map<usize, i64>
-    near: List<(usize, i32, i32)>
+    near: List<((usize, i32, i32), bool)>
     // Whether what may not be saved yet is known. Until then nobody is anywhere that's open.
     is_ready: bool
     out: Sender<Ask>
 }
 
 impl Places {
-    pub fn new(out: own Sender<Ask>) -> Places {
-        return Places { known: Map(), lost: Map(), near: [], is_ready: false, out: out }
+    pub fn new(out: own Sender<Ask>, states: Shared<States>) -> Places {
+        return Places { known: Map(), states: states.copy(), knows: false, lost: Map(), near: [], is_ready: false, out: out }
     }
 
     /// Has what was written down of a run of the game read. What's known goes by another run, or by none.
     pub fn begin(mut self, s: own Start) {
         self.is_ready = false
+        self.knows = s.knows
         self.out.send(Ask.Begin(s))
     }
 
-    /// Says where everyone is, hidden or not: the number of their dimension, and their place. `wide` has those round whom more
-    /// is wanted, for the mobs near them.
-    pub fn follow(mut self, all: List<(usize, [f64; 3])>, wide: List<(usize, [f64; 3])> = []) {
+    /// Says where everyone is: the number of their dimension, and their place. `all` has those who may be shown, `hidden` those
+    /// who aren't, and `wide` those round whom more is wanted, for the mobs near them.
+    pub fn follow(mut self, all: List<(usize, [f64; 3])>, hidden: List<(usize, [f64; 3])> = [], wide: List<(usize, [f64; 3])> = []) {
+        var first = Set<(usize, i32, i32)>()
         var tiles = Set<(usize, i32, i32)>()
-        for (d, at) in all {
-            for dz in [-AHEAD, AHEAD] {
-                for dx in [-AHEAD, AHEAD] { tiles.insert((d, i32.saturate((at[0] + dx).floor()) >> 6, i32.saturate((at[2] + dz).floor()) >> 6)) }
-            }
-        }
-        for (d, at) in wide {
-            for dz in [-AROUND, 0.0, AROUND] {
-                for dx in [-AROUND, 0.0, AROUND] { tiles.insert((d, i32.saturate((at[0] + dx).floor()) >> 6, i32.saturate((at[2] + dz).floor()) >> 6)) }
-            }
-        }
-        var near: List<(usize, i32, i32)> = []
-        for t in tiles { near.push(t) }
+        for (d, at) in all { for t in tiles_round(d, at, [-AHEAD, AHEAD]) { first.insert(t) } }
+        for (d, at) in wide { for t in tiles_round(d, at, [-AROUND, 0.0, AROUND]) { first.insert(t) } }
+        for (d, at) in hidden { for t in tiles_round(d, at, [-AHEAD, AHEAD]) { tiles.insert(t) } }
+        for t in first { tiles.insert(t) }
+        var near: List<((usize, i32, i32), bool)> = []
+        for t in tiles { near.push((t, first.contains(t))) }
         near.sort()
         if near == self.near { return }
         var gone: List<(usize, i32, i32)> = []
@@ -651,8 +725,77 @@ impl Places {
         self.out.send(Ask.Near(near))
     }
 
-    pub fn changed(mut self, note: own Note) {
+    /// What's known just now of the places round some players, for another thread to look at. `names` has the numbers of the
+    /// dimensions.
+    pub fn glimpse(self, round: List<(usize, [f64; 3])>, names: Map<String, usize>, now: i64) -> Glimpse {
+        var out = Glimpse { names: names.copy(), tiles: Map() }
+        if not self.is_ready { return out }
+        for (d, at) in round {
+            if now < (self.lost.get(d) ?? 0) { continue }
+            for t in tiles_round(d, at, [-AROUND, 0.0, AROUND]) {
+                if out.tiles.contains(t) { continue }
+                if let k = self.known.find(t) { if k.changed == 0 or now - k.changed <= GOOD_FOR { out.tiles.insert(t, k.seen.copy()) } }
+            }
+        }
+        return out
+    }
+
+    /// Takes in changes to dimension `d`, if that's on the map. The thread works out what they come to. Until it has, no place
+    /// they may have closed is taken for open: this is on the main thread, so that no word of where players are gets ahead of it.
+    pub fn changed(mut self, note: own Note, d: usize?, now: i64) {
+        if let n = d { self.mark(n, note, now) }
         self.out.send(Ask.Changed(note))
+    }
+
+    fn mark(mut self, d: usize, note: Note, now: i64) {
+        let body = read_body(note.body) else return
+        if body.lost > 0 {
+            self.lost.insert(d, (now + LOST_FOR).max(self.lost.get(d) ?? 0))
+            return
+        }
+        var (last, tiles): ((i32, i32)?, List<(usize, i32, i32)>) = (none, [])
+        var news: List<(u64, i32, i32, i32)> = []
+        let states = self.states.copy()
+        for k in 0..body.count {
+            let at = body.from + k * CHANGE
+            let (x, y, z) = (i32_le(note.body, at), i32_le(note.body, at + 4), i32_le(note.body, at + 8))
+            if last != some((x >> 4, z >> 4)) {
+                self.add(tiles, news, now)
+                news.clear()
+                tiles.clear()
+                last = some((x >> 4, z >> 4))
+                // As far as a tile's margin goes, which is a chunk.
+                for tz in ((z >> 4) - 1) >> 2..(((z >> 4) + 1) >> 2) + 1 { for tx in ((x >> 4) - 1) >> 2..(((x >> 4) + 1) >> 2) + 1 { if self.known.contains((d, tx, tz)) { tiles.push((d, tx, tz)) } } }
+            }
+            if tiles.is_empty() { continue }
+            let (was, is) = (u32_le(note.body, at + 12), u32_le(note.body, at + 16))
+            // What was solid already closed all there is to close, and what closes no side closes nothing. Without a sky it takes
+            // clear air for a place to be open at all, so there anything does.
+            if self.knows and was < 65535 and is < 65535 {
+                let (a, b) = (states.value.kinds[usize(was)], states.value.kinds[usize(is)])
+                if a & SOLID != 0 or b & AIR != 0 { continue }
+                if b & (SOLID | CLOSER) == 0 {
+                    let has_sky = if let t = self.known.find(tiles[0]) { not t.seen.value.bare.is_empty() } else { false }
+                    if has_sky { continue }
+                }
+            }
+            news.push((note.number, x, y, z))
+        }
+        self.add(tiles, news, now)
+    }
+
+    // Notes for some tiles that something changed in or beside them, and what of that may have closed something.
+    fn add(mut self, tiles: List<(usize, i32, i32)>, news: List<(u64, i32, i32, i32)>, now: i64) {
+        for t in tiles {
+            if let k = mut self.known.find(t) {
+                if k.changed == 0 { k.changed = now }
+                k.news.extend(news)
+                if k.news.len() > MOST_NEW {
+                    k.many = k.many.max(k.news[k.news.len() - 1].0)
+                    k.news.clear()
+                }
+            }
+        }
     }
 
     pub fn keep(mut self, number: u64) {
@@ -665,13 +808,21 @@ impl Places {
 
     pub fn hear(mut self, word: Word, now: i64) {
         match word {
-            Known(d, x, z, seen) => {
-                if self.near.contains((d, x, z)) { self.known.insert((d, x, z), (seen.copy(), 0)) }
+            Known(d, x, z, seen, upto) => {
+                if not self.near.any(|n| n.0 == (d, x, z)) { return }
+                var fresh = Ground { seen: seen.copy(), changed: 0, news: [], many: 0 }
+                // What has come since then isn't in it yet.
+                if let had = self.known.find((d, x, z)) {
+                    fresh.news = had.news.filter(|n| n.0 > upto)
+                    if had.many > upto { fresh.many = had.many }
+                    if had.changed != 0 and (fresh.many != 0 or not fresh.news.is_empty()) { fresh.changed = now }
+                }
+                self.known.insert((d, x, z), fresh)
             },
             Changed(tiles) => {
                 for t in tiles {
                     if let k = mut self.known.find(t) {
-                        if k.1 == 0 { k.1 = now }
+                        if k.changed == 0 { k.changed = now }
                     }
                 }
             },
@@ -696,10 +847,11 @@ impl Places {
     pub fn look(self, d: usize, at: [f64; 3], now: i64) -> Place? {
         if not self.is_ready or now < (self.lost.get(d) ?? 0) { return none }
         let k = self.known.find((d, i32.saturate(at[0].floor()) >> 6, i32.saturate(at[2].floor()) >> 6)) else return none
-        if k.1 != 0 and now - k.1 > GOOD_FOR { return none }
-        let seen = k.0.copy()
+        if k.changed != 0 and now - k.changed > GOOD_FOR { return none }
+        let seen = k.seen.copy()
         let there = seen.value.seat(at)
         if not seen.value.is_open(there) { return some(Place { open: false, light: 0, wet: false }) }
+        if not k.is_sure(there) { return none }
         return some(Place { open: true, light: seen.value.light_for(there), wet: seen.value.is_wet(there) })
     }
 }
@@ -712,6 +864,8 @@ struct Wanted {
     changed: i64
     // Where each of its chunks was in its file, and when it was saved, when the tile was worked out.
     marks: List<(u32, u32)>
+    // Whether it's for someone who may be shown.
+    is_first: bool
 }
 
 /// The thread's side.
@@ -845,12 +999,15 @@ impl Desk {
     // The tile that's up next, and when it is.
     fn next(self, now: i64) -> ((usize, i32, i32), i64)? {
         var best: ((usize, i32, i32), i64)? = none
+        // Those of players who hide come last, or how long somebody else waits would say that they're there.
+        var is_late = false
         for (at, w) in self.wanted {
             let due: i64 = if w.made == 0 { 0 } else if w.changed != 0 { (w.made + REST).max(1) } else { w.looked + LOOK_AGAIN }
             if let b = best {
-                if (b.1.max(now), b.1, b.0) <= (due.max(now), due, at) { continue }
+                if (b.1.max(now), is_late, b.1, b.0) <= (due.max(now), not w.is_first, due, at) { continue }
             }
             best = some((at, due))
+            is_late = not w.is_first
         }
         return best
     }
@@ -870,8 +1027,9 @@ impl Desk {
             },
             Near(tiles) => {
                 var next = Map<(usize, i32, i32), Wanted>()
-                for t in tiles {
-                    let had = self.wanted.remove(t) ?? Wanted { made: 0, looked: 0, changed: 0, marks: [] }
+                for (t, is_first) in tiles {
+                    var had = self.wanted.remove(t) ?? Wanted { made: 0, looked: 0, changed: 0, marks: [], is_first: false }
+                    had.is_first = is_first
                     if t.0 < self.dimensions.len() { next.insert(t, had) }
                 }
                 self.wanted = next
@@ -1072,9 +1230,9 @@ impl Desk {
         if any_inside(chunks) {
             self.volume.fill(chunks, self.states.value, shape)
             self.volume.see(self.states.value, shape)
-            self.words.push(Word.Known(d, tx, tz, Shared(Seen.of(self.volume, roof))))
+            self.words.push(Word.Known(d, tx, tz, Shared(Seen.of(self.volume, roof)), self.far.last))
         } else {
-            self.words.push(Word.Known(d, tx, tz, Shared(Seen { floor: 0, high: 0, low: [], tall: [], wet: [], light: [], there: 0, roof: roof })))
+            self.words.push(Word.Known(d, tx, tz, Shared(Seen { floor: 0, high: 0, low: [], tall: [], wet: [], light: [], there: 0, roof: roof, bare: [] }), self.far.last))
         }
     }
 }

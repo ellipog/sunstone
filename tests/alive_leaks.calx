@@ -1,0 +1,400 @@
+/// What the live mobs may give away without a word of it being sent: how many there are in caves and closed rooms, what's in
+/// another dimension, and where other visitors look. From the project's folder:
+///
+///     calx test tests/alive_leaks.calx
+///
+/// Each test holds two worlds against each other that every visitor has to find alike.
+module tests.alive_leaks
+
+import std.bytes.{put_f32_le, put_f64_le, put_u16_le, put_u32_le, put_u64_le}
+import std.nbt.{encode_any, parse_snbt}
+import server.alive.{Herds, Shown, Stock, Told, View, read_around}
+import server.places.{Place}
+
+const NOW: i64 = 1800000000000
+const OVER: str = "minecraft:overworld"
+
+type Who = (u64, u64)
+
+/// An animal as the game has it. Its handle is the lower half of its UUID.
+struct Beast {
+    n: u64
+    at: [f64; 3]
+    flags: u32 = 64
+}
+
+fn who(n: u64) -> Who { return (7, n) }
+
+fn player(i: u64) -> Who { return (0x1111111100004000, 0x8000000000000000 + i) }
+
+fn name_of(i: u64) -> String { return "11111111-0000-4000-8000-{i:012x}" }
+
+fn put_who(b: mut List<u8>, w: Who) {
+    put_u64_le(mut b, w.0)
+    put_u64_le(mut b, w.1)
+}
+
+// The body of a `/link/near`, as the plugin writes it: all that's round one player, and what it was asked to describe.
+fn body(dimension: str, i: u64, all: List<Beast>, papers: List<(u64, String)>, now: i64) -> List<u8> {
+    var b: List<u8> = [1, u8.wrap(dimension.len())]
+    b.extend(dimension.to_bytes())
+    put_u64_le(mut b, u64.wrap(now))
+    put_u16_le(mut b, 1)
+    put_who(mut b, player(i))
+    b.push(1)
+    b.push(0)
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for a in all {
+        put_u64_le(mut b, a.n)
+        put_u64_le(mut b, 0)
+        put_who(mut b, who(a.n))
+        for v in a.at { put_f64_le(mut b, v) }
+        for _ in 0..3 { put_f64_le(mut b, 0.0) }
+        put_f32_le(mut b, 0.0f32)
+        put_f32_le(mut b, 0.0f32)
+        put_f32_le(mut b, 10.0f32)
+        put_u32_le(mut b, a.flags)
+    }
+    put_u16_le(mut b, u16.wrap(papers.len()))
+    for (n, saved) in papers {
+        put_who(mut b, who(n))
+        // One that's nothing to see is an armour stand that's invisible and has nothing on.
+        let kind = if saved == "nothing" { "minecraft:armor_stand" } else { "minecraft:sheep" }
+        b.push(u8.wrap(kind.len()))
+        b.extend(kind.to_bytes())
+        var bytes: List<u8> = []
+        encode_any(parse_snbt(if saved == "nothing" { "\{id:\"minecraft:armor_stand\",Invisible:1b\}" } else { saved.copy() })!, mut bytes)
+        put_u32_le(mut b, u32.wrap(bytes.len()))
+        b.extend(bytes)
+    }
+    return b
+}
+
+fn shown(i: u64, d: usize, x: f64) -> Shown { return Shown { uuid: name_of(i), d: d, at: [x, 64.0, 0.0] } }
+
+fn everywhere(d: usize = 0) -> View { return View { d: d, x: 0.0, z: 0.0, reach: 300.0 } }
+
+// The land is open from a height of 64 up, and shut under it.
+fn ground(_d: usize, at: [f64; 3]) -> Place? { return some(Place { open: at[1] >= 64.0, light: 240, wet: false }) }
+
+// A shut room under Ann's feet, 20 blocks down, with so many item frames, animals or carts in it.
+fn room(count: usize) -> List<Beast> {
+    var out: List<Beast> = []
+    for i in 0..count { out.push(Beast { n: 1000 + u64(i), at: [f64(u32.wrap(i % 10)), 44.0, f64(u32.wrap(i / 10 % 10))] }) }
+    return out
+}
+
+// Goes on for so many rounds as the plugin does, which describes what it was asked about, and says after how many of them a
+// visitor was first told of the one sheep that stands in the open, 28 blocks from Ann.
+fn rounds_until_seen(hidden: usize, most: usize) -> usize? {
+    var herds = Herds.new()
+    var t = Told.new()
+    var all = room(hidden)
+    all.push(Beast { n: 1, at: [28.0, 64.0, 0.0] })
+    for r in 0..most {
+        let now = NOW + i64.wrap(r) * 250
+        let papers = herds.wants().map(|w| (w, String("\{\}")))
+        herds.hear(read_around(body(OVER, 1, all, papers, now))!, now)
+        herds.update([shown(1, 0, 0.0)], now, ground)
+        if herds.tell(mut t, some(everywhere())).contains("minecraft:sheep") { return some(r) }
+    }
+    return none
+}
+
+@test
+fn how_many_are_shut_in_shows_not_in_when_one_outside_is_told_of() {
+    let bare = rounds_until_seen(0, 60)
+    var said: List<String> = []
+    var is_same = true
+    for n in [10usize, 50, 100, 150, 199, 200, 300, 2000] {
+        let took = rounds_until_seen(n, 60)
+        is_same = is_same and took == bare
+        said.push("{n} in a shut room: {if let r = took { "{r}" } else { "never" }}")
+    }
+    assert(is_same, "a sheep in the open is told of after {bare!} rounds with nothing under ground, and with {said.join(", ")}")
+}
+
+// After how many rounds a visitor hears that the sheep outside was shorn, which nothing but asking anew tells.
+fn rounds_until_shorn(hidden: usize) -> usize {
+    var herds = Herds.new()
+    var t = Told.new()
+    var all = room(hidden)
+    all.push(Beast { n: 1, at: [28.0, 64.0, 0.0] })
+    for r in 0usize..400 {
+        let now = NOW + i64.wrap(r) * 250
+        let is_shorn = r >= 100
+        let papers = herds.wants().map(|w| (w, String(if is_shorn and w == 1 { "\{Sheared:1b\}" } else { "\{\}" })))
+        herds.hear(read_around(body(OVER, 1, all, papers, now))!, now)
+        herds.update([shown(1, 0, 0.0)], now, ground)
+        if herds.tell(mut t, some(everywhere())).contains("shorn") { return r - 100 }
+    }
+    return 300
+}
+
+@test
+fn how_many_are_shut_in_shows_not_in_when_one_outside_is_looked_at_again() {
+    let (bare, some_there) = (rounds_until_shorn(0), rounds_until_shorn(150))
+    assert(bare == some_there, "that a sheep was shorn is told after {bare} rounds, and after {some_there} with 150 in a shut room")
+}
+
+/// One round after another, with visitors who are told after each.
+struct Day {
+    herds: Herds
+    now: i64
+    // How many mobs the plugin manages to describe in a round.
+    most: usize
+}
+
+impl Day {
+    fn new(most: usize = 99) -> Day { return Day { herds: Herds.new(), now: NOW, most: most } }
+
+    // The plugin tells of what's round those it's asked about, and describes what it's asked to. Then the players' places come.
+    fn round<F: Fn(usize, [f64; 3]) -> Place?>(mut self, all: List<Beast>, near: List<Shown>, look: F, dimension: str = OVER) {
+        self.now += 250
+        let wants = self.herds.wants()
+        let papers = wants[..wants.len().min(self.most)].map(|w| (w, String("\{\}")))
+        for p in near { self.herds.hear(read_around(body(dimension, u64.parse_radix(p.uuid[24..], 16)!, all, papers, self.now))!, self.now) }
+        self.herds.update(near, self.now, look)
+    }
+}
+
+// What's told, without the numbers that are made up anew each time.
+fn plainly(said: String) -> String {
+    var out = String()
+    for (i, part) in said.split("\"id\":").enumerate() {
+        if i == 0 { out.push_str(part) } else { out.push_str(if let (_, rest) = part.split_once(",") { rest } else { part.copy() }) }
+    }
+    return out
+}
+
+@test
+fn what_was_round_someone_in_one_dimension_isnt_shown_in_another() {
+    // A zombie in a cave under Ann in the Overworld. She goes to the End, where there's nothing but air at that height.
+    let look = |d: usize, at: [f64; 3]| some(Place { open: d == 1 or at[1] >= 64.0, light: 240, wet: false })
+    let cave: List<Beast> = [Beast { n: 1, at: [5.0, 44.0, 5.0] }, Beast { n: 2, at: [5.0, 64.0, 5.0] }]
+    var day = Day.new()
+    var t = Told.new()
+    // Somebody has looked at the End for long enough by the time she comes there.
+    for _ in 0..14 {
+        day.round(cave, [shown(1, 0, 0.0)], look)
+        assert(day.herds.tell(mut t, some(everywhere(1))).is_empty())
+    }
+    // The next word of where she is comes before the next of what's round her.
+    for k in 1i64..3 {
+        day.herds.update([shown(1, 1, 0.0)], day.now + k * 250, look)
+        let said = day.herds.tell(mut t, some(everywhere(1)))
+        assert(said.is_empty(), "mobs of the Overworld are shown in the End: {said}")
+        assert(day.herds.count() == 0)
+    }
+}
+
+@test
+fn a_visitor_cant_tell_whether_somebody_else_looks() {
+    // Nobody has looked before this visitor, or somebody has for long, wherever that was, and still does. What they're told, and
+    // when, is the same, also of what has changed since the other one began, and also if the plugin only gets to describe four of
+    // them in a round, as they carry much.
+    for most in [99usize, 4] {
+        // That long the other one looks alone, and by then all of them are known.
+        for lead in [80, 81, 82, 83] {
+            var worlds: List<List<String>> = []
+            for has_other in [false, true] {
+                var day = Day.new(most)
+                var (t, other) = (Told.new(), Told.new())
+                var said: List<String> = []
+                // The lists have one of them where it was, and another that's gone.
+                day.herds.keep([(0usize, Stock { who: who(3), id: 77, at: [2.0, 64.0, 0.0] }), (0usize, Stock { who: who(900), id: 78, at: [3.0, 64.0, 0.0] })])
+                for r in 0..lead + 60 {
+                    var all: List<Beast> = []
+                    for i in 0u64..70 { all.push(Beast { n: i + 1, at: [f64(u32.wrap(i)) * 0.4 - 14.0 + f64(r % 3) * 0.1, 64.0, 5.0] }) }
+                    let views: List<View> = if r >= lead { [everywhere()] } else if has_other { [View { d: 0, x: 9000.0, z: 9000.0, reach: 50.0 }] } else { [] }
+                    let near = Herds.near([shown(1, 0, 0.0)], views)
+                    // If nobody has looked, the plugin first has to hear that somebody does.
+                    if has_other or r >= lead + 3 { day.round(all, near, ground) } else {
+                        day.now += 250
+                        day.herds.update(near, day.now, ground)
+                    }
+                    if has_other { _ = day.herds.tell(mut other, some(View { d: 0, x: 9000.0, z: 9000.0, reach: 50.0 })) }
+                    if r >= lead { said.push(plainly(day.herds.tell(mut t, some(everywhere())))) }
+                }
+                assert(day.herds.count() == 70 and t.looks_since(day.herds) != none, "{day.herds.count()}")
+                worlds.push(said)
+            }
+            for (i, one) in worlds[0].enumerate() { assert(one == worlds[1][i], "{most} described in a round, round {i}: \"{one}\" if nobody else looks, and \"{worlds[1][i]}\" if somebody does") }
+        }
+    }
+}
+
+@test
+fn a_list_says_not_where_somebody_else_looks_in_a_crowd() {
+    var crowd: List<Shown> = []
+    for i in 0u64..41 { crowd.push(shown(i + 1, 0, f64(u32.wrap(i)) * 1000.0)) }
+    var asked: List<String> = []
+    // Somebody looks at one end of the row, or at the other. Whom the plugin is asked about, and in what order, is the same.
+    for x in [0.0, 40000.0] {
+        let near = Herds.near(crowd, [View { d: 0, x: x, z: 0.0, reach: 100.0 }])
+        var turns = String()
+        for r in 0u64..4 { turns.push_str("{Herds.turn(near, r).map(|p| p.uuid.copy()).join(" ")}\n") }
+        asked.push(turns)
+    }
+    assert(asked[0] == asked[1], "with 41 players, whom the plugin is asked about says where somebody looks")
+    // All of them have their turn within two rounds.
+    let near = Herds.near(crowd, [everywhere()])
+    assert(Herds.turn(near, 0).len() + Herds.turn(near, 1).len() == 41 and Herds.turn(near, 0).len() <= 40)
+}
+
+@test
+fn someone_who_comes_somewhere_quickly_takes_no_mobs_away() {
+    // Ann is teleported, far off or only 20 blocks. What the plugin last said is of where she was, so it says nothing of what's
+    // here.
+    for (x, sheep) in [(500.0, 500.5), (20.0, 45.0)] {
+        var day = Day.new()
+        var t = Told.new()
+        let kept: List<Stock> = [Stock { who: who(1), id: 77, at: [sheep, 64.0, 0.0] }]
+        day.herds.keep(kept.map(|k| (0usize, k)))
+        for _ in 0..14 {
+            day.round([], [shown(1, 0, 0.0)], ground)
+            _ = day.herds.tell(mut t, some(everywhere()))
+        }
+        let there = View { d: 0, x: x, z: 0.0, reach: 100.0 }
+        day.herds.update([shown(1, 0, x)], day.now + 250, ground)
+        let said = day.herds.tell(mut t, some(there))
+        // She hides at once, so nobody ever sees whether it's there.
+        day.herds.update([], day.now + 500, ground)
+        let after = day.herds.tell(mut t, some(there))
+        assert(said.is_empty() and after.is_empty(), "a sheep at {sheep} that nobody has looked for is said to be gone: {said} {after}")
+        // Once somebody has, it is.
+        day.now += 500
+        day.round([], [shown(1, 0, x)], ground)
+        assert(day.herds.tell(mut t, some(there)) == "\{\"away\":[77]\}")
+    }
+}
+
+@test
+fn a_mob_that_was_left_alone_comes_back_as_another() {
+    // docs/calcite.md: "Once a shown player is near again, it goes on from where it is by then, as a new one."
+    var day = Day.new()
+    var t = Told.new()
+    var ids: List<String> = []
+    var last = String()
+    for r in 0..40 {
+        // For a while in the middle she's hidden.
+        day.round([Beast { n: 1, at: [if r < 20 { 5.0 } else { 20.0 }, 64.0, 0.0] }], if r >= 20 and r < 24 { List<Shown>() } else { [shown(1, 0, 0.0)] }, ground)
+        last = day.herds.tell(mut t, some(everywhere()))
+        if r == 20 { assert(last == "\{\"still\":[0]\}", last) }
+        if let (_, rest) = last.split_once("\"id\":") {
+            if let (id, _) = rest.split_once(",") { ids.push(id) }
+            if ids.len() == 2 { assert(last.contains("\"gone\":[0]") and last.contains("\"n\":1"), last) }
+        }
+    }
+    assert(ids.len() == 2, "{ids.len()}")
+    assert(ids[0] != ids[1], "it has the same number as before, {ids[0]}, so anybody can tell how far it went while nobody was shown there")
+}
+
+@test
+fn two_visitors_are_given_different_numbers() {
+    var day = Day.new()
+    var said: List<String> = []
+    var (a, b) = (Told.new(), Told.new())
+    for _ in 0..14 {
+        day.round([Beast { n: 1, at: [5.0, 64.0, 0.0] }], [shown(1, 0, 0.0)], ground)
+        for text in [day.herds.tell(mut a, some(everywhere())), day.herds.tell(mut b, some(everywhere()))] { if not text.is_empty() { said.push(text.copy()) } }
+    }
+    assert(said.len() == 2 and said[0] != said[1] and plainly(said[0]) == plainly(said[1]), said.join("\n"))
+}
+
+@test
+fn a_mob_that_somebody_brings_says_not_where_from() {
+    // A horse stood at a place 500 blocks off, and every visitor could see it there. Somebody who's hidden rides it to Ann, or
+    // another horse comes to her that nobody has seen. Nobody who's shown was ever at that place.
+    var said: List<String> = []
+    for n in [1u64, 2] {
+        var day = Day.new()
+        var t = Told.new()
+        let kept: List<Stock> = [Stock { who: who(1), id: 77, at: [500.5, 64.0, 0.0] }]
+        day.herds.keep(kept.map(|k| (0usize, k)))
+        var out = String()
+        for _ in 0..16 {
+            day.round([Beast { n: n, at: [5.0, 64.0, 0.0] }], [shown(1, 0, 0.0)], ground)
+            out.push_str("{plainly(day.herds.tell(mut t, some(View { d: 0, x: 250.0, z: 0.0, reach: 400.0 })))}\n")
+        }
+        assert(out.contains("\"new\""), out)
+        said.push(out)
+    }
+    assert(said[0] == said[1], "\"{said[0]}\" if it's that horse, and \"{said[1]}\" if it's another")
+    assert(not said[0].contains("77"), said[0])
+}
+
+@test
+fn nothing_is_said_of_what_is_kept_of_mobs_that_are_shut_in() {
+    // The copy has a pig in a cave under Ann, which is in no list. That it's gone from there by now is nobody's business.
+    var day = Day.new()
+    var t = Told.new()
+    let kept: List<Stock> = [Stock { who: who(9), id: 77, at: [2.0, 44.0, 0.0] }, Stock { who: who(8), id: 78, at: [2.0, 64.0, 0.0] }]
+    day.herds.keep(kept.map(|k| (0usize, k)))
+    var said = String()
+    for _ in 0..14 {
+        day.round([], [shown(1, 0, 0.0)], ground)
+        said.push_str(day.herds.tell(mut t, some(everywhere())))
+    }
+    assert(said == "\{\"away\":[78]\}", said)
+}
+
+// So many armour stands that can't be seen, as plugins put them up by the hundred, in the open round Ann.
+fn stands(count: usize) -> List<Beast> {
+    var out: List<Beast> = []
+    for i in 0..count { out.push(Beast { n: 5000 + u64(i), at: [f64(u32.wrap(i % 20)) - 10.0, 65.0, f64(u32.wrap(i / 20 % 20)) - 10.0], flags: 64 | 16 }) }
+    return out
+}
+
+@test
+fn how_many_there_are_that_cant_be_seen_shows_not() {
+    // When a sheep in the open is told of, and when it's shorn, with none of them and with many. Nothing of them is drawn.
+    var took: List<(usize, usize)> = []
+    for n in [0usize, 30, 400] {
+        var day = Day.new()
+        var t = Told.new()
+        var all = stands(n)
+        all.push(Beast { n: 1, at: [28.0, 64.0, 0.0] })
+        var (told, shorn) = (999usize, 999usize)
+        for r in 0usize..200 {
+            day.now += 250
+            var papers: List<(u64, String)> = []
+            for w in day.herds.wants() { if w != 1 { papers.push((w, String("nothing"))) } else { papers.push((w, String(if r >= 60 { "\{Sheared:1b\}" } else { "\{\}" }))) } }
+            day.herds.hear(read_around(body(OVER, 1, all, papers, day.now))!, day.now)
+            day.herds.update([shown(1, 0, 0.0)], day.now, ground)
+            let said = day.herds.tell(mut t, some(everywhere()))
+            if said.contains("minecraft:sheep") and told == 999 { told = r }
+            if said.contains("shorn") and shorn == 999 { shorn = r }
+        }
+        took.push((told, shorn))
+    }
+    assert(took[0].0 < 20 and took[0].1 < 100, "{took[0].0} {took[0].1}")
+    assert(took[0] == took[1] and took[0] == took[2], "a sheep is told of and shorn after {took.map(|x| "{x.0} and {x.1}").join(", ")} rounds with 0, 30 and 400 stands that can't be seen")
+}
+
+@test
+fn someone_who_hides_is_as_good_as_gone_where_circles_overlap() {
+    // Ann and Ben stand 20 blocks apart with sheep all round. Ben hides, and the plugin's last word of him still comes, or he
+    // leaves. From then on everything is the same.
+    var said: List<String> = []
+    for hides in [true, false] {
+        var herds = Herds.new()
+        var t = Told.new()
+        var out = String()
+        for r in 0i64..30 {
+            let now = NOW + r * 250
+            var all: List<Beast> = []
+            for i in 0u64..12 { all.push(Beast { n: i + 1, at: [f64(u32.wrap(i)) * 6.0 - 20.0 + f64(i32.wrap(r)) * 0.1, 64.0, 0.0] }) }
+            let papers = herds.wants().map(|w| (w, String("\{\}")))
+            herds.hear(read_around(body(OVER, 1, all.filter(|a| a.at[0].abs() < 33.0), papers, now))!, now)
+            if r < 15 or (hides and r < 17) { herds.hear(read_around(body(OVER, 2, all.filter(|a| (a.at[0] - 20.0).abs() < 33.0), papers, now))!, now) }
+            herds.update(if r < 15 { [shown(1, 0, 0.0), shown(2, 0, 20.0)] } else { [shown(1, 0, 0.0)] }, now, ground)
+            let word = herds.tell(mut t, some(everywhere()))
+            if r == 14 { assert(herds.count() == 12, "{herds.count()}") }
+            if r >= 15 { out.push_str("{plainly(word)} {herds.count()}\n") }
+        }
+        said.push(out)
+    }
+    assert(said[0].contains("\"go\"") and said[0].contains("\"still\""), said[0])
+    assert(said[0] == said[1], "{said[0]} and {said[1]}")
+}
