@@ -51,8 +51,8 @@ hide-spectators = true
 
 # Write down what changes, so that the map can go back in time.
 history = true
-# Let visitors go back in time. It still gives some things away, such as where people dig on a small server, so it's off
-# until that's mended. What's written down meanwhile isn't lost.
+# Let visitors go back in time. It still gives too much away, such as hidden doors with something hanging on them, where
+# people dig a lot and where others are looking, so it's off until that's mended. What's written down meanwhile isn't lost.
 show-history = false
 # How many days of it to keep, and how many megabytes at most.
 history-days = 365

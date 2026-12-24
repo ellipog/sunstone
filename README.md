@@ -37,7 +37,7 @@ The first start fetches Minecraft's textures from Mojang, about 40 MB. The page 
 grant = ["action_audit"]
 ```
 
-**Going back in time:** the plugin writes down every block that changes, from the first time it runs, in `plugins/sunstone/history`. That's as private as the world itself. Some 50 KB a day is usual with ten players on, and `history = false` turns it off. Visitors can't see any of it yet. Looking back still gives a few things away: on a small server where people dig, and to about 64 blocks where others are looking. `show-history = true` turns it on all the same, for trying it out. What's been written down by then is there from the start.
+**Going back in time:** the plugin writes down every block that changes, from the first time it runs, in `plugins/sunstone/history`. That's as private as the world itself. Some 50 KB a day is usual with ten players on, and `history = false` turns it off. Visitors can't see any of it yet. Looking back still gives too much away: where a hidden way in is if a lantern, a chest or a sign hangs on it, where people dig a lot, and to about 64 blocks where others are looking. `show-history = true` turns it on all the same, for trying it out where nobody has anything to hide. What's been written down by then is there from the start.
 
 **To build `sunstone.calcite`** you need Calx, Bun and a checkout of Calcite. It's for the kind of machine it's built on:
 
