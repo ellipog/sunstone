@@ -1,0 +1,86 @@
+/// Whether the past tells where somebody else is looking at the map of today. docs/contract.md says that nobody can tell that
+/// of anything smaller than a region. From the project's folder:
+///
+///     calx run --release tests/history/looked.calx -- SERVER CLIENT.jar WORLD FOLDER PORT [THREADS]
+///
+/// FOLDER is one that year.calx made, as all it takes is some tiles of a region that looked otherwise once. Somebody looks at
+/// today's near tiles around one corner of the region. Somebody else, who has never been there, asks for the past of the
+/// coarser tile over that corner and of the one over the opposite corner, before that and after it, each time from another
+/// address. It wants a machine that isn't busy.
+module tests.history.looked
+
+import std.env.{args}
+import std.fs.{read_text}
+import std.http.{Header, get}
+import std.process.{Child, Command, Stdio, exit}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+// The coarser tiles over the two corners. Each is made of 16 near ones, of which four looked otherwise.
+const HERE: (i32, i32) = (0, 0)
+const THERE: (i32, i32) = (3, 3)
+const TIMES: i32 = 7
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar WORLD FOLDER PORT, and may take THREADS" }
+    let at = i64.parse((try read_text("{a[3]}/at.txt") ?? String()).trim()) ?? 0
+    let threads = if a.len() > 5 { a[5].copy() } else { String("4") }
+    let url = "http://127.0.0.1:{a[4]}"
+    var child = try Command.new(a[0]).args([a[2].copy(), "--jar", a[1].copy(), "--port", a[4].copy(), "--history", "{a[3]}/history", "--threads", threads, "--on-demand", "--no-previews", "--behind-proxy"]).stdout(Stdio.Append("{a[3]}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    var is_bad = true
+    match go(url, at) {
+        ok(b) => is_bad = b,
+        err(e) => println("PROBLEM: {e}"),
+    }
+    try stop(mut child)
+    if is_bad { exit(1) }
+}
+
+// As it should end, so that the next start has all it knew.
+fn stop(child: mut Child) ! Error {
+    try child.signal(15)
+    if child.wait_timeout(8000) == none { child.kill() }
+    _ = child.wait()
+}
+
+fn ask(url: String, path: String, who: String) -> f64 ! Error {
+    let begun = unsafe { Instant.now() }
+    var one = get("{url}{path}", [Header { name: "X-Forwarded-For", value: who.copy() }], 60000, 1 << 26)
+    let res = try one.wait()
+    if res.status != 200 { fail "{path} gives {res.status}" }
+    return unsafe { Instant.now() }.secs_since(begun) * 1000.0
+}
+
+// How long the coarser tile over each corner takes for somebody who has never asked for anything.
+fn both(url: String, at: i64, round: i32) -> (f64, f64) ! Error {
+    var out: List<f64> = []
+    for (k, t) in [HERE, THERE].enumerate() {
+        var all: List<f64> = []
+        for n in 0..TIMES { all.push(try ask(url, "/tile/0/1/{t.0}/{t.1}?at={at}", "10.{round}.{k}.{n + 1}")) }
+        all.sort_by(|p, q| p.total_cmp(q))
+        out.push(all[all.len() / 2])
+    }
+    return (out[0], out[1])
+}
+
+fn go(url: String, at: i64) -> bool ! Error {
+    var is_there = false
+    // On a busy machine it may take a while: what goes through the history first gets only what time nothing else wants.
+    for _ in 0..2400 {
+        unsafe { sleep(50000000) }
+        var one = get("{url}/history.json", [], 5000, 1 << 20)
+        if let ok(res) = one.wait() { if res.status == 200 { is_there = true; break } }
+    }
+    if not is_there { fail "there's no history" }
+    _ = try both(url, at, 1)
+    let before = try both(url, at, 2)
+    // Somebody's page shows the corner: the near tiles that the coarser one is made of.
+    for z in HERE.1 * 2 - 1..HERE.1 * 2 + 3 { for x in HERE.0 * 2 - 1..HERE.0 * 2 + 3 { _ = try ask(url, "/tile/0/0/{x}/{z}", "192.0.2.1") } }
+    let after = try both(url, at, 3)
+    println("before: {before.0:.1} ms for the one corner and {before.1:.1} for the other. Once somebody has looked at the first: {after.0:.1} and {after.1:.1}")
+    let moved = (before.0 - before.1) - (after.0 - after.1)
+    if moved.abs() < 2.0 { return false }
+    println("PROBLEM: the past of a coarser tile comes {moved:.1} ms sooner if somebody else has looked at what's under it today")
+    return true
+}

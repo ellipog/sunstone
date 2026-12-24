@@ -10,6 +10,18 @@ interface Changed {
   regions: [number, number][];
 }
 
+/** Where someone looks: around which place, and how far. */
+export interface Looking {
+  dimension: number;
+  x: number;
+  z: number;
+  reach: number;
+}
+
+/** How often the server may be told where someone looks, in milliseconds, and how far that has to be from the last place. */
+const TELL = 500;
+const MOVED = 6;
+
 /** How long to wait before trying again, in milliseconds: soon at first, then less often. */
 const WAITS = [1000, 2000, 3000, 5000];
 
@@ -27,13 +39,19 @@ export class Server {
   private refused = 0;
   /** Called each time it's there to be asked: at first, and after it was away or closed the stream. */
   onopen?: () => void;
+  /** Our name for the server, which it gave to this stream alone, and where it was last told that we look. */
+  private name = "";
+  private told: Looking | null = null;
 
-  constructor(private readonly map: TheMap) {
+  /** `looking` says where mobs are wanted. A server beside a world folder has none that move, and is told nothing. */
+  constructor(private readonly map: TheMap, private readonly looking: () => Looking | null = () => null) {
     this.listen();
+    setInterval(() => this.point(), TELL);
     // A laptop that was asleep, or a network that's back: no need to wait out the timer.
     addEventListener("online", () => this.soon());
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) this.soon();
+      this.point();
     });
   }
 
@@ -76,11 +94,37 @@ export class Server {
     stream.addEventListener("tiles", (e) => this.changed(JSON.parse((e as MessageEvent<string>).data) as Changed));
     // The mobs' layer and the list of who's here listen for these.
     stream.addEventListener("players", (e) => dispatchEvent(new CustomEvent("players", { detail: JSON.parse((e as MessageEvent<string>).data) })));
+    // One of a new stream knows of nothing that the last one told. Whatever moved stays where it is until this one tells of it.
+    stream.addEventListener("you", (e) => {
+      this.hush();
+      this.name = JSON.parse((e as MessageEvent<string>).data) as string;
+      this.point();
+    });
+    stream.addEventListener("mobs", (e) => dispatchEvent(new CustomEvent("mobs", { detail: JSON.parse((e as MessageEvent<string>).data) })));
     stream.addEventListener("error", () => {
       // Closed here and opened again by us, since browsers differ in when they give up.
       stream.close();
+      this.hush();
       this.look(opened);
     });
+  }
+
+  private hush() {
+    this.name = "";
+    this.told = null;
+    dispatchEvent(new CustomEvent("mobs", { detail: null }));
+  }
+
+  // Tells the server where we look, so that it tells of the mobs there. Nobody looks at a page in the background.
+  private point() {
+    if (!this.name) return;
+    const at = document.hidden ? null : this.looking();
+    const { told } = this;
+    if (at === told || (at && told && at.dimension === told.dimension && Math.hypot(at.x - told.x, at.z - told.z) < MOVED && Math.abs(at.reach - told.reach) < told.reach * 0.1)) return;
+    this.told = at;
+    const said = { you: this.name, at: at ? [at.dimension, Math.round(at.x), Math.round(at.z)] : [0, 0, 0], reach: Math.ceil(at?.reach ?? 0) };
+    // One that's lost is followed by another as soon as the view moves, or the stream is opened again.
+    fetch("/look", { method: "POST", body: JSON.stringify(said), headers: { "Content-Type": "application/json" }, keepalive: true }).catch(() => {});
   }
 
   /** Asks the server for something small, to tell a server that's gone from one with no events. */

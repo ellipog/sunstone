@@ -208,7 +208,7 @@ async function begin() {
     signedIn(signed.who);
     $("said").textContent = words.account.welcome(signed.who.name);
   } else if (signed) tellThem(signed.wrong === "used" ? words.account.used : words.account.failed);
-  server = new Server(map);
+  server = new Server(map, () => mobs.looking());
   // The server closes the stream when a session ends or changes, so each time it opens is a time to ask.
   let asking = false;
   server.onopen = () => {

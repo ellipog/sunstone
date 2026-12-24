@@ -15,6 +15,7 @@ import std.net.{Ip, Waker}
 import std.path
 import std.process.{Process, attach, current_exe}
 import std.time.{Instant, Timestamp}
+import server.alive.{Gear, Herds, Shown, Told, View, read_around}
 import server.dimensions.{Dimension}
 import server.journal.{Begun, Journal, clear}
 import server.people.{People, Rules, is_picture, read_people}
@@ -39,6 +40,8 @@ const BEAT: u64 = 5000
 /// How many lines wait for the game's console, and how many requests wait for skins.
 const LINES: usize = 50
 const WAITING: usize = 500
+/// How many players' things are kept in mind.
+const MOST_GEAR: usize = 5000
 /// The folder in the plugin's where changes are kept that the game may not have saved yet.
 const UNSAVED: str = "unsaved"
 
@@ -74,6 +77,12 @@ pub struct Link {
     sessions: Sessions
     people: People
     places: Places?
+    // The mobs near players, whom every visitor is shown just now, and what players hold and wear: in their hands, and on them.
+    herds: Herds
+    shown: List<Shown>
+    gear: Map<String, (String, String)>
+    /// Where each visitor who's here looks.
+    pub views: List<View>
     words: Receiver<Word>
     // The number of each dimension that's on the map, by its name.
     numbers: Map<String, usize>
@@ -117,8 +126,10 @@ pub struct Link {
     /// The bodies of `/link/changes` that have come since this was last emptied, for whoever writes down the past, each with
     /// whether some of it may be written down already.
     pub changes: List<(List<u8>, bool)>
-    // Whether there's something new to tell of who's on.
+    // Whether there's something new to tell of who's on, and of the mobs.
     has_news: bool
+    has_moved: bool
+    has_here: bool
     // Whether this program should end, so that the plugin starts it anew.
     is_over: bool
 }
@@ -168,8 +179,8 @@ impl Link {
         let skins = if settings.download_textures { path.join(path.join(folder, "cache"), "skins") } else { String() }
         var link = Link {
             folder: folder.copy(), key: sha256(key.to_bytes()), settings: settings, text: text, sessions: Sessions.open(path.join(folder, "sessions.json"), now_ms()),
-            people: People.new(), places: none, words: Receiver(), numbers: Map(), skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
-            heard_at: unsafe { Instant.now() }, game: none, had_people: false, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), world: String(), lines: [], said: Set(), closing: [], heard: Heard.new(), laid: Heard.new(), sent: Map(), is_greeted: false, follows: none, begins: 0, journal: none, changes: [], has_news: false, is_over: false,
+            people: People.new(), places: none, herds: Herds.new(), shown: [], gear: Map(), views: [], words: Receiver(), numbers: Map(), skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
+            heard_at: unsafe { Instant.now() }, game: none, had_people: false, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), world: String(), lines: [], said: Set(), closing: [], heard: Heard.new(), laid: Heard.new(), sent: Map(), is_greeted: false, follows: none, begins: 0, journal: none, changes: [], has_news: false, has_moved: false, has_here: false, is_over: false,
         }
         for w in wrong { link.tell(w) }
         return link
@@ -341,10 +352,22 @@ impl Link {
             if not for_the_past.is_empty() { self.changes.push((for_the_past, may_be_known)) }
             return self.answer(viewers, String())
         }
+        if req.path == "/link/near" {
+            let a = read_around(req.body) else return Response.error(400)
+            for g in a.gear { self.hear_gear(g) }
+            self.herds.hear(a, now)
+            return self.answer(viewers, String())
+        }
         let ok(root) = parse(req.text() ?? String()) else return Response.error(400)
         match req.path {
             "/link/hello" => self.hear_hello(root),
-            "/link/players" => self.hear_players(root, now),
+            "/link/players" => {
+                self.hear_players(root, now)
+                // Whose surroundings to tell of, and which entities to describe. Without a visitor who looks there's neither.
+                let near = self.watched().map(|p| quoted(p.uuid)).join(",")
+                let wants = self.herds.wants().map(|h| "{i64.wrap(h)}").join(",")
+                return self.answer(viewers, ",\"near\":[{near}],\"wants\":[{wants}]")
+            },
             "/link/signin" => {
                 let player = Player { uuid: word(root, "uuid"), name: word(root, "name") }
                 let token = word(root, "token")
@@ -417,28 +440,97 @@ impl Link {
         if at < self.listed_for and self.listed_for - at < 60000 { return }
         self.listed_for = at
         self.listed_at = unsafe { Instant.now() }
-        let all = read_people(root)
+        var all = read_people(root)
         self.has_news = true
         self.had_people = not all.is_empty()
         var on = Set<String>()
         for p in all { on.insert(p.uuid.copy()) }
         self.sessions.see(on, now)
+        let rules = self.rules()
         var where: List<(usize, [f64; 3])> = []
         var place: List<(usize, bool)?> = []
-        for p in all {
-            let d = self.numbers.get(p.dimension)
-            if let n = d {
-                where.push((n, p.at))
-                var is_open = false
-                if let known = self.places { is_open = known.open_now(n, p.at, now) ?? false }
-                place.push(some((n, is_open)))
-            } else {
+        self.shown = []
+        for p in mut all {
+            let n = self.numbers.get(p.dimension) else {
                 place.push(none)
+                continue
             }
+            where.push((n, p.at))
+            var is_open = false
+            if let known = self.places {
+                if let here = known.look(n, p.at, now) {
+                    is_open = here.open
+                    if is_open { p.light = i64(here.light) }
+                }
+            }
+            place.push(some((n, is_open)))
+            if not People.is_for_anyone(p, rules, is_open) { continue }
+            if p.pose == "standing" and self.herds.sits(p.uuid, p.at) { p.pose = "sitting" }
+            self.shown.push(Shown { uuid: p.uuid.copy(), d: n, at: p.at })
         }
-        if let known = mut self.places { known.follow(where) }
-        let rules = self.rules()
+        self.has_here = true
+        // What they hold and wear is only known of those whom somebody looks at.
+        let near = self.watched()
+        for p in mut all {
+            if not near.any(|n| n.uuid == p.uuid) { continue }
+            if let (hands, clothes) = self.gear.find(p.uuid) { p.wears = "\{{hands}{if hands.is_empty() or clothes.is_empty() { "" } else { "," }}{clothes}\}" }
+        }
         self.people.take(all, rules, self.settings.download_textures, now, place)
+        self.move_herds(now)
+        if let known = mut self.places { known.follow(where, near.map(|p| (p.d, p.at))) }
+        if self.gear.len() > MOST_GEAR { self.gear.clear() }
+    }
+
+    // Those whom every visitor is shown at this moment, and whom somebody looks at.
+    fn watched(self) -> List<Shown> {
+        return Herds.near(self.shown, self.views)
+    }
+
+    // Goes on with the mobs near those.
+    fn move_herds(mut self, now: i64) {
+        let near = if self.settings.live_mobs { self.watched() } else { [] }
+        let places = self.places.take()
+        self.herds.update(near, now, |d, at| if let known = places { known.look(d, at, now) } else { none })
+        self.places = places
+        self.has_moved = true
+    }
+
+    fn hear_gear(mut self, g: Gear) {
+        var clothes = String()
+        if let had = self.gear.find(g.uuid) { clothes = had.1.copy() }
+        if g.is_all { clothes = g.items.filter(|i| not i.0.ends_with("hand")).map(|i| "\"{i.0}\":{i.1}").join(",") }
+        let hands = g.items.filter(|i| i.0.ends_with("hand")).map(|i| "\"{i.0}\":{i.1}").join(",")
+        self.gear.insert(g.uuid.copy(), (hands, clothes))
+    }
+
+    /// Where all are whom every visitor is shown, if the plugin has said so since this was last asked.
+    pub fn take_here(mut self) -> List<(usize, [f64; 3])>? {
+        if not self.has_here { return none }
+        self.has_here = false
+        return some(self.shown.map(|p| (p.d, p.at)))
+    }
+
+    /// Whether the mobs have moved since this was last asked. Then each visitor is to be told, once.
+    pub fn take_moves(mut self) -> bool {
+        let out = self.has_moved
+        self.has_moved = false
+        return out
+    }
+
+    /// What `/events` sends as `mobs` to someone who looks at `view`, or nothing if there's nothing new. It's the same for
+    /// everybody, staff too.
+    pub fn mobs(self, told: mut Told, view: View?) -> String {
+        return self.herds.tell(mut told, view)
+    }
+
+    /// A tile's list of mobs, put right where some of them are live, or `none` if it's as it was saved.
+    pub fn list(mut self, d: usize, tx: i32, tz: i32, saved: String, who: List<(u64, u64)>) -> String? {
+        return self.herds.list(d, tx, tz, saved, who)
+    }
+
+    /// Whether some of a tile's mobs may be live, or may have been.
+    pub fn has_moves(self, d: usize, tx: i32, tz: i32) -> bool {
+        return self.settings.live_mobs and (self.herds.is_known() or self.shown.any(|p| p.d == d and (p.at[0] / 64.0 - f64(tx) - 0.5).abs() < 2.0 and (p.at[2] / 64.0 - f64(tz) - 0.5).abs() < 2.0))
     }
 
     // Who's asking.
@@ -462,10 +554,10 @@ impl Link {
         return s.may(now_ms()).hidden
     }
 
-    /// What `/events` sends as `players` to someone.
-    pub fn players(self, who: String) -> String {
-        let s = self.sessions.find(who) else return self.people.told(false, String())
-        return self.people.told(s.may(now_ms()).hidden, s.player.uuid)
+    /// What `/events` sends as `players` to someone who looks there.
+    pub fn players(self, who: String, view: View?, worn: mut Map<i64, String>) -> String {
+        let s = self.sessions.find(who) else return self.people.told_to(false, String(), view, mut worn)
+        return self.people.told_to(s.may(now_ms()).hidden, s.player.uuid, view, mut worn)
     }
 
     /// How long ago the plugin was last heard, in nanoseconds.
@@ -599,6 +691,8 @@ impl Link {
         if not self.people.is_empty() and unsafe { Instant.now() }.secs_since(self.listed_at) > SILENT {
             let rules = self.rules()
             self.people.take([], rules, self.settings.download_textures, now, [])
+            self.shown = []
+            self.move_herds(now)
             self.has_news = true
         }
         if self.is_over and self.lines.is_empty() { return true }

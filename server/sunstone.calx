@@ -4,7 +4,8 @@
 /// This is the part that speaks HTTP. What's made, by whom and when is up to `desk`.
 module server.sunstone
 
-import std.bytes.{put_u32_le, put_u64_le}
+import std.bytes.{hex, put_u32_le, put_u64_le}
+import std.crypto.{random_bytes}
 import std.cli.{cli}
 import std.fs.{is_dir, is_file, read_text, real_path}
 import std.http.server.{BodyStream, Request, Response, Server}
@@ -19,13 +20,15 @@ import std.random.{Random}
 import std.process.{exit}
 import std.thread.{Task, sleep}
 import std.time.{Instant, Timestamp}
-import std.zlib.{Format, compress}
+import std.zlib.{Format, compress, decompress}
+import server.alive.{Told, View}
 import server.assets.{gather}
 import server.beat.{Alarm}
-import server.desk.{Changes, Desk, MEMORY, MOBS, Reply, network_of, to_keep}
+import server.desk.{Changes, Desk, MEMORY, MOBS, Reply, answer_of, network_of, to_keep}
 import server.dimensions.{Dimension, find_dimensions, open_packs, regions_in}
 import server.front.{Front}
 import server.jar.{Jar}
+import server.shepherd.{Kept, Say, Shepherd, herds_in}
 import server.levels.{COARSEST}
 import server.link.{LARGEST, Link, Stage, Step, beside}
 import server.preview.{Previews}
@@ -33,7 +36,7 @@ import server.ready.{make_ready}
 import server.mobs.{Pretenders}
 import server.settings.{Settings}
 import server.shapes.{Outfits, Tailor}
-import server.slider.{Slider, time_in}
+import server.slider.{Asked, Slider, time_in}
 import server.start.{PAUSES, find_jar, wait_until_ready, will_fetch}
 import server.states.{States, load_states}
 import server.store.{mark_of}
@@ -166,6 +169,7 @@ struct Peek {
     next: usize
     count: usize
     making: usize
+    todays: usize
     item: Item
     at: i64?
     moved_at: Instant
@@ -182,6 +186,8 @@ struct Batch {
     // The next to ask for, and those that are being made: whom the desk answers, and which it is.
     next: usize
     out: List<(u32, usize)>
+    // Those of a list of the past that were as they are now, so that the desk answers them by its own clock.
+    todays: List<u32>
     moved_at: Instant
 }
 
@@ -191,6 +197,11 @@ struct Listener {
     // The session it's open for, or nothing for an ordinary visitor, and a mark of the players it was last told of.
     who: String
     told: u64
+    // A name of its own, by which its page says where it looks, that, and which mobs it has been told of.
+    name: String
+    look: View?
+    herds: Told
+    worn: Map<i64, String>
 }
 
 struct Site {
@@ -236,6 +247,9 @@ struct Site {
     link: Link?
     // What keeps the past, if it's kept.
     slider: Slider?
+    // Whether there are lists of mobs yet, and who keeps them, if that isn't the game itself.
+    has_herds: bool
+    shepherd: Sender<Say>?
 }
 
 // What's made of the jar and the world before anyone can be served.
@@ -389,6 +403,14 @@ impl Task for Starter {
     }
 }
 
+// A dimension whose mobs come from the shepherd's folder, if there's one.
+fn with_herds(d: Shared<Dimension>, folder: String) -> Shared<Dimension> {
+    if folder.is_empty() { return d.copy() }
+    var out = d.value.copy()
+    out.herds = herds_in(folder, out.id)
+    return Shared(out)
+}
+
 // Tells the person running the map something: in the log, and with a game in its console too.
 fn tell_owner(link: mut Link?, line: String) {
     if let l = mut link { l.tell(line) } else { println(line) }
@@ -406,7 +428,13 @@ fn main() ! Error {
         (try listen_on(args.port), p)
     }
     for note in ready.notes { tell_owner(mut link, note) }
-    let (states, jars, dimensions, finished, front) = (ready.states, ready.jars, ready.dimensions, ready.finished, ready.front)
+    let (states, jars, finished, front) = (ready.states, ready.jars, ready.finished, ready.front)
+    // With a game there, whose saves would tell where somebody is, the mobs come from a copy that tells nothing.
+    let herds = if let folder = args.linked { path.join(folder, "mobs") } else { String() }
+    let dimensions = ready.dimensions.map(|d| with_herds(d, herds))
+    let says = Receiver<Say>()
+    var kept = Receiver<Kept>()
+    let to_shepherd: Sender<Say>? = if herds.is_empty() { none } else { some(says.sender()) }
     let jobs = Receiver<Job>()
     var to_readers = jobs.sender()
     var results = Receiver<Done>()
@@ -452,8 +480,9 @@ fn main() ! Error {
         server: server, desk: Desk.new(dimensions, finished, room), web: web, name: name, spawn: spawn,
         about: fixed("application/json", []), front: front, previews: previews,
         behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: Map(), going: PriorityQueue(), held_bytes: 0, alarm: times.sender(), rings_at: 0, batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, names: Random.system(), listeners: [], events: Deque(), event_count: 0,
-        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link, slider: none,
+        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link, slider: none, has_herds: to_shepherd == none, shepherd: to_shepherd,
     }
+    if site.shepherd != none { _ = unsafe { Thread.spawn(Shepherd { folder: herds.copy(), world: args.world.copy(), dimensions: dimensions.copy(), asked: says, out: kept.sender(), waker: try site.server.waker() }) } }
     site.desk.readers = threads
     _ = unsafe { Thread.spawn(Alarm { times: times, waker: try site.server.waker(), opened: site.desk.opened }) }
     // By the desk's clock, so that the alarm can go off for it.
@@ -501,10 +530,40 @@ fn main() ! Error {
             site.retell()
         }
         while let p = players.next() { site.send("event: players\ndata: {p}\n\n") }
-        while let n = news.next() {
+        while let seen = news.next() {
+            let n = match seen {
+                News.Found(d) => News.Found(with_herds(d, herds)),
+                _ => seen.copy(),
+            }
             if let s = mut site.slider { s.hear(n) }
+            if let k = mut site.shepherd {
+                let of_mobs = match n {
+                    News.Found(d) => {
+                        k.send(Say.Found(d.copy()))
+                        false
+                    },
+                    News.Moved { .. } => {
+                        k.send(Say.Seen(n.copy()))
+                        true
+                    },
+                    News.Saved { .. } => {
+                        k.send(Say.Seen(n.copy()))
+                        false
+                    },
+                }
+                // Which mobs the game has saved is nobody's business. The shepherd says what of it may be told.
+                if of_mobs { continue }
+            }
             site.desk.hear(n)
         }
+        while let k = kept.next() {
+            match k {
+                Kept.Ready => site.has_herds = true,
+                Kept.Changed(d, x, z, chunks) => site.desk.hear(News.Moved { dimension: d, x: x, z: z, chunks: chunks }),
+                Kept.Trouble(line) => tell_owner(mut site.link, line),
+            }
+        }
+        site.tell_shepherd()
         site.slide()
         site.feed()
         site.show_previews()
@@ -546,7 +605,7 @@ fn main() ! Error {
             reported = at
             let (chunks, parts, answers) = site.desk.weights()
             eprintln("kept: {chunks >> 10} KB of chunks, {parts >> 10} KB of parts, {answers >> 10} KB of answers")
-            if let s = site.slider { eprintln("of the past: {s.count} answers, {s.late} of them later than their time, {s.pace} times slower than it might go") }
+            if let s = site.slider { eprintln("of the past: {s.count} answers, {s.late} of them later than their time, {s.slowest()} times slower than it might go for one visitor") }
         }
     }
 }
@@ -596,11 +655,18 @@ impl Site {
         var left: Request? = some(asked)
         let viewers = self.listeners.len()
         if let l = mut self.link {
+            l.views = []
+            for v in self.listeners { if let look = v.look { l.views.push(look) } }
             if let first = left.take() { left = l.take(mut self.server, first, viewers) }
         }
         let req = left else return
         if req.path == "/tiles" {
             self.take_list(req)
+            return
+        }
+        if req.path == "/look" and self.link != none {
+            let res = self.take_look(req)
+            self.server.respond(req, res)
             return
         }
         if req.method != "GET" and req.method != "HEAD" {
@@ -682,6 +748,11 @@ impl Site {
         }
         let z = numbers.pop() ?? 0
         let x = numbers.pop() ?? 0
+        if mobs and not self.has_herds {
+            // They're being taken, which is once and for all.
+            self.server.respond(req, busy())
+            return
+        }
         let level = if numbers.len() == 2 { numbers.pop() ?? 0 } else { 0 }
         // Without a number, it's the Overworld.
         let d = numbers.pop() ?? self.overworld()
@@ -723,10 +794,16 @@ impl Site {
         self.waiting.insert(id, Asker { who: Waiting.Alone(req, client.copy()), asked: self.desk.clock() })
         let browser = browser_of(self.waiting[id].who)
         if let ms = at {
-            var had: Reply? = none
-            if let s = mut self.slider { had = s.ask(self.desk, usize.wrap(d), usize.wrap(level), overview, i32.wrap(x), i32.wrap(z), ms, id, client, browser) }
-            if let r = had { self.reply(id, r) }
-            return
+            var asked = Asked.Today
+            if let s = mut self.slider { asked = s.ask(self.desk, usize.wrap(d), usize.wrap(level), overview, i32.wrap(x), i32.wrap(z), ms, id, client, browser) }
+            match asked {
+                Here(r) => {
+                    self.reply(id, r)
+                    return
+                },
+                Waits => return,
+                Today => {},
+            }
         }
         if let r = self.desk.ask_in_turn(usize.wrap(d), if mobs { usize.wrap(MOBS) } else { usize.wrap(level) }, overview, i32.wrap(x), i32.wrap(z), id, client, browser) { self.reply(id, r) }
     }
@@ -781,6 +858,33 @@ impl Site {
         for (id, reply) in due { self.reply(id, reply) }
     }
 
+    // Says where those are whom every visitor is shown, each time the plugin has said where all are.
+    fn tell_shepherd(mut self) {
+        let now = unsafe { Timestamp.now() }.unix_ms
+        if let k = mut self.shepherd { if let l = mut self.link { if let all = l.take_here() { k.send(Say.Here(now, all)) } } }
+    }
+
+    // A tile's list of mobs with those that are live where they are now, and anything else as it is. Where nobody is whom
+    // everybody is shown, or was, that's what was made for it, to the byte.
+    fn put_right(mut self, req: Request, reply: Reply) -> Reply {
+        let parts = req.path.split("/")
+        if parts.len() < 4 or parts[1] != "entities" { return reply.copy() }
+        let found = match reply {
+            Ready(a) => a.copy(),
+            Kept(a) => a.copy(),
+            _ => return reply.copy(),
+        }
+        let d = if parts.len() == 5 { i64.parse(parts[2]) ?? 0 } else { self.overworld() }
+        let (tx, tz) = (i32.wrap(i64.parse(parts[parts.len() - 2]) ?? 0), i32.wrap(i64.parse(parts[parts.len() - 1]) ?? 0))
+        if let l = mut self.link {
+            if not l.has_moves(usize.wrap(d), tx, tz) { return reply.copy() }
+            var saved = String("[]")
+            if not found.value.body.is_empty() { if let ok(b) = decompress(found.value.body, Format.Gzip, 1 << 26) { saved = String.from_utf8(b) ?? String("[]") } }
+            if let text = l.list(usize.wrap(d), tx, tz, saved, found.value.who) { return Reply.Kept(answer_of(compress(text.to_bytes(), Format.Gzip, 1), text.len())) }
+        }
+        return reply.copy()
+    }
+
     // Sends what someone's waited for.
     fn reply(mut self, asker: u32, reply: Reply) {
         let a = self.waiting.remove(asker) else {
@@ -791,14 +895,18 @@ impl Site {
         match a.who {
             Alone(req, client) => {
                 self.waits_less(client)
-                let res = answer_safely(req, reply, self.timings)
+                let now = self.put_right(req, reply)
+                let res = answer_safely(req, now, self.timings)
                 self.give(req, client, res)
             },
             Listed(number, i) => {
                 var client = String()
                 if let b = self.batches.find(number) { client = b.client.copy() } else { return }
                 self.waits_less(client)
-                if let mine = mut self.batches.find(number) { mine.out.retain(|o| o.0 != asker) }
+                if let mine = mut self.batches.find(number) {
+                    mine.out.retain(|o| o.0 != asker)
+                    mine.todays.retain(|o| o != asker)
+                }
                 self.send_item(number, i, reply)
             },
         }
@@ -903,14 +1011,14 @@ impl Site {
         let stream = self.server.respond_stream(req, res)
         if not self.server.body_open(stream) { return }
         self.batch_count += 1
-        self.batches.insert(self.batch_count, Batch { stream: stream, client: client, browser: browser, items: items, at: at, next: 0, out: [], moved_at: unsafe { Instant.now() } })
+        self.batches.insert(self.batch_count, Batch { stream: stream, client: client, browser: browser, items: items, at: at, next: 0, out: [], todays: [], moved_at: unsafe { Instant.now() } })
     }
 
     // How far a list has come.
     fn peek(self, number: u64) -> Peek? {
         let b = self.batches.find(number) else { return none }
         let item = if b.next < b.items.len() { b.items[b.next].copy() } else { Item { d: 0, level: 0, x: 0, z: 0, tag: String() } }
-        return some(Peek { stream: b.stream, client: b.client.copy(), browser: b.browser, next: b.next, count: b.items.len(), making: b.out.len(), item: item, at: b.at, moved_at: b.moved_at })
+        return some(Peek { stream: b.stream, client: b.client.copy(), browser: b.browser, next: b.next, count: b.items.len(), making: b.out.len(), todays: b.todays.len(), item: item, at: b.at, moved_at: b.moved_at })
     }
 
     // Goes on with every list, as far as its client reads and its limit allows.
@@ -940,7 +1048,7 @@ impl Site {
             if let mine = mut self.batches.find(number) { mine.moved_at = now }
             let waits = self.waits.get(client) ?? 0
             var is_much = p.at == none and (making >= AT_ONCE or waits >= EACH_WAITS)
-            if p.at != none { if let s = self.slider { is_much = s.is_ahead(client) } }
+            if p.at != none { if let s = self.slider { is_much = s.is_ahead(client) or p.todays >= AT_ONCE } }
             if next == count or is_much or self.waiting.len() >= ALL_WAIT { return }
             if let mine = mut self.batches.find(number) { mine.next += 1 }
             if item.d < 0 or item.d >= i64.wrap(self.desk.dimensions()) or item.level < 0 or item.level > i64.wrap(COARSEST) + 1 {
@@ -958,10 +1066,18 @@ impl Site {
             self.waits.insert(client.copy(), waits + 1)
             if let mine = mut self.batches.find(number) { mine.out.push((id, next)) }
             if let ms = p.at {
-                var had: Reply? = none
-                if let s = mut self.slider { had = s.ask(self.desk, usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), ms, id, client, p.browser) }
-                if let r = had { self.reply(id, r) }
-            } else if let r = self.desk.ask_in_turn(usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), id, client, p.browser, true) { self.reply(id, r) }
+                var asked = Asked.Today
+                if let s = mut self.slider { asked = s.ask(self.desk, usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), ms, id, client, p.browser) }
+                match asked {
+                    Here(r) => {
+                        self.reply(id, r)
+                        continue
+                    },
+                    Waits => continue,
+                    Today => { if let mine = mut self.batches.find(number) { mine.todays.push(id) } },
+                }
+            }
+            if let r = self.desk.ask_in_turn(usize.wrap(item.d), level, overview, i32.wrap(item.x), i32.wrap(item.z), id, client, p.browser, true) { self.reply(id, r) }
         }
     }
 
@@ -1080,14 +1196,27 @@ impl Site {
             }
         }
         var told: u64 = 0
+        let name = hex(random_bytes(16))
         if let l = self.link {
-            let text = l.players(who)
+            var worn = Map<i64, String>()
+            let text = l.players(who, none, mut worn)
             told = mark_of(text.to_bytes())
-            missed.push_str("event: players\ndata: {text}\n\n")
+            missed.push_str("event: you\ndata: \"{name}\"\n\nevent: players\ndata: {text}\n\n")
         }
         _ = self.server.write_body(stream, missed.to_bytes())
-        self.listeners.push(Listener { stream: stream, client: client.copy(), who: who, told: told })
+        self.listeners.push(Listener { stream: stream, client: client.copy(), who: who, told: told, name: name, look: none, herds: Told.new(), worn: Map() })
         if not self.desk.listening { self.desk.listen() }
+    }
+
+    // Where a visitor looks, so that they're told of the mobs there and of no others. Whoever says it for someone else has to know
+    // the name that only their stream was given.
+    fn take_look(mut self, req: Request) -> Response {
+        if req.method != "POST" { return Response.error(405).with_header(String("Allow"), String("POST")) }
+        let ok(j) = parse(req.text() ?? String()) else return Response.error(400)
+        let name = (j.get("you") ?? Json.Null).as_str() ?? String()
+        let view = View.read(j)
+        for l in mut self.listeners { if l.name == name { l.look = view } }
+        return nothing()
     }
 
     fn leave(mut self, s: BodyStream) {
@@ -1149,18 +1278,23 @@ impl Site {
         for l in self.listeners {
             if closing.contains(l.who) { gone.push(l.stream) }
         }
-        var texts = Map<String, (u64, List<u8>)>()
-        for i in 0..self.listeners.len() {
-            let l = self.listeners[i].copy()
+        let moved = if let l = mut self.link { l.take_moves() } else { false }
+        for l in mut self.listeners {
             if gone.contains(l.stream) { continue }
-            if not texts.contains(l.who) {
-                let text = if let k = self.link { k.players(l.who) } else { String() }
-                texts.insert(l.who.copy(), (mark_of(text.to_bytes()), "event: players\ndata: {text}\n\n".to_bytes()))
+            var said = String()
+            let who = if let k = self.link { k.players(l.who, l.look, mut l.worn) } else { String() }
+            let mark = mark_of(who.to_bytes())
+            if mark != l.told { said.push_str("event: players\ndata: {who}\n\n") }
+            l.told = mark
+            // The mobs go along with the players they're near, so nothing says that one of the two took longer.
+            if moved {
+                if let k = self.link {
+                    let text = k.mobs(mut l.herds, l.look)
+                    if not text.is_empty() { said.push_str("event: mobs\ndata: {text}\n\n") }
+                }
             }
-            let t = texts.find(l.who) else continue
-            if t.0 == l.told { continue }
-            self.listeners[i].told = t.0
-            if not self.server.can_write(l.stream) or not self.server.write_body(l.stream, t.1) { gone.push(l.stream) }
+            if said.is_empty() { continue }
+            if not self.server.can_write(l.stream) or not self.server.write_body(l.stream, said.to_bytes()) { gone.push(l.stream) }
         }
         for s in gone {
             self.server.end_body(s)

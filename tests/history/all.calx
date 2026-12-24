@@ -15,13 +15,15 @@
 //     day      how many bytes a day takes, what a tile costs, and how long dragging the slider takes
 //     clock    whether digging shows in how long anything takes, or in when the past ends. This and `day` want a machine that
 //              isn't busy
+//     year     what a year of digging, of others looking and of asking for one tile again and again show in how long anything
+//              takes. It wants a machine that isn't busy too, and a world of some 40 regions for `cold`, or it's left out
 //     disk     a disk that's full
 import std.env.{args, variable}
-import std.fs.{absolute, copy_dir_all, exists, make_dir_all, read_text, remove_dir_all, write, write_text}
+import std.fs.{absolute, copy_dir_all, exists, list, make_dir_all, read_text, remove_dir_all, write, write_text}
 import std.process.{Command, Output, exit}
 
-const PROGRAMS: [str; 12] = ["random", "sheds", "whole", "feed", "make", "live", "clock", "cost", "disk", "pulse", "strain", "crowd"]
-const PARTS: [str; 8] = ["build", "unit", "random", "whole", "feed", "day", "clock", "disk"]
+const PROGRAMS: [str; 17] = ["first", "random", "sheds", "whole", "feed", "make", "live", "clock", "cost", "disk", "pulse", "strain", "crowd", "year", "looked", "cold", "count"]
+const PARTS: [str; 9] = ["build", "unit", "random", "whole", "feed", "day", "clock", "year", "disk"]
 /// The file that says a folder is this program's own.
 const MARK: str = "made by tests.history.all"
 
@@ -56,7 +58,7 @@ fn main() ! Error {
                 for p in PROGRAMS { try t.make("tests/history/{p}.calx", "{out}/bin/{p}") }
             },
             "unit" => {
-                for p in ["ledger", "past", "record", "had", "held", "told", "line", "prints"] {
+                for p in ["ledger", "past", "record", "had", "held", "told", "line", "prints", "ages", "beside", "sieves"] {
                     let o = try Command.new(t.calx).args(["test", "tests/history/{p}.calx", "--release"]).dir(t.build).output()
                     try t.note(p, o)
                 }
@@ -64,6 +66,7 @@ fn main() ! Error {
             "random" => {
                 for (first, count, lost) in [(1, 60, "0"), (1000, 30, "0.5"), (1040, 30, "0.9")] { try t.run("random", [world.copy(), "{first}", "{count}", String(lost)], "random from {first}") }
                 try t.run("sheds", [], "sheds")
+                try t.run("random", [world.copy(), "1", "40", "mouths"], "hollows")
             },
             "whole" => {
                 try t.clear("whole")
@@ -78,6 +81,7 @@ fn main() ! Error {
                 try t.run("make", [world.copy(), "{out}/day", "1"], "a day")
                 try t.run("cost", ["{out}/day"], "cost")
                 try t.run("live", [server.copy(), jar.copy(), "{out}/day", port.copy(), "12"], "live")
+                try t.run("first", [server.copy(), jar.copy(), "{out}/day", port.copy()], "the first look")
             },
             "clock" => {
                 try t.clear("clock")
@@ -87,6 +91,15 @@ fn main() ! Error {
                 try t.run("pulse", [port.copy()], "pulse")
                 try t.run("strain", [server.copy(), jar.copy(), world.copy(), "{out}/strain", port.copy(), "4", "60", "1"], "strain")
                 try t.run("crowd", [server.copy(), jar.copy(), world.copy(), "{out}/crowd", port.copy()], "crowd")
+            },
+            "year" => {
+                for name in ["year", "count", "cold"] { try t.clear(name) }
+                try t.run("year", ["make", server.copy(), jar.copy(), world.copy(), "{out}/year", port.copy(), "100"], "a year")
+                try t.run("year", ["time", server.copy(), jar.copy(), world.copy(), "{out}/year", port.copy(), "2"], "year")
+                try t.run("year", ["rest", server.copy(), jar.copy(), world.copy(), "{out}/year", port.copy(), "1"], "a rest")
+                try t.run("looked", [server.copy(), jar.copy(), world.copy(), "{out}/year", port.copy()], "looked")
+                try t.run("count", [server.copy(), jar.copy(), world.copy(), "{out}/count", port.copy()], "count")
+                if (try list("{world}/dimensions/minecraft/overworld/region")).len() >= 9 { try t.run("cold", [server.copy(), jar.copy(), world.copy(), "{out}/cold", port.copy()], "cold") }
             },
             _ => try t.full_disk(),
         }

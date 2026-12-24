@@ -416,11 +416,20 @@ impl Run {
         if self.missing().len() != before.len() { self.found("a pause counts as if something were missing for good") }
         // Until it goes on, nobody knows what was there, so it's all as it is now.
         try self.expect(tx, tz, some((base + 299 * 60000)), (x, y + 1, z), "oak_planks", "before a sheet that a paused server put, while it's paused")
+        // The chunk that isn't explained is in the tile beside it, two chunks away, so it makes no difference there.
+        let begun = unsafe { Instant.now() }
         try self.expect(tx + 1, tz, some((base + 299 * 60000)), (x + 64 + 44, y, z), "", "somewhere else while it's paused")
+        let took = unsafe { Instant.now() }.secs_since(begun)
+        if took > 3.0 { self.found("somewhere else while it's paused takes {took:.1} s") }
         // It goes on, and tells. Something has to come after that, as the last minute there is only shows as it began.
         try self.game.tell(body((base + 330 * 60000), second))
         try self.game.tell(body((base + 340 * 60000), [(x + 30, y - 30, z, 0, bricks)]))
         land.over.insert((x + 30, y - 30, z), bricks)
+        // As soon as it's explained the past is what it was. It doesn't wait until all of that has been gone through again.
+        unsafe { sleep(1000000000) }
+        try self.expect(tx, tz, some((base + 299 * 60000)), (x, y, z), "", "before both sheets, a second after it was told of")
+        try self.expect(tx, tz, some((base + 320 * 60000)), (x, y, z), "bricks", "between two sheets, a second after it was told of")
+        try self.expect(tx, tz, some((base + 320 * 60000)), (x, y + 1, z), "", "between two sheets, the one that was put in a pause, a second after it was told of")
         for _ in 0..25 {
             unsafe { sleep(1000000000) }
             _ = try self.game.link("changes", body((base + 330 * 60000), []))

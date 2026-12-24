@@ -1,7 +1,7 @@
-// Players, which the server tells of a few times a second. Between two times they glide from one
-// place to the next, a moment behind, so they walk evenly whatever the net does.
-import { mix } from "../math";
+// Players, which the server tells of a few times a second: all there are each time.
+import { type Glide, glide, onwards, Rhythm, standing, SWING } from "./glide";
 import type { Stood } from "./index";
+import type { Item } from "./things";
 
 export interface Player {
   id: number;
@@ -14,32 +14,30 @@ export interface Player {
   skin: string;
   pose: string;
   light?: number;
+  /** What they hold and wear, by its place. Without it, that's what it was. */
+  wears?: Record<string, Item>;
+  /** How often they've swung an arm and been hurt since the server began to tell of them. */
+  swing?: number;
+  hurt?: number;
+  dying?: boolean;
   /** Why others aren't told of them. Only staff are sent this, and players that have it. */
   hidden?: string[];
   /** Whether it's whoever is signed in. */
   you?: boolean;
 }
 
-interface Track {
-  stood: Stood;
-  /** Where it was told to be, and when. */
-  from: Player;
-  to: Player;
-  fromAt: number;
-  toAt: number;
+interface Track extends Glide {
+  told: Player;
   look: string;
+  /** Until when they go on swinging: whoever mines doesn't stop between two blows. */
+  busy: number;
 }
-
-/** Degrees from one way to another, the short way round. */
-const short = (a: number, b: number) => ((((b - a) % 360) + 540) % 360) - 180;
 
 export class Players {
   /** Those in the dimension that's shown. */
   readonly all: Stood[] = [];
   private readonly tracks = new Map<number, Track>();
-  private last = 0;
-  /** Milliseconds from one time the server tells of them to the next, on average. */
-  private every = 200;
+  private readonly rhythm = new Rhythm(200);
   private stepped = 0;
 
   /** `wears` gives what someone is dressed in for the skin the server told of. */
@@ -48,7 +46,7 @@ export class Players {
   /** Where someone is now, and in which dimension, or `null` if they aren't there any more. */
   find(id: number): { dimension: number; at: [number, number, number]; pose: string } | null {
     const t = this.tracks.get(id);
-    return t ? { dimension: t.to.dimension, at: t.stood.at, pose: t.to.pose } : null;
+    return t ? { dimension: t.told.dimension, at: t.stood.at, pose: t.told.pose } : null;
   }
 
   /** Whether anyone is within `reach` blocks of a place. */
@@ -60,24 +58,35 @@ export class Players {
   /** What `/events` sends as `players`: everyone there is now. */
   take(players: Player[], now = performance.now()) {
     const here = new Set<number>();
-    for (const p of players) {
-      here.add(p.id);
-      const t = this.tracks.get(p.id);
-      const skin = this.wears(p.skin);
-      const look = `${skin} ${p.pose} ${p.dimension} ${p.hidden?.length ?? 0}`;
-      if (!t || t.look !== look || Math.hypot(p.at[0] - t.to.at[0], p.at[2] - t.to.at[2]) > 12) {
-        this.tracks.set(p.id, { stood: stand({ ...p, skin }), from: p, to: p, fromAt: now, toAt: now, look });
+    for (const told of players) {
+      here.add(told.id);
+      const t = this.tracks.get(told.id);
+      const p = { ...told, skin: this.wears(told.skin), wears: told.wears ?? t?.told.wears };
+      const look = JSON.stringify([p.skin, p.pose, p.wears, p.hidden?.length ?? 0]);
+      if (!t || t.told.dimension !== p.dimension || Math.hypot(p.at[0] - t.to.at[0], p.at[2] - t.to.at[2]) > 12) {
+        this.tracks.set(p.id, { ...standing(stand(p), now), told: p, look, busy: 0 });
+        if (p.dying) this.tracks.get(p.id)!.stood.died = now;
         continue;
       }
-      t.from = { ...t.to, at: [...t.stood.at], turn: t.stood.turn, head: t.stood.mob.head, tilt: t.stood.mob.tilt };
-      t.fromAt = now;
-      // A little longer to get there than the next one takes to come, so nobody stops in between.
-      t.toAt = now + this.every * 1.25;
-      t.to = p;
+      const { stood } = t;
+      if (t.look !== look) {
+        // They keep on what they had until the rest is ready to be drawn.
+        const { turn, head, tilt } = stood.mob;
+        stood.mob = { ...mobOf(p), turn, head, tilt };
+        stood.changes = true;
+        stood.tried = -1;
+        t.look = look;
+      }
+      onwards(t, { at: p.at, turn: p.turn, head: p.head, tilt: p.tilt }, now, this.rhythm.every);
+      if (p.light !== undefined) stood.mob.light = p.light;
+      const blows = (p.swing ?? 0) - (t.told.swing ?? 0);
+      if (blows > 0 && !(stood.swung !== undefined && now - stood.swung < SWING)) stood.swung = now;
+      if (blows > 1) t.busy = now + this.rhythm.every * 1.25;
+      if ((p.hurt ?? 0) > (t.told.hurt ?? 0)) stood.hurt = now;
+      stood.died = p.dying ? (stood.died ?? now) : undefined;
+      t.told = p;
     }
-    // One that comes late says little of how often they come, so it counts for little.
-    if (this.last) this.every = mix(this.every, Math.min(1000, Math.max(50, now - this.last)), 0.1);
-    this.last = now;
+    this.rhythm.heard(now);
     for (const id of this.tracks.keys()) if (!here.has(id)) this.tracks.delete(id);
   }
 
@@ -87,23 +96,10 @@ export class Players {
     let moving = false;
     const ticks = Math.min(20, Math.max(0.05, (now - this.stepped) / 50));
     for (const t of this.tracks.values()) {
-      if (t.to.dimension !== dimension) continue;
-      const share = t.toAt > t.fromAt ? Math.min(1, (now - t.fromAt) / (t.toAt - t.fromAt)) : 1;
-      const { stood, from, to } = t;
-      const before = [stood.at[0], stood.at[2]];
-      for (let k = 0; k < 3; k++) stood.at[k] = mix(from.at[k], to.at[k], share);
-      stood.turn = from.turn + short(from.turn, to.turn) * share;
-      stood.mob.turn = stood.turn;
-      stood.mob.head = from.head + short(from.head, to.head) * share;
-      stood.mob.tilt = mix(from.tilt, to.tilt, share);
-      if (to.light !== undefined) stood.mob.light = to.light;
-      // The game swings legs by how far a tick takes them, four times over, and eases into it.
-      const gone = Math.hypot(stood.at[0] - before[0], stood.at[2] - before[1]);
-      const pace = Math.min(1, (gone / ticks) * 4);
-      stood.speed += (pace - stood.speed) * Math.min(1, ticks * 0.4);
-      if (stood.speed < 0.01) stood.speed = 0;
-      stood.walked += stood.speed * ticks;
-      if ((share < 1 || stood.speed > 0) && stood.seen) moving = true;
+      if (t.told.dimension !== dimension) continue;
+      const { stood } = t;
+      if (now < t.busy && stood.swung !== undefined && now - stood.swung >= SWING) stood.swung = now;
+      if (glide(t, now, ticks) && stood.seen) moving = true;
       this.all.push(stood);
     }
     this.stepped = now;
@@ -111,9 +107,10 @@ export class Players {
   }
 }
 
+function mobOf(p: Player): Stood["mob"] {
+  return { id: p.id, type: "player", at: [...p.at], turn: p.turn, head: p.head, tilt: p.tilt, baby: false, light: p.light, name: p.name, look: { skin: p.skin, pose: p.pose, wears: p.wears }, hidden: !!p.hidden?.length };
+}
+
 function stand(p: Player): Stood {
-  return {
-    mob: { id: p.id, type: "player", at: [...p.at], turn: p.turn, head: p.head, tilt: p.tilt, baby: false, light: p.light, name: p.name, look: { skin: p.skin, pose: p.pose }, hidden: !!p.hidden?.length },
-    at: [...p.at], turn: p.turn, phase: (p.id * 17) % 80, walked: 0, speed: 0, tried: -1, bones: -1, size: 0, off: 0, seen: true, faced: 0, lift: 0,
-  };
+  return { mob: mobOf(p), at: [...p.at], turn: p.turn, phase: (p.id * 17) % 80, walked: 0, speed: 0, tried: -1, bones: -1, size: 0, off: 0, seen: true, faced: 0, lift: 0 };
 }

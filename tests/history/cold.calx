@@ -1,0 +1,136 @@
+/// How long one visitor makes everybody else wait by asking for the past of places that nobody has looked at yet. All of it was
+/// as it is now, so it's reckoned at next to nothing, but today's has to be made first. From the project's folder:
+///
+///     calx run --release tests/history/cold.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [THREADS]
+///
+/// WORLD is only read, and wants some 40 regions. Its history has nothing in it but one block that everybody can see. One
+/// visitor asks for one near tile of the past whose present is known already, before, while and after another asks once for the
+/// far view of each region, one after the other as they come. It wants a machine that isn't busy.
+module tests.history.cold
+
+import std.env.{args}
+import std.fs.{exists, list, make_dir_all, read_text}
+import std.http.{Header, Request, get, post}
+import std.process.{Command, Stdio, exit}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import server.record.{Record}
+import server.states.{load_states}
+import tests.history.town.{REGIONS}
+
+/// How many of those the other one has waiting at a time, fewer than a browser has.
+const AT_ONCE: usize = 4
+const MOST: usize = 40
+/// In how many places a page is opened before that.
+const PAGES: usize = 12
+/// How long the first may have to wait, in milliseconds. In peace it's some 125.
+const PATIENCE: f64 = 200.0
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER PORT, and may take THREADS" }
+    let out = a[3].copy()
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    let states = Shared(load_states("data/blocks.json")!)
+    let begin = (unsafe { Timestamp.now() }.unix_ms / 60000 - 300) * 60000
+    try make_dir_all("{out}/history")
+    var record = try Record.open("{out}/history", states, 365, 2048, begin)
+    record.close()
+    var regions: List<(i32, i32)> = []
+    for name in try list("{a[2]}/{REGIONS}") {
+        let p = name.split(".")
+        if p.len() != 4 or p[3] != "mca" { continue }
+        if let x = i32.parse(p[1]) { if let z = i32.parse(p[2]) { regions.push((x, z)) } }
+    }
+    // Around the middle, as those at the edge of a world are half empty, but not the four that the first visitor looks at.
+    regions.sort_by_key(|r| (r.0 * 2 + 1) * (r.0 * 2 + 1) + (r.1 * 2 + 1) * (r.1 * 2 + 1))
+    if regions.len() < 9 { fail "{a[2]} has only {regions.len()} regions" }
+    var child = try Command.new(a[0]).args([a[2].copy(), "--jar", a[1].copy(), "--port", a[4].copy(), "--history", "{out}/history", "--threads", if a.len() > 5 { a[5].copy() } else { String("4") }, "--on-demand", "--no-previews", "--behind-proxy", "--report"]).stdout(Stdio.File("{out}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    var is_bad = true
+    match go("http://127.0.0.1:{a[4]}", begin + 60 * 60000, regions[4..(MOST + 4).min(regions.len())].copy()) {
+        ok(b) => is_bad = b,
+        err(e) => println("PROBLEM: {e}"),
+    }
+    // Until it has said how it went.
+    unsafe { sleep(10500000000) }
+    child.kill()
+    _ = child.wait()
+    // Those that ask for what nobody has looked at yet may not get it late either: how late would tell how long today's takes to
+    // make, and that goes by what's under ground as well.
+    var last = String()
+    for line in (try read_text("{out}/server.log") ?? String()).lines() { if line.starts_with("of the past") { last = line.copy() } }
+    println(last)
+    if not last.contains(" 0 of them later") { println("PROBLEM: some of what was asked for came late") }
+    if is_bad or not last.contains(" 0 of them later") { exit(1) }
+}
+
+fn from(who: str) -> List<Header> {
+    return [Header { name: "X-Forwarded-For", value: String(who) }]
+}
+
+fn time_one(url: String, path: String) -> f64 ! Error {
+    let begun = unsafe { Instant.now() }
+    var one = get("{url}{path}", from("198.51.100.7"), 120000, 1 << 26)
+    let res = try one.wait()
+    if res.status != 200 and res.status != 204 { fail "{path} gives {res.status}" }
+    return unsafe { Instant.now() }.secs_since(begun) * 1000.0
+}
+
+fn go(url: String, at: i64, regions: List<(i32, i32)>) -> bool ! Error {
+    var is_there = false
+    // On a busy machine it may take a while: what goes through the history first gets only what time nothing else wants.
+    for _ in 0..2400 {
+        unsafe { sleep(50000000) }
+        var one = get("{url}/history.json", [], 5000, 1 << 20)
+        if let ok(res) = one.wait() { if res.status == 200 { is_there = true; break } }
+    }
+    if not is_there { fail "there's no history" }
+    let near = "/tile/0/0/0/0"
+    _ = try time_one(url, near)
+    var calm: List<f64> = []
+    // Another minute each time, as what a browser has had it can have again at once.
+    for k in 0i64..5 { calm.push(try time_one(url, "{near}?at={at + k * 60000}")) }
+    // First what a page asks for that's opened at a moment in the past, by a link: the near tiles of some place.
+    var later: List<f64> = []
+    var pages: List<f64> = []
+    // The last of them, so that the far views that come first below are of others.
+    for (p, middle) in regions[regions.len() - PAGES.min(regions.len())..].copy().enumerate() {
+        var tiles: List<String> = []
+        for z in 0..8 { for x in 0..8 { tiles.push("[0,0,{middle.0 * 8 + x},{middle.1 * 8 + z}]") } }
+        let opened = unsafe { Instant.now() }
+        var page = post("{url}/tiles?at={at}", from("203.0.113.8"), "[{tiles.join(",")}]".to_bytes(), 120000, 1 << 28)
+        let got = try page.wait()
+        if got.status != 200 { fail "a list gives {got.status}" }
+        pages.push(unsafe { Instant.now() }.secs_since(opened) * 1000.0)
+        later.push(try time_one(url, "{near}?at={at + (200 + i64.wrap(p)) * 60000}"))
+    }
+    println("somebody opens the page at that moment in {pages.len()} places, and their 64 near tiles take {pages.map(|m| "{m:.0}").join(" ")} ms. After each: {later.map(|m| "{m:.0}").join(" ")}")
+    var busy: List<f64> = later.copy()
+    var others: List<f64> = []
+    let begun = unsafe { Instant.now() }
+    var i: usize = 0
+    while i < regions.len() {
+        let some_of = regions[i..(i + AT_ONCE).min(regions.len())].copy()
+        i += some_of.len()
+        let start = unsafe { Instant.now() }
+        var all: List<Request> = []
+        for r in some_of { all.push(get("{url}/tile/0/3/{r.0}/{r.1}?at={at}", from("203.0.113.9"), 120000, 1 << 26)) }
+        busy.push(try time_one(url, "{near}?at={at + (10 + i64.wrap(i)) * 60000}"))
+        for r in mut all {
+            _ = try r.wait()
+            others.push(unsafe { Instant.now() }.secs_since(start) * 1000.0)
+        }
+    }
+    let all = unsafe { Instant.now() }.secs_since(begun)
+    var after: List<f64> = []
+    for k in 0i64..5 { after.push(try time_one(url, "{near}?at={at + (100 + k) * 60000}")) }
+    let show = |l: List<f64>| l.map(|m| "{m:.0}").join(" ")
+    println("in peace: {show(calm)} ms for a near tile that's as it is now")
+    println("while somebody else asks for the far view of {regions.len()} regions, {AT_ONCE} at a time, for {all:.1} s: {show(busy[later.len()..].copy())}")
+    println("what that one got came after {show(others)}")
+    println("right after: {show(after)}")
+    let worst = (busy.max() ?? 0.0).max(after.max() ?? 0.0)
+    if worst <= PATIENCE { return false }
+    println("PROBLEM: by asking for what nobody has looked at yet, one visitor makes another wait {worst:.0} ms for what takes {calm[0]:.0}")
+    return true
+}

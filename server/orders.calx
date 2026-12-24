@@ -69,9 +69,13 @@ pub enum Word {
     Later(u32)
     Failed(u32)
     Say(String)
-    /// From when on some tiles look as they do now, by their keys, and what each takes to make as it was before, in changes.
-    /// Those that aren't named are as they've always been. `true` once that goes for all there are.
-    Ages(List<(u64, u32, u32)>, bool)
+    /// From when on some tiles look as they do now, by their keys, and how long each takes to make. Those that aren't named are as
+    /// they've always been.
+    Ages(List<(u64, u32, u32)>)
+    /// There's a history, and it takes a moment until there's anything to be said of it.
+    Looking
+    /// The dimensions where something may be missing that hasn't been found yet. Until it is, all of those is as it is now.
+    Doubts(List<usize>)
     /// How much slower than usual this machine is taken to be, in hundredths.
     Speed(u64)
     /// All of it is written.
@@ -86,7 +90,7 @@ pub enum Want {
     Tile(Moment)
     /// What coarser tiles and overviews take of one, as it was, or as it is now for a moment at the end of time.
     Part(Moment)
-    /// From when on a tile looks as it does now, and the changes that anybody can see anything of.
+    /// From when on a tile looks as it does now, and the changes at places that are sent.
     Age(Moment)
     /// The tile of a coarser level, or a region's overview, of parts that are known.
     Level(usize)
@@ -96,7 +100,7 @@ pub enum Want {
     Check(u32)
 }
 
-/// A tile's key in the record, and its changes that aren't in a book yet.
+/// A tile's key in the record, and its changes that aren't in a book yet, or those since they were last sifted.
 pub struct Trail {
     pub key: u64
     pub recent: List<Change>
@@ -131,6 +135,15 @@ impl Sieve {
     }
 }
 
+/// Where those are in a file, if they're not in memory: from where on, how long, their XXH64, and the mark of their chunks.
+pub struct Filed {
+    pub file: String
+    pub at: u64
+    pub len: u32
+    pub sum: u64
+    pub mark: u64
+}
+
 pub struct Errand {
     pub id: u32
     pub want: Want
@@ -140,9 +153,17 @@ pub struct Errand {
     pub chunks: List<Shared<Chunk>?>
     /// The changes at places that are sent today, of the tile and of the eight around it, if they've been looked for.
     pub sifted: Shared<Sieve>?
-    /// Otherwise where to look: those nine tiles, row by row from the north-west, and the books that have any of them.
+    /// The same, if they're on the disk.
+    pub filed: Filed? = none
+    /// Whether what has been told of since then may be in the chunks they were sifted by, as it was told late.
+    pub is_late: bool = false
+    /// Those nine tiles, row by row from the north-west, and the books that have any of them. If the changes have been sifted
+    /// already, there are only those that have come since, and no books.
     pub trails: List<Trail>
     pub books: List<Shared<Book>>
+    /// For an age, marks for the sections of those nine tiles whose last save isn't explained yet. Nobody knows whether anything
+    /// is missing there, so they never go with what's sifted.
+    pub marks: List<List<Change>> = []
     pub parts: List<Shared<List<u8>>?>
     /// For an overview, today's to lay them over. Those that were as they are now aren't among them then.
     pub today: Shared<Answer>? = none
@@ -161,15 +182,19 @@ pub struct Fetched {
     /// A tile's summaries for the three levels, and its patch.
     pub parts: List<Shared<List<u8>>>
     pub chunks: List<(i32, i32, Shared<Chunk>)>
-    /// The changes it found at places that are sent today, if it looked for them.
+    /// The changes it found at places that are sent today, if it looked for them or read them from the disk.
     pub sifted: Shared<Sieve>?
-    /// For an age, the first minute from which on the tile is as it is now, and how many changes there are to go through
-    /// for it that have nothing to do with what's hidden.
+    /// For an age, the first minute from which on the tile is as it is now, and how long one takes at the most by what
+    /// everybody can see of it: see `work_for` in server/line.calx.
     pub since: u32
-    pub load: u32
-    /// A book is no longer there, as it's become part of another, or `sifted` was of other chunks. It has to be asked for
-    /// again.
+    pub work: u32
+    /// The same minute if nothing turns out to be missing where there were `marks`, and whether anything shows of any of those.
+    pub plain: u32
+    pub is_unsure: bool
+    /// A book is no longer there, as it's become part of another. It has to be asked for again.
     pub moved: bool
+    /// What was `filed`, if that can't be read.
+    pub lost: Filed?
     /// For a check, how many places are as they were left, how many aren't, and when the first of those was last changed.
     pub fits: u32
     pub odd: u32

@@ -1,0 +1,324 @@
+/// What's known of each tile's past, on the disk: since when it looks as it does now, and the changes at places that are sent
+/// today. All other changes are left out, and there are far more of those. So whoever asks for the past never has to wait for
+/// what was done where nobody sees it to be read: that's been done before, when something there was last saved.
+///
+/// Each region has a file. What's new of a tile goes at its end, and what was there before is of no use any more. Once more
+/// than half of a file is like that, it's written anew. It can all be found out again from the record, so a file that isn't
+/// whole costs nothing but time. docs/history.md has the format.
+module server.sieves
+
+import std.bytes.{i32_le, put_i32_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.fs.{FsError, make_dir_all, open_read, remove_file, rename, write, write_parts}
+import std.path
+import std.zstd.{xxh64}
+import server.orders.{Filed, Sieve, Sifted}
+import server.states.{States}
+
+/// The first bytes of a region's file: its kind and its version.
+const MAGIC: u64 = 0x3130564549534E53
+/// Goes up when server/past.calx leaves out something else than it did, as what was left out by another rule is of no use.
+const RULE: u64 = 1
+/// How long the file's own head is, and that of each thing in it.
+const FRONT: usize = 16
+const HEAD: usize = 64
+/// How much of a file may be of no use, whatever it holds besides.
+const SPARE: u64 = 262144
+
+/// What's known of a tile, but for the changes themselves.
+pub struct Known {
+    pub x: i32
+    pub z: i32
+    /// The first minute from which on it looks as it does now. It's 0 if it always has.
+    pub since: u32
+    /// The minute it was found out. All that was told of before that has been looked at.
+    pub upto: u32
+    /// A mark of the changes there are for it, whichever chunks they were sifted by.
+    pub what: u64
+    /// How long it takes to make, by what everybody can see of it: see `work_for` in server/line.calx.
+    pub work: u32
+}
+
+// A tile in a file: what's known of it, and where its changes are, which may be before its head. If it has none, `len` is 0.
+struct Entry {
+    known: Known
+    mark: u64
+    at: u64
+    len: u32
+    sum: u64
+}
+
+struct Shelf {
+    file: String
+    entries: Map<(i32, i32), Entry>
+    // How long the file is, or 0 if it has to be written anew.
+    size: u64
+}
+
+pub struct Sieves {
+    folder: String
+    names: List<String>
+    // What these files hold is only good for the same table of states and the same rule.
+    brand: u64
+    shelves: Map<(usize, i32, i32), Shelf>
+}
+
+impl Sieves {
+    /// `folder` is where they're kept, and `names` are the dimensions' names by their numbers.
+    pub fn new(folder: String, names: List<String>, states: States) -> Sieves {
+        var text = "{RULE}"
+        for (name, b) in states.by_name { text.push_str(" {name} {b.first} {b.count}") }
+        return Sieves { folder: folder.copy(), names: names.copy(), brand: xxh64(text.to_bytes()), shelves: Map() }
+    }
+
+    /// There's one more dimension.
+    pub fn found(mut self, name: String) {
+        self.names.push(name.copy())
+    }
+
+    fn shelf(mut self, at: (usize, i32, i32)) {
+        if self.shelves.contains(at) { return }
+        let file = path.join(path.join(self.folder, self.names[at.0].replace(":", ".").replace("/", ".")), "r.{at.1}.{at.2}")
+        self.shelves.insert(at, Shelf { file: file, entries: Map(), size: 0 })
+    }
+
+    /// Reads what there is of a region, for the tiles that are `wanted`.
+    pub fn read(mut self, d: usize, rx: i32, rz: i32, wanted: Fn(i32, i32) -> bool) -> List<Known> {
+        self.shelf((d, rx, rz))
+        var out: List<Known> = []
+        if let s = mut self.shelves.find((d, rx, rz)) {
+            // One that isn't there is as good as empty, and of one that isn't whole there's what was read of it.
+            if let err(_) = read_shelf(mut s, self.brand) { s.size = 0 }
+            var gone: List<(i32, i32)> = []
+            for (at, e) in s.entries { if e.known.x >> 3 == rx and e.known.z >> 3 == rz and wanted(at.0, at.1) { out.push(e.known) } else { gone.push(at) } }
+            for at in gone { _ = s.entries.remove(at) }
+        }
+        return out
+    }
+
+    /// Where the changes of a tile are, if they're here.
+    pub fn find(self, d: usize, x: i32, z: i32) -> Filed? {
+        let s = self.shelves.find((d, x >> 3, z >> 3)) else return none
+        let e = s.entries.find((x, z)) else return none
+        return if e.len == 0 { none } else { some(filed(s, e)) }
+    }
+
+    /// Nothing's known of a tile any more.
+    pub fn forget(mut self, d: usize, x: i32, z: i32) {
+        if let s = mut self.shelves.find((d, x >> 3, z >> 3)) { _ = s.entries.remove((x, z)) }
+    }
+
+    /// Writes down what's new of some tiles of one region, each with its changes if it ever looked otherwise.
+    pub fn put(mut self, d: usize, rx: i32, rz: i32, all: List<(Known, Shared<Sieve>?)>) ! FsError {
+        self.shelf((d, rx, rz))
+        if let s = mut self.shelves.find((d, rx, rz)) {
+            match add(mut s, all, self.brand) {
+                ok => {},
+                err(e) => {
+                    // Nobody knows what of it was written.
+                    for (k, _) in all { _ = s.entries.remove((k.x, k.z)) }
+                    s.size = 0
+                    fail e
+                },
+            }
+        }
+    }
+}
+
+fn filed(s: Shelf, e: Entry) -> Filed {
+    return Filed { file: s.file.copy(), at: e.at, len: e.len, sum: e.sum, mark: e.mark }
+}
+
+fn put_head(out: mut List<u8>, e: Entry) {
+    var b: List<u8> = []
+    put_i32_le(mut b, e.known.x)
+    put_i32_le(mut b, e.known.z)
+    put_u32_le(mut b, e.known.since)
+    put_u32_le(mut b, e.known.upto)
+    put_u64_le(mut b, e.known.what)
+    put_u64_le(mut b, e.mark)
+    put_u64_le(mut b, e.at)
+    put_u32_le(mut b, e.len)
+    put_u32_le(mut b, e.known.work)
+    put_u64_le(mut b, e.sum)
+    let own_sum = xxh64(b)
+    out.extend(b)
+    put_u64_le(mut out, own_sum)
+}
+
+// Adds to the end of a region's file, or writes all of it anew if too much of it is of no use.
+fn add(s: mut Shelf, all: List<(Known, Shared<Sieve>?)>, brand: u64) ! FsError {
+    var out: List<u8> = []
+    var at = s.size
+    if at > 0 {
+        for (k, sieve) in all {
+            var e = Entry { known: k, mark: 0, at: 0, len: 0, sum: 0 }
+            var body: List<u8> = []
+            if let v = sieve {
+                e.mark = v.value.mark
+                if let had = s.entries.find((k.x, k.z)) {
+                    // The same changes as before, sifted by newer chunks.
+                    if had.len > 0 and had.known.what == k.what and k.what != 0 {
+                        e.at = had.at
+                        e.len = had.len
+                        e.sum = had.sum
+                    }
+                }
+                if e.len == 0 {
+                    body = to_bytes(v.value)
+                    e.at = at + u64(HEAD)
+                    e.len = u32.wrap(body.len())
+                    e.sum = xxh64(body)
+                }
+            }
+            put_head(mut out, e)
+            at += u64(HEAD + body.len())
+            out.extend(body)
+            s.entries.insert((k.x, k.z), e)
+        }
+        var used: u64 = 0
+        for (_, e) in s.entries { used += u64(HEAD) + u64(e.len) }
+        if at <= used * 2 + SPARE {
+            try write_parts(s.file, [(s.size, out)], false)
+            s.size = at
+            return
+        }
+        // What's new of it isn't in the file yet, so it's taken from here below.
+        for (k, _) in all { _ = s.entries.remove((k.x, k.z)) }
+    }
+    try renew(mut s, all, brand)
+}
+
+// Writes a region's file anew: what's new, and what's still good of the old one.
+fn renew(s: mut Shelf, all: List<(Known, Shared<Sieve>?)>, brand: u64) ! FsError {
+    var out: List<u8> = []
+    put_u64_le(mut out, MAGIC)
+    put_u64_le(mut out, brand)
+    var entries = Map<(i32, i32), Entry>()
+    let news = all.map(|a| (a.0.x, a.0.z))
+    var ranges: List<(u64, usize)> = []
+    var old: List<Entry> = []
+    for (at, e) in s.entries {
+        if news.contains(at) { continue }
+        old.push(e)
+        ranges.push((e.at, usize(e.len)))
+    }
+    if not old.is_empty() {
+        let file = try open_read(s.file)
+        let bodies = try file.read_parts(ranges)
+        try file.close()
+        for (i, e) in old.enumerate() {
+            // One that isn't whole any more is found out again.
+            if e.len > 0 and (bodies[i].len() != usize(e.len) or xxh64(bodies[i]) != e.sum) { continue }
+            var moved = e
+            moved.at = if e.len == 0 { 0 } else { u64(out.len() + HEAD) }
+            put_head(mut out, moved)
+            out.extend(bodies[i])
+            entries.insert((e.known.x, e.known.z), moved)
+        }
+    }
+    for (k, sieve) in all {
+        var e = Entry { known: k, mark: 0, at: 0, len: 0, sum: 0 }
+        var body: List<u8> = []
+        if let v = sieve {
+            body = to_bytes(v.value)
+            e.mark = v.value.mark
+            e.at = u64(out.len() + HEAD)
+            e.len = u32.wrap(body.len())
+            e.sum = xxh64(body)
+        }
+        put_head(mut out, e)
+        out.extend(body)
+        entries.insert((k.x, k.z), e)
+    }
+    if let folder = path.parent_dir(s.file) { try make_dir_all(folder) }
+    // Whoever reads the old one just now goes on doing so, or finds something else in its place and asks again.
+    try write("{s.file}.part", out)
+    try rename("{s.file}.part", s.file)
+    s.entries = entries
+    s.size = u64(out.len())
+}
+
+// Takes in what's in a region's file, up to the first head that isn't whole.
+fn read_shelf(s: mut Shelf, brand: u64) ! FsError {
+    s.entries.clear()
+    s.size = 0
+    let file = try open_read(s.file)
+    let size = try file.size()
+    let front = try file.read_part(0, FRONT)
+    if front.len() < FRONT or u64_le(front, 0) != MAGIC or u64_le(front, 8) != brand {
+        try file.close()
+        // It may have been written by another rule, and then it's not to be read as this one's either.
+        try remove_file(s.file)
+        return
+    }
+    var at = u64(FRONT)
+    var is_whole = true
+    while at < size {
+        let b = try file.read_part(at, HEAD)
+        if b.len() < HEAD or xxh64(b[..HEAD - 8].copy()) != u64_le(b, HEAD - 8) {
+            is_whole = false
+            break
+        }
+        let known = Known { x: i32_le(b, 0), z: i32_le(b, 4), since: u32_le(b, 8), upto: u32_le(b, 12), what: u64_le(b, 16), work: u32_le(b, 44) }
+        let e = Entry { known: known, mark: u64_le(b, 24), at: u64_le(b, 32), len: u32_le(b, 40), sum: u64_le(b, 48) }
+        at += u64(HEAD)
+        if e.len > 0 and e.at == at { at += u64(e.len) }
+        if at > size {
+            is_whole = false
+            break
+        }
+        s.entries.insert((known.x, known.z), e)
+    }
+    try file.close()
+    // Nothing goes after what may be broken.
+    s.size = if is_whole { at } else { 0 }
+}
+
+/// Reads a tile's changes, or nothing if they're no longer there or not whole.
+pub fn read_sieve(f: Filed) -> Sieve? {
+    let ok(file) = open_read(f.file) else return none
+    var b: List<u8> = []
+    if let ok(got) = file.read_part(f.at, usize(f.len)) { b = got }
+    if let err(_) = file.close() { return none }
+    if b.len() != usize(f.len) or xxh64(b) != f.sum { return none }
+    return from_bytes(b, f.mark)
+}
+
+const TILE_HEAD: usize = 28
+
+fn to_bytes(s: Sieve) -> List<u8> {
+    var out: List<u8> = []
+    put_u32_le(mut out, u32.wrap(s.tiles.len()))
+    for t in s.tiles {
+        put_i32_le(mut out, t.dx)
+        put_i32_le(mut out, t.dz)
+        put_u32_le(mut out, u32.wrap(t.count))
+        put_u32_le(mut out, t.first)
+        put_u32_le(mut out, u32.wrap(t.places))
+        put_u32_le(mut out, u32.wrap(t.packed.len()))
+        put_u32_le(mut out, u32.wrap(t.hides.len()))
+    }
+    for t in s.tiles {
+        out.extend(t.packed)
+        out.extend(t.hides)
+    }
+    return out
+}
+
+fn from_bytes(b: List<u8>, mark: u64) -> Sieve? {
+    if b.len() < 4 { return none }
+    let count = usize(u32_le(b, 0))
+    if count > 9 or b.len() < 4 + count * TILE_HEAD { return none }
+    var out = Sieve { mark: mark, tiles: [] }
+    var at = 4 + count * TILE_HEAD
+    for i in 0..count {
+        let h = 4 + i * TILE_HEAD
+        let (packed, hides) = (usize(u32_le(b, h + 20)), usize(u32_le(b, h + 24)))
+        if at + packed + hides > b.len() { return none }
+        out.tiles.push(Sifted {
+            dx: i32_le(b, h), dz: i32_le(b, h + 4), count: usize(u32_le(b, h + 8)), first: u32_le(b, h + 12), packed: b[at..at + packed].copy(), places: usize(u32_le(b, h + 16)), hides: b[at + packed..at + packed + hides].copy(),
+        })
+        at += packed + hides
+    }
+    return some(out)
+}

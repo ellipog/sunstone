@@ -8,6 +8,7 @@ module server.people
 import std.bytes.{u32_le}
 import std.crypto.{random_bytes}
 import std.json.{Json}
+import server.alive.{View}
 
 /// Why a player shouldn't show, as the plugin says it.
 const REASONS: [str; 5] = ["sneaking", "invisible", "spectator", "vanished", "asked"]
@@ -32,6 +33,15 @@ pub struct Person {
     pub skin: String
     pub pose: String
     pub hidden: List<String>
+    /// How well they are, and how many times they've swung an arm since they came on. Neither is ever sent: what is, is that
+    /// they were hurt or swung an arm while someone was told of them.
+    pub health: f64 = 20.0
+    pub swings: i64 = 0
+    pub is_dying: bool = false
+    /// How light it is where they stand, as a tile gives a block's, or less than 0 if that isn't known.
+    pub light: i64 = -1
+    /// What they hold and wear, as JSON, or nothing if that isn't known.
+    pub wears: String = ""
 }
 
 /// Which reasons count, as the owner has it.
@@ -73,6 +83,7 @@ fn read_person(j: Json) -> Person? {
     return some(Person {
         uuid: uuid.copy(), name: name, dimension: dimension, at: at, turn: angle(j, "turn"), head: angle(j, "head"), tilt: angle(j, "tilt"),
         skin: if is_skin(skin) { skin } else { plain_skin(uuid) }, pose: if POSES.any(|p| p == said) { said } else { String("standing") }, hidden: hidden,
+        health: (j.get("health") ?? Json.Null).as_f64() ?? 20.0, swings: (j.get("swings") ?? Json.Null).as_i64() ?? 0, is_dying: (j.get("dying") ?? Json.Null).as_bool() ?? false,
     })
 }
 
@@ -134,20 +145,30 @@ pub fn plain_skin(uuid: String) -> String {
     return if k < 9 { "slim/{names[k]}" } else { "wide/{names[k - 9]}" }
 }
 
+// What someone has done while a crowd was told of them: how many times they swung an arm and were hurt, and what those go by.
+// Both begin at 0 along with their number, so nothing says what they did while they were hidden.
+struct Acts {
+    swing: i64
+    hurt: i64
+    swings: i64
+    health: f64
+}
+
 // What one crowd knows.
 struct Crowd {
     // The number each player it's told of has, as long as they're told of.
     ids: Map<String, i64>
+    acts: Map<String, Acts>
     // The players' parts of the event as they are now, by their numbers, each with whose it is and what goes
     // before its end for that player alone.
-    told: List<(i64, String, String)>
+    told: List<Line>
     // When each skin was last told of.
     skins: Map<String, i64>
 }
 
 impl Crowd {
     fn new() -> Crowd {
-        return Crowd { ids: Map(), told: [], skins: Map() }
+        return Crowd { ids: Map(), acts: Map(), told: [], skins: Map() }
     }
 
     // A number that says nothing: not how many there are, nor who came when, nor that someone was here before.
@@ -168,7 +189,10 @@ impl Crowd {
             if not here.contains(uuid) { gone.push(uuid.copy()) }
         }
         // Someone who's told of again later gets a new number, as anyone would who had just joined.
-        for uuid in gone { _ = self.ids.remove(uuid) }
+        for uuid in gone {
+            _ = self.ids.remove(uuid)
+            _ = self.acts.remove(uuid)
+        }
         self.told.clear()
         for (p, dimension) in all {
             var id = self.ids.get(p.uuid) ?? 0
@@ -180,13 +204,25 @@ impl Crowd {
             if let picture = picture_of(skin) {
                 if own_skins { self.skins.insert(picture, now) } else { skin = plain_skin(p.uuid) }
             }
+            var acts = self.acts.get(p.uuid) ?? Acts { swing: 0, hurt: 0, swings: p.swings, health: p.health }
+            // More than a few in a quarter of a second look like no more than that.
+            if p.swings > acts.swings { acts.swing += (p.swings - acts.swings).min(4) }
+            if p.health < acts.health - 0.01 { acts.hurt += 1 }
+            acts.swings = p.swings
+            acts.health = p.health
+            self.acts.insert(p.uuid.copy(), acts)
+            var more = String()
+            if p.light >= 0 { more.push_str(",\"light\":{p.light}") }
+            if acts.swing > 0 { more.push_str(",\"swing\":{acts.swing}") }
+            if acts.hurt > 0 { more.push_str(",\"hurt\":{acts.hurt}") }
+            if p.is_dying { more.push_str(",\"dying\":true") }
             let why = if with_reasons and not p.hidden.is_empty() { ",\"hidden\":[{p.hidden.map(|r| quoted(r)).join(",")}]" } else { String() }
-            let part = "\{\"id\":{id},\"name\":{quoted(p.name)},\"dimension\":{dimension},\"at\":[{round(p.at[0])},{round(p.at[1])},{round(p.at[2])}],\"turn\":{round(p.turn)},\"head\":{round(p.head)},\"tilt\":{round(p.tilt)},\"skin\":{quoted(skin)},\"pose\":\"{p.pose}\"{why}"
-            self.told.push((id, p.uuid.copy(), part))
+            let part = "\{\"id\":{id},\"name\":{quoted(p.name)},\"dimension\":{dimension},\"at\":[{round(p.at[0])},{round(p.at[1])},{round(p.at[2])}],\"turn\":{round(p.turn)},\"head\":{round(p.head)},\"tilt\":{round(p.tilt)},\"skin\":{quoted(skin)},\"pose\":\"{p.pose}\"{more}{why}"
+            self.told.push(Line { id: id, uuid: p.uuid.copy(), text: part, wears: p.wears.copy(), d: dimension, x: p.at[0], z: p.at[2] })
         }
         // In the order of numbers that mean nothing. In the order they joined, someone who's back in an old place
         // would say that they never left.
-        self.told.sort_by(|a, b| a.0.cmp(b.0))
+        self.told.sort_by(|a, b| a.id.cmp(b.id))
         var old: List<String> = []
         for (picture, at) in self.skins {
             if now - at > SKIN_FOR { old.push(picture.copy()) }
@@ -194,10 +230,33 @@ impl Crowd {
         for picture in old { _ = self.skins.remove(picture) }
     }
 
-    fn text(self, you: String) -> String {
-        let each = self.told.map(|t| if not you.is_empty() and t.1 == you { "{t.2},\"you\":true\}" } else { "{t.2}\}" })
-        return "[{each.join(",")}]"
+    // `worn` has what whoever this is for was last told that each of them wears, by their numbers. Only what's new is said.
+    fn text(self, you: String, view: View?, worn: mut Map<i64, String>) -> String {
+        var out: List<String> = []
+        for t in self.told {
+            var text = t.text.copy()
+            if let v = view {
+                let is_new = if let had = worn.find(t.id) { had != t.wears } else { t.wears != "\{\}" }
+                if not t.wears.is_empty() and is_new and v.has(t.d, t.x, t.z, 0.0) {
+                    text.push_str(",\"wears\":{t.wears}")
+                    worn.insert(t.id, t.wears.copy())
+                }
+            }
+            out.push(if not you.is_empty() and t.uuid == you { "{text},\"you\":true\}" } else { "{text}\}" })
+        }
+        return "[{out.join(",")}]"
     }
+}
+
+// A player as a crowd is told of them, without the end, and what they wear, for whoever looks there.
+struct Line {
+    id: i64
+    uuid: String
+    text: String
+    wears: String
+    d: usize
+    x: f64
+    z: f64
 }
 
 /// Everyone who's on, and what's told of them.
@@ -262,7 +321,15 @@ impl People {
     /// What `/events` sends as `players`: to someone who may see those who are hidden if `trusted`, and with the
     /// player `you` marked, if that's one of them.
     pub fn told(self, trusted: bool, you: String) -> String {
-        return if trusted { self.trusted.text(you) } else { self.anyone.text(you) }
+        var worn = Map<i64, String>()
+        return self.told_to(trusted, you, none, mut worn)
+    }
+
+    /// The same for someone who looks at `view`, with what the players there hold and wear, if that's not what `worn` has. That's
+    /// what they've been told already, and what's told now is added to it.
+    pub fn told_to(self, trusted: bool, you: String, view: View?, worn: mut Map<i64, String>) -> String {
+        if worn.len() > MOST { worn.clear() }
+        return if trusted { self.trusted.text(you, view, mut worn) } else { self.anyone.text(you, view, mut worn) }
     }
 
     /// Whether someone has been told of a player with this picture just now.

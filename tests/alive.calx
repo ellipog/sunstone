@@ -1,0 +1,337 @@
+/// Which mobs move on the map, and what visitors are told of them. From the project's folder:
+///
+///     calx test tests/alive.calx
+module tests.alive
+
+import std.bytes.{put_f32_le, put_f64_le, put_u16_le, put_u32_le, put_u64_le}
+import std.json.{Json, parse}
+import std.nbt.{encode_any, parse_snbt}
+import server.alive.{Herds, Shown, Told, View, read_around}
+import server.places.{Place}
+
+const NOW: i64 = 1800000000000
+const ANN: (u64, u64) = (0x1111111100004000, 0x8000000000000001)
+const BEN: (u64, u64) = (0x2222222200004000, 0x8000000000000002)
+const ANNS: str = "11111111-0000-4000-8000-000000000001"
+const BENS: str = "22222222-0000-4000-8000-000000000002"
+const LIVING: u32 = 64
+const UNSEEN: u32 = 16
+
+type Who = (u64, u64)
+
+/// An animal as the game has it. Its handle is the lower half of its UUID.
+struct Beast {
+    n: u64
+    at: [f64; 3]
+    turn: f32 = 0.0f32
+    health: f32 = 10.0f32
+    flags: u32 = 64
+}
+
+fn who(n: u64) -> Who { return (7, n) }
+
+fn put_who(b: mut List<u8>, w: Who) {
+    put_u64_le(mut b, w.0)
+    put_u64_le(mut b, w.1)
+}
+
+fn nbt(text: String) -> List<u8> {
+    var out: List<u8> = []
+    encode_any(parse_snbt(text)!, mut out)
+    return out
+}
+
+// The body of a `/link/near`, as the plugin writes it.
+fn body(players: List<Who>, all: List<Beast>, papers: List<(u64, str, String)>, now: i64, whole: bool = true) -> List<u8> {
+    var b: List<u8> = [1, 19]
+    b.extend("minecraft:overworld".to_bytes())
+    put_u64_le(mut b, u64.wrap(now))
+    put_u16_le(mut b, u16.wrap(players.len()))
+    for p in players {
+        put_who(mut b, p)
+        b.push(if whole { 1 } else { 0 })
+        b.push(0)
+    }
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for a in all {
+        put_u64_le(mut b, a.n)
+        put_u64_le(mut b, 0)
+        put_who(mut b, who(a.n))
+        for v in a.at { put_f64_le(mut b, v) }
+        for _ in 0..3 { put_f64_le(mut b, 0.0) }
+        put_f32_le(mut b, a.turn)
+        put_f32_le(mut b, 0.0f32)
+        put_f32_le(mut b, a.health)
+        put_u32_le(mut b, a.flags)
+    }
+    put_u16_le(mut b, u16.wrap(papers.len()))
+    for (n, kind, saved) in papers {
+        put_who(mut b, who(n))
+        b.push(u8.wrap(kind.len()))
+        b.extend(kind.to_bytes())
+        let bytes = nbt(saved)
+        put_u32_le(mut b, u32.wrap(bytes.len()))
+        b.extend(bytes)
+    }
+    return b
+}
+
+fn ann(x: f64 = 0.0) -> Shown { return Shown { uuid: ANNS, d: 0, at: [x, 64.0, 0.0] } }
+
+fn cow(n: u64, x: f64) -> Beast { return Beast { n: n, at: [x, 64.0, 0.0] } }
+
+fn open(_d: usize, _at: [f64; 3]) -> Place? { return some(Place { open: true, light: 240, wet: false }) }
+
+fn everywhere() -> View { return View { d: 0, x: 0.0, z: 0.0, reach: 300.0 } }
+
+/// One round after another, with Ann in it unless `near` says otherwise.
+struct Pen {
+    herds: Herds
+    now: i64
+}
+
+impl Pen {
+    /// A pen in which all of these are known already.
+    fn new(all: List<Beast>) -> Pen {
+        var p = Pen { herds: Herds.new(), now: NOW }
+        p.round(all, [ann()])
+        p.herds.hear(read_around(body([ANN], all, all.map(|a| (a.n, "minecraft:cow", String("\{\}"))), p.now))!, p.now)
+        return p
+    }
+
+    // `other` is someone else whom the plugin tells of.
+    fn round(mut self, all: List<Beast>, near: List<Shown>, other: Who? = none) {
+        self.now += 250
+        var players: List<Who> = [ANN]
+        if let o = other { players.push(o) }
+        self.herds.hear(read_around(body(players, all, [], self.now))!, self.now)
+        self.herds.update(near, self.now, open)
+    }
+
+    fn told(self, t: mut Told) -> Json {
+        let text = self.herds.tell(mut t, some(everywhere()))
+        return if text.is_empty() { Json.Null } else { parse(text)! }
+    }
+}
+
+fn count(j: Json, word: str) -> usize { return (j.get(word) ?? Json.Null).len() }
+
+@test
+fn what_the_plugin_tells_is_read_back() {
+    let b = body([ANN, BEN], [cow(1, 3.0), Beast { n: 2, at: [1.0, 2.0, 3.0], flags: 128 }], [(1, "minecraft:cow", "\{Age:-5\}")], NOW)
+    let a = read_around(b)!
+    assert(a.dimension == "minecraft:overworld" and a.at == NOW and a.players == [String(ANNS), String(BENS)])
+    // Whatever's cut short, or has more than it says, is nothing at all.
+    for n in 0..b.len() { assert(read_around(b[..n].copy()) == none, "{n}") }
+    var more = b.copy()
+    more.push(0)
+    assert(read_around(more) == none)
+    assert(read_around(body([ANN], [], [], NOW, false))!.players.is_empty(), "it isn't all that's there")
+}
+
+@test
+fn a_mob_near_someone_moves() {
+    var p = Pen.new([cow(1, 5.0)])
+    var t = Told.new()
+    assert(p.told(mut t) == Json.Null, "nobody knew what it is yet")
+    p.round([cow(1, 5.0)], [ann()])
+    let first = p.told(mut t)
+    assert(count(first, "new") == 1 and first.pointer("/new/0/type") == some(Json.Str("minecraft:cow")) and first.pointer("/new/0/n") != none, "{first}")
+    p.round([cow(1, 5.0)], [ann()])
+    assert(p.told(mut t) == Json.Null, "it hasn't moved")
+    p.round([cow(1, 5.25)], [ann()])
+    let went = p.told(mut t)
+    assert("{went}" == "\{\"go\":[[0,25,0,0]]\}", "{went}")
+    p.round([Beast { n: 1, at: [5.25, 65.0, 0.0], turn: 90.0f32 }], [ann()])
+    assert("{p.told(mut t)}" == "\{\"go\":[[0,0,100,0,90,0]]\}")
+}
+
+@test
+fn nothing_of_the_games_own_is_told() {
+    var p = Pen.new([cow(0xABCDEF, 5.0)])
+    var t = Told.new()
+    p.round([cow(0xABCDEF, 5.0)], [ann()])
+    let a = "{p.told(mut t)}"
+    for secret in ["{0xABCDEF}", "abcdef", ANNS, "uuid", "UUID"] { assert(not a.contains(secret), a) }
+    // Another run of the map's server gives it another number.
+    var q = Pen.new([cow(0xABCDEF, 5.0)])
+    var u = Told.new()
+    q.round([cow(0xABCDEF, 5.0)], [ann()])
+    let (x, y) = (parse(a)!.pointer("/new/0/id")!, q.told(mut u).pointer("/new/0/id")!)
+    assert(x != y and x.as_i64()! > 4294967296)
+}
+
+@test
+fn a_mob_stops_when_its_player_hides_and_nothing_is_said_of_it_after_that() {
+    var p = Pen.new([cow(1, 5.0)])
+    var t = Told.new()
+    p.round([cow(1, 5.0)], [ann()])
+    _ = p.told(mut t)
+    p.round([cow(1, 6.0)], [ann()])
+    _ = p.told(mut t)
+    // The plugin's word on it may still come.
+    p.round([cow(1, 9.0)], [])
+    assert("{p.told(mut t)}" == "\{\"still\":[0]\}")
+    let saved = "[\{\"id\":1,\"type\":\"minecraft:cow\",\"at\":[2,64,0]\}]"
+    let list = p.herds.list(0, 0, 0, saved, [who(1)])!
+    assert(list.contains("[6,64,0]") and not list.contains("[2,64,0]"), list)
+    for x in [10.0, 20.0, 30.0] {
+        p.round([cow(1, x)], [])
+        assert(p.told(mut t) == Json.Null and p.herds.list(0, 0, 0, saved, [who(1)])! == list, "it went on")
+    }
+    assert(p.herds.wants().is_empty())
+}
+
+@test
+fn only_mobs_near_someone_are_live() {
+    let all: List<Beast> = [cow(1, 5.0), cow(2, 40.0), Beast { n: 3, at: [0.0, 100.0, 0.0] }]
+    var p = Pen.new(all)
+    var t = Told.new()
+    p.round(all, [ann()])
+    assert(count(p.told(mut t), "new") == 1 and p.herds.count() == 1)
+    // One that walks off stops at the edge, where it was seen last.
+    p.round([cow(1, 31.5)], [ann()])
+    assert(count(p.told(mut t), "go") == 1)
+    p.round([cow(1, 32.5)], [ann()])
+    assert("{p.told(mut t)}" == "\{\"still\":[0]\}")
+    // And comes back as another once it's well inside.
+    p.round([cow(1, 31.5)], [ann()])
+    assert(p.told(mut t) == Json.Null)
+    p.round([cow(1, 30.5)], [ann()])
+    assert(count(p.told(mut t), "new") == 1)
+}
+
+@test
+fn a_mob_that_is_shut_in_is_gone() {
+    var p = Pen.new([cow(1, 5.0)])
+    var t = Told.new()
+    p.round([cow(1, 5.0)], [ann()])
+    _ = p.told(mut t)
+    p.now += 250
+    p.herds.hear(read_around(body([ANN], [cow(1, 6.0)], [], p.now))!, p.now)
+    p.herds.update([ann()], p.now, |_, at| some(Place { open: at[0] < 5.5, light: 240, wet: false }))
+    assert("{p.told(mut t)}" == "\{\"gone\":[0]\}")
+    let saved = "[\{\"id\":1,\"type\":\"minecraft:cow\",\"at\":[2,64,0]\}]"
+    assert(p.herds.list(0, 0, 0, saved, [who(1)])! == "[]", "the last save says where it was")
+    // As long as nobody knows what the place is like, nothing is said of one that isn't on the map.
+    var q = Pen.new([cow(1, 5.0)])
+    var u = Told.new()
+    q.herds.update([ann()], q.now, |_d, _at| none)
+    assert(q.told(mut u) == Json.Null and q.herds.count() == 0)
+}
+
+@test
+fn what_the_last_save_has_of_a_live_mob_goes() {
+    var p = Pen.new([cow(1, 5.0)])
+    var t = Told.new()
+    let saved = "[\{\"id\":1,\"type\":\"minecraft:cow\",\"at\":[2.5,64,0]\},\{\"id\":2,\"type\":\"minecraft:cow\",\"at\":[60,64,60]\}]"
+    // Before anything is known of it the list is as it was, to the byte.
+    var nobody = Herds.new()
+    assert(nobody.list(0, 0, 0, saved, [who(1), who(2)]) == none)
+    _ = p.herds.list(0, 0, 0, saved, [who(1), who(2)])
+    p.round([cow(1, 5.0)], [ann()])
+    assert("{p.told(mut t).get("away") ?? Json.Null}" == "[[2.5,64,0]]")
+    let list = p.herds.list(0, 0, 0, saved, [who(1), who(2)])!
+    assert(parse(list)!.len() == 2 and list.contains("[60,64,60]") and list.contains("[5,64,0]"), list)
+    // One that was saved near her and isn't there any more is out of date as well.
+    var q = Pen.new([])
+    _ = q.herds.list(0, 0, 0, saved, [who(1), who(2)])
+    q.round([], [ann()])
+    var u = Told.new()
+    assert("{q.told(mut u)}" == "\{\"away\":[[2.5,64,0]]\}")
+}
+
+@test
+fn someone_hidden_among_animals_changes_nothing() {
+    // Ben is among the animals and Ann isn't there. Whatever the plugin says of him, it's as if nobody was.
+    var p = Pen.new([])
+    var q = Pen.new([])
+    let saved = "[\{\"id\":1,\"type\":\"minecraft:cow\",\"at\":[302,64,0]\}]"
+    var (t, u) = (Told.new(), Told.new())
+    for x in 0..10 {
+        p.round([cow(1, 302.0 + f64(x))], [ann()], some(BEN))
+        q.round([], [ann()])
+        assert(p.herds.tell(mut t, some(everywhere())) == q.herds.tell(mut u, some(everywhere())))
+        assert(p.herds.list(0, 4, 0, saved, [who(1)]) == q.herds.list(0, 4, 0, saved, [who(1)]))
+        assert(p.herds.wants() == q.herds.wants())
+    }
+}
+
+@test
+fn being_hurt_and_dying_are_told_once() {
+    var p = Pen.new([cow(1, 5.0)])
+    var t = Told.new()
+    p.round([cow(1, 5.0)], [ann()])
+    _ = p.told(mut t)
+    p.round([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 6.0f32 }], [ann()])
+    assert("{p.told(mut t)}" == "\{\"hurt\":[0]\}")
+    p.round([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 6.0f32 }], [ann()])
+    assert(p.told(mut t) == Json.Null)
+    p.round([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 0.0f32 }], [ann()])
+    assert("{p.told(mut t)}" == "\{\"dying\":[0]\}")
+    p.round([], [ann()])
+    assert("{p.told(mut t)}" == "\{\"gone\":[0]\}")
+    // Something that never lived can't be hurt.
+    var q = Pen.new([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 0.0f32, flags: 0 }])
+    var u = Told.new()
+    q.round([Beast { n: 1, at: [5.0, 64.0, 0.0], health: 0.0f32, flags: 0 }], [ann()])
+    assert(q.told(mut u).pointer("/new/0/dying") == none)
+}
+
+@test
+fn a_visitor_is_told_of_what_they_look_at_alone() {
+    var p = Pen.new([cow(1, 5.0)])
+    p.round([cow(1, 5.0)], [ann()])
+    let away = View { d: 0, x: 500.0, z: 0.0, reach: 100.0 }
+    let below = View { d: 1, x: 0.0, z: 0.0, reach: 100.0 }
+    let views: List<View?> = [none, some(away), some(below)]
+    for v in views {
+        var t = Told.new()
+        assert(p.herds.tell(mut t, v).is_empty())
+    }
+    // Whoever turns away is told that it stays, and of nothing more.
+    var t = Told.new()
+    _ = p.told(mut t)
+    assert(p.herds.tell(mut t, none) == "\{\"still\":[0]\}" and p.herds.tell(mut t, none).is_empty())
+    // Whom the plugin is asked about says nothing of where somebody looks, only that somebody does.
+    assert(Herds.near([ann()], []).is_empty() and Herds.near([ann()], [away, below]).len() == 1 and Herds.near([ann()], [everywhere()]).len() == 1)
+    var crowd: List<Shown> = []
+    for i in 0..60 { crowd.push(ann(f64(i) * 100.0)) }
+    let most = Herds.near(crowd, [View { d: 0, x: 5900.0, z: 0.0, reach: 100.0 }])
+    assert(most.len() == 40 and most.all(|m| m.at[0] >= 2000.0))
+}
+
+@test
+fn an_invisible_mob_is_gone() {
+    var p = Pen.new([cow(1, 5.0)])
+    var t = Told.new()
+    p.round([cow(1, 5.0)], [ann()])
+    _ = p.told(mut t)
+    p.round([Beast { n: 1, at: [5.0, 64.0, 0.0], flags: LIVING | UNSEEN }], [ann()])
+    assert("{p.told(mut t)}" == "\{\"gone\":[0]\}")
+}
+
+@test
+fn what_was_said_too_long_ago_moves_nothing() {
+    var p = Pen.new([cow(1, 5.0)])
+    var t = Told.new()
+    p.round([cow(1, 5.0)], [ann()])
+    _ = p.told(mut t)
+    p.herds.update([ann()], p.now + 2000, open)
+    assert("{p.told(mut t)}" == "\{\"still\":[0]\}")
+}
+
+@test
+fn there_are_no_more_live_mobs_than_there_may_be() {
+    var all: List<Beast> = []
+    for i in 0u64..500 { all.push(cow(i + 1, 1.0 + f64(u32.wrap(i)) * 0.05)) }
+    var p = Pen.new([])
+    p.round(all, [ann()])
+    assert(p.herds.wants().len() == 24, "{p.herds.wants().len()}")
+    p.herds.hear(read_around(body([ANN], all, all.map(|a| (a.n, "minecraft:cow", String("\{\}"))), p.now))!, p.now)
+    p.round(all, [ann()])
+    assert(p.herds.count() == 200)
+    var t = Told.new()
+    let told = p.told(mut t)
+    for i in 0..200 { assert(told.pointer("/new/{i}/at/0")!.as_f64()! < 11.1, "not the nearest") }
+}

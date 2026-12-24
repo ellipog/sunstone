@@ -1,0 +1,246 @@
+/// Whether a year of digging under ground makes answers late. Unlike in strain.calx the tiles over it did look otherwise at
+/// the time that's asked for, and so did those of the other region, by just as much. So there's work to do for both, and all
+/// that's different is what was dug out and filled again every day where nobody sees it. From the project's folder:
+///
+///     calx run --release tests/history/year.calx -- make SERVER CLIENT.jar WORLD NEW_FOLDER PORT EACH [DAYS]
+///     calx run --release tests/history/year.calx -- time SERVER CLIENT.jar WORLD FOLDER PORT THREADS [ROUNDS] [MEMORY]
+///     calx run --release tests/history/year.calx -- rest SERVER CLIENT.jar WORLD FOLDER PORT THREADS
+///
+/// WORLD is only read. `make` writes a history in which EACH blocks were dug out and filled again under each of the 36 tiles in
+/// the middle of a region on each of DAYS days, and has the server look at the world once. `time` starts it anew each time, as
+/// nothing is in memory then. `rest` leaves it running and waits for two minutes instead, as anybody can. It wants a machine that
+/// isn't busy.
+module tests.history.year
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le, u32_le}
+import std.env.{args}
+import std.fs.{exists, make_dir_all, read_text, remove_file, write_text}
+import std.http.{get, post}
+import std.process.{Child, Command, Stdio, exit}
+import std.random.{Random}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import server.record.{Record, bind_one}
+import server.states.{SOLID, States, load_states}
+import tests.history.town.{Land, REGIONS}
+
+// The region that's dug under, and the one that isn't. No tile of the one is beside any of the other.
+const DUG: (i32, i32) = (0, 0)
+const QUIET: (i32, i32) = (-1, -1)
+const DAY: i64 = 86400000
+
+struct Setup {
+    server: String
+    jar: String
+    world: String
+    out: String
+    port: String
+    url: String
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 7 { fail "it takes make or time, SERVER CLIENT.jar WORLD FOLDER PORT, and EACH or THREADS" }
+    let s = Setup { server: a[1].copy(), jar: a[2].copy(), world: a[3].copy(), out: a[4].copy(), port: a[5].copy(), url: "http://127.0.0.1:{a[5]}" }
+    let n = usize.parse(a[6]) ?? 1
+    let more = if a.len() > 7 { usize.parse(a[7]) ?? 0 } else { 0 }
+    if a[0] == "make" {
+        try make(s, n, if more == 0 { 350 } else { more })
+        return
+    }
+    let bad = if a[0] == "rest" { try rest(s, n) } else { try measure(s, n, if more == 0 { 5 } else { more }, if a.len() > 8 { a[8].copy() } else { String("192") }) }
+    if bad { exit(1) }
+}
+
+fn body(time: i64, all: List<(i32, i32, i32, u16, u16)>) -> List<u8> {
+    let name = "minecraft:overworld"
+    var b: List<u8> = [1, u8.wrap(name.len())]
+    b.extend(name.to_bytes())
+    put_i64_le(mut b, time)
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for (x, y, z, was, is) in all {
+        put_i32_le(mut b, x)
+        put_i32_le(mut b, y)
+        put_i32_le(mut b, z)
+        put_u32_le(mut b, u32(was))
+        put_u32_le(mut b, u32(is))
+    }
+    return b
+}
+
+// Whether a place has rock on all sides, so that nobody sees it or what's done to it.
+fn is_buried(land: mut Land, at: (i32, i32, i32), states: States) -> bool {
+    for (x, y, z) in [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+        if states.kinds[usize(land.at(at.0 + x, at.1 + y, at.2 + z))] & SOLID == 0 { return false }
+    }
+    return true
+}
+
+fn make(s: Setup, each: usize, days: usize) ! Error {
+    if exists(s.out) { fail "{s.out} is there already; name a new folder, as this never overwrites one" }
+    try make_dir_all("{s.out}/history")
+    let states = Shared(load_states("data/blocks.json")!)
+    let begin = (unsafe { Timestamp.now() }.unix_ms / DAY - i64.wrap(days)) * DAY + DAY / 2
+    var record = try Record.open("{s.out}/history", states, 365, 2048, begin)
+    var land = Land.new("{s.world}/{REGIONS}", states)
+    var r = Random.new(11)
+    var out: List<(i32, i32, i32, u16, u16)> = []
+    var towers: List<(i32, i32)> = []
+    for tz in 1..7 {
+        for tx in 1..7 {
+            for region in [DUG, QUIET] { towers.push(((region.0 * 8 + tx) * 64 + 31, (region.1 * 8 + tz) * 64 + 33)) }
+            var n: usize = 0
+            for _ in 0..each * 20 {
+                if n == each { break }
+                let at = ((DUG.0 * 8 + tx) * 64 + i32.wrap(r.below(64)), -55 + i32.wrap(r.below(50)), (DUG.1 * 8 + tz) * 64 + i32.wrap(r.below(64)))
+                if not is_buried(mut land, at, states.value) { continue }
+                out.push((at.0, at.1, at.2, land.at(at.0, at.1, at.2), 0))
+                n += 1
+            }
+        }
+    }
+    let back = out.map(|c| (c.0, c.1, c.2, 0u16, c.3))
+    for k in 0i64..i64.wrap(days) {
+        let time = begin + k * DAY
+        // What everybody can see: something high in the air over every tile of both, there for all but the last days.
+        if k == 1 or k == i64.wrap(days) - 2 { _ = record.take(body(time, towers.map(|t| (t.0, 180, t.1, if k == 1 { 0u16 } else { 14u16 }, if k == 1 { 14u16 } else { 0u16 }))), 0) }
+        _ = record.take(body(time + 60000, out), 0)
+        _ = record.take(body(time + 180000, back), 0)
+        if let b = record.bind_now() { _ = record.bound(bind_one(b, states.value)) }
+    }
+    println("{record.books.len()} books, {record.size() / 1024} KB, {out.len() * 2} changes a day")
+    record.close()
+    try write_text("{s.out}/at.txt", "{begin + 20 * DAY}")
+    // Once, so that it knows since when each tile looks as it does now, and what the world adds up to.
+    var child = try start(s, "4", "192")
+    unsafe { sleep(12000000000) }
+    try stop(mut child)
+    println("{if exists("{s.out}/history/ages") { "it's ready" } else { "PROBLEM: the server didn't write down what it found out" }}")
+    // How fast this machine is has to be found out again, as this may have been made while it was busy or on slow cores.
+    if let err(e) = remove_file("{s.out}/history/speed") { eprintln("{s.out}/history/speed: {e}") }
+}
+
+fn start(s: Setup, threads: String, memory: String) -> Child ! Error {
+    var child = try Command.new(s.server).args([s.world.copy(), "--jar", s.jar.copy(), "--port", s.port.copy(), "--history", "{s.out}/history", "--threads", threads.copy(), "--memory", memory.copy(), "--on-demand", "--no-previews"]).stdout(Stdio.Append("{s.out}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    // On a busy machine it may take a while: what goes through the history first gets only what time nothing else wants.
+    for _ in 0..2400 {
+        unsafe { sleep(50000000) }
+        var one = get("{s.url}/history.json", [], 5000, 1 << 20)
+        if let ok(res) = one.wait() { if res.status == 200 { return child } }
+    }
+    child.kill()
+    _ = child.wait()
+    fail "the map didn't start; see {s.out}/server.log"
+}
+
+// As it should end, so that it writes down what it knows.
+fn stop(child: mut Child) ! Error {
+    try child.signal(15)
+    if child.wait_timeout(8000) == none { child.kill() }
+    _ = child.wait()
+}
+
+// The 36 tiles in the middle of a region.
+fn tiles(region: (i32, i32)) -> List<(i32, i32)> {
+    var out: List<(i32, i32)> = []
+    for z in 1..7 { for x in 1..7 { out.push((region.0 * 8 + x, region.1 * 8 + z)) } }
+    return out
+}
+
+// How many milliseconds a list of tiles takes, and how many of them looked otherwise than they do now.
+fn list(s: Setup, level: usize, all: List<(i32, i32)>, at: i64?) -> (f64, usize) ! Error {
+    let text = "[{all.map(|t| "[0,{level},{t.0},{t.1}]").join(",")}]"
+    let begun = unsafe { Instant.now() }
+    var one = post("{s.url}/tiles{if let ms = at { "?at={ms}" } else { "" }}", [], text.to_bytes(), 60000, 1 << 28)
+    let res = try one.wait()
+    let took = unsafe { Instant.now() }.secs_since(begun) * 1000.0
+    if res.status != 200 { fail "a list gives {res.status}" }
+    var (n, i) = (0usize, 0usize)
+    while i + 20 <= res.body.len() {
+        let len = usize(u32_le(res.body, i + 8))
+        if u32_le(res.body, i + 4) == 200 and len > 0 { n += 1 }
+        i += 20 + len
+    }
+    return (took, n)
+}
+
+const KINDS: [str; 3] = ["one near tile", "36 near tiles", "the overview"]
+
+fn asked(kind: usize, region: (i32, i32)) -> (usize, List<(i32, i32)>) {
+    return match kind {
+        0 => (0usize, [(region.0 * 8 + 3, region.1 * 8 + 3)]),
+        1 => (0usize, tiles(region)),
+        _ => (4usize, [region]),
+    }
+}
+
+fn measure(s: Setup, threads: usize, rounds: usize, memory: String) -> bool ! Error {
+    let at = i64.parse((try read_text("{s.out}/at.txt") ?? String()).trim()) ?? 0
+    println("{threads} threads, {memory} MB. In milliseconds, over digging and over none, and right after that for a tile that never changed:")
+    var bad = false
+    for (kind, name) in KINDS.enumerate() {
+        var times: List<List<f64>> = [[], []]
+        var after: List<List<f64>> = [[], []]
+        for k in 0..rounds * 2 {
+            let which = k % 2
+            var child = try start(s, "{threads}", memory)
+            var wrong = String()
+            match once(s, kind, if which == 0 { DUG } else { QUIET }, at) {
+                ok((ms, calm)) => {
+                    times[which].push(ms)
+                    after[which].push(calm)
+                },
+                err(e) => wrong = "{e}",
+            }
+            try stop(mut child)
+            if not wrong.is_empty() { fail "{wrong}" }
+        }
+        // Later over digging more often than not, by more than chance makes of it.
+        let tells = middle(times[0]) > middle(times[1]) + 50.0
+        bad = bad or tells
+        println("  {if tells { "PROBLEM: " } else { "" }}{name}: {times[0].map(|m| "{m:.0}").join(" ")} | {times[1].map(|m| "{m:.0}").join(" ")}    after it {after[0].map(|m| "{m:.0}").join(" ")} | {after[1].map(|m| "{m:.0}").join(" ")}")
+    }
+    return bad
+}
+
+fn once(s: Setup, kind: usize, region: (i32, i32), at: i64) -> (f64, f64) ! Error {
+    let (level, all) = asked(kind, region)
+    // Today's first, as anyone's page does.
+    let (_, there) = try list(s, level, all, none)
+    unsafe { sleep(300000000) }
+    let (took, n) = try list(s, level, all, some(at))
+    if n != there { fail "{n} of {there} looked otherwise, so this checks nothing" }
+    // One that's as it is now, far from both. How long that takes says how fast everything goes.
+    let (calm, _) = try list(s, 0, [(3, -5)], some(at))
+    return (took, calm)
+}
+
+fn middle(all: List<f64>) -> f64 {
+    var sorted = all.copy()
+    sorted.sort_by(|a, b| a.total_cmp(b))
+    return if sorted.is_empty() { 0.0 } else { sorted[sorted.len() / 2] }
+}
+
+// The same on one server that goes on running. What was asked for a moment ago is still in memory, so then both take as long. After
+// two minutes in which nobody asks for any of the past it isn't.
+fn rest(s: Setup, threads: usize) -> bool ! Error {
+    let at = i64.parse((try read_text("{s.out}/at.txt") ?? String()).trim()) ?? 0
+    var child = try start(s, "{threads}", "192")
+    var wrong = String()
+    var times: List<f64> = []
+    for r in [DUG, QUIET] { if let err(e) = list(s, 0, tiles(r), none) { wrong = "{e}" } }
+    // Another minute each time, so that none of it is an answer that was kept.
+    for k in 0i64..6 {
+        if k == 4 { unsafe { sleep(126000000000) } }
+        match list(s, 0, tiles(if k % 2 == 0 { DUG } else { QUIET }), some(at + k * 60000)) {
+            ok((ms, _)) => times.push(ms),
+            err(e) => wrong = "{e}",
+        }
+        unsafe { sleep(1000000000) }
+    }
+    try stop(mut child)
+    if not wrong.is_empty() { fail "{wrong}" }
+    let tells = times[4] > times[5] + 50.0
+    println("{threads} threads. 36 near tiles, over digging and over none: at first {times[0]:.0} | {times[1]:.0} ms, right after {times[2]:.0} | {times[3]:.0}, and {if tells { "PROBLEM: " } else { "" }}once nobody has asked for two minutes {times[4]:.0} | {times[5]:.0}")
+    return tells
+}

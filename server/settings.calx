@@ -14,6 +14,7 @@ pub struct Settings {
     pub threads: usize
     pub memory: usize
     pub show_players: bool
+    pub live_mobs: bool
     pub hide_sneaking: bool
     pub hide_invisible: bool
     pub hide_spectators: bool
@@ -48,6 +49,8 @@ show-players = true
 hide-sneaking = true
 hide-invisible = true
 hide-spectators = true
+# Show animals and other mobs as they move, near players whom everybody is shown. Everywhere else they stay where such a player last saw them.
+live-mobs = true
 
 # Write down what changes, so that the map can go back in time.
 history = true
@@ -67,7 +70,7 @@ previews = true
 impl Settings {
     pub fn new() -> Settings {
         return Settings {
-            download_textures: true, jar: String(), packs: [], show_nether: false, threads: 2, memory: 192, show_players: true, hide_sneaking: true, hide_invisible: true,
+            download_textures: true, jar: String(), packs: [], show_nether: false, threads: 2, memory: 192, show_players: true, live_mobs: true, hide_sneaking: true, hide_invisible: true,
             hide_spectators: true, history: true, show_history: false, history_days: 365, history_megabytes: 2048, previews: true,
         }
     }
@@ -94,6 +97,7 @@ impl Settings {
                     if v.as_bool() == none { s.show_players = false }
                     flag(key, v, mut s.show_players, mut wrong)
                 },
+                "live-mobs" => flag(key, v, mut s.live_mobs, mut wrong),
                 "hide-sneaking" => flag(key, v, mut s.hide_sneaking, mut wrong),
                 "hide-invisible" => flag(key, v, mut s.hide_invisible, mut wrong),
                 "hide-spectators" => flag(key, v, mut s.hide_spectators, mut wrong),
@@ -125,6 +129,7 @@ impl Settings {
     pub fn needs_start(self, other: Settings) -> bool {
         var same = other.copy()
         same.show_players = self.show_players
+        same.live_mobs = self.live_mobs
         same.hide_sneaking = self.hide_sneaking
         same.hide_invisible = self.hide_invisible
         same.hide_spectators = self.hide_spectators

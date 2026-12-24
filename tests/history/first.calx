@@ -1,0 +1,138 @@
+/// How long it takes until the past can be shown for the first time, when a long history has never been gone through, what a
+/// stop in the middle of that costs, and whether today's map is slower meanwhile. From the project's folder:
+///
+///     calx run --release tests/history/first.calx -- SERVER CLIENT.jar FOLDER PORT [THREADS]
+///
+/// FOLDER is one that make.calx made, and nobody else uses. What the map has found out of its history before is deleted. It
+/// wants a machine that isn't busy.
+module tests.history.first
+
+import std.env.{args}
+import std.fs.{exists, read_text, remove_dir_all, remove_file, write_text}
+import std.http.{get}
+import std.process.{Child, Command, Stdio, exit}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+struct Setup {
+    server: String
+    jar: String
+    folder: String
+    port: String
+    threads: String
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 4 { fail "it takes SERVER CLIENT.jar FOLDER PORT, and may take THREADS" }
+    let s = Setup { server: a[0].copy(), jar: a[1].copy(), folder: a[2].copy(), port: a[3].copy(), threads: if a.len() > 4 { a[4].copy() } else { String("4") } }
+    if not exists("{s.folder}/story.txt") { fail "{s.folder} isn't a folder that make.calx made" }
+    if try go(s) { exit(1) }
+}
+
+// Without what the map found out before.
+fn forget(s: Setup) ! Error {
+    for name in ["sieves"] { if exists("{s.folder}/history/{name}") { try remove_dir_all("{s.folder}/history/{name}") } }
+    for name in ["ages"] { if exists("{s.folder}/history/{name}") { try remove_file("{s.folder}/history/{name}") } }
+}
+
+fn start(s: Setup) -> Child ! Error {
+    try write_text("{s.folder}/first.log", "")
+    var child = try Command.new(s.server).args(["{s.folder}/world", "--jar", s.jar.copy(), "--port", s.port.copy(), "--history", "{s.folder}/history", "--threads", s.threads.copy(), "--on-demand", "--no-previews"]).stdout(Stdio.Append("{s.folder}/first.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    for _ in 0..600 {
+        unsafe { sleep(20000000) }
+        var one = get("http://127.0.0.1:{s.port}/world.json", [], 5000, 1 << 20)
+        if let ok(res) = one.wait() { if res.status == 200 { return child } }
+    }
+    child.kill()
+    _ = child.wait()
+    fail "the map didn't start; see {s.folder}/first.log"
+}
+
+fn stop(child: mut Child) ! Error {
+    try child.signal(15)
+    if child.wait_timeout(8000) == none { child.kill() }
+    _ = child.wait()
+}
+
+// How many seconds until there's a history, or until so many have gone by, and what else was answered before that.
+fn wait(s: Setup, most: f64, others: mut Set<String>) -> f64 ! Error {
+    let begun = unsafe { Instant.now() }
+    loop {
+        let after = unsafe { Instant.now() }.secs_since(begun)
+        if after > most { return after }
+        var one = get("http://127.0.0.1:{s.port}/history.json", [], 5000, 1 << 20)
+        let res = try one.wait()
+        if res.status == 200 { return after }
+        others.insert("{res.status} {res.header("retry-after") ?? "-"} {String.from_utf8(res.body.copy()) ?? "?"}")
+        unsafe { sleep(50000000) }
+    }
+}
+
+// How long near tiles of today take that nobody has asked for yet, in the middle.
+fn today(s: Setup, z: i32) -> f64 ! Error {
+    var all: List<f64> = []
+    for x in 0..12 {
+        let begun = unsafe { Instant.now() }
+        var one = get("http://127.0.0.1:{s.port}/tile/0/0/{x - 6}/{z}", [], 60000, 1 << 26)
+        let res = try one.wait()
+        if res.status != 200 and res.status != 204 { fail "a tile of today gives {res.status}" }
+        all.push(unsafe { Instant.now() }.secs_since(begun) * 1000.0)
+    }
+    all.sort_by(|p, q| p.total_cmp(q))
+    return all[all.len() / 2]
+}
+
+// What the map said of it itself, to the second.
+fn said(s: Setup) -> String ! Error {
+    for line in (try read_text("{s.folder}/first.log") ?? String()).lines() { if line.contains("ready to be shown") { return line.trim() } }
+    return String("nothing")
+}
+
+fn go(s: Setup) -> bool ! Error {
+    var bad = false
+    var others = Set<String>()
+    try forget(s)
+    var child = try start(s)
+    _ = try wait(s, 1.0, mut others)
+    let meanwhile = try today(s, -2)
+    let whole = try wait(s, 1800.0, mut others)
+    unsafe { sleep(1000000000) }
+    let calm = try today(s, 1)
+    try stop(mut child)
+    println("the first time: there's a history after {whole + 1.0:.0} s; the map says: {try said(s)}")
+    println("a near tile of today takes {meanwhile:.1} ms meanwhile, and {calm:.1} after")
+    // It never says how far it is.
+    println("until then it answers: {others.len()} kinds")
+    for o in others { if others.len() > 1 or not o.starts_with("503 1") {
+        println("PROBLEM: {o}")
+        bad = true
+    } }
+    child = try start(s)
+    let again = try wait(s, 60.0, mut others)
+    try stop(mut child)
+    println("the next time: {again:.1} s")
+    if again > 4.5 {
+        println("PROBLEM: it had to be done again")
+        bad = true
+    }
+    if whole < 6.0 {
+        println("that's too little to stop it in the middle of")
+        return bad
+    }
+    // Stopped in the middle, once as it should be and once not.
+    for is_killed in [false, true] {
+        try forget(s)
+        child = try start(s)
+        _ = try wait(s, 5.5, mut others)
+        if is_killed {
+            child.kill()
+            _ = child.wait()
+        } else { try stop(mut child) }
+        child = try start(s)
+        let rest = try wait(s, 1800.0, mut others)
+        try stop(mut child)
+        println("{if is_killed { "killed" } else { "stopped" }} after 5.5 s and started again: {rest:.0} s, and the map says: {try said(s)}")
+    }
+    return bad
+}

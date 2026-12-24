@@ -17,14 +17,15 @@ import server.chunk.{Chunk, Span, bits_for, longs_for}
 import server.dimensions.{Dimension}
 import server.journal.{Begun, Note, highest, read_back, write_whole}
 
-import server.mobs.{Spot, spot_of}
-import server.states.{States, UNKNOWN}
+import server.states.{AIR, FLUID, SOLID, States, UNKNOWN}
 import server.tile.{LAYER, MARGIN, TILE, Volume, WIDE, any_inside}
 import server.work.{chunks_of}
 import server.world.{Reader, written}
 
 /// How far from a tile's edge a player is when the tile beyond it is looked at ahead, in blocks.
 const AHEAD: f64 = 20.0
+/// The same for a player whose mobs are live, a little over the 32 blocks that `server/alive.calx` has.
+const AROUND: f64 = 44.0
 /// The least time between working out a tile twice as it changes, how often one that hasn't changed is looked at,
 /// and how long one that has changed is still gone by, in milliseconds.
 const REST: i64 = 1000
@@ -88,13 +89,26 @@ pub enum Word {
     Made(u64, u64?, String)
 }
 
+/// A place where someone stands: whether they may be shown there, and if so how light it is and whether it's in water.
+pub struct Place {
+    pub open: bool
+    pub light: u8
+    pub wet: bool
+}
+
 /// Which places of a tile are open, a bit for each.
 pub struct Seen {
+    // The lowest layer that's kept, and how many are. Nothing is open under them, and everything over them.
     floor: i32
     high: usize
     // For someone whose feet are at the bottom of a place, and for someone who's sunk into what's there.
     low: List<u64>
     tall: List<u64>
+    // Where there's water or lava in the open, if there is any.
+    wet: List<u64>
+    // How light it is where one can stand or swim in the open, by place, in the order of those. Where nothing's said, all of the
+    // sky shines and no lamp does.
+    light: List<(u32, u8)>
     // Which of its 16 chunks are there at all. Above one that isn't, nobody can be told of.
     there: u32
     // Under this height a dimension with a roof shows nobody.
@@ -103,27 +117,125 @@ pub struct Seen {
 
 impl Seen {
     /// What may be shown of the tile that `volume` holds, seen.
-    pub fn of(volume: Volume, tx: i32, tz: i32, roof: i32?) -> Seen {
-        let words = volume.high * 64
-        var s = Seen { floor: volume.floor, high: volume.high, low: [0; words], tall: [0; words], there: 0, roof: roof }
+    pub fn of(volume: Volume, roof: i32?) -> Seen {
+        var s = Seen { floor: volume.floor, high: 0, low: [], tall: [], wet: [], light: [], there: 0, roof: roof }
+        // A bit for each column that's there, row by row.
+        var columns: [u64; 64] = [0; 64]
         for c in 0usize..16 {
-            if volume.is_there((MARGIN + c / 4 * 16) * WIDE + MARGIN + c % 4 * 16) { s.there |= 1u32 << u32.wrap(c) }
+            if not volume.is_there((MARGIN + c / 4 * 16) * WIDE + MARGIN + c % 4 * 16) { continue }
+            s.there |= 1u32 << u32.wrap(c)
+            for z in 0usize..16 { columns[c / 4 * 16 + z] |= 0xFFFFu64 << u32.wrap(c % 4 * 16) }
         }
+        // The save has no light for where a block was then and none is now. Without this whoever's there would be black.
+        let relit = Relit.of(volume, roof == none)
+        var (first, last): (usize?, usize) = (none, 0)
+        var (low, tall, wet) = (List<u64>(), List<u64>(), List<u64>())
+        var is_wet = false
         for y in 0..volume.high {
+            var (any, all) = (false, true)
             for z in 0usize..TILE {
                 let row = (y * WIDE + z + MARGIN) * WIDE + MARGIN
+                var (feet, sunk, water) = (0u64, 0u64, 0u64)
                 for x in 0usize..TILE {
-                    // Most of it is deep in rock, and there's no need to ask about that.
-                    if volume.open[row + x] == 0 and (y + 1 == volume.high or volume.open[row + x + LAYER] == 0) { continue }
-                    let at = [f64(tx) * 64.0 + f64(u32.wrap(x)) + 0.5, f64(volume.floor) + f64(u32.wrap(y)), f64(tz) * 64.0 + f64(u32.wrap(z)) + 0.5]
+                    let i = row + x
+                    let is_open = volume.open[i] != 0
+                    let kind = volume.kinds[i]
+                    // Whoever is sunk into something solid, as soul sand, stands in the place over it. `spot_of` has the rule.
+                    let over = if kind & SOLID != 0 { y + 1 < volume.high and volume.open[i + LAYER] != 0 } else { is_open }
+                    if not is_open and not over { continue }
                     let bit = 1u64 << u32.wrap(x)
-                    let i = y * 64 + z
-                    if is_shown(spot_of(volume, tx, tz, at)) { s.low[i] |= bit }
-                    if is_shown(spot_of(volume, tx, tz, [at[0], at[1] + 0.9, at[2]])) { s.tall[i] |= bit }
+                    if is_open { feet |= bit }
+                    if over { sunk |= bit }
+                    if not is_open { continue }
+                    if kind & FLUID != 0 { water |= bit }
+                    // Where one can stand, and the top and the bottom of water.
+                    let is_floor = y == 0 or volume.open[i - LAYER] == 0
+                    let is_top = y + 1 == volume.high or volume.kinds[i + LAYER] & FLUID == 0
+                    if not is_floor and (if kind & FLUID != 0 { not is_top } else { volume.kinds[i - LAYER] & FLUID == 0 }) { continue }
+                    // The game takes the light at the eyes.
+                    var lit = relit.at(volume, i)
+                    if y + 1 < volume.high and volume.open[i + LAYER] != 0 {
+                        let above = relit.at(volume, i + LAYER)
+                        lit = (lit / 16).max(above / 16) * 16 + (lit & 15).max(above & 15)
+                    }
+                    if lit != ALL_SKY { s.light.push((place_of(i32.wrap(y) + volume.floor, z, x), lit)) }
                 }
+                any = any or feet | sunk != 0
+                all = all and feet & columns[z] == columns[z] and sunk & columns[z] == columns[z]
+                is_wet = is_wet or water != 0
+                low.push(feet)
+                tall.push(sunk)
+                wet.push(water)
             }
+            if any and first == none { first = some(y) }
+            if not all { last = y + 1 }
         }
+        // What's all rock, and what's all sky, needn't be kept.
+        let from = (first ?? last).min(last)
+        s.floor = volume.floor + i32.wrap(from)
+        s.high = last - from
+        s.low = low[from * 64..last * 64].copy()
+        s.tall = tall[from * 64..last * 64].copy()
+        if is_wet { s.wet = wet[from * 64..last * 64].copy() }
         return s
+    }
+
+    /// How light it is for someone at a place that's open, as a tile gives a block's light.
+    pub fn light_for(self, at: [f64; 3]) -> u8 {
+        let (x, z) = (usize.wrap(i32.saturate(at[0].floor()) & 63), usize.wrap(i32.saturate(at[2].floor()) & 63))
+        var y = i32.saturate(at[1].floor())
+        // In deep water each block over someone takes a little of the sky, from the top of it or from where something's known.
+        if self.has(self.wet, y, z, x) {
+            for k in 0..16 {
+                let here = self.known_light(y + k, z, x)
+                if here == none and self.has(self.wet, y + k + 1, z, x) { continue }
+                let lit = here ?? ALL_SKY
+                return (lit / 16 - (lit / 16).min(u8.wrap(k))) * 16 + (lit & 15)
+            }
+            return 0
+        }
+        // Someone who's sunk into what they stand on is in the place over it.
+        if not self.is_clear(y, z, x) { y += 1 }
+        // In the air it's as it is where they'd land, and no lower: what's under the ground has a light of its own.
+        for k in 0..6 {
+            if let lit = self.known_light(y - k, z, x) { return lit }
+            if not self.is_clear(y - k - 1, z, x) { break }
+        }
+        return ALL_SKY
+    }
+
+    // What's said of the light at a place in the tile, if anything is.
+    fn known_light(self, y: i32, z: usize, x: usize) -> u8? {
+        let want = place_of(y, z, x)
+        var (from, to) = (0usize, self.light.len())
+        while from < to {
+            let middle = (from + to) / 2
+            if self.light[middle].0 < want { from = middle + 1 } else { to = middle }
+        }
+        return if from < self.light.len() and self.light[from].0 == want { some(self.light[from].1) } else { none }
+    }
+
+    fn has(self, bits: List<u64>, y: i32, z: usize, x: usize) -> bool {
+        let up = i64(y) - i64(self.floor)
+        if bits.is_empty() or up < 0 or up >= i64.wrap(self.high) { return false }
+        return (bits[usize.wrap(up) * 64 + z] >> u32.wrap(x)) & 1 != 0
+    }
+
+    // Whether a place is open to someone whose feet are at the bottom of it.
+    fn is_clear(self, y: i32, z: usize, x: usize) -> bool {
+        return i64(y) - i64(self.floor) >= i64.wrap(self.high) or self.has(self.low, y, z, x)
+    }
+
+    /// Whether a place in the open is under water, or in lava.
+    pub fn is_wet(self, at: [f64; 3]) -> bool {
+        return self.has(self.wet, i32.saturate(at[1].floor()), usize.wrap(i32.saturate(at[2].floor()) & 63), usize.wrap(i32.saturate(at[0].floor()) & 63))
+    }
+
+    /// Where someone is to be looked for. Whoever sits in a boat on land or in a minecart is, by the game's word, up to half a
+    /// block inside the ground, as if their legs hung down. It's the place over that they're seen in.
+    pub fn seat(self, at: [f64; 3]) -> [f64; 3] {
+        if at[1] - at[1].floor() < 0.5 or self.is_open(at) { return at }
+        return [at[0], at[1].floor() + 1.0, at[2]]
     }
 
     /// Whether someone at a place in the tile may be told of.
@@ -142,11 +254,64 @@ impl Seen {
     }
 }
 
-fn is_shown(s: Spot) -> bool {
-    return match s {
-        Unseen => false,
-        _ => true,
+// The sky's light where it has to be more than what's saved, as in the place of a block that's gone since then: all of it under
+// the open sky, and from there a step less for each place, through air alone.
+struct Relit {
+    // The lowest layer in each column with nothing but air from there up, or `NEVER` where there's no sky.
+    bare: List<u16>
+    more: Map<usize, u8>
+}
+
+const NEVER: u16 = 65535
+
+impl Relit {
+    fn of(volume: Volume, has_sky: bool) -> Relit {
+        var out = Relit { bare: [NEVER; LAYER], more: Map() }
+        if not has_sky { return out }
+        for c in 0usize..LAYER {
+            var y = volume.high
+            while y > 0 and volume.kinds[(y - 1) * LAYER + c] & AIR != 0 { y -= 1 }
+            out.bare[c] = u16.wrap(y)
+        }
+        // Inside of a block it's dark, and no darker anywhere, so only what's as dark as that can be such a place.
+        var dark: List<usize> = []
+        for z in MARGIN..MARGIN + TILE {
+            for x in MARGIN..MARGIN + TILE {
+                for y in 0..usize(out.bare[z * WIDE + x]) {
+                    let i = (y * WIDE + z) * WIDE + x
+                    if volume.open[i] != 0 and volume.kinds[i] & AIR != 0 and volume.light_at(i) < 16 { dark.push(i) }
+                }
+            }
+        }
+        // Each round reaches a place further, and there are no more than 15 to go.
+        for _ in 0..15 {
+            var next: List<(usize, u8)> = []
+            for i in dark {
+                let had = out.at(volume, i)
+                var most = 0u8
+                for d in 0usize..6 {
+                    if let n = volume.next_to(i, d) { if volume.open[n] != 0 and volume.kinds[n] & AIR != 0 { most = most.max(out.at(volume, n) / 16) } }
+                }
+                if most > had / 16 + 1 { next.push((i, (most - 1) * 16 + (had & 15))) }
+            }
+            if next.is_empty() { break }
+            for (i, lit) in next { out.more.insert(i, lit) }
+        }
+        return out
     }
+
+    fn at(self, volume: Volume, i: usize) -> u8 {
+        if i / LAYER >= usize(self.bare[i % LAYER]) { return ALL_SKY | (volume.light_at(i) & 15) }
+        return self.more.get(i) ?? volume.light_at(i)
+    }
+}
+
+/// The light where all of the sky shines and no lamp does.
+const ALL_SKY: u8 = 0xF0
+
+// A place in a tile as a number: higher ones have higher numbers.
+fn place_of(y: i32, z: usize, x: usize) -> u32 {
+    return u32.wrap(y + 2048) << 12 | u32.wrap(z) << 6 | u32.wrap(x)
 }
 
 // The changes to a chunk since it was saved, as far as is known: each place's block, and when it was last heard of.
@@ -459,12 +624,18 @@ impl Places {
         self.out.send(Ask.Begin(s))
     }
 
-    /// Says where everyone is, hidden or not: the number of their dimension, and their place.
-    pub fn follow(mut self, all: List<(usize, [f64; 3])>) {
+    /// Says where everyone is, hidden or not: the number of their dimension, and their place. `wide` has those round whom more
+    /// is wanted, for the mobs near them.
+    pub fn follow(mut self, all: List<(usize, [f64; 3])>, wide: List<(usize, [f64; 3])> = []) {
         var tiles = Set<(usize, i32, i32)>()
         for (d, at) in all {
             for dz in [-AHEAD, AHEAD] {
                 for dx in [-AHEAD, AHEAD] { tiles.insert((d, i32.saturate((at[0] + dx).floor()) >> 6, i32.saturate((at[2] + dz).floor()) >> 6)) }
+            }
+        }
+        for (d, at) in wide {
+            for dz in [-AROUND, 0.0, AROUND] {
+                for dx in [-AROUND, 0.0, AROUND] { tiles.insert((d, i32.saturate((at[0] + dx).floor()) >> 6, i32.saturate((at[2] + dz).floor()) >> 6)) }
             }
         }
         var near: List<(usize, i32, i32)> = []
@@ -517,10 +688,19 @@ impl Places {
     /// Whether someone who stands there may be told of, or `none` if that isn't known for sure just now. They're left out
     /// then, and it's asked again with the next word of where everyone is.
     pub fn open_now(self, d: usize, at: [f64; 3], now: i64) -> bool? {
+        let p = self.look(d, at, now) else return none
+        return some(p.open)
+    }
+
+    /// The same, with what else there is to know of an open place, or `none` if it isn't known for sure just now.
+    pub fn look(self, d: usize, at: [f64; 3], now: i64) -> Place? {
         if not self.is_ready or now < (self.lost.get(d) ?? 0) { return none }
         let k = self.known.find((d, i32.saturate(at[0].floor()) >> 6, i32.saturate(at[2].floor()) >> 6)) else return none
         if k.1 != 0 and now - k.1 > GOOD_FOR { return none }
-        return some(k.0.value.is_open(at))
+        let seen = k.0.copy()
+        let there = seen.value.seat(at)
+        if not seen.value.is_open(there) { return some(Place { open: false, light: 0, wet: false }) }
+        return some(Place { open: true, light: seen.value.light_for(there), wet: seen.value.is_wet(there) })
     }
 }
 
@@ -892,9 +1072,9 @@ impl Desk {
         if any_inside(chunks) {
             self.volume.fill(chunks, self.states.value, shape)
             self.volume.see(self.states.value, shape)
-            self.words.push(Word.Known(d, tx, tz, Shared(Seen.of(self.volume, tx, tz, roof))))
+            self.words.push(Word.Known(d, tx, tz, Shared(Seen.of(self.volume, roof))))
         } else {
-            self.words.push(Word.Known(d, tx, tz, Shared(Seen { floor: 0, high: 0, low: [], tall: [], there: 0, roof: roof })))
+            self.words.push(Word.Known(d, tx, tz, Shared(Seen { floor: 0, high: 0, low: [], tall: [], wet: [], light: [], there: 0, roof: roof })))
         }
     }
 }

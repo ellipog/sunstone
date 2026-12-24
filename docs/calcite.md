@@ -52,11 +52,12 @@ The plugin sends `POST` requests to the map's server at paths under `/link/`, wi
 | --- | --- | --- |
 | `/link/hello` | `{"version", "server", "started", "changes", "settings"}` | At the start, and when settings change |
 | `/link/players` | `{"players": [PLAYER…]}` | Four times a second while anyone's on or was a moment ago, and every 20 seconds otherwise. Not before all the changes that were waiting have been passed on |
+| `/link/near` | What's round some of the players, in bytes. See "Mobs that move" | Four times a second, for those whom the last answer to `/link/players` named, and never otherwise |
 | `/link/changes` | Blocks that changed, in bytes. See "History" | As they come, a few times a second at most |
 | `/link/signin` | `{"token", "uuid", "name", "may": ["hidden", "caves"]}` | When someone uses `/map` |
 | `/link/signout` | `{"uuid"}` | On `/map signout`, and when a player loses a permission |
 
-An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lines for the console. That of `/link/signin` has `uuid`, `token` and `may`, and that of `/link/signout` has `uuid`.
+An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lines for the console. That of `/link/signin` has `uuid`, `token` and `may`, and that of `/link/signout` has `uuid`. That of `/link/players` has `near` and `wants` too: see "Mobs that move".
 
 - `/link/players` has `"at"`, the time in milliseconds. A list that's older than the last one is dropped.
 - **Nobody is shown after 10 seconds without a list**, since nobody knows any more who's hiding.
@@ -75,7 +76,7 @@ An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lin
 
 A `PLAYER` is what `/events` sends for one, but with the name of its dimension and no `id`, and with `uuid` and `hidden` added: a list of why they shouldn't show, from `sneaking`, `invisible`, `spectator`, `vanished` and `asked`.
 
-`skin` is `wide/NAME` or `slim/NAME` for one of the jar's own, and `wide/HASH` or `slim/HASH` for a player's own, where `HASH` is the hex name of its picture at Mojang.
+`skin` is `wide/NAME` or `slim/NAME` for one of the jar's own, and `wide/HASH` or `slim/HASH` for a player's own, where `HASH` is the hex name of its picture at Mojang. `health` is what they have left, `swings` counts how often they've swung an arm while the map was looked at, and `dying` is true for the second in which someone who has died lies there.
 
 ## While it starts
 
@@ -93,6 +94,86 @@ Someone who comes out of hiding shows up where they are then, and never with a t
 - **In `/events`** a session with `hidden` gets those players too, each with its `hidden` list. Nobody else gets the field or the player. The signed-in player has `"you": true`. No one is sent a `uuid`.
 - **An `id` tells nothing.** It's picked at random and is a new one each time someone comes out of hiding, so ids that are skipped or come back don't say that anyone was there.
 - **Skins** come from the map's own server, at `/skin/HASH.png`. It gets them from `textures.minecraft.net` and nowhere else, takes only a PNG of a skin's size, and keeps them in `cache`. What's fetched for those who may see hidden players is kept apart and fetched apart, so it says nothing to others. A session is only given the skin of a player it has been told of. For any other hash the answer is the same 404, whether or not that player is on. With `download-textures = false` everyone has one of the jar's own.
+
+## What players do
+
+A player in `/events` has more than a place, for anyone who's told of them:
+
+| Field | Is |
+| --- | --- |
+| `light` | The light where they stand, as a mob's |
+| `swing`, `hurt` | How often they've swung an arm and lost health. It counts from 0 with each new `id`, so it says nothing of the time before |
+| `dying` | `true` for the second in which they fall over |
+| `wears` | What they hold and have on, laid out as a mob's. It's only sent to whoever looks there, and only when it isn't what they were told last |
+| `pose` | Also `sitting`, for one who rides something |
+
+Nobody is told how much health someone has, nor who hit whom.
+
+## Mobs that move
+
+Mobs come from the last save, and those near a player come from the game. `server/alive.calx` decides which, in one place.
+
+**The rule.** An animal that moves says that its chunk is loaded, and so that somebody is near. So a mob is live only while all of this holds, and it's the same for every visitor, staff too:
+
+- it's within 32 blocks of **a player whom every visitor is shown at that moment**,
+- it stands where a mob is sent, by the last save with the changes since, as players do,
+- it isn't invisible, and it's one of the nearest 200 to that player and 1,000 in all.
+
+**Why 32 blocks.** The game lets an animal with nobody within 32 blocks stand still after five seconds. Within that, the player who's shown is reason enough for all it does. Further off, one that strolls would say that somebody else is there.
+
+**When it no longer holds:**
+
+- If the player hides, leaves or walks away, the mob stays where it was last shown. Nothing is said of it any more, and its tile's list has it at that place too, for whoever comes later, whatever is saved meanwhile.
+- If it walks into a closed room, dies or becomes invisible, it's gone, from the list as well.
+- Once a shown player is near again, it goes on from where it is by then, as a new one.
+
+**Nothing is read while nobody looks.** The page says where it looks, and the answer to `/link/players` names whom the plugin is to look round: `"near": ["UUID"…]`, the players who are shown to everybody, as long as any visitor looks at mobs at all. It's all of them, and not only those in somebody's view, since that would tell everyone else where others look. With more than 40 it's the 40 nearest to the middle of a view. `"wants": [HANDLE…]` has the entities the map doesn't know yet, by the game's own handles, at most 25 at a time. The plugin tells of nobody else, and what it tells is held against the rule once more when it comes.
+
+**`/link/near`** is little-endian. `u8` 1, the `u8` length and name of the dimension, the `i64` time in milliseconds. Then:
+
+- the `u16` count of players, and for each the two `u64` halves of the UUID, `u8` flags (1: all that's round them is here; 2: what they have on is here, and not only what they hold), the `u8` count of items, and for each the `u8` place (0 and 1 for the hands, 2 to 5 from the feet to the head), the `u32` length and the item's NBT,
+- the `u32` count of entities, and for each the 96 bytes of the game's own record of it (`EntitySnapshot`), players among them, whom the map passes over,
+- the `u16` count of entities that are described, and for each the two halves of its UUID, the `u8` length and name of its type, the `u32` length and all that's saved of it.
+
+**To the page.** The first event of a stream is `you`, a random name that only this stream is given. With it the page says where it looks, and again whenever that changes: `POST /look` with `{"you": NAME, "at": [DIMENSION, X, Z], "reach": BLOCKS}`. A reach of 0 is for a page in the background. The answer is always 204, whether or not there's such a name. Then `mobs` events come with the `players`, and only when something has changed:
+
+```json
+{ "new": [{ "n": 0, "dimension": 0, "id": 90071992, "type": "minecraft:cow", "at": [160.5, 71, 800.5], "turn": 90 }],
+  "go": [[0, 25, 0, -3], [1, 0, 0, 0, 90, 0], [2, 4, 0, 0, 90, 0, 240]],
+  "still": [3], "gone": [4], "hurt": [0], "dying": [5], "away": [[158.5, 71, 800.5]] }
+```
+
+| Part | Has |
+| --- | --- |
+| `new` | Mobs that weren't told of yet, or look otherwise by now, as a tile's list has them. `n` is a number for this visitor alone |
+| `go` | For each that moved: `n`, how far along x, y and z in hundredths of a block, and if it turned, `turn` and `tilt`, and if its light changed, `light` |
+| `still` | Those that stay where they are from now on, or are out of view |
+| `gone` | Those that aren't there any more |
+| `hurt`, `dying` | Those that lost health, and those that fall over |
+| `away` | Where the last save has a mob that's known to be elsewhere now, or gone: the page drops it |
+
+An `id` is random, says nothing of the game's own number or UUID, and is another one after the mob was gone or the map's server started anew.
+
+**What someone can still learn:**
+
+- What a mob does because of somebody hidden close to somebody shown. It may follow the food they hold, look at them, attack them, or be hit, pushed or killed with nobody there to see. The same goes for a player who's shown.
+- When a shown player comes back to a place, animals that have moved since say that somebody was near meanwhile.
+- The first time a shown player is near a place, animals there may have changed since the plugin first ran, which says that somebody was near at some time.
+
+## Mobs that stand still
+
+The game saves the mobs of chunks that are loaded, so lists made from its saves would tell where somebody is, hidden or not, to whoever asks after each save. On a Calcite server they come from a copy of the game's files instead, in `plugins/sunstone/mobs`, which `server/shepherd.calx` keeps:
+
+- **It's taken whole as the plugin first starts**, and kept on the disk. So no list is read at a time that somebody's asking picks, and a restart is no way to look again. Until it has been taken, `/entities` answers 503.
+- **A mob changes in it only within 31 blocks of a player whom every visitor is shown** at the moment a save is read. The place it goes from and the one it comes to count each by themselves. All other saves change nothing: not a byte, nor a tag, nor when an answer is made.
+- **No mob is ever in two places.** It goes by its UUID, which stays in the server. One that has gone where nobody is shown stays where it was last seen. One that isn't in any chunk round there any more, by somebody shown, has died, and goes.
+- **Land that's new brings its mobs along once**, within a minute of the land itself, which visitors see anyway. What comes to be in older land later doesn't show, or it would say that somebody's there.
+- Land that was explored while the map wasn't running brings its mobs along as the map starts, and not when somebody next goes there.
+- Another world, by its seed, begins a copy of its own, and what was kept of the last is put aside.
+
+What it costs: far from everybody who's shown, animals stand where they were when the plugin first ran, whatever has become of them. The copy is as large as the world's `entities` folder. It's as private as the world.
+
+Beside a plain world folder nobody is hidden, and the lists are the game's own.
 
 ## Signing in
 
@@ -138,7 +219,7 @@ Calcite keeps so many changes for a plugin and drops the oldest past that. A bod
 
 | Path | Gives |
 | --- | --- |
-| `/history.json` | `{"from": ms, "to": ms}`, 503 for up to five seconds after the start while the history opens, or 404 without one. The first ten minutes after the plugin first ran are recorded and never offered, so until then it's 404 too. It goes by the clock alone, and not by what changes. Never how much changed when or where: that would tell of digging |
+| `/history.json` | `{"from": ms, "to": ms}`, 503 after the start while the history opens, which takes longer the first time the past is shown, or 404 without one. The first ten minutes after the plugin first ran are recorded and never offered, so until then it's 404 too. It goes by the clock alone, and not by what changes. Never how much changed when or where: that would tell of digging |
 | `/tile/D/L/X/Z?at=MS`, `/overview/D/X/Z?at=MS` | As it was then. `MS` is rounded down to whole minutes |
 | `POST /tiles?at=MS` | Many of them in one request, as [tiles.md](tiles.md) has it. With the tags the page has already, only what looks different is sent |
 
@@ -162,4 +243,4 @@ What it costs: earth that was moved, such as a valley filled in, looks as it doe
 
 `plugins/sunstone/sunstone.toml` is written the first time, with a line on each:
 
-`download-textures`, `jar`, `packs`, `show-nether`, `threads`, `memory`, `show-players`, `hide-sneaking`, `hide-invisible`, `hide-spectators`, `history`, `show-history`, `history-days`, `history-megabytes`, `previews`.
+`download-textures`, `jar`, `packs`, `show-nether`, `threads`, `memory`, `show-players`, `live-mobs`, `hide-sneaking`, `hide-invisible`, `hide-spectators`, `history`, `show-history`, `history-days`, `history-megabytes`, `previews`.

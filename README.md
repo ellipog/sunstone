@@ -32,6 +32,8 @@ The first start fetches Minecraft's textures from Mojang, about 40 MB. The page 
 
 **Who's shown:** everyone but those who sneak, are invisible, are in spectator mode, are hidden by another plugin, or stand where the map shows nothing, as in a cave or a closed house. A vanish plugin hides someone through the service `sunstone.hide`, as `tests/calcite/vanish/` does.
 
+**What moves:** players, with what they hold and wear, their blows and who's hurt, and the animals and other mobs within 32 blocks of a player whom everybody is shown. All other mobs stand where they were when a shown player was last near them, or when the plugin first ran, since one that moves would tell that somebody is near. `live-mobs = false` in the settings keeps all of them still. Somebody who hides close to somebody who's shown can still be given away by an animal that follows them, or by a blow from nowhere.
+
 **Without HTTPS, anyone on the same network, or on the way between, can read the cookie `/map` gives you**, and see what you may see until you sign out. To have HTTPS, put a web server such as Caddy in front, have it pass on the `Host` it's asked for, and write its address in `calcite.properties` as `plugin-web-url`. That hasn't been tried yet.
 
 **With `require-trusted-plugins=true`**, put `sunstone` in `trusted-plugins`, and this in `plugins/capabilities.toml`, which lets it see which blocks change:

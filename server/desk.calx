@@ -102,6 +102,8 @@ pub struct Answer {
     // For a coarser tile, the mark of each tile's summaries it was made of, in the order of its parts, or 0 for one
     // that wasn't known. It says for certain whether it shows what's there now.
     made_of: List<u64>
+    /// The UUIDs of the mobs in a list of them, in its order. They stay in this program.
+    pub who: List<(u64, u64)> = []
 }
 
 /// An answer that wasn't made for the desk, as one of the past isn't. Its tag comes from what's in it, as every one does.
@@ -481,6 +483,18 @@ impl Desk {
     fn is_public(self, k: u64) -> bool {
         let (kind, d, x, z) = unkey(k)
         return self.public_near.contains(k) or ((kind == u64(COARSEST) or kind == OVERVIEW) and self.public.contains((d, x, z)))
+    }
+
+    /// Whether something is there for all that a browser may know: it has had it lately, or it's there for everybody. That
+    /// one of the coarsest tiles is there, or an overview, is no secret either: docs/contract.md has why.
+    pub fn is_known_to(self, browser: u64, d: usize, level: usize, overview: bool, x: i32, z: i32) -> bool {
+        let k = key(if overview { OVERVIEW } else { u64(level) }, d, x, z)
+        return self.is_theirs(browser, k) or self.is_public(k) or ((overview or level == COARSEST) and self.answers.contains(k))
+    }
+
+    /// Whether the region a tile is in is there.
+    pub fn is_there(self, d: usize, x: i32, z: i32) -> bool {
+        return self.places[d].regions.contains((x >> 3, z >> 3))
     }
 
     /// Has the view from a dimension's spawn made ahead, which is at a tile. That any of it is there is no secret then.
@@ -1226,7 +1240,7 @@ impl Desk {
         if kind == OVERVIEW and self.sent.get(k) != some(mark) { self.made_at.insert(k, unsafe { Instant.now() }) }
         // One nobody has isn't remembered, so that a client can't fill the memory with what isn't there.
         if kind != MOBS and (not t.askers.is_empty() or self.sent.get(k) != none) { self.compare(k, mark, d, x, z) }
-        let answer = Shared(Answer { body: made.body.copy(), raw: made.raw, mark: mark, timing: made.timing, made_of: t.made_of.copy() })
+        let answer = Shared(Answer { body: made.body.copy(), raw: made.raw, mark: mark, timing: made.timing, made_of: t.made_of.copy(), who: made.who.copy() })
         let weight = weight_of(answer.value)
         // What's made ahead, or again, never pushes out what someone has asked for since.
         if quiet { self.answers.renew(k, answer.copy(), weight) } else if t.askers.is_empty() { self.answers.insert_unasked(k, answer.copy(), weight) } else { self.answers.insert(k, answer.copy(), weight) }

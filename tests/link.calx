@@ -7,13 +7,14 @@ module tests.link
 import std.bytes.{put_i32_le, put_u32_le, put_u64_le}
 import std.fs.{metadata, read_text, remove_dir_all, separator, temp_dir, write_text}
 import std.json.{Json, parse}
+import server.alive.{View}
 import server.mobs.{spot_of}
 import server.people.{People, Person, Rules, is_picture, picture_of, plain_skin, read_people}
 import server.places.{Heard, Numbers, Seen, Unsaved, read_body, without_first}
 import server.sessions.{MORE_FOR, May, Player, SESSION_FOR, Sessions, TOKEN_FOR}
 import server.settings.{FIRST, Settings}
 import server.skins.{is_skin}
-import server.tile.{Volume}
+import server.tile.{AS_LIT, MARGIN, Volume, WIDE}
 import tests.ground.{GROUND, Ground, SKY, table}
 
 const NOW: i64 = 1800000000000
@@ -216,6 +217,53 @@ fn someone_who_is_back_has_a_new_number_and_no_old_place() {
 }
 
 @test
+fn blows_are_counted_from_when_someone_is_told_of() {
+    var p = People.new()
+    let open: (usize, bool)? = some((0usize, true))
+    var ann_now = person("Ann")
+    ann_now.swings = 700
+    p.take([ann_now.copy()], RULES, true, NOW, [open])
+    assert(not p.told(false, "").contains("swing") and not p.told(false, "").contains("hurt"))
+    ann_now.swings = 701
+    ann_now.health = 12.5
+    p.take([ann_now.copy()], RULES, true, NOW, [open])
+    assert(p.told(false, "").contains("\"swing\":1,\"hurt\":1") and not p.told(false, "").contains("12.5"))
+    // Getting better isn't being hurt.
+    ann_now.health = 20.0
+    p.take([ann_now.copy()], RULES, true, NOW, [open])
+    assert(p.told(false, "").contains("\"hurt\":1"))
+    // What she did while she hid is nobody's business once she's back.
+    ann_now.hidden = ["sneaking"]
+    ann_now.swings = 720
+    ann_now.health = 3.0
+    p.take([ann_now.copy()], RULES, true, NOW, [open])
+    assert(p.told(false, "") == "[]" and p.told(true, "").contains("\"swing\":5,\"hurt\":2"), p.told(true, ""))
+    ann_now.hidden = []
+    p.take([ann_now], RULES, true, NOW, [open])
+    assert(not p.told(false, "").contains("swing") and not p.told(false, "").contains("hurt"))
+}
+
+@test
+fn what_someone_wears_is_for_whoever_looks_there() {
+    var p = People.new()
+    var ann_now = person("Ann")
+    ann_now.at = [1000.0, 64.0, 0.0]
+    ann_now.wears = "\{\"head\":\{\"id\":\"minecraft:golden_helmet\"\}\}"
+    p.take([ann_now.copy()], RULES, true, NOW, [some((0usize, true))])
+    let view = |x: f64, d: usize| some(View { d: d, x: x, z: 0.0, reach: 200.0 })
+    var worn = Map<i64, String>()
+    assert(not p.told(false, "").contains("wears") and not p.told_to(false, "", view(0.0, 0), mut worn).contains("wears") and not p.told_to(false, "", view(1000.0, 1), mut worn).contains("wears"))
+    assert(p.told_to(false, "", view(900.0, 0), mut worn).contains("golden_helmet"))
+    // It's said once, and again only when it has changed or for someone else.
+    assert(not p.told_to(false, "", view(900.0, 0), mut worn).contains("wears"))
+    var other = Map<i64, String>()
+    assert(parse(p.told_to(false, "id-of-Ann", view(900.0, 0), mut other))!.at(0)!.get("wears") != none)
+    ann_now.wears = "\{\}"
+    p.take([ann_now], RULES, true, NOW, [some((0usize, true))])
+    assert(p.told_to(false, "", view(900.0, 0), mut worn).contains("\"wears\":\{\}") and not p.told_to(false, "", view(900.0, 0), mut worn).contains("wears"))
+}
+
+@test
 fn a_skin_is_for_those_who_have_been_told_of_its_player() {
     let mine = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     var p = People.new()
@@ -279,7 +327,7 @@ fn seen_with(g: Ground, changes: List<((i32, i32, i32), u32)>, knows: bool = tru
     var v = Volume.new()
     v.fill(chunks, states, SKY)
     v.see(states, SKY)
-    return Seen.of(v, 0, 0, none)
+    return Seen.of(v, none)
 }
 
 fn state(name: str) -> u32 {
@@ -294,7 +342,7 @@ fn a_place_is_open_as_it_is_for_a_mob() {
         for z in 20..24 { g.put(x, 40, z, "air") }
     }
     let v = g.volume(states)
-    let s = Seen.of(v, 0, 0, none)
+    let s = Seen.of(v, none)
     for y in 30..75 {
         for (x, z) in [(30, 30), (21, 21), (0, 63), (63, 0)] {
             for part in [0.0, 0.3, 0.9] {
@@ -352,13 +400,79 @@ fn a_shaft_that_is_not_saved_yet_shows_who_is_in_it_and_a_tunnel_does_not() {
 }
 
 @test
+fn the_light_is_that_of_the_floor_someone_stands_on() {
+    let states = table()
+    var g = Ground.new()
+    // A tunnel two blocks under the grass that a shaft leads down to, and a pond.
+    let top = GROUND + 1
+    for x in 20..30 { for y in 1..4 { g.put(x, top - 2 - y, 20, "air") } }
+    for y in 1..6 { g.put(20, top - y, 20, "air") }
+    for x in 40..44 { for y in 1..5 { g.put(x, top - y, 20, "water") } }
+    var v = g.volume(states)
+    v.lit = []
+    for _ in 0..v.open.len() { v.lit.push(AS_LIT) }
+    // It's dark in the tunnel.
+    for x in 21..30 {
+        for y in 1..4 { v.lit[(usize.wrap(top - 2 - y - v.floor) * WIDE + 20 + MARGIN) * WIDE + usize.wrap(x) + MARGIN] = 0x21 }
+    }
+    let s = Seen.of(v, none)
+    let feet = f64(top)
+    assert(s.is_open([24.5, feet - 5.0, 20.5]), "nobody sees into the tunnel")
+    for (x, y, light) in [(24.5, -5.0, 0x21), (24.5, -4.5, 0x21), (24.5, 0.0, 0xF0), (24.5, 0.9, 0xF0), (24.5, 2.5, 0xF0), (24.5, 40.0, 0xF0), (10.5, 0.0, 0xF0), (41.5, 0.0, 0xF0), (41.5, -1.0, 0xF0), (41.5, -4.0, 0xC0)] {
+        let here = s.light_for([x, feet + y, 20.5])
+        assert(i32(here) == light, "{x} {y}: {here}")
+    }
+}
+
+fn shows(s: Seen, at: [f64; 3]) -> bool {
+    return s.is_open(s.seat(at))
+}
+
+@test
+fn who_sits_in_a_boat_on_land_is_in_the_open() {
+    var g = Ground.new()
+    let y = f64(GROUND) + 1.0
+    // A cave with a floor of its own, where nobody's seen, boat or not.
+    for x in 10..14 { for up in 0..3 { g.put(x, 40 + up, 10, "air") } }
+    let s = seen_with(g, [])
+    // A boat has them 0.41 blocks lower than itself, and a cart on its rail 0.35.
+    assert(not s.is_open([30.5, y - 0.41, 30.5]) and shows(s, [30.5, y - 0.41, 30.5]) and shows(s, [30.5, y - 0.35, 30.5]) and shows(s, [30.5, y, 30.5]))
+    // Nobody sits deeper than that, and whoever's under ground stays out of sight.
+    assert(not shows(s, [30.5, y - 0.6, 30.5]) and not shows(s, [30.5, y - 1.41, 30.5]) and not shows(s, [11.5, 40.0, 10.5]) and not shows(s, [11.5, 39.59, 10.5]))
+}
+
+fn light_in(s: Seen, x: i32, y: i32) -> i32 {
+    return i32(s.light_for([f64(x) + 0.5, f64(y), 30.5]))
+}
+
+@test
+fn it_is_not_dark_where_a_block_was_saved_and_is_gone() {
+    // A roof three blocks thick, as the save has it.
+    var g = Ground.new()
+    g.sky = true
+    let y = GROUND + 1
+    g.fill((28, 32), (y + 3, y + 5), (28, 32), "stone")
+    let before = seen_with(g, [])
+    assert(light_in(before, 30, y + 6) == 0xF0 and light_in(before, 30, y + 9) == 0xF0 and light_in(before, 20, y) == 0xF0)
+    // Its two upper blocks are taken away in the middle, and whoever builds it anew hangs in the air over that.
+    var hole: List<((i32, i32, i32), u32)> = [((30, y + 5, 30), 0), ((30, y + 4, 30), 0)]
+    for up in [4, 5, 6, 8] { assert(light_in(seen_with(g, hole), 30, y + up) == 0xF0, "{up}") }
+    // To the side, under what's left of it, it's a step darker for each block.
+    let aside: List<((i32, i32, i32), u32)> = [((30, y + 5, 30), 0), ((30, y + 4, 30), 0), ((31, y + 4, 30), 0), ((32, y + 4, 30), 0)]
+    assert(light_in(seen_with(g, aside), 31, y + 4) == 0xE0)
+    // And all the way through.
+    hole.push(((30, y + 3, 30), 0))
+    assert(light_in(seen_with(g, hole), 30, y) == 0xF0)
+}
+
+@test
 fn a_chunk_that_is_not_there_shows_nobody() {
     let states = table()
     let v = Ground.new().volume(states, gone: [(1, 1)])
-    let s = Seen.of(v, 0, 0, none)
+    let s = Seen.of(v, none)
     assert(not s.is_open([20.5, 500.0, 20.5]) and not s.is_open([20.5, f64(GROUND) + 1.0, 20.5]) and s.is_open([40.5, 500.0, 40.5]))
     // Under a roof nobody is shown, however much room there is.
-    let roofed = Seen.of(v, 0, 0, some(128))
+    let roofed = Seen.of(v, some(128))
     assert(not roofed.is_open([40.5, 100.0, 40.5]) and roofed.is_open([40.5, 200.0, 40.5]))
 }
 

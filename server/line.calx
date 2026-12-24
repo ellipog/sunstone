@@ -14,6 +14,15 @@ pub const USUAL: u64 = 1500000
 /// up and down with whatever else it does without anything taking longer or less.
 const STEPS: [u64; 14] = [59, 77, 100, 130, 169, 220, 286, 371, 483, 627, 816, 1060, 1379, 1792]
 
+/// How long a near tile of the past is taken to need at the most on that machine, in microseconds, by how many layers it has and
+/// how many places in it are lit by lamps. Everybody can see both: it's up to the highest thing that ever stood there, and
+/// only lamps that show count, and open places. Most of the time goes into looking for what's seen and how light it is. How
+/// many changes there are to go through adds a little too, up to a fifth in a town that ten players have built on for a year.
+/// That's never counted but has room here, as some of them may have been made where nobody saw them.
+pub fn work_for(layers: u32, lit: u32) -> u32 {
+    return 6000 + layers * 60 + lit / 9
+}
+
 /// The step for a machine that takes so long for that piece of work, in nanoseconds, where it was taken to be at `now`, or 0 if
 /// this is the first time. It stays as it is until it's clearly another.
 pub fn step_for(took: u64, now: u64) -> u64 {

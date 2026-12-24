@@ -1,0 +1,142 @@
+/// Whether a visitor can count what nobody shows them, by asking for one tile very often. From the project's folder:
+///
+///     calx run --release tests/history/count.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [ROUNDS]
+///
+/// WORLD is only read. In its history a closed box stood high in the air over each of three tiles for some hours, and is gone
+/// again. Over the first that's all. Under the second something went missing deep in the ground, in one section of each of its
+/// chunks, which nothing that's sent ever says. In the box over the third things came and went while it was shut, which isn't
+/// said either. In another history of the same world all of that is so but for what's hidden. So each tile's answers are alike in
+/// both at every minute, and they have to take as long. Each is asked for 512 times in one list, by turns. The three aren't
+/// held against each other, as the land under each is another, and that everybody can see. It takes a minute or two for each
+/// round, and wants a machine that isn't busy.
+module tests.history.count
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le, u32_le, u64_le}
+import std.env.{args}
+import std.fs.{exists, make_dir_all, read, write}
+import std.http.{get, post}
+import std.process.{Child, Command, Stdio, exit}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import server.record.{Record, bind_one}
+import server.states.{States, load_states}
+import tests.ground.{entry}
+
+const OVER: str = "minecraft:overworld"
+const TILES: [(i32, i32); 3] = [(1, 1), (4, 1), (1, 4)]
+const NAMES: [str; 3] = ["nothing hidden", "changes missing deep under it", "things that came and went in the shut box"]
+const LISTED: usize = 512
+const HIGH: i32 = 180
+
+fn body(time: i64, all: List<(i32, i32, i32, u16, u16)>) -> List<u8> {
+    var b: List<u8> = [1, u8.wrap(OVER.len())]
+    b.extend(OVER.to_bytes())
+    put_i64_le(mut b, time)
+    put_u32_le(mut b, u32.wrap(all.len()))
+    for (x, y, z, was, is) in all {
+        put_i32_le(mut b, x)
+        put_i32_le(mut b, y)
+        put_i32_le(mut b, z)
+        put_u32_le(mut b, u32(was))
+        put_u32_le(mut b, u32(is))
+    }
+    return b
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar WORLD NEW_FOLDER PORT, and may take ROUNDS" }
+    let out = a[3].copy()
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    let rounds = if a.len() > 5 { usize.parse(a[5]) ?? 1 } else { 1 }
+    let states = Shared(load_states("data/blocks.json")!)
+    let begin = (unsafe { Timestamp.now() }.unix_ms / 60000 - 600) * 60000
+    let url = "http://127.0.0.1:{a[4]}"
+    var both: List<List<f64>> = []
+    for (k, name) in ["plain", "secret"].enumerate() {
+        try write_history("{out}/{name}", begin, k == 1, states)
+        // The second goes by how fast the first took this machine to be, or that would be all that's measured.
+        if k == 1 { try write("{out}/secret/speed", try read("{out}/plain/speed")) }
+        var child = try Command.new(a[0]).args([a[2].copy(), "--jar", a[1].copy(), "--port", a[4].copy(), "--history", "{out}/{name}", "--threads", "1", "--on-demand", "--no-previews"]).stdout(Stdio.File("{out}/{name}.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+        var wrong = String()
+        match go(url, begin, rounds) {
+            ok(times) => both.push(times),
+            err(e) => wrong = "{e}",
+        }
+        stop(mut child)
+        if not wrong.is_empty() { fail "{wrong}" }
+    }
+    var bad = false
+    for (k, name) in NAMES.enumerate() {
+        let (plain, secret) = (both[0][k], both[1][k])
+        // One change once added 0.2 µs to each answer, which is 0.1 ms for all of them.
+        let is_off = (secret - plain).abs() > 0.8
+        bad = bad or is_off
+        println("  {if is_off { "PROBLEM: " } else { "" }}{name}: {plain:.2} ms for {LISTED} without, and {secret:.2} with that{if k == 0 and is_off { ". There's nothing in it, so this machine was taken for another one, and the rest says nothing either" } else { "" }}")
+    }
+    if bad { exit(1) }
+}
+
+// What stood over the three tiles, and if it's `secret`, what nobody shows as well.
+fn write_history(folder: String, begin: i64, secret: bool, states: Shared<States>) ! Error {
+    try make_dir_all(folder)
+    let (bricks, chest) = (states.value.of(entry("bricks")), states.value.of(entry("chest")))
+    var record = try Record.open(folder, states, 365, 2048, begin)
+    var walls: List<(i32, i32, i32)> = []
+    for t in TILES {
+        for y in 0..7 { for z in 0..7 { for x in 0..7 {
+            if x % 6 == 0 or y % 6 == 0 or z % 6 == 0 { walls.push((t.0 * 64 + 28 + x, HIGH + y, t.1 * 64 + 28 + z)) }
+        } } }
+    }
+    _ = record.take(body(begin + 20 * 60000, walls.map(|w| (w.0, w.1, w.2, 0u16, bricks))), 0)
+    for k in 0i64..(if secret { 60 } else { 0 }) {
+        let at = (TILES[2].0 * 64 + 29 + i32.wrap(k) % 5, HIGH + 1 + i32.wrap(k) / 25, TILES[2].1 * 64 + 29 + i32.wrap(k) / 5 % 5)
+        _ = record.take(body(begin + (30 + k * 2) * 60000, [(at.0, at.1, at.2, 0u16, chest)]), 0)
+        _ = record.take(body(begin + (31 + k * 2) * 60000, [(at.0, at.1, at.2, chest, 0u16)]), 0)
+    }
+    let minute = u32.wrap(begin / 60000)
+    for c in 0..(if secret { 16 } else { 0 }) { _ = record.mark(OVER, TILES[1].0 * 4 + c % 4, TILES[1].1 * 4 + c / 4, some(-3), minute + 200) }
+    _ = record.take(body(begin + 300 * 60000, walls.map(|w| (w.0, w.1, w.2, bricks, 0u16))), 0)
+    if let b = record.bind_now() { _ = record.bound(bind_one(b, states.value)) }
+    record.close()
+}
+
+fn stop(child: mut Child) {
+    child.kill()
+    _ = child.wait()
+}
+
+// How many milliseconds one tile takes, asked for so often, and its tag.
+fn list(url: String, t: (i32, i32), at: i64, count: usize, tag: u64) -> (f64, u64) ! Error {
+    var all: List<String> = []
+    for _ in 0..count { all.push(if tag == 0 { "[0,0,{t.0},{t.1}]" } else { "[0,0,{t.0},{t.1},\"{tag}\"]" }) }
+    let begun = unsafe { Instant.now() }
+    var one = post("{url}/tiles?at={at}", [], "[{all.join(",")}]".to_bytes(), 120000, 1 << 28)
+    let res = try one.wait()
+    let took = unsafe { Instant.now() }.secs_since(begun) * 1000.0
+    if res.status != 200 { fail "a list gives {res.status}" }
+    let status = u32_le(res.body, 4)
+    if status != 200 and status != 304 { fail "a tile gives {status}" }
+    return (took, u64_le(res.body, 12))
+}
+
+// How many milliseconds each of the three takes, asked for so often.
+fn go(url: String, begin: i64, rounds: usize) -> List<f64> ! Error {
+    var is_there = false
+    // On a busy machine it may take a while: what goes through the history first gets only what time nothing else wants.
+    for _ in 0..2400 {
+        unsafe { sleep(50000000) }
+        var one = get("{url}/history.json", [], 5000, 1 << 20)
+        if let ok(res) = one.wait() { if res.status == 200 { is_there = true; break } }
+    }
+    if not is_there { fail "there's no history" }
+    // Until it's known since when each looks as it does now.
+    unsafe { sleep(6000000000) }
+    let at = begin + 250 * 60000
+    var tags: List<u64> = []
+    for t in TILES { tags.push((try list(url, t, at, 1, 0)).1) }
+    var times: List<List<f64>> = [[], [], []]
+    for _ in 0..rounds { for (k, t) in TILES.enumerate() { times[k].push((try list(url, t, at, LISTED, tags[k])).0) } }
+    // The shortest, as all that gets in the way makes it longer.
+    return times.map(|t| t.min() ?? 0.0)
+}

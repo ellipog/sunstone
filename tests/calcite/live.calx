@@ -7,6 +7,8 @@
 //     restarts  loading the plugin again, a hot restart, the map's server killed, and then the game
 //     pause     an empty server that has paused: the map stays, and ends once the game is gone
 //     map       /map, /map signout, and a permission that's taken away
+//     mobs      animals near someone who's shown, near someone who hides, and in a closed house, and blows and who gets them
+//     saves     what the game saves while somebody hidden is alone among animals changes no list, and near somebody shown it does
 //     roofs     someone under a roof the game hasn't saved, with saving turned off, while the map's server is killed, starts for
 //               a new setting and is killed in the middle of a burst, and while the game crashes and starts again
 //     empty     a folder with nothing in it but the plugin: the world is made and the jar fetched
@@ -21,6 +23,8 @@
 //               same after that
 //     asleep    what's changed from the console and saved while an empty server has paused: it's in the past once the server goes
 //               on. If it's stopped or killed before that, only what that was about has lost its past. It takes five minutes
+//     under     somebody digs a little right under the grass just as the server is stopped, restarted or killed, and as the plugin is
+//               loaded again: whether the past over it goes, which would tell where they dug. It takes five minutes
 //     show      starts everything with one bot who walks about, and stays up until NEW_FOLDER/stop is there
 //
 // CALCITE is the server's program. BOTS is tests/calcite/bots.calx, built in a Calcite checkout: copy it to
@@ -30,6 +34,7 @@
 import std.env.{args}
 import std.fs.{absolute, copy, copy_dir_all, exists, list, make_dir_all, read, read_text, remove_dir_all, remove_file, rename, write, write_text}
 import std.http.{Header, Response, request}
+import std.hash.{sha256}
 import std.http.sse.{EventSource, connect}
 import std.image.{Image}
 import std.json.{Json, parse}
@@ -38,7 +43,7 @@ import std.process.{Child, Command, Stdio, attach, exit}
 import std.thread
 import std.time.{Instant, Timestamp}
 import std.zip.{Writer, Zip}
-import std.bytes.{u16_le, u32_le}
+import std.bytes.{hex, u16_le, u32_le}
 import std.zlib.{Format, decompress}
 import browser.{Browser, Tab}
 
@@ -235,11 +240,14 @@ fn main() ! Error {
         "restarts" => try restarts(a),
         "pause" => try pause(a),
         "map" => try map(a),
+        "mobs" => try mobs(a),
+        "saves" => try saves(a),
         "roofs" => try roofs(a),
         "show" => try show(a),
         "burst" => try burst(a),
         "history" => try history(a),
         "asleep" => try asleep(a),
+        "under" => try under(a),
         "page" => try pages(a),
         "textures" => try textures(a),
         "hello" => try hello(a),
@@ -366,6 +374,350 @@ fn numbers_of(all: List<String>, name: str) -> usize {
     var ids = Set<String>()
     for t in all { for part in t.split("\{\"id\":") { if part.contains("\"name\":\"{name}\"") { ids.insert(part.split(",")[0].copy()) } } }
     return ids.len()
+}
+
+// What a visitor is told of mobs that move, and of players' blows.
+struct Pasture {
+    s: EventSource
+    url: String
+    // Where each mob is that moves, in hundredths of a block, by its number.
+    at: Map<i64, [i64; 3]>
+    // What came since it was last asked for: the mobs' events, and the players'.
+    mobs: List<String>
+    players: List<String>
+}
+
+impl Pasture {
+    // Someone who looks at the 200 blocks round a place.
+    fn on(g: Game, x: f64, z: f64) -> Pasture ! Error {
+        var p = Pasture { s: try g.listen(), url: g.url(), at: Map(), mobs: [], players: [] }
+        let begun = unsafe { Instant.now() }
+        while unsafe { Instant.now() }.secs_since(begun) < 5.0 {
+            let ok(some(e)) = p.s.next() else break
+            if e.event != "you" { continue }
+            let r = try ask("POST", "{p.url}/look", [("Content-Type", "application/json")], "\{\"you\":{e.data},\"at\":[0,{x:.0},{z:.0}],\"reach\":200\}")
+            if r.status != 204 { fail "/look gave {r.status}" }
+            return p
+        }
+        fail "the stream didn't say who we are"
+    }
+
+    fn catch_up(mut self) {
+        while let ok(true) = self.s.ready() {
+            let ok(some(e)) = self.s.next() else return
+            if e.event == "players" { self.players.push(e.data.copy()) }
+            if e.event != "mobs" { continue }
+            self.mobs.push(e.data.copy())
+            let ok(j) = parse(e.data) else continue
+            let number = |v: Json?| if let n = v { n.as_f64() ?? 0.0 } else { 0.0 }
+            let new = j.get("new") ?? Json.Null
+            for i in 0..new.len() {
+                let one = new.at(i) ?? Json.Null
+                let at = one.get("at") ?? Json.Null
+                self.at.insert(i64.round(number(one.get("n"))), [i64.round(number(at.at(0)) * 100.0), i64.round(number(at.at(1)) * 100.0), i64.round(number(at.at(2)) * 100.0)])
+            }
+            let go = j.get("go") ?? Json.Null
+            for i in 0..go.len() {
+                let one = go.at(i) ?? Json.Null
+                let n = i64.round(number(one.at(0)))
+                if let was = self.at.get(n) { self.at.insert(n, [was[0] + i64.round(number(one.at(1))), was[1] + i64.round(number(one.at(2))), was[2] + i64.round(number(one.at(3)))]) }
+            }
+            for word in ["still", "gone"] {
+                let all = j.get(word) ?? Json.Null
+                for i in 0..all.len() { _ = self.at.remove(i64.round(number(all.at(i)))) }
+            }
+        }
+    }
+
+    // Waits until one that moves is within a tenth of a block of a place, or, with `is_there` false, until none is.
+    fn until(mut self, x: f64, z: f64, ms: u64, is_there: bool = true) -> bool {
+        let begun = unsafe { Instant.now() }
+        loop {
+            self.catch_up()
+            var found = false
+            for (_, at) in self.at { if (at[0] - i64.round(x * 100.0)).abs() < 10 and (at[2] - i64.round(z * 100.0)).abs() < 10 { found = true } }
+            if found == is_there { return true }
+            if unsafe { Instant.now() }.nanos_since(begun) / 1000000 > ms { return false }
+            wait(20)
+        }
+    }
+
+    // Waits until a word is in what came since this was last asked.
+    fn says(mut self, word: String, ms: u64) -> bool {
+        let begun = unsafe { Instant.now() }
+        loop {
+            self.catch_up()
+            if self.mobs.any(|t| t.contains(word)) or self.players.any(|t| t.contains(word)) { return true }
+            if unsafe { Instant.now() }.nanos_since(begun) / 1000000 > ms { return false }
+            wait(20)
+        }
+    }
+
+    // Waits until someone is at a place along x, and says whether a word is in what's told of them then.
+    fn shows(mut self, name: str, x: f64, word: String, ms: u64) -> bool {
+        let begun = unsafe { Instant.now() }
+        loop {
+            self.catch_up()
+            if let ok(all) = parse(if self.players.is_empty() { String("[]") } else { self.players[self.players.len() - 1].copy() }) {
+                for i in 0..all.len() {
+                    let one = all.at(i) ?? Json.Null
+                    let there = (one.pointer("/at/0") ?? Json.Null).as_f64() ?? 0.0
+                    if (one.get("name") ?? Json.Null).as_str() == some(String(name)) and (there - x).abs() < 0.1 { return "{one}".contains(word) }
+                }
+            }
+            if unsafe { Instant.now() }.nanos_since(begun) / 1000000 > ms { return false }
+            wait(20)
+        }
+    }
+
+    fn forget(mut self) {
+        self.catch_up()
+        self.mobs.clear()
+        self.players.clear()
+    }
+
+    // The lists of mobs round a place, as anybody gets them.
+    fn lists(self, x: f64, z: f64) -> String ! Error {
+        var out = String()
+        let (tx, tz) = (i32.saturate(x.floor()) >> 6, i32.saturate(z.floor()) >> 6)
+        for dz in -1..2 {
+            for dx in -1..2 {
+                let r = try ask("GET", "{self.url}/entities/0/{tx + dx}/{tz + dz}", [])
+                out.push_str("{tx + dx},{tz + dz}: {r.status} {r.header("ETag") ?? ""} {hex(sha256(r.body))}\n")
+            }
+        }
+        return out
+    }
+
+    // The list of the tile a place is in, unpacked.
+    fn list(self, x: f64, z: f64) -> String ! Error {
+        let r = try ask("GET", "{self.url}/entities/0/{i32.saturate(x.floor()) >> 6}/{i32.saturate(z.floor()) >> 6}", [])
+        if r.body.len() > 2 and r.body[0] == 0x1F { return String.from_utf8(try decompress(r.body, Format.Gzip, 1 << 24)) ?? String() }
+        return text(r)
+    }
+}
+
+fn saves(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up", g.up())
+    try g.bot("join Eve")
+    c.is("Eve joins", g.until("bots.log", "Eve is in", 10000))
+    let where = log_of(path.join(g.folder, "bots.log")).split("Eve is in at ")[1].lines()[0].split(" ")
+    let (bx, bz) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
+    let (x, z) = (f64(bx) + 0.5, f64(bz) + 0.5)
+    for line in [String("gamerule spawn_mobs false"), "gamerule spawn_monsters false", "vanish Eve", "fill {bx - 16} 149 {bz - 16} {bx + 16} 149 {bz + 16} minecraft:stone", "tp Eve {x} 150 {z}"] { try g.console(line) }
+    // All that's there already has been taken by now, and these are born later. Whoever comes to see them takes them in.
+    let v = Pasture { s: try g.listen(), url: g.url(), at: Map(), mobs: [], players: [] }
+    // The floor is seen by all, and so is what's under it by now, so it's saved before anything else.
+    try g.console("save-all flush")
+    wait(3000)
+    _ = try v.lists(x, z)
+    wait(700)
+    let first = try v.lists(x, z)
+    try g.console("summon minecraft:cow {x + 4.0} 150 {z} \{NoAI:1b,Tags:[\"a\"]\}")
+    try g.console("save-all flush")
+    wait(3000)
+    _ = try v.lists(x, z)
+    wait(700)
+    c.is("an animal that's born where somebody hidden is changes no list", (try v.lists(x, z)) == first, try v.list(x + 4.0, z))
+    c.is("  and isn't in one", not (try v.list(x + 4.0, z)).contains("\"at\":[{x + 4.0},150,{z}]"))
+    // Ann comes, and the game saves while she's shown.
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    try g.console("tp Ann {x} 150 {z}")
+    wait(3000)
+    try g.console("save-all flush")
+    wait(3000)
+    let place = "\"at\":[{x + 4.0},150,{z}]"
+    // The first to ask after a save may get what was made before it.
+    _ = try v.lists(x, z)
+    wait(700)
+    c.is("near somebody who's shown it is", (try v.list(x + 4.0, z)).contains(place), try v.list(x + 4.0, z))
+    try g.bot("leave Ann")
+    wait(1500)
+
+    // Eve is alone with it.
+    let before = try v.lists(x, z)
+    for step in 1..6 {
+        try g.console("tp @e[tag=a] {x + 4.0 - f64(step)} 150 {z + f64(step)}")
+        if step == 2 { try g.console("summon minecraft:pig {x - 5.0} 150 {z} \{NoAI:1b\}") }
+        if step == 4 { try g.console("kill @e[type=minecraft:pig]") }
+        try g.console("save-all flush")
+        wait(2500)
+        // Twice, as the first to ask after a save may get what was made before it.
+        _ = try v.lists(x, z)
+        wait(400)
+        c.is("save {step} while Eve is hidden there changes no list, to the byte", (try v.lists(x, z)) == before)
+    }
+    let (pid, _) = g.run_json()
+    try attach(u32.wrap(pid))!.kill()
+    c.is("the map's server is started again", another(g, pid) and g.up())
+    var same = false
+    for _ in 0..40 {
+        same = (try v.lists(x, z)) == before
+        if same { break }
+        wait(250)
+    }
+    c.is("  and shows the same", same)
+    try g.bot("leave Eve")
+    wait(1500)
+    c.is("nor does it when she leaves", (try v.lists(x, z)) == before)
+    g.end(c)
+}
+
+// Whether a list has a mob of this kind on the floor in the sky, and not on the ground.
+fn has_up_here(told: String, kind: str) -> bool {
+    let ok(all) = parse(told) else return true
+    for i in 0..all.len() {
+        let one = all.at(i) ?? Json.Null
+        if (one.get("type") ?? Json.Null).as_str() == some(String(kind)) and ((one.pointer("/at/1") ?? Json.Null).as_f64() ?? 999.0) > 140.0 { return true }
+    }
+    return false
+}
+
+fn mobs(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a)
+    c.is("the map comes up", g.up())
+    for name in ["Ann", "Eve"] {
+        try g.bot("join {name}")
+        c.is("{name} joins", g.until("bots.log", "{name} is in", 10000))
+    }
+    try g.console("gamerule spawn_mobs false")
+    try g.console("gamerule spawn_monsters false")
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (bx, bz) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
+    let (x, z) = (f64(bx) + 0.5, f64(bz) + 0.5)
+    // Eve is so far off that nobody at the one place sees the other, on a floor of her own.
+    let far = x + 160.0
+    try g.console("kill @e[type=!player]")
+    for at in [bx, bx + 160] { try g.console("fill {at - 16} 149 {bz - 16} {at + 16} 149 {bz + 16} minecraft:stone") }
+    try g.console("tp Ann {x} 150 {z}")
+    try g.console("tp Eve {far} 150 {z}")
+    try g.console("effect give Eve minecraft:invisibility infinite 0 true")
+    wait(1500)
+    try g.console("fill {bx + 144} 149 {bz - 16} {bx + 176} 149 {bz + 16} minecraft:stone")
+    // They only go where they're put, so that each step is known.
+    try g.console("summon minecraft:cow {x + 4.0} 150 {z} \{NoAI:1b,Tags:[\"a\"]\}")
+    try g.console("summon minecraft:pig {x - 4.0} 150 {z} \{NoAI:1b,Tags:[\"b\"]\}")
+    try g.console("summon minecraft:sheep {far + 4.0} 150 {z} \{NoAI:1b,Tags:[\"c\"]\}")
+    // A solid heap of stone, four blocks high, that's saved.
+    let heap = "fill {bx + 8} 151 {bz - 12} {bx + 12} 153 {bz - 8} minecraft"
+    try g.console("fill {bx + 8} 150 {bz - 12} {bx + 12} 153 {bz - 8} minecraft:stone")
+    try g.console("save-all flush")
+    wait(2500)
+    // From here on nothing is saved, and whatever changes on the map comes from the plugin.
+    try g.console("save-off")
+    var v = try Pasture.on(g, x + 80.0, z)
+    c.is("a cow near someone who's shown is live", v.until(x + 4.0, z, 6000))
+    var is_told = false
+    for (_, at) in v.at { if at[0] > i64.round(far * 100.0) - 4000 { is_told = true } }
+    c.is("the sheep near Eve isn't, who's invisible", not is_told)
+    v.forget()
+    for step in 1..6 {
+        try g.console("tp @e[tag=a] {x + 4.0 + f64(step)} 150 {z}")
+        c.is("  it goes a block on", v.until(x + 4.0 + f64(step), z, 1500))
+    }
+    c.is("nothing the game calls it by is told", not v.mobs.any(|t| t.contains("uuid") or t.contains("UUID") or t.contains("Tags")))
+
+    // Blows, and who gets them.
+    v.forget()
+    try g.console("damage @e[tag=a,limit=1] 2 minecraft:generic")
+    c.is("a cow that's hurt says so", v.says("\"hurt\":[", 2000))
+    v.forget()
+    try g.console("damage Ann 2 minecraft:generic")
+    c.is("so does Ann", v.says("\"hurt\":1", 2000), v.players.join(" | "))
+    try g.bot("punch Ann")
+    c.is("and she swings an arm", v.says("\"swing\":1", 2000), v.players.join(" | "))
+    try g.console("item replace entity Ann weapon.mainhand with minecraft:diamond_sword")
+    c.is("with a sword in her hand", v.says("\"mainhand\":", 3000) and v.says("diamond_sword", 100))
+    try g.console("item replace entity Ann armor.head with minecraft:golden_helmet")
+    c.is("and a helmet on", v.says("golden_helmet", 4000))
+
+    // Where the save has stone all round it's open by now, and as light as anywhere.
+    try g.console("{heap}:air")
+    wait(700)
+    v.forget()
+    try g.console("tp Ann {x + 10.0} 151 {z - 10.0}")
+    try g.console("summon minecraft:chicken {x + 11.0} 151 {z - 10.0} \{NoAI:1b,Tags:[\"d\"]\}")
+    c.is("where a heap of stone was, Ann isn't black", v.shows("Ann", x + 10.0, "\"light\":240", 3000), v.players.join(" | "))
+    c.is("  nor is a chicken", v.says("\"type\":\"minecraft:chicken\"", 4000) and v.mobs.any(|t| t.split("minecraft:chicken").len() > 1 and t.split("minecraft:chicken")[1].split("\}")[0].contains("\"light\":240")), v.mobs.join(" | "))
+    try g.console("kill @e[tag=d]")
+    // Its own going isn't to be taken for the pig's.
+    c.is("  which is gone once it has died", v.until(x + 11.0, z - 10.0, 4000, false))
+    try g.console("tp Ann {x} 150 {z}")
+    wait(1200)
+
+    // A house with no way in, some steps off.
+    try g.console("fill {bx - 12} 150 {bz + 6} {bx - 8} 153 {bz + 10} minecraft:stone hollow")
+    wait(700)
+    v.forget()
+    try g.console("tp @e[tag=b] {x - 10.0} 151 {z + 8.0}")
+    c.is("a pig in a closed house is gone", v.until(x - 4.0, z, 3000, false) and v.says("\"gone\":[", 3000))
+    // The world has pigs of its own, far below on the ground, and those may be in a list from before they were killed.
+    let there = try v.list(x - 10.0, z + 8.0)
+    c.is("  and isn't in the lists either", not has_up_here(there, "minecraft:pig"), there)
+    v.forget()
+    for k in 0..4 {
+        try g.console("tp @e[tag=b] {x - 10.0 - 0.3 * f64(k % 2):.1} 151 {z + 8.0}")
+        wait(300)
+    }
+    v.catch_up()
+    c.is("  and nothing is said while it walks about in there", v.mobs.is_empty(), v.mobs.join(" | "))
+
+    // Ann hides, and the cow stops.
+    try g.bot("sneak Ann on")
+    c.is("the cow stops when Ann hides", v.says("\"still\":[", 2000))
+    wait(300)
+    v.forget()
+    let before = try v.lists(x, z)
+    c.is("  where it was seen last", (try v.list(x + 9.0, z)).contains("\"at\":[{x + 9.0},150,{z}]"), try v.list(x + 9.0, z))
+    for step in 1..6 {
+        try g.console("tp @e[tag=a] {x + 9.0} 150 {z + f64(step)}")
+        wait(300)
+    }
+    try g.console("damage @e[tag=a,limit=1] 1 minecraft:generic")
+    try g.bot("punch Ann")
+    wait(700)
+    v.catch_up()
+    c.is("  and nothing is said of it after that, nor of her", v.mobs.is_empty() and v.players.is_empty(), "{v.mobs.join(" | ")} {v.players.join(" | ")}")
+    c.is("  nor do the lists change", (try v.lists(x, z)) == before)
+    let late = try Pasture.on(g, x, z)
+    var newcomer = late
+    wait(700)
+    newcomer.catch_up()
+    c.is("  and whoever comes now is told of none", newcomer.mobs.is_empty())
+
+    // Eve among her sheep, and then nobody there. She's hidden all along, and Ann too.
+    v.forget()
+    let with_her = try v.lists(far, z)
+    var words: List<String> = []
+    for step in 0..8 {
+        try g.console("tp @e[tag=c] {far + 4.0} 150 {z + f64(step % 3)}")
+        try g.bot("punch Eve")
+        wait(250)
+    }
+    v.catch_up()
+    words.extend(v.mobs)
+    words.extend(v.players)
+    c.is("the answers don't change while someone hidden is among animals", (try v.lists(far, z)) == with_her)
+    try g.bot("leave Eve")
+    wait(1500)
+    v.catch_up()
+    words.extend(v.mobs)
+    words.extend(v.players)
+    c.is("  nor once nobody's there, to the byte", (try v.lists(far, z)) == with_her)
+    c.is("  and there wasn't a word", words.is_empty(), words.join(" | "))
+
+    // And back.
+    v.forget()
+    try g.bot("sneak Ann off")
+    c.is("once Ann is back, the cow is where it is by now", v.until(x + 9.0, z + 5.0, 5000))
+    try g.console("kill @e[tag=a]")
+    c.is("a cow that dies falls over", v.says("\"dying\":[", 2000))
+    c.is("  and is gone a second later", v.until(x + 9.0, z + 5.0, 3000, false))
+    g.end(c)
 }
 
 impl Game {
@@ -1012,8 +1364,10 @@ fn asleep(a: List<String>) ! Error {
 
     // The minute the first was put has to be over before there's a moment between the two.
     wait(61000)
+    // It may have paused before Ann came, and that's not the one that's waited for.
+    let naps = log_of(path.join(g.folder, "run.log")).split("pausing").len()
     try g.bot("leave Ann")
-    c.is("the server pauses", g.until("run.log", "pausing", 30000))
+    c.is("the server pauses", g.until("run.log", "pausing", 30000, naps))
     wait(1000)
     let slept = unsafe { Timestamp.now() }.unix_ms
     try g.console("fill {x} {y + 1} {z} {x + 24} {y + 1} {z + 9} minecraft:gold_block")
@@ -1033,7 +1387,7 @@ fn asleep(a: List<String>) ! Error {
     // The next time it's stopped before anybody comes, and the time after that it's killed. Nobody tells of what was changed then.
     for (k, how) in ["stopped", "killed"].enumerate() {
         if k == 0 { try g.bot("leave Ann") }
-        c.is("it pauses again before it's {how}", g.until("run.log", "pausing", 40000, 2 + k))
+        c.is("it pauses again before it's {how}", g.until("run.log", "pausing", 40000, naps + 1 + k))
         wait(1000)
         try g.console("fill {x + 128} {y + 1 + i32.wrap(k)} {z} {x + 137} {y + 1 + i32.wrap(k)} {z + 9} minecraft:gold_block")
         try g.console("save-all flush")
@@ -1054,6 +1408,89 @@ fn asleep(a: List<String>) ! Error {
         wait(2000)
         c.is("there it's as it is now at every time before", (try layers_at(g, tx + 2, tz, some(from), y, y + 3)) == try layers_at(g, tx + 2, tz, none, y, y + 3))
         c.is("where it was told of all along it's as it was", (try layers_at(g, tx, tz, some(from), y, y + 3)) == before and (try layers_at(g, tx, tz, some(slept), y, y + 3)) == between)
+    }
+    g.end(c, has_crashed: true)
+}
+
+// Six new blocks a tick are dug two blocks under the grass, where nobody sees them, for a second and up to the very moment that
+// the server stops, restarts hot, is killed, or loads the plugin again. Over another tile there's as much to see and nobody digs.
+fn under(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    // It never pauses, and nobody's thrown out for losing the ground under their feet.
+    var g = try Game.start(a, [("pause-when-empty-seconds", "0"), ("allow-flight", "true")], begun: true)
+    c.is("the map comes up", g.up())
+    c.is("there's a history", waits_for(|| history_of(g).0 > 0, 20000))
+    try g.bot("join Ann")
+    c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (px, py, pz) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[1])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
+    let (tx, tz, high) = (px >> 6, pz >> 6, py + 60)
+    let (x, z) = (tx * 64 + 16, tz * 64 + 16)
+    try g.console("forceload add {x} {z} {x + 175} {z + 31}")
+    wait(8000)
+    // A field of grass over earth in both, with its top in the middle of a section, so that what's under it is in the same one.
+    let top = (py >> 4) * 16 + 8
+    for at in [x, x + 128] {
+        try g.console("fill {at} {top + 1} {z} {at + 31} {top + 30} {z + 31} minecraft:air")
+        try g.console("fill {at} {top - 7} {z} {at + 31} {top - 1} {z + 31} minecraft:stone")
+        try g.console("fill {at} {top} {z} {at + 31} {top} {z + 31} minecraft:grass_block")
+    }
+    wait(2000)
+    try g.console("save-all flush")
+    c.is("the map has read the world there", is_read(g, x, z) and is_read(g, x + 128, z))
+    wait(62000)
+    let calm = unsafe { Timestamp.now() }.unix_ms - 60000
+    for at in [x, x + 128] { try g.console("fill {at} {high} {z} {at + 19} {high} {z + 9} minecraft:bricks") }
+    wait(2000)
+    try g.console("save-all flush")
+    wait(20000)
+    // Whoever asks first for something that has changed gets what was there before.
+    for t in [tx, tx + 2] { _ = try layers_at(g, t, tz, none, high, high) }
+    wait(1500)
+    let (dug, other) = ((try layers_at(g, tx, tz, some(calm), high, high)), (try layers_at(g, tx + 2, tz, some(calm), high, high)))
+    c.is("the server is awake", not log_of(path.join(g.folder, "run.log")).contains("pausing"))
+    c.is("before the bricks there were none", dug.is_empty() and other.is_empty() and not (try layers_at(g, tx, tz, none, high, high)).is_empty())
+    // While somebody digs there and the game saves it again and again, nothing of that may show either.
+    var flickers: [i32; 2] = [0; 2]
+    for n in 0..240 {
+        try g.console("setblock {x + 1 + n % 30} {top - 5} {z + 1 + n / 30} minecraft:air")
+        if n % 40 == 20 { try g.console("save-all") }
+        let at = calm - i64(n % 20) * 60000
+        for (i, t) in [(tx, tz), (tx + 2, tz)].enumerate() { if not (try layers_at(g, t.0, t.1, some(at), high, high)).is_empty() { flickers[i] += 1 } }
+    }
+    c.is("while somebody digs under the grass the past stays what it is", flickers[0] == 0 and flickers[1] == 0, "{flickers[0]} of 240 answers were as it is now where they dug, and {flickers[1]} where nobody did")
+    wait(12000)
+    for (k, how) in ["loaded again", "restarted hot", "stopped", "killed"].enumerate() {
+        let ready = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+        // In lines that are handed over over the time of a second, a few for each tick.
+        for n in 0..20 {
+            let (bx, bz) = (x + 1 + n % 5 * 6, z + 1 + i32.wrap(k) * 7 + n / 5 * 2)
+            try g.console("fill {bx} {top - 3} {bz} {bx + 5} {top - 3} {bz} minecraft:air")
+            wait(50)
+        }
+        if k == 0 { try g.console("plugin reload sunstone") } else if k == 1 {
+            try g.console("restart")
+            c.is("the server is there again once it's {how}", g.until("run.log", "Done (", 60000, ready) and g.up(60000))
+        } else {
+            if k == 2 { try g.console("stop") } else {
+                try g.console("save-all flush")
+                wait(60)
+                g.server.kill_tree()
+            }
+            _ = g.server.wait()
+            g.server = try Game.run(a, g.folder)
+            c.is("the server starts again once it's {how}", g.until("run.log", "Done (", 60000, ready) and g.up(60000))
+        }
+        wait(3000)
+        try g.console("save-all flush")
+        wait(27000)
+        // Whoever asks first may get what was there before.
+        for t in [tx, tx + 2] { _ = try layers_at(g, t, tz, none, high, high) }
+        wait(1500)
+        let told = missing(g)
+        c.is("{how}: the bricks are there today over both", not (try layers_at(g, tx, tz, none, high, high)).is_empty() and not (try layers_at(g, tx + 2, tz, none, high, high)).is_empty())
+        c.is("{how}: where nobody dug the past is as it was", (try layers_at(g, tx + 2, tz, some(calm), high, high)) == other)
+        c.is("{how}: where somebody dug under the grass it is too", (try layers_at(g, tx, tz, some(calm), high, high)) == dug, told.join(" | "))
     }
     g.end(c, has_crashed: true)
 }
@@ -1161,10 +1598,19 @@ fn history(a: List<String>) ! Error {
         wait(3000)
         c.is("{what}: the map is there", g.up())
         try g.console("save-all flush")
-        // Until all that was saved has been held against what was told.
-        wait(25000)
-        let after = "{try layers_at(g, tx, tz, some(from), y, y + 2)} and {try layers_at(g, tx, tz, some(from), y + 5, y + 16)}"
+        // Until all that was saved has been held against what was told. What never came is worked out fifteen seconds after a save,
+        // and that begins anew if the game saves the chunk again meanwhile, as it does by itself now and then.
+        wait(15000)
+        var after = String()
+        var took: i32 = 15
+        while took < 60 {
+            after = "{try layers_at(g, tx, tz, some(from), y, y + 2)} and {try layers_at(g, tx, tz, some(from), y + 5, y + 16)}"
+            if after == boards { break }
+            wait(1000)
+            took += 1
+        }
         c.is("{what}: the past is what it was", after == boards, "{after}, not {boards}")
+        println("        after {took} s")
     }
     let told = log_of(path.join(folder, "log.txt")).lines().filter(|l| l.contains("wasn't told of"))
     c.is("nothing of it was given up", told.is_empty(), told.join(" | "))

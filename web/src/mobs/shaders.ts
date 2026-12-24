@@ -23,7 +23,7 @@ layout(location = 2) in vec4 aUv;      // u, v, the part, and the layer of the b
 layout(location = 3) in vec4 iAt;      // where it stands, from the camera, and the way it faces
 layout(location = 4) in vec4 iSpot;    // where its texture is on the sheet
 layout(location = 5) in vec4 iLook;    // its first matrix, its sky and lamp light, and 1 if it shines or 0.5 if it has no shade
-layout(location = 6) in vec4 iTint;
+layout(location = 6) in vec4 iTint;    // its colour, and 1 if it has just been hurt
 uniform mat4 uView;
 uniform sampler2D uBones;
 centroid out vec2 vUv;
@@ -31,7 +31,7 @@ out vec3 vAt;
 out vec3 vNormal;
 flat out float vLayer;
 flat out vec3 vLook;
-flat out vec3 vTint;
+flat out vec4 vTint;
 void main() {
   int first = int(iLook.x + 0.5) + int(aUv.z + 0.5) * 3;
   int wide = textureSize(uBones, 0).x;
@@ -50,7 +50,7 @@ void main() {
   vUv = aUv.w < 0.0 ? iSpot.xy + aUv.xy * iSpot.zw : aUv.xy;
   vLayer = aUv.w;
   vLook = vec3(iLook.y / 15.0, iLook.z / 15.0, iLook.w);
-  vTint = iTint.rgb;
+  vTint = iTint;
   gl_Position = uView * vec4(vAt, 1.0);
 }`;
 
@@ -71,7 +71,7 @@ in vec3 vAt;
 in vec3 vNormal;
 flat in float vLayer;
 flat in vec3 vLook;
-flat in vec3 vTint;
+flat in vec4 vTint;
 uniform float uLeast;     // how solid a pixel must be to be drawn
 out vec4 oColor;
 ${LIGHT}
@@ -81,7 +81,8 @@ void main() {
   vec4 t = texel();
   if (t.a < uLeast) discard;
   litAt = vAt;
-  vec3 color = t.rgb * vTint;
+  // As red as the game has them.
+  vec3 color = mix(t.rgb * vTint.rgb, vec3(1.0, 0.0, 0.0), vTint.a * 0.3);
   if (vLook.z < 0.75) {
     vec3 normal = normalize(vNormal + vec3(0.0, 1e-5, 0.0));
     if (dot(normal, vAt) > 0.0) normal = -normal;

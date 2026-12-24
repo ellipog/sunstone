@@ -23,6 +23,8 @@ export interface Piece {
   on?: { piece: number; part: string };
   /** Whether it's lit the same from every side, as text is. */
   flat?: boolean;
+  /** Whether it's something that's held or worn, which doesn't go red with whoever is hurt. */
+  gear?: boolean;
 }
 
 /** A sheet of text that stands in the world. */
@@ -319,6 +321,7 @@ export function dress(mob: Mob, shapes: Shapes, sheet: Sheet, things: Things, ki
       let place = chain(FLIP, grow(0.9375), FEET);
       const lying = (then: Mat4) => chain(turnY(180), then, grow(-1, -1, 1), grow(0.9375), FEET);
       switch (look.pose) {
+        case "sitting": out.as = "ride"; break;
         case "crouching": out.as = "crouch"; place = chain(move(0, -0.125, 0), place); break;
         case "sleeping": place = chain(turnY(2 * mob.turn), turnZ(90), turnY(270), grow(-1, -1, 1), grow(0.9375), FEET); break;
         case "swimming": out.as = "swim"; place = lying(chain(turnX(-90), move(0, -1, 0.3))); break;
@@ -405,7 +408,9 @@ export function dress(mob: Mob, shapes: Shapes, sheet: Sheet, things: Things, ki
   if (look.chest && !out.as) out.as = "chest";
   if (look.rides && !out.as) out.as = "ride";
 
+  const bare = pieces.length;
   if (look.wears) gear(mob, look, out, shapes, kinds, show, wear);
+  for (const p of pieces.slice(bare)) p.gear = true;
   // Only its gear is seen of one that's invisible.
   if (look.invisible && kind === "armor_stand") for (const p of pieces) if (p.layer?.startsWith("minecraft:armor_stand") && p.layer.endsWith("#main")) p.tint = [-1, 0, 0];
   if (waiting) return undefined;
@@ -533,8 +538,11 @@ function gear(
     const grip = young ? move(0, 1 / 16, -4.5 / 16) : move((isLeft ? -1 : 1) / 16, 2 / 16, -10 / 16);
     const hand = chain(turnX(-90), turnY(180), grip);
     show(item, `thirdperson_${isLeft ? "left" : "right"}hand`, hand, { piece: 0, part: arm });
+    const person = kind === "player" || kind === "mannequin";
+    // The game's own way to hold something, `hold`, was read from its code for the right arm alone. The left one does the same.
+    if (person && isLeft) out.moved = [...(out.moved ?? []), [arm, 3, -Math.PI / 10]];
     if (out.as) continue;
     if (id === "crossbow" && (item.charged || kind === "pillager")) out.as = "crossbow";
-    else if (kind === "player" || kind === "mannequin") out.as = "hold";
+    else if (person && !isLeft) out.as = "hold";
   }
 }

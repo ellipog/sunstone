@@ -1,0 +1,242 @@
+/// The files with what's known of each tile's past, and what's made of them once a chunk has been saved since. From the
+/// project's folder:
+///
+///     calx test tests/history/sieves.calx --release
+module tests.history.sieves
+
+import std.fs.{metadata, read, remove_dir_all, temp_dir, write}
+import std.zlib.{Format, decompress}
+import server.chunk.{Chunk}
+import server.dimensions.{Dimension}
+import server.ledger.{tile_key}
+import server.orders.{Errand, Fetched, Filed, Sieve, Sifted, Trail, Want}
+import server.past.{Kin, Moment}
+import server.rewind.{Rewinder}
+import server.sieves.{Known, Sieves, read_sieve}
+import server.states.{States}
+import tests.ground.{GROUND, SKY, sent, table}
+import tests.history.story.{START, Story}
+
+const WORLD: str = "minecraft:overworld"
+
+fn sieve(n: u8, size: usize) -> Shared<Sieve> {
+    var tiles: List<Sifted> = []
+    for i in 0..9 { tiles.push(Sifted { dx: i % 3 - 1, dz: i / 3 - 1, count: usize.wrap(i) + 1, first: 7 + u32(n), packed: [n; size], places: 2, hides: [n, u8.wrap(i)] }) }
+    return Shared(Sieve { mark: u64(n) + 100, tiles: tiles })
+}
+
+fn known(x: i32, z: i32, n: u8) -> Known {
+    return Known { x: x, z: z, since: 1000 + u32(n), upto: 2000 + u32(n), what: sieve(n, 10).value.what(), work: 9000 + u32(n) }
+}
+
+fn all_of(x: i32, z: i32) -> bool { return x == x and z == z }
+
+fn sizes(f: Filed) -> u64 { return metadata(f.file)!.size }
+
+@test
+fn what_is_put_there_is_found_again() {
+    let states = table()
+    let folder = temp_dir()!
+    var s = Sieves.new(folder, [String(WORLD)], states)
+    s.put(0, 0, -1, [(known(3, -2, 1), some(sieve(1, 10))), (known(4, -8, 2), some(sieve(2, 5000))), (Known { x: 0, z: -1, since: 0, upto: 9, what: 5, work: 15000 }, none)])!
+    s.put(0, 0, -1, [(known(3, -2, 3), some(sieve(3, 20)))])!
+    for from_new in [false, true] {
+        if from_new { s = Sieves.new(folder, [String(WORLD)], states) }
+        var got = s.read(0, 0, -1, all_of)
+        got.sort_by_key(|k| k.x)
+        assert(got == [Known { x: 0, z: -1, since: 0, upto: 9, what: 5, work: 15000 }, known(3, -2, 3), known(4, -8, 2)], "{got.len()} of them")
+        assert(read_sieve(s.find(0, 3, -2)!)! == sieve(3, 20).value and read_sieve(s.find(0, 4, -8)!)! == sieve(2, 5000).value)
+        assert(s.find(0, 0, -1) == none and s.find(0, 1, -1) == none and s.find(0, 11, -2) == none)
+    }
+    // Only what's asked for is taken in, and another table of states or another dimension has none of it.
+    var few = Sieves.new(folder, [String(WORLD)], states)
+    assert(few.read(0, 0, -1, |x, _| x == 4).len() == 1 and few.find(0, 3, -2) == none)
+    remove_dir_all(folder)!
+}
+
+@test
+fn the_same_changes_are_written_once() {
+    let states = table()
+    let folder = temp_dir()!
+    var s = Sieves.new(folder, [String(WORLD)], states)
+    s.put(0, 0, 0, [(known(1, 1, 1), some(sieve(1, 100000)))])!
+    let first = s.find(0, 1, 1)!
+    let before = sizes(first)
+    // Sifted again by newer chunks, which have another mark.
+    var newer = sieve(1, 100000).value.copy()
+    newer.mark = 77
+    s.put(0, 0, 0, [(known(1, 1, 1), some(Shared(newer.copy())))])!
+    let then = s.find(0, 1, 1)!
+    assert(sizes(then) < before + 100 and then.mark == 77 and first.mark == 101, "{before} and {sizes(then)}")
+    assert(read_sieve(then)! == newer)
+    remove_dir_all(folder)!
+}
+
+@test
+fn a_file_does_not_grow_for_ever() {
+    let states = table()
+    let folder = temp_dir()!
+    var s = Sieves.new(folder, [String(WORLD)], states)
+    s.put(0, 0, 0, [(known(7, 7, 200), some(sieve(200, 3000)))])!
+    let old = s.find(0, 7, 7)!
+    for k in 0u8..100 { s.put(0, 0, 0, [(known(1, 1, k), some(sieve(k, 20000)))])! }
+    let now = s.find(0, 1, 1)!
+    assert(sizes(now) < 1200000, "{sizes(now)} bytes for 200000 that are of any use")
+    assert(read_sieve(now)! == sieve(99, 20000).value and read_sieve(s.find(0, 7, 7)!)! == sieve(200, 3000).value)
+    // Who still has the old place finds nothing there, and not something else.
+    assert(read_sieve(old) == none or read_sieve(old)! == sieve(200, 3000).value)
+    remove_dir_all(folder)!
+}
+
+@test
+fn a_file_that_is_not_whole() {
+    let states = table()
+    let folder = temp_dir()!
+    var s = Sieves.new(folder, [String(WORLD)], states)
+    s.put(0, 0, 0, [(known(1, 1, 1), some(sieve(1, 1000)))])!
+    s.put(0, 0, 0, [(known(2, 2, 2), some(sieve(2, 1000)))])!
+    let f = s.find(0, 2, 2)!
+    let whole = read(f.file)!
+    // Cut off anywhere, it has what's whole of it, and takes more.
+    for cut in [0usize, 5, 16, 50, 90, 500, 9100, whole.len() - 1] {
+        write(f.file, whole[..cut.min(whole.len())].copy())!
+        var t = Sieves.new(folder, [String(WORLD)], states)
+        for k in t.read(0, 0, 0, all_of) { assert(k == known(1, 1, 1), "cut at {cut}") }
+        t.put(0, 0, 0, [(known(3, 3, 3), some(sieve(3, 1000)))])!
+        var u = Sieves.new(folder, [String(WORLD)], states)
+        assert(u.read(0, 0, 0, all_of).contains(known(3, 3, 3)) and read_sieve(u.find(0, 3, 3)!)! == sieve(3, 1000).value, "cut at {cut}")
+        for k in u.read(0, 0, 0, all_of) { assert(read_sieve(u.find(0, k.x, k.z)!) != none) }
+    }
+    // A byte that's another in the changes themselves is seen as they're read.
+    var bad = whole.copy()
+    bad[whole.len() - 1] ^= 1
+    write(f.file, bad)!
+    var v = Sieves.new(folder, [String(WORLD)], states)
+    _ = v.read(0, 0, 0, all_of)
+    assert(read_sieve(v.find(0, 2, 2)!) == none and read_sieve(v.find(0, 1, 1)!) != none)
+    remove_dir_all(folder)!
+}
+
+// What's made of a tile by changes that were sifted before a chunk was saved, and by those that came since.
+
+fn errand(s: Story, world: String, want: own Want, sifted: Shared<Sieve>?, from: usize, states: States) -> Errand {
+    var chunks: List<Shared<Chunk>?> = []
+    for _ in 0..36 { chunks.push(none) }
+    // Of the story's changes, those from `from` on.
+    var part = s.copy()
+    part.changes = s.changes[from..].copy()
+    part.finds = false
+    var trails: List<Trail> = []
+    for n in part.near(states, 0, 0) { trails.push(Trail { key: tile_key(0, n.dx, n.dz), recent: n.all.value.copy() }) }
+    let d = Shared(Dimension { id: WORLD, name: "Overworld", folder: "{world}/region", shape: SKY })
+    return Errand { id: 1, want: want, dimension: d, x: 0, z: 0, chunks: chunks, sifted: sifted.copy(), trails: trails, books: [], parts: [] }
+}
+
+// Sifts a story's changes by the world as it was after some of them, and has every minute be made of that and the rest, by the
+// world as it's now. That has to be what's made of all of them.
+// It may show a place as it was when that was done for the few seconds until it's done again. Then only what must never show is
+// looked for: `hidden`.
+fn sifted_early(s: Story, count: usize, what: str, hidden: str = "") {
+    let states = Shared(table())
+    let at = |minute: u32| Moment { minute: minute, from: START, cut: false, started: 0, losses: [] }
+    let (old, new) = (s.world_at(s.changes[count].1).world(), s.world_at(u32.MAX).world())
+    var early = s.copy()
+    early.changes = s.changes[..count].copy()
+    var maker = Rewinder.new(states, Shared(Kin.new(states.value)))
+    let age: Fetched = maker.make(errand(early, old, Want.Age(at(u32.MAX - 1)), none, 0, states.value))
+    let whole: Fetched = maker.make(errand(s, new, Want.Age(at(u32.MAX - 1)), none, 0, states.value))
+    for m in s.minutes() {
+        let made = maker.make(errand(s, new, Want.Tile(at(m)), age.sifted, count, states.value))
+        let right = maker.make(errand(s, new, Want.Tile(at(m)), whole.sifted, s.changes.len(), states.value))
+        if hidden.is_empty() { assert(made.same == right.same and made.body == right.body, "{what}: at minute {m - START} it's another than it should be") } else {
+            for f in [made, right] { if not f.same { assert(not sent(decompress(f.body, Format.Gzip, 1 << 24)!, states.value).has(hidden), "{what}: at minute {m - START} there's {hidden}") } }
+        }
+    }
+    remove_dir_all(old)!
+    remove_dir_all(new)!
+}
+
+@test
+fn a_wall_torn_down_since() {
+    // A shed with a chest in it that was only taken away as the door was opened for good. Then a wall goes as well. Before the
+    // door, nobody saw the chest, and that the wall was there then has to be known.
+    var s = Story.new()
+    s.had_all((20, 26), (64, 68), (20, 26), "stone_bricks")
+    s.had_all((21, 25), (64, 67), (21, 25), "air")
+    s.had(23, 64, 23, "chest")
+    s.wait(30)
+    s.put(23, 64, 23, "crafting_table")
+    s.wait(5)
+    s.fill((23, 23), (64, 65), (20, 20), "air")
+    s.wait(30)
+    let count = s.changes.len()
+    s.fill((20, 20), (64, 67), (21, 25), "air")
+    s.wait(30)
+    sifted_early(s, count, "a wall torn down since")
+}
+
+@test
+fn a_house_that_goes_on_growing() {
+    var s = Story.new()
+    s.wait(10)
+    s.fill((20, 26), (64, 66), (20, 26), "oak_planks")
+    s.wait(10)
+    s.fill((21, 25), (64, 66), (21, 25), "air")
+    s.put(22, 67, 22, "torch")
+    s.wait(10)
+    let count = s.changes.len()
+    s.put(22, 67, 22, "air")
+    s.fill((20, 26), (67, 67), (20, 26), "bricks")
+    s.wait(10)
+    s.put(23, GROUND, 40, "air")
+    s.fill((23, 23), (64, 65), (20, 20), "air")
+    s.put(24, 68, 24, "lantern")
+    s.wait(10)
+    s.put(24, 68, 24, "air")
+    s.wait(10)
+    sifted_early(s, count, "a house that goes on growing")
+}
+
+@test
+fn a_lid_closed_since() {
+    var s = Story.new()
+    s.wait(10)
+    s.fill((22, 26), (58, 62), (22, 26), "air")
+    s.put(24, GROUND, 24, "air")
+    s.put(23, 58, 23, "diamond_block")
+    s.wait(10)
+    let count = s.changes.len()
+    s.put(23, 58, 23, "gold_block")
+    s.wait(5)
+    s.put(24, GROUND, 24, "grass_block")
+    s.put(24, 64, 24, "chest")
+    s.wait(20)
+    sifted_early(s, count, "a lid closed since")
+}
+
+@test
+fn a_bale_that_hid_something_and_what_came_since() {
+    // A bale before a hole in a wall that was a fence for a while, or a fence that was a bale, and then it's gone. While the
+    // bale stood there nobody saw what was in the hole. That the place has hidden more has to be known after the second look too.
+    for is_fence in [false, true] {
+        var s = Story.new()
+        let (first, second) = if is_fence { ("oak_fence", "hay_block") } else { ("hay_block", "oak_fence") }
+        s.had_all((20, 28), (64, 68), (25, 30), "stone_bricks")
+        s.had(24, 64, 25, "gold_block")
+        s.had(24, 64, 24, first)
+        s.wait(10)
+        s.put(24, 64, 24, second)
+        s.wait(5)
+        s.put(24, 64, 25, "diamond_block")
+        s.wait(5)
+        s.put(24, 64, 25, "gold_block")
+        s.wait(5)
+        s.put(24, 64, 24, first)
+        s.wait(10)
+        let count = s.changes.len()
+        s.put(24, 64, 24, "air")
+        s.put(10, 64, 10, "bricks")
+        s.wait(10)
+        sifted_early(s, count, if is_fence { "a fence that was a bale" } else { "a bale that was a fence" }, "diamond_block")
+    }
+}

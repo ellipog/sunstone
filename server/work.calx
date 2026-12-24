@@ -11,7 +11,7 @@ import std.zlib.{Format, compress}
 import server.chunk.{Chunk}
 import server.dimensions.{Dimension}
 import server.levels.{COARSEST, join, summaries}
-import server.mobs.{mobs_in}
+import server.mobs.{entities_beside, mobs_in}
 import server.overview.{overview, patch_indoors, patch_of}
 import server.states.{States}
 import server.tile.{Volume, any_inside, is_inside}
@@ -71,6 +71,8 @@ pub struct Done {
     /// Whether a mistake in the server stopped it, so there's no answer, and trying again won't help.
     pub failed: bool
     pub notes: List<String>
+    /// The UUIDs of the mobs in a list of them, in its order. They stay in this program.
+    pub who: List<(u64, u64)> = []
 }
 
 pub struct Worker {
@@ -220,7 +222,9 @@ impl Maker {
         if done.torn or not any_inside(chunks) { return [] }
         self.volume.fill(chunks, self.states.value, job.dimension.value.shape)
         self.volume.see(self.states.value, job.dimension.value.shape)
-        let (list, is_whole) = mobs_in(self.volume, job.dimension.value.folder, job.x, job.z)
+        let herds = job.dimension.value.herds.copy()
+        let (list, who, is_whole) = mobs_in(self.volume, if herds.is_empty() { entities_beside(job.dimension.value.folder) } else { herds }, job.x, job.z)
+        done.who = who
         // Without the mobs of a chunk that's just being saved, it's good until it's asked for again.
         if not is_whole { done.late = true }
         return list

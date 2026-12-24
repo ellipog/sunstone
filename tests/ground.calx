@@ -27,6 +27,8 @@ pub struct Ground {
     blocks: Map<(i32, i32, i32), String>
     /// The light every place says it has from blocks.
     pub glow: i8
+    /// Whether it has the sky's light as the game saves it: all of it down to the first block in each column, and none under that.
+    pub sky: bool
     pub heightmaps: bool
     /// The biome below y 48. Above it's plains.
     pub deep_biome: String
@@ -34,7 +36,7 @@ pub struct Ground {
 
 impl Ground {
     pub fn new() -> Ground {
-        return Ground { blocks: Map(), glow: 0, heightmaps: true, deep_biome: "minecraft:plains" }
+        return Ground { blocks: Map(), glow: 0, sky: false, heightmaps: true, deep_biome: "minecraft:plains" }
     }
 
     /// Puts a block somewhere: a name, or a name and its properties, as in `oak_slab type=top`.
@@ -89,6 +91,15 @@ impl Ground {
             _ = s.insert("block_states", states)
             _ = s.insert("biomes", biomes)
             if self.glow != 0 { _ = s.insert("BlockLight", Tag.ByteArray([self.glow * 16 + self.glow; 2048])) }
+            if self.sky {
+                var light: List<i8> = [0; 2048]
+                for i in 0..4096 {
+                    var is_lit = true
+                    for y in sy * 16 + i / 256..128 { is_lit = is_lit and self.at(cx * 16 + i % 16, y, cz * 16 + i / 16 % 16) == "air" }
+                    if is_lit { light[usize.wrap(i / 2)] |= i8.wrap(if i % 2 == 0 { 15 } else { 240 }) }
+                }
+                _ = s.insert("SkyLight", Tag.ByteArray(light))
+            }
             sections.push(s)
         }
         var root = compound()

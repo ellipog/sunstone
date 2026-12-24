@@ -3,6 +3,8 @@
 module server.rewind
 
 import std.bytes.{put_u32_le}
+import std.c.{CLibrary}
+import std.env.{os}
 import std.memory.{trim}
 import std.panic.{isolate_owned}
 import std.thread.{Task}
@@ -11,10 +13,12 @@ import std.zlib.{Format, compress, decompress}
 import server.chunk.{Chunk}
 import server.ledger.{Change, FIRST_MARK, Pages, mark_for, pack, pack_bytes, tidy, unpack, unpack_bytes}
 import server.levels.{join, summaries}
-import server.orders.{Errand, Fetched, Message, Sieve, Sifted}
+import server.line.{work_for}
+import server.orders.{Errand, Fetched, Message, Sieve, Sifted, Trail}
 import server.overview.{overview, overview_over, patch_then}
-import server.past.{Kin, Moment, Near, Turner, is_settled}
-import server.states.{States, UNKNOWN}
+import server.past.{Kin, Moment, Near, Turner, is_settled, marks_show}
+import server.sieves.{read_sieve}
+import server.states.{AIR, States, UNKNOWN}
 import server.store.{mark_of}
 import server.tile.{MARGIN, TILE, Volume, WIDE, any_inside, is_inside}
 import server.work.{chunks_of, own_chunks}
@@ -28,14 +32,18 @@ pub struct Historian {
     pub out: Sender<Message>
     pub states: Shared<States>
     pub kin: Shared<Kin>
+    /// Whether everything else on this computer comes first, as nobody waits for what it makes.
+    pub is_behind: bool
 }
 
 impl Task for Historian {
     fn run(own self) {
+        if self.is_behind { step_back() }
         var out = self.out
         let states = self.states
         var maker: Rewinder? = none
-        out.send(Message.Speed(time_work()))
+        // One that's behind everything else says nothing of how fast those are that aren't.
+        if not self.is_behind { out.send(Message.Speed(time_work())) }
         loop {
             var next = unsafe { self.errands.wait_for(IDLE) }
             if next == none {
@@ -43,7 +51,7 @@ impl Task for Historian {
                 trim()
                 next = self.errands.wait()
                 // The machine may be busier by now, or less.
-                if next != none { out.send(Message.Speed(time_work())) }
+                if next != none and not self.is_behind { out.send(Message.Speed(time_work())) }
             }
             let errand = next else return
             let id = errand.id
@@ -61,6 +69,31 @@ impl Task for Historian {
                 },
             }
         }
+    }
+}
+
+// Has the system give this thread only what time nothing else wants, which Calx has no call for yet. If that can't be had, it
+// still rests in between.
+fn step_back() {
+    let (library, symbol) = match os() {
+        "windows" => ("kernel32.dll", "SetThreadPriority"),
+        "macos" => ("libSystem.dylib", "pthread_set_qos_class_self_np"),
+        _ => ("libc.so.6", "setpriority"),
+    }
+    let ok(c) = unsafe { CLibrary.open(String(library)) } else return
+    unsafe {
+        if c.has(String(symbol)) {
+            let call = c.symbol(String(symbol))
+            match os() {
+                // The handle for whichever thread asks, and the lowest there is but for one that never runs beside anything.
+                "windows" => { _ = call.to_fn<extern "C" fn(i64, i32) -> i32>()(-2, -2) },
+                // What takes a while and isn't waited for.
+                "macos" => { _ = call.to_fn<extern "C" fn(u32, i32) -> i32>()(0x11, 0) },
+                // This thread alone, as nice as can be.
+                _ => { _ = call.to_fn<extern "C" fn(i32, u32, i32) -> i32>()(0, 0, 19) },
+            }
+        }
+        c.close()
     }
 }
 
@@ -98,7 +131,7 @@ fn make_one(given: own (Rewinder, Errand)) -> (Rewinder, Fetched) {
 }
 
 fn nothing(id: u32) -> Fetched {
-    return Fetched { id: id, same: false, from: 0, to: u32.MAX, body: [], raw: 0, parts: [], chunks: [], sifted: none, since: 0, load: 0, moved: false, fits: 0, odd: 0, odd_since: u32.MAX, torn: false, failed: false, notes: [] }
+    return Fetched { id: id, same: false, from: 0, to: u32.MAX, body: [], raw: 0, parts: [], chunks: [], sifted: none, since: 0, work: 0, plain: 0, is_unsure: false, moved: false, lost: none, fits: 0, odd: 0, odd_since: u32.MAX, torn: false, failed: false, notes: [] }
 }
 
 /// Makes the past on one thread.
@@ -191,13 +224,17 @@ impl Rewinder {
         self.volume.see(self.states.value, shape)
         var near: List<Near> = []
         let mark = mark_of_chunks(got.chunks)
-        if let known = e.sifted {
-            // What covers something may be another since. It's looked for anew then, and nothing old is ever gone by.
-            if known.value.mark != mark {
-                made.moved = true
+        var known = e.sifted.copy()
+        if let f = e.filed {
+            let read = read_sieve(f) else {
+                made.lost = some(f.copy())
                 return []
             }
-            for s in known.value.tiles { near.push(Near { dx: s.dx, dz: s.dz, all: Shared(unpack(s.packed, s.count, s.first)), hides: unpack_bytes(s.hides, s.places) }) }
+            known = some(Shared(read))
+            made.sifted = known.copy()
+        }
+        if let sieve = known {
+            near = with_news(self.volume, self.states.value, sieve.value, e.trails, sieve.value.mark == mark and mark != 0, e.is_late)
         } else if not e.trails.is_empty() {
             let all = sift(self.volume, self.states.value, e, mut made)
             if made.moved { return [] }
@@ -207,11 +244,19 @@ impl Rewinder {
                 let count = n.all.value.len()
                 sifted.push(Sifted { dx: n.dx, dz: n.dz, count: count, first: if count == 0 { 0 } else { n.all.value[0].minute }, packed: pack(n.all.value), places: n.hides.len(), hides: pack_bytes(n.hides) })
             }
-            if mark != 0 { made.sifted = some(Shared(Sieve { mark: mark, tiles: sifted })) }
+            made.sifted = some(Shared(Sieve { mark: mark, tiles: sifted }))
         }
         if kind == Kind.Age {
-            made.since = self.turner.same_since(mut self.volume, got.chunks, near, moment, self.states.value)
-            made.load = load_of(near)
+            made.work = work_of(self.volume, near, self.states.value)
+            made.plain = self.turner.same_since(mut self.volume, got.chunks, near, moment, self.states.value)
+            made.since = made.plain
+            if e.marks.any(|m| not m.is_empty()) {
+                // That may have laid something over the tile.
+                self.volume.fill(got.chunks, self.states.value, shape)
+                self.volume.see(self.states.value, shape)
+                made.is_unsure = marks_show(self.volume, e.marks, self.states.value)
+                if made.is_unsure { made.since = self.turner.same_since(mut self.volume, got.chunks, with_marks(near, e.marks), moment, self.states.value) }
+            }
             return []
         }
         let turned = self.turner.turn(mut self.volume, got.chunks, near, moment, self.states.value, kind == Kind.Body)
@@ -244,15 +289,70 @@ enum Kind {
     Age
 }
 
-// How many changes there are in the open, where they cover nothing. Of those everybody can know.
-fn load_of(near: List<Near>) -> u32 {
+/// How long a tile takes to make at the most, by what everybody can see of it: see `work_for` in server/line.calx. The tile is
+/// as it is now, and `near` what's left of its changes and of those around it.
+pub fn work_of(v: Volume, near: List<Near>, states: States) -> u32 {
+    return work_for(layers_of(v, near, states), lit_in(v))
+}
+
+// How many places are lit by lamps. It counts only lamps that show, and open places.
+fn lit_in(v: Volume) -> u32 {
     var out: u32 = 0
+    for l in v.lamplight() { out += if l > 0 { 1 } else { 0 } }
+    return out
+}
+
+// How many layers a tile takes to look through, whatever minute it's asked for: up to the highest thing there is today or was
+// at any time. What's highest stands in the open.
+fn layers_of(v: Volume, near: List<Near>, states: States) -> u32 {
+    let top = v.floor + i32.wrap(v.high)
+    var most = top - 1
     for n in near {
-        var group: usize = 0
-        for (i, c) in n.all.value.enumerate() {
-            if i > 0 and n.all.value[i - 1].place != c.place { group += 1 }
-            if group >= n.hides.len() or n.hides[group] & 63 == 0 { out += 1 }
+        for c in n.all.value {
+            let y = i32.wrap(c.place >> 12) - 2048
+            if y <= most or c.place >= FIRST_MARK { continue }
+            if states.kinds[usize(c.before)] & AIR == 0 or states.kinds[usize(c.after)] & AIR == 0 { most = y }
         }
+    }
+    return u32.wrap(v.high) + (if most + 1 >= top { u32.wrap((most + 1 - top) / 16 + 1) * 16 } else { 0 })
+}
+
+// The changes of the nine tiles, with marks for what may be missing in each.
+fn with_marks(near: List<Near>, marks: List<List<Change>>) -> List<Near> {
+    var out: List<Near> = []
+    for (i, n) in near.enumerate() {
+        var all: List<Change> = n.all.value.copy()
+        // Marks are higher than any place, and these are the latest.
+        if i < marks.len() { all.extend(marks[i]) }
+        all.sort_by_key(|c| c.place)
+        out.push(Near { dx: n.dx, dz: n.dz, all: Shared(all), hides: n.hides.copy() })
+    }
+    return out
+}
+
+// The changes of the nine tiles that were sifted before, and those that came since. If a chunk was saved since, `is_same` is
+// `false`. Then what covers something may be another, so that's looked for anew, and of what's new all counts that's at a
+// place that's sent. If none was, nothing of it is on the map yet, unless it was told late, and only what's missing counts.
+fn with_news(v: Volume, states: States, known: Sieve, trails: List<Trail>, is_same: bool, is_late: bool) -> List<Near> {
+    var out: List<Near> = []
+    var is_new = not is_same
+    var news: List<List<Change>> = []
+    for (i, t) in trails.enumerate() {
+        let (x0, z0) = window(i)
+        var mine: List<Change> = []
+        for c in t.recent { if c.place >= FIRST_MARK or ((not is_same or is_late) and is_wanted(v, c.place, x0, z0, states)) { mine.push(c) } }
+        is_new = is_new or not mine.is_empty()
+        news.push(mine)
+    }
+    for (i, s) in known.tiles.enumerate() {
+        var all = unpack(s.packed, s.count, s.first)
+        if i < news.len() and not news[i].is_empty() {
+            // They come after all that was there, and both are in order.
+            tidy(mut news[i])
+            all.extend(news[i])
+            all.sort_by_key(|c| c.place)
+        }
+        out.push(Near { dx: s.dx, dz: s.dz, all: Shared(all), hides: if is_new { [] } else { unpack_bytes(s.hides, s.places) } })
     }
     return out
 }

@@ -8,10 +8,12 @@ import { clamp, multiply, type Vec3 } from "../math";
 import { cutTo, enters, type Outline, type Part, seenIn, type Seen, type Side } from "../outline";
 import { TILE } from "../tile";
 import { dress, type How, type Outfit, type Piece } from "./dress";
+import { FALL, RED, SWING } from "./glide";
+import { Live, type Told } from "./live";
 import { type Player, Players } from "./players";
 import { link, type Program } from "../shaders";
 import { BONES_UNIT, DOT_FRAGMENT, DOT_VERTEX, MOB_CAST, MOB_FRAGMENT, MOB_VERTEX, SHEET_UNIT, TEXT_UNIT } from "./shaders";
-import { CORNER, grow, type Mob, move, own, pose, type Poses, type Shape, type Shapes, Sides, type Solid, solidOf, type Stance } from "./shapes";
+import { CORNER, grow, type Mob, move, own, pose, type Poses, type Shape, type Shapes, Sides, type Solid, solidOf, type Stance, swinging } from "./shapes";
 import { Sheet, type Spot } from "./sheet";
 import { Skins } from "./skins";
 import { Letters, type Runs, type Style } from "./text";
@@ -27,6 +29,8 @@ const TOO_FAR = 520;
 const AT_ONCE = 6;
 /** How long a tile's mobs are good for, in milliseconds. Mobs move without anything telling of it. */
 const AGAIN = 60000;
+/** The numbers of mobs from the last save are lower than this, and those of mobs that are live, or were, higher. */
+const SAVED = 2 ** 32;
 
 /** Sizes on the screen, in pixels high: when a mob is a dot, when it's a model, and when it moves. */
 const DOT = 1.6;
@@ -111,6 +115,12 @@ export interface Stood {
   seen: boolean;
   faced: number;
   lift: number;
+  /** Whether it has something else on by now, which it's drawn with once that's ready. */
+  changes?: boolean;
+  /** When it last swung an arm, when it was last hurt, and when it died. */
+  swung?: number;
+  hurt?: number;
+  died?: number;
 }
 
 interface Slot {
@@ -120,6 +130,8 @@ interface Slot {
   mobs: Stood[];
   again: number;
   abort?: AbortController;
+  /** Whether something has come to stay here since it was asked for. */
+  late?: boolean;
 }
 
 /** All that's drawn at once: one model, however many mobs have it on. */
@@ -149,6 +161,9 @@ export class MobLayer implements MapLayer {
   /** Whether mobs are drawn, and players. */
   shown = true;
   readonly players: Players;
+  private readonly live = new Live((mob) => this.stand(mob), (stood, dimension) => this.stays(stood, dimension));
+  /** Which mobs aren't where the last save has them, and since when, for lists that were made before that. */
+  private readonly over = new Map<string | number, number>();
   /** Called with where the players are, for each picture and now and then in between. The page writes their names. */
   onstep?: (players: readonly Stood[]) => void;
   private readonly skins: Skins;
@@ -221,6 +236,13 @@ export class MobLayer implements MapLayer {
       // Nobody in sight, nothing to draw.
       const { x, z, far } = map.view;
       if (this.shown && far <= TOO_FAR && this.players.near(x, z, far * 1.5 + 150)) map.wake();
+    });
+    addEventListener("mobs", (e) => {
+      const told = (e as CustomEvent<Told | null>).detail;
+      if (told) this.hear(told);
+      else this.live.stop();
+      const { x, z, far } = map.view;
+      if (this.shown && far <= TOO_FAR && (told?.gone || told?.away || this.live.near(x, z, far * 1.5 + 150))) map.wake();
     });
     this.open(map).catch((e) => console.warn(`Mobs can't be drawn: ${e instanceof Error ? e.message : e}`));
   }
@@ -304,7 +326,7 @@ export class MobLayer implements MapLayer {
       this.lookedAt = now;
       this.load(map, now);
     }
-    const walking = this.players.step(now, map.dimension);
+    const walking = [this.players.step(now, map.dimension), this.live.step(now, map.dimension)].some(Boolean);
     this.onstep?.(this.players.all);
     // Breathing and swaying are drawn half as often as someone walking, and leave the shadows as they are.
     if (this.anyMoving && !this.calm && !walking && !this.breath) {
@@ -346,14 +368,43 @@ export class MobLayer implements MapLayer {
     this.lookedAt = -1e9;
   }
 
-  private load(map: SunMap, now: number) {
+  /** Around which place mobs are wanted, and how far from it, or nothing while there are none to see. */
+  looking(): { dimension: number; x: number; z: number; reach: number } | null {
+    const { map } = this;
+    if (!map || !this.shapes || !this.shown || map.view.far > TOO_FAR) return null;
+    const { x, z, reach } = this.middle(map);
+    return { dimension: map.dimension, x: x * TILE, z: z * TILE, reach: reach * TILE };
+  }
+
+  // In tiles, around a place a little nearer than what's looked at, since what's near the eye is biggest.
+  private middle(map: SunMap): { x: number; z: number; reach: number } {
     const v = map.view;
-    if (v.far > TOO_FAR) return;
-    // Around a place a little nearer than what's looked at, since what's near the eye is biggest.
     const back = Math.min(v.far * 0.35, 120) * Math.cos(v.tilt);
-    const cx = (v.x - Math.sin(v.turn) * back) / TILE;
-    const cz = (v.z + Math.cos(v.turn) * back) / TILE;
-    const reach = clamp((v.far + 130) / TILE, 2, REACH);
+    return { x: (v.x - Math.sin(v.turn) * back) / TILE, z: (v.z + Math.cos(v.turn) * back) / TILE, reach: clamp((v.far + 130) / TILE, 2, REACH) };
+  }
+
+  // What the server says of the mobs that move. Whatever stands here from the last save and is known to be elsewhere goes.
+  private hear(told: Told) {
+    const now = performance.now();
+    if (this.over.size > 5000) for (const [k, at] of this.over) if (now - at > 60000) this.over.delete(k);
+    this.live.take(told, now);
+    for (const at of told.away ?? []) this.over.set(at.join(), now);
+    const drops = new Set((told.away ?? []).map((at) => at.join()));
+    if (!drops.size && !told.new) return;
+    for (const s of this.slots.values()) s.mobs = s.mobs.filter(({ mob }) => !this.live.has(mob.id) && !(mob.id < SAVED && drops.has(mob.at.join())));
+  }
+
+  // One that's told of no more stays where it was, with its tile's others.
+  private stays(stood: Stood, dimension: number) {
+    const slot = dimension === this.dimension && this.slots.get(`${Math.floor(stood.at[0] / TILE)},${Math.floor(stood.at[2] / TILE)}`);
+    if (!slot) return;
+    slot.mobs.push(stood);
+    slot.late = true;
+  }
+
+  private load(map: SunMap, now: number) {
+    if (map.view.far > TOO_FAR) return;
+    const { x: cx, z: cz, reach } = this.middle(map);
     for (const [k, s] of this.slots) {
       if (Math.hypot(s.x + 0.5 - cx, s.z + 0.5 - cz) <= Math.max(KEEP, reach + 1)) continue;
       s.abort?.abort();
@@ -381,6 +432,8 @@ export class MobLayer implements MapLayer {
     const before = this.slots.get(key);
     const slot: Slot = before ?? { x, z, state: "waiting", mobs: [], again: Infinity };
     slot.state = "waiting";
+    slot.late = false;
+    const asked = performance.now();
     slot.abort = new AbortController();
     this.slots.set(key, slot);
     this.flying++;
@@ -390,6 +443,8 @@ export class MobLayer implements MapLayer {
       const mobs = res.status === 204 ? [] : ((await res.json()) as Mob[]);
       if (this.slots.get(key) !== slot) return;
       slot.mobs = mobs.flatMap((mob) => {
+        // It moves by now, or has gone from there since this was asked for.
+        if (this.live.has(mob.id) || (mob.id < SAVED && (this.over.get(mob.at.join()) ?? 0) >= asked)) return [];
         try {
           return [this.stand(mob)];
         } catch (e) {
@@ -398,7 +453,7 @@ export class MobLayer implements MapLayer {
         }
       });
       slot.state = "ready";
-      slot.again = performance.now() + AGAIN;
+      slot.again = performance.now() + (slot.late ? 0 : AGAIN);
       this.map?.wake();
     } catch (e) {
       if (slot.abort?.signal.aborted) return;
@@ -425,9 +480,17 @@ export class MobLayer implements MapLayer {
 
   // Getting outfits ready.
 
-  /** What a mob is drawn with, made the first time and shared by all that look the same. */
+  /** What a mob is drawn with. One that has changed keeps what it had on until the rest is here. */
   private wearing(s: Stood): Dressed | null | undefined {
-    if (s.dressed !== undefined) return s.dressed;
+    if (s.dressed !== undefined && !s.changes) return s.dressed;
+    const d = this.clothe(s);
+    if (d === undefined) return s.dressed;
+    s.changes = false;
+    return (s.dressed = d);
+  }
+
+  // Finds what goes with a mob's look, made the first time and shared by all that look the same.
+  private clothe(s: Stood): Dressed | null | undefined {
     if (s.tried === this.sheet.version) return undefined;
     if (this.crowded || (s.reads !== undefined && s.off > s.reads)) return undefined;
     if (performance.now() > this.until) {
@@ -442,7 +505,7 @@ export class MobLayer implements MapLayer {
     const key = `${mob.type}|${mob.baby}|${mob.scale ?? 1}|${JSON.stringify(look)}|${Math.round(mob.tilt / 5)}|${facing}`;
     const known = this.outfits.get(key);
     this.fresh = true;
-    if (known !== undefined) return (s.dressed = known);
+    if (known !== undefined) return known;
     let made: Dressed | null | undefined = null;
     try {
       const outfit = dress(mob, this.shapes!, this.sheet, this.things, this.kinds);
@@ -460,7 +523,6 @@ export class MobLayer implements MapLayer {
     }
     if (made === undefined) return undefined;
     this.outfits.set(key, made);
-    s.dressed = made;
     this.map?.wake();
     return made;
   }
@@ -543,6 +605,7 @@ export class MobLayer implements MapLayer {
     this.stillSent = 0;
     for (const s of this.slots.values()) for (const m of s.mobs) this.undress(m);
     for (const p of this.players.all) this.undress(p);
+    for (const m of this.live.all) this.undress(m);
   }
 
   private undress(m: Stood) {
@@ -565,14 +628,14 @@ export class MobLayer implements MapLayer {
   }
 
   // Writes a mob's matrices from pixel `at` of their picture. With `fit`, finds its box as well.
-  private set(d: Dressed, how: Omit<Stance, "as" | "turns" | "hidden" | "moved">, at: number, fit?: Dressed) {
+  private set(d: Dressed, how: Omit<Stance, "as" | "turns" | "hidden" | "moved">, at: number, fit?: Dressed, swing = 0, fallen = 0) {
     const { outfit } = d;
     const stance = this.stance;
     Object.assign(stance, how);
     stance.as = outfit.as;
     stance.turns = outfit.turns;
     stance.hidden = outfit.hidden;
-    stance.moved = outfit.moved;
+    stance.moved = swing ? [...(outfit.moved ?? []), ...swinging(swing, how.pitch)] : outfit.moved;
     if (this.parts.length < d.bones * 16) this.parts = new Float32Array(d.bones * 32);
     const m = this.parts;
     for (const p of d.pieces) {
@@ -598,6 +661,14 @@ export class MobLayer implements MapLayer {
         b[o + r * 4 + 1] = m[k + 4 + r];
         b[o + r * 4 + 2] = m[k + 8 + r];
         b[o + r * 4 + 3] = m[k + 12 + r];
+      }
+      // Over on its side, about its feet.
+      if (!fallen) continue;
+      const [c, n] = [Math.cos(fallen), Math.sin(fallen)];
+      for (let r = 0; r < 4; r++) {
+        const [x, y] = [b[o + r], b[o + 4 + r]];
+        b[o + r] = x * c + y * n;
+        b[o + 4 + r] = y * c - x * n;
       }
     }
     if (fit) this.fitBox(fit, m);
@@ -738,7 +809,7 @@ export class MobLayer implements MapLayer {
       const y = s.at[1] - eye[1];
       const z = s.at[2] - eye[2];
       s.off = Math.sqrt(x * x + y * y + z * z);
-      const d = s.dressed ?? this.wearing(s);
+      const d = this.wearing(s);
       if (!d) return;
       s.size = (d.tall * this.perBlock) / Math.max(s.off, 0.1);
       if (s.size < DOT) {
@@ -754,8 +825,10 @@ export class MobLayer implements MapLayer {
     };
     if (this.map.view.far <= TOO_FAR) for (const slot of this.slots.values()) for (const m of slot.mobs) consider(m);
     for (const p of this.players.all) consider(p);
+    if (this.map.view.far <= TOO_FAR) for (const m of this.live.all) consider(m);
 
-    const moving = this.models.filter((s) => s.size > MOVES && (s.dressed!.lively || s.speed > 0 || s.mob.head !== s.mob.turn));
+    const swung = (s: Stood) => (s.swung !== undefined && now > s.swung && now - s.swung < SWING ? (now - s.swung) / SWING : 0);
+    const moving = this.models.filter((s) => s.died !== undefined || (s.size > MOVES && (s.dressed!.lively || s.speed > 0 || swung(s) || s.mob.head !== s.turn)));
     moving.sort((a, b) => a.off - b.off);
     this.movingEnd = BONES_WIDE * STILL_ROWS;
     const ticks = now / 50;
@@ -764,8 +837,9 @@ export class MobLayer implements MapLayer {
       const d = s.dressed!;
       if (this.movingEnd + d.bones * 3 > BONES_WIDE * (STILL_ROWS + MOVING_ROWS)) break;
       const yaw = clamp(((((s.mob.head - s.turn) % 360) + 540) % 360) - 180, -75, 75);
+      const [swing, down] = [swung(s), s.died === undefined ? 0 : Math.sqrt(clamp((now - s.died) / FALL, 0, 1))];
       try {
-        this.set(d, { yaw, pitch: s.mob.tilt, idle: this.calm ? -1 : ticks + s.phase, walked: s.walked, speed: s.speed }, this.movingEnd);
+        this.set(d, { yaw, pitch: s.mob.tilt, idle: this.calm ? -1 : ticks + s.phase, walked: s.walked, speed: s.speed }, this.movingEnd, undefined, swing, down * (OVER.test(s.mob.type) ? 180 : 90) * RAD);
       } catch (e) {
         this.say(s.mob.type, e);
         s.dressed = null;
@@ -773,7 +847,7 @@ export class MobLayer implements MapLayer {
       }
       s.bones = this.movingEnd;
       this.movingEnd += d.bones * 3;
-      if (d.lively || s.speed > 0) this.anyMoving = true;
+      if (d.lively || s.speed > 0 || swing || down) this.anyMoving = true;
       moved++;
     }
     if (this.models.some((s) => !s.dressed)) this.models = this.models.filter((s) => s.dressed);
@@ -854,6 +928,7 @@ export class MobLayer implements MapLayer {
     for (const s of inSight) {
       const d = s.dressed!;
       const light = d.outfit.bright ?? s.mob.light ?? 240;
+      const red = s.died !== undefined || (s.hurt !== undefined && frame.now - s.hurt < RED);
       for (const p of d.pieces) {
         const b = p.batch;
         if (!b || (casting && !p.casts)) continue;
@@ -875,7 +950,7 @@ export class MobLayer implements MapLayer {
         data[o + 12] = t[0];
         data[o + 13] = t[1];
         data[o + 14] = t[2];
-        data[o + 15] = 1;
+        data[o + 15] = red && !p.piece.gear ? 1 : 0;
       }
     }
     if (this.tags.length) data.set(this.tags, this.tagBatch!.first * INSTANCE);
@@ -1021,7 +1096,7 @@ export class MobLayer implements MapLayer {
         const by = Math.max(1, (0.02 * Math.hypot(x, y, z) * 900) / this.high / 0.25);
         const [c, n] = [Math.cos(up) * by, Math.sin(up) * by];
         this.boneData.set([by * w.wide, 0, 0, 0, 0, c * w.high, -n, 0, 0, n * w.high, c, 0], at * 4);
-        tags.push(x, y, z, this.map!.view.turn, w.spot.u, w.spot.v, w.spot.w, w.spot.h, at, 15, 15, 1, 1, 1, 1, 1);
+        tags.push(x, y, z, this.map!.view.turn, w.spot.u, w.spot.v, w.spot.w, w.spot.h, at, 15, 15, 1, 1, 1, 1, 0);
       }
     }
     if (count) this.list.push((this.tagBatch = { mesh: this.mesh(CARD), how: "clear", order: 299, round: 0, count, first: 0, done: 0 }));
@@ -1153,7 +1228,7 @@ export class MobLayer implements MapLayer {
   private outline(mob: Mob): Outline | null {
     if (!this.shown) return null;
     const same = (o: Stood) => o.mob.id === mob.id && o.mob.type === mob.type;
-    let s = this.players.all.find(same);
+    let s = this.players.all.find(same) ?? this.live.all.find(same);
     for (const slot of this.slots.values()) s ??= slot.mobs.find(same);
     if (!s) return null;
     const sides: Side[] = [];
@@ -1205,6 +1280,8 @@ export function nameOf(mob: Mob): string {
 const WHITE = [1, 1, 1];
 /** The colour someone only staff see is drawn in, so nobody takes them for one that all can see. */
 const UNSEEN_BY_OTHERS = [0.5, 0.9, 1.35];
+/** Those that end up on their backs when they die, and not on their sides. */
+const OVER = /spider$|silverfish$|endermite$/;
 const RAD = Math.PI / 180;
 const STILL: Stance = { yaw: 0, pitch: 0, idle: -1, walked: 0, speed: 0 };
 /** A sheet of text, a block across, that faces south. All text is drawn on this one, each its own size. */

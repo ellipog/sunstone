@@ -1,0 +1,713 @@
+/// The mobs that move on the map as they do in the game, and which those are.
+///
+/// An animal that moves says that its chunk is loaded, and so that somebody is near. So a mob is live only near a player whom
+/// every visitor is shown at that moment, and everywhere else it stays as it was last saved, or as it was last shown. That's
+/// one rule for everybody, staff too, and `update` is the only place that decides it. Each mob also goes by the rule for where
+/// it stands itself, as players do.
+///
+/// `REACH` is how near. An animal that has nobody within 32 blocks stops strolling after five seconds, by the game's own
+/// `noActionTime`. So within 32 blocks of a player who's shown, that player is reason enough for all it does. Any further away,
+/// one that strolls would say that somebody else is there.
+///
+/// The plugin asks the game only about the surroundings of players that `near` names: all of those who are shown, as long as
+/// anybody looks at mobs at all. Which of them somebody looks at would tell everyone else where others look. The numbers mobs have here are random, and mean nothing once this program has ended.
+module server.alive
+
+import std.bytes.{f32_le, f64_le, i64_le, u16_le, u32_le, u64_le}
+import std.crypto.{random_bytes}
+import std.json.{Json, parse}
+import std.math.{hypot}
+import std.nbt.{Tag, decode_any}
+import server.mobs.{Portrait, item, portrait}
+import server.places.{Place}
+
+/// How near a player a mob has to be to go live, and how far it may then go before it stops, in blocks.
+pub const REACH: f64 = 32.0
+const COMES: f64 = 31.0
+/// The most mobs that are live round one player, and in all. The nearest are.
+const MOST_EACH: usize = 200
+const MOST_ALL: usize = 1000
+/// The most players whose surroundings are asked for.
+const MOST_NEAR: usize = 40
+/// How old what the plugin said of a player's surroundings may be, in milliseconds.
+const FRESH: i64 = 900
+/// How many mobs the plugin is asked to describe at a time, for how many rounds it isn't asked again, and how long a
+/// description is good for, in milliseconds: nothing says when a sheep is shorn or a lamb has grown.
+const ASKED: usize = 24
+const WAITS: u64 = 4
+const GOOD_FOR: i64 = 5000
+/// How many mobs are remembered, and how many tiles' lists.
+const REMEMBERED: usize = 40000
+const TILES: usize = 4096
+/// How far a view may reach.
+const FURTHEST_VIEW: f64 = 400.0
+
+const LIVING: u32 = 64
+const PLAYER: u32 = 128
+const UNSEEN: u32 = 16
+/// How long the game's record of an entity is.
+const SNAPSHOT: usize = 96
+
+// What a player can sit on.
+const SEATS: [str; 12] = ["horse", "donkey", "mule", "skeleton_horse", "zombie_horse", "camel", "camel_husk", "pig", "strider", "llama", "trader_llama", "happy_ghast"]
+
+type Who = (u64, u64)
+
+/// An entity as the game has it at a moment.
+struct Animal {
+    handle: u64
+    who: Who
+    at: [f64; 3]
+    turn: f64
+    tilt: f64
+    health: f64
+    flags: u32
+}
+
+/// What the game says of one that was asked about: its type, and what's saved of it.
+struct Paper {
+    who: Who
+    kind: String
+    saved: Tag
+}
+
+/// What a player holds and wears: each place with its item, and whether it's all of it or only the hands.
+pub struct Gear {
+    pub uuid: String
+    pub items: List<(str, String)>
+    pub is_all: bool
+}
+
+/// What's round some players, as the plugin tells it.
+pub struct Around {
+    pub dimension: String
+    pub at: i64
+    /// Those whose surroundings are here in full.
+    pub players: List<String>
+    pub gear: List<Gear>
+    all: List<Animal>
+    papers: List<Paper>
+}
+
+const PLACES: [str; 6] = ["mainhand", "offhand", "feet", "legs", "chest", "head"]
+
+/// Reads the body of a `/link/near`, or gives nothing if it isn't one. docs/calcite.md has what's in it.
+pub fn read_around(b: List<u8>) -> Around? {
+    var at: usize = 0
+    if b.len() < 2 or b[0] != 1 { return none }
+    let name = String.from_utf8(cut(b, 2, usize(b[1])) ?? []) else return none
+    at = 2 + usize(b[1])
+    if b.len() < at + 10 { return none }
+    var out = Around { dimension: name, at: i64_le(b, at), players: [], gear: [], all: [], papers: [] }
+    let players = u16_le(b, at + 8)
+    at += 10
+    for _ in 0..players {
+        if b.len() < at + 18 { return none }
+        let uuid = dashed(u64_le(b, at), u64_le(b, at + 8))
+        let (is_whole, count) = (b[at + 16] & 1 != 0, b[at + 17])
+        var gear = Gear { uuid: uuid.copy(), items: [], is_all: b[at + 16] & 2 != 0 }
+        at += 18
+        for _ in 0..count {
+            if b.len() < at + 5 { return none }
+            let (place, len) = (usize(b[at]), usize(u32_le(b, at + 1)))
+            let bytes = cut(b, at + 5, len) else return none
+            at += 5 + len
+            if place >= PLACES.len() { return none }
+            if let t = tag_in(bytes) { if t.get("id") != none { gear.items.push((PLACES[place], item(t))) } }
+        }
+        if is_whole { out.players.push(uuid) }
+        out.gear.push(gear)
+    }
+    if b.len() < at + 4 { return none }
+    let count = usize(u32_le(b, at))
+    at += 4
+    if b.len() < at + count * SNAPSHOT + 2 { return none }
+    out.all.reserve(count)
+    for _ in 0..count {
+        let a = Animal {
+            handle: u64_le(b, at), who: (u64_le(b, at + 16), u64_le(b, at + 24)), at: [f64_le(b, at + 32), f64_le(b, at + 40), f64_le(b, at + 48)], turn: f64(f32_le(b, at + 80)), tilt: f64(f32_le(b, at + 84)),
+            health: f64(f32_le(b, at + 88)), flags: u32_le(b, at + 92),
+        }
+        at += SNAPSHOT
+        if a.flags & PLAYER == 0 and a.at[0].abs() < 30000000.0 and a.at[1].abs() < 30000000.0 and a.at[2].abs() < 30000000.0 { out.all.push(a) }
+    }
+    let papers = u16_le(b, at)
+    at += 2
+    for _ in 0..papers {
+        if b.len() < at + 17 { return none }
+        let who = (u64_le(b, at), u64_le(b, at + 8))
+        let kind = String.from_utf8(cut(b, at + 17, usize(b[at + 16])) ?? []) else return none
+        at += 17 + usize(b[at + 16])
+        if b.len() < at + 4 { return none }
+        let bytes = cut(b, at + 4, usize(u32_le(b, at))) else return none
+        at += 4 + bytes.len()
+        out.papers.push(Paper { who: who, kind: kind, saved: tag_in(bytes) ?? Tag.End })
+    }
+    return if at == b.len() { some(out) } else { none }
+}
+
+fn cut(b: List<u8>, from: usize, len: usize) -> List<u8>? {
+    if from > b.len() or len > b.len() - from { return none }
+    return some(b[from..from + len].copy())
+}
+
+fn tag_in(b: List<u8>) -> Tag? {
+    if b.is_empty() { return none }
+    var at: usize = 0
+    return match decode_any(b, mut at) {
+        ok(t) => some(t),
+        err(_) => none,
+    }
+}
+
+fn dashed(most: u64, least: u64) -> String {
+    let all = "{most:016x}{least:016x}"
+    return "{all[..8]}-{all[8..12]}-{all[12..16]}-{all[16..20]}-{all[20..]}"
+}
+
+/// A player whom every visitor is shown just now.
+pub struct Shown {
+    pub uuid: String
+    pub d: usize
+    pub at: [f64; 3]
+}
+
+/// Where a visitor looks: a dimension, a place, and how far round it.
+pub struct View {
+    pub d: usize
+    pub x: f64
+    pub z: f64
+    pub reach: f64
+}
+
+impl View {
+    /// The view that a page tells of, or nothing if it looks at nobody.
+    pub fn read(j: Json) -> View? {
+        let at = j.get("at") ?? Json.Null
+        let d = (at.at(0) ?? Json.Null).as_i64() ?? -1
+        let x = (at.at(1) ?? Json.Null).as_f64() ?? 0.0
+        let z = (at.at(2) ?? Json.Null).as_f64() ?? 0.0
+        let reach = (j.get("reach") ?? Json.Null).as_f64() ?? 0.0
+        if d < 0 or d > 1000 or not (reach > 0.0) or not (x.abs() < 30000000.0) or not (z.abs() < 30000000.0) { return none }
+        return some(View { d: usize.wrap(d), x: x, z: z, reach: reach.min(FURTHEST_VIEW) })
+    }
+
+    /// Whether a place is in it, or no more than `more` blocks outside.
+    pub fn has(self, d: usize, x: f64, z: f64, more: f64) -> bool {
+        return self.d == d and hypot(x - self.x, z - self.z) <= self.reach + more
+    }
+}
+
+enum State {
+    /// It's in the game's surroundings of somebody, and isn't on the map, or not yet.
+    Known
+    Live
+    /// It stays where it was last shown.
+    Still
+    /// It was live, and has died, gone indoors or away. Where the last save has it says nothing any more.
+    Gone
+}
+
+struct Mob {
+    id: i64
+    handle: u64
+    state: State
+    // What it is, once the game has said, whether it's ever seen, when that came, and in which round it was asked for.
+    portrait: Portrait?
+    is_told: bool
+    told_at: i64
+    asked: u64
+    riders: List<Who>
+    // Where it is on the map: hundredths of a block, and whole degrees.
+    d: usize
+    at: [i64; 3]
+    turn: i64
+    tilt: i64
+    light: u8
+    wet: bool
+    rides: bool
+    health: f64
+    was_unseen: bool
+    // Whether it's something that can be hurt.
+    is_mortal: bool
+    // The last round in which it was live, and the one in which how it looks last changed.
+    round: u64
+    looks: u64
+    // What this round says of it.
+    moved: String
+    is_hurt: bool
+    is_dying: bool
+}
+
+/// What one visitor has been told of: the number each mob has for them, and in which round its looks were told.
+pub struct Told {
+    all: Map<i64, (u32, u64)>
+    next: u32
+}
+
+impl Told {
+    pub fn new() -> Told {
+        return Told { all: Map(), next: 0 }
+    }
+}
+
+struct Zone {
+    d: usize
+    at: [f64; 3]
+}
+
+/// One of a tile's mobs as it was last saved: whose it is, and where, as it's sent.
+struct Saved {
+    who: Who
+    at: [f64; 3]
+    text: String
+}
+
+pub struct Herds {
+    mobs: Map<Who, Mob>
+    whose: Map<i64, Who>
+    around: Map<String, Shared<Around>>
+    zones: List<Zone>
+    round: u64
+    live: List<Who>
+    wanted: List<u64>
+    // The lists of mobs that visitors have had, as they were saved.
+    saved: Map<(usize, i32, i32), List<Saved>>
+    homes: Map<Who, (usize, i32, i32)>
+    // Where this round has found that the last save is out of date: the dimension, and the place as it's sent.
+    away: List<(usize, String)>
+    // Who's round somebody in this round, and which of those are shut in or can't be seen.
+    there: Set<Who>
+    shut: Set<Who>
+}
+
+impl Herds {
+    pub fn new() -> Herds {
+        return Herds { mobs: Map(), whose: Map(), around: Map(), zones: [], round: 1, live: [], wanted: [], saved: Map(), homes: Map(), away: [], there: Set(), shut: Set() }
+    }
+
+    /// Takes in what's round some players. It isn't on the map before `update` has found that they're shown.
+    pub fn hear(mut self, a: own Around, now: i64) {
+        for p in a.papers {
+            let parts = if let Tag.Compound(all) = p.saved { all.copy() } else { LinkedMap<String, Tag>() }
+            let seen = portrait(p.kind, parts)
+            var riders: List<Who> = []
+            if let Tag.List(all) = parts.find("Passengers") { for r in all { if let w = uuid_in(r) { riders.push(w) } } }
+            if let m = mut self.mobs.find(p.who) {
+                m.is_told = true
+                m.told_at = now
+                m.riders = riders
+                if m.portrait != seen {
+                    m.portrait = seen
+                    m.looks = self.round + 1
+                }
+            }
+        }
+        let shared = Shared(a)
+        for uuid in shared.value.players { self.around.insert(uuid.copy(), shared.copy()) }
+    }
+
+    /// The players whose surroundings the plugin is to tell of: those who are shown, if anybody looks at all.
+    pub fn near(shown: List<Shown>, views: List<View>) -> List<Shown> {
+        if views.is_empty() { return [] }
+        var all = shown.copy()
+        // With more of them than that, it's those nearest to the middle of somebody's view.
+        if all.len() > MOST_NEAR {
+            var order: List<(f64, usize)> = []
+            for (i, p) in all.enumerate() {
+                var least = f64.MAX
+                for v in views { if v.d == p.d { least = least.min(hypot(p.at[0] - v.x, p.at[2] - v.z)) } }
+                order.push((least, i))
+            }
+            order.sort_by(|a, b| a.0.total_cmp(b.0))
+            all = order[..MOST_NEAR].map(|o| all[o.1].copy())
+        }
+        return all
+    }
+
+    /// The entities it's to describe, by their handles.
+    pub fn wants(self) -> List<u64> {
+        return self.wanted.copy()
+    }
+
+    /// Decides anew which mobs are live, and where. `near` has the players it goes by, who are all shown to everybody at
+    /// this moment, and `look` says what's known of a place. This is the only place that decides it.
+    pub fn update<F: Fn(usize, [f64; 3]) -> Place?>(mut self, near: List<Shown>, now: i64, look: F) {
+        self.round += 1
+        self.zones = []
+        self.away = []
+        self.there = Set()
+        self.shut = Set()
+        // Each mob that's round someone, how far it is from the nearest, and where.
+        var here = Map<Who, (f64, usize, Animal)>()
+        for p in near {
+            var known: Shared<Around>? = none
+            if let k = self.around.find(p.uuid) { known = some(k.copy()) }
+            let a = known else continue
+            if now - a.value.at > FRESH or a.value.at - now > FRESH { continue }
+            self.zones.push(Zone { d: p.d, at: p.at })
+            var mine: List<(f64, usize)> = []
+            for (i, m) in a.value.all.enumerate() {
+                let off = apart(m.at, p.at)
+                if off < REACH { self.there.insert(m.who) }
+                let goes = if let had = self.mobs.find(m.who) { had.state == State.Live } else { false }
+                if off < (if goes { REACH } else { COMES }) { mine.push((off - if goes { 3.0 } else { 0.0 }, i)) }
+            }
+            mine.sort_by(|x, y| x.0.total_cmp(y.0))
+            for (off, i) in mine[..mine.len().min(MOST_EACH)] {
+                let m = a.value.all[i]
+                if let had = here.find(m.who) { if had.0 <= off { continue } }
+                here.insert(m.who, (off, p.d, m))
+            }
+        }
+        var order: List<(f64, Who)> = []
+        for (who, h) in here { order.push((h.0, who)) }
+        order.sort_by(|x, y| x.0.total_cmp(y.0))
+        if order.len() > MOST_ALL { order.truncate(MOST_ALL) }
+
+        var riding = Set<Who>()
+        for (_, who) in order { if let m = self.mobs.find(who) { for r in m.riders { riding.insert(r) } } }
+        self.live = []
+        self.wanted = []
+        for (_, who) in order {
+            let (_, d, a) = here[who]
+            self.show(who, a, d, riding.contains(who), look(d, a.at))
+        }
+        self.settle()
+        self.ask(order, now)
+        self.forget(now)
+    }
+
+    // One that may be live, as far as how near it is goes.
+    fn show(mut self, who: Who, a: Animal, d: usize, rides: bool, place: Place?) {
+        if not self.mobs.contains(who) { self.mobs.insert(who, Mob.new(a.handle, State.Known)) }
+        let round = self.round
+        var (is_shut, is_out) = (false, false)
+        // Nobody knows for now what the place is like. It isn't on the map then, or stays where it was.
+        let p = place else return
+        if not p.open { self.shut.insert(who) }
+        var is_new = false
+        if let m = mut self.mobs.find(who) {
+            m.handle = a.handle
+            m.moved = ""
+            m.is_hurt = false
+            m.is_dying = false
+            let is_unseen = a.flags & UNSEEN != 0
+            // An invisible one that may wear something, or no longer is.
+            if is_unseen != m.was_unseen { m.told_at = 0 }
+            m.was_unseen = is_unseen
+            let (swims, shows) = if let mine = m.portrait { (mine.swims(), mine.shows_unseen()) } else { return }
+            if is_unseen and not shows { is_shut = true }
+            if not p.open or is_shut {
+                is_out = true
+            } else {
+                let at: [i64; 3] = [i64.round(a.at[0] * 100.0), i64.round(a.at[1] * 100.0), i64.round(a.at[2] * 100.0)]
+                let (turn, tilt) = (degrees(a.turn), i64.round(a.tilt.max(-90.0).min(90.0)))
+                is_new = m.state == State.Known or m.state == State.Gone
+                let went_on = m.state == State.Live and m.d == d
+                if went_on {
+                    var said = "{at[0] - m.at[0]},{at[1] - m.at[1]},{at[2] - m.at[2]}"
+                    let (turned, relit) = (turn != m.turn or tilt != m.tilt, p.light != m.light)
+                    if turned or relit { said.push_str(",{turn},{tilt}") }
+                    if relit { said.push_str(",{p.light}") }
+                    if said != "0,0,0" { m.moved = said }
+                    if a.flags & LIVING != 0 {
+                        m.is_dying = a.health <= 0.0 and m.health > 0.0
+                        m.is_hurt = a.health < m.health - 0.01
+                    }
+                }
+                if (p.wet != m.wet and swims) or rides != m.rides or m.d != d { m.looks = round }
+                m.state = State.Live
+                m.d = d
+                m.at = at
+                m.turn = turn
+                m.tilt = tilt
+                m.light = p.light
+                m.wet = p.wet
+                m.rides = rides
+                m.health = a.health
+                m.is_mortal = a.flags & LIVING != 0
+                m.round = round
+            }
+        }
+        if is_shut { self.shut.insert(who) }
+        if is_out { return }
+        // One that has gone and is back is another one, as far as anybody can tell.
+        if is_new {
+            let id = self.new_id()
+            var old: i64 = 0
+            if let m = mut self.mobs.find(who) {
+                old = m.id
+                m.id = id
+            }
+            _ = self.whose.remove(old)
+            self.whose.insert(id, who)
+            self.is_away(who)
+        }
+        self.live.push(who)
+    }
+
+    // What comes of those that were live, or were left where they stood, and aren't among them now.
+    fn settle(mut self) {
+        var gone: List<Who> = []
+        var stopped: List<Who> = []
+        for (who, m) in self.mobs {
+            if m.round == self.round or (m.state != State.Live and m.state != State.Still) { continue }
+            // It's shut in, or somebody's there who would see it and it isn't there. Otherwise nobody's there who is shown, or
+            // it has walked out of reach: it stays where it was, and nothing is said of it any more.
+            if self.shut.contains(who) or (not self.there.contains(who) and self.is_seen_from(m.d, m.place())) { gone.push(who) } else if m.state == State.Live { stopped.push(who) }
+        }
+        for who in stopped { if let m = mut self.mobs.find(who) { m.state = State.Still } }
+        for who in gone { if let m = mut self.mobs.find(who) { m.state = State.Gone } }
+        // What the last save has near someone that isn't there any more, or is shut in by now.
+        if self.zones.is_empty() { return }
+        var lost: List<Who> = []
+        for ((d, tx, tz), all) in self.saved {
+            if not self.zones.any(|z| z.d == d and near_tile(z.at, tx, tz)) { continue }
+            for s in all {
+                if self.there.contains(s.who) and not self.shut.contains(s.who) { continue }
+                if let m = self.mobs.find(s.who) { if m.state != State.Known { continue } }
+                if self.is_seen_from(d, s.at) { lost.push(s.who) }
+            }
+        }
+        for who in lost {
+            var m = if let had = self.mobs.remove(who) { had } else { Mob.new(0, State.Gone) }
+            m.state = State.Gone
+            m.round = self.round
+            self.mobs.insert(who, m)
+            self.is_away(who)
+        }
+    }
+
+    // Whether a place is so near someone that all there is there is known.
+    fn is_seen_from(self, d: usize, at: [f64; 3]) -> bool {
+        return self.zones.any(|z| z.d == d and apart(z.at, at) < COMES - 1.0)
+    }
+
+    // The last save's place of one that's live now, or has gone, isn't to be shown any more.
+    fn is_away(mut self, who: Who) {
+        let home = self.homes.get(who) else return
+        var text: String? = none
+        if let all = self.saved.find(home) { for s in all { if s.who == who { text = some(s.text.copy()) } } }
+        if let place = text { self.away.push((home.0, place)) }
+    }
+
+    // Which the plugin is to describe: those nobody knows anything of, and one whose description is old.
+    fn ask(mut self, order: List<(f64, Who)>, now: i64) {
+        var oldest: (i64, Who)? = none
+        var wanted: List<Who> = []
+        for (_, who) in order {
+            let m = self.mobs.find(who) else continue
+            if m.asked != 0 and self.round - m.asked < WAITS { continue }
+            if not m.is_told or m.told_at == 0 {
+                if wanted.len() < ASKED { wanted.push(who) }
+            } else if now - m.told_at > GOOD_FOR {
+                if let o = oldest { if o.0 <= m.told_at { continue } }
+                oldest = some((m.told_at, who))
+            }
+        }
+        if let o = oldest { wanted.push(o.1) }
+        for who in wanted {
+            if let m = mut self.mobs.find(who) {
+                m.asked = self.round
+                self.wanted.push(m.handle)
+            }
+        }
+    }
+
+    // Lets go of what nobody needs any more, and of the oldest if it's too much.
+    fn forget(mut self, now: i64) {
+        var stale: List<String> = []
+        for (uuid, a) in self.around { if now - a.value.at > 5000 { stale.push(uuid.copy()) } }
+        for uuid in stale { _ = self.around.remove(uuid) }
+        var over: List<Who> = []
+        for (who, m) in self.mobs { if m.state == State.Known and not self.there.contains(who) { over.push(who) } }
+        if self.mobs.len() > REMEMBERED {
+            var all: List<(u64, Who)> = []
+            for (who, m) in self.mobs { if m.state == State.Still or m.state == State.Gone { all.push((m.round, who)) } }
+            all.sort()
+            for (_, who) in all[..all.len() / 4] { over.push(who) }
+        }
+        for who in over { if let m = self.mobs.remove(who) { _ = self.whose.remove(m.id) } }
+    }
+
+    // A number that says nothing: not how many there are, nor which came first.
+    fn new_id(self) -> i64 {
+        loop {
+            let id = i64(u32_le(random_bytes(4), 0)) << 8 | i64(random_bytes(1)[0])
+            // The lists from the last save count from 1, and players have less than 2^31.
+            if id > 4294967296 and not self.whose.contains(id) { return id }
+        }
+    }
+
+    // What visitors are told.
+
+    /// What someone is to be told who looks at `view`, after what they've been told already: the data of a `mobs` event, or
+    /// nothing if there's nothing new for them. Call it once for each of them after every `update`, and for a new one at any
+    /// time. docs/calcite.md has what's in it.
+    pub fn tell(self, t: mut Told, view: View?) -> String {
+        var said: [List<String>; 7] = [[], [], [], [], [], [], []]
+        var over: List<i64> = []
+        var again: List<(i64, u32)> = []
+        for (id, (n, looks)) in t.all {
+            var m: Mob? = none
+            if let who = self.whose.get(id) { if let known = self.mobs.find(who) { m = some(known.copy()) } }
+            let one = m else {
+                said[GONE].push("{n}")
+                over.push(id)
+                continue
+            }
+            if one.state == State.Gone {
+                said[GONE].push("{n}")
+                over.push(id)
+                continue
+            }
+            if one.state != State.Live or not sees(view, one, 16.0) {
+                said[STILL].push("{n}")
+                over.push(id)
+                continue
+            }
+            if one.looks > looks { again.push((id, n)) } else if not one.moved.is_empty() { said[GO].push("[{n},{one.moved}]") }
+            if one.is_dying { said[DYING].push("{n}") } else if one.is_hurt { said[HURT].push("{n}") }
+        }
+        for id in over { _ = t.all.remove(id) }
+        for who in self.live {
+            let m = self.mobs.find(who) else continue
+            if t.all.contains(m.id) or not sees(view, m, 0.0) { continue }
+            again.push((m.id, t.next))
+            t.next += 1
+        }
+        for (id, n) in again {
+            t.all.insert(id, (n, self.round))
+            if let who = self.whose.get(id) { if let m = self.mobs.find(who) { if let mine = m.portrait { said[NEW].push("{m.entry(mine)},\"n\":{n},\"dimension\":{m.d}{if m.health <= 0.0 and m.is_mortal { ",\"dying\":true" } else { "" }}\}") } } }
+        }
+        if let v = view { for (d, place) in self.away { if d == v.d { said[AWAY].push(place.copy()) } } }
+        var parts: List<String> = []
+        for i in 0usize..7 { if not said[i].is_empty() { parts.push("\"{WORDS[i]}\":[{said[i].join(",")}]") } }
+        return if parts.is_empty() { String() } else { "\{{parts.join(",")}\}" }
+    }
+
+    /// Whether a list of a tile's mobs from the last save has to be put right, and if so, what it is now: without those that are
+    /// known to be elsewhere, or gone, and with those that are here. `who` has the UUIDs of those in `list`, in its order. What
+    /// it was is kept, so that visitors can be told what of it is out of date.
+    pub fn list(mut self, d: usize, tx: i32, tz: i32, list: String, who: List<Who>) -> String? {
+        let at = (d, tx, tz)
+        if let had = self.saved.remove(at) { for s in had { _ = self.homes.remove(s.who) } }
+        let all = if let ok(j) = parse(list) { j } else { Json.Null }
+        if self.saved.len() >= TILES {
+            self.saved.clear()
+            self.homes.clear()
+        }
+        var mine: List<Saved> = []
+        var out: List<String> = []
+        var is_other = false
+        for i in 0..all.len() {
+            let one = all.at(i) ?? Json.Null
+            let place = one.get("at") ?? Json.Null
+            let owner = if i < who.len() { who[i] } else { (0u64, 0u64) }
+            if owner != (0, 0) {
+                mine.push(Saved { who: owner, at: [(place.at(0) ?? Json.Null).as_f64() ?? 0.0, (place.at(1) ?? Json.Null).as_f64() ?? 0.0, (place.at(2) ?? Json.Null).as_f64() ?? 0.0], text: "[{place.at(0) ?? Json.Null},{place.at(1) ?? Json.Null},{place.at(2) ?? Json.Null}]" })
+                self.homes.insert(owner, at)
+                if let m = self.mobs.find(owner) {
+                    if m.state != State.Known {
+                        is_other = true
+                        continue
+                    }
+                }
+            }
+            out.push("{one}")
+        }
+        if not mine.is_empty() { self.saved.insert(at, mine) }
+        for (_, m) in self.mobs {
+            if m.d != d or (m.state != State.Live and m.state != State.Still) { continue }
+            let p = m.place()
+            if i32.saturate(p[0].floor()) >> 6 != tx or i32.saturate(p[2].floor()) >> 6 != tz { continue }
+            if let its = m.portrait {
+                out.push("{m.entry(its)}\}")
+                is_other = true
+            }
+        }
+        return if is_other { some("[{out.join(",")}]") } else { none }
+    }
+
+    /// Whether a player sits on something, going by what's under them.
+    pub fn sits(self, uuid: String, at: [f64; 3]) -> bool {
+        let a = self.around.find(uuid) else return false
+        for m in a.value.all {
+            let off = hypot(m.at[0] - at[0], m.at[2] - at[2])
+            if off > 0.8 or at[1] - m.at[1] < -0.7 or at[1] - m.at[1] > 2.6 { continue }
+            let known = self.mobs.find(m.who) else continue
+            let its = known.portrait else continue
+            let kind = its.kind()
+            if off < (if kind.ends_with("boat") or kind.ends_with("raft") { 0.8 } else if kind.ends_with("minecart") { 0.3 } else if SEATS.any(|s| kind == s) { 0.5 } else { 0.0 }) { return true }
+        }
+        return false
+    }
+
+    /// Whether anything is known of any mob at all.
+    pub fn is_known(self) -> bool {
+        return not self.mobs.is_empty()
+    }
+
+    /// How many are live, for the tests and for whoever measures.
+    pub fn count(self) -> usize {
+        return self.live.len()
+    }
+}
+
+const WORDS: [str; 7] = ["new", "go", "still", "gone", "hurt", "dying", "away"]
+const NEW: usize = 0
+const GO: usize = 1
+const STILL: usize = 2
+const GONE: usize = 3
+const HURT: usize = 4
+const DYING: usize = 5
+const AWAY: usize = 6
+
+impl Mob {
+    fn new(handle: u64, state: State) -> Mob {
+        return Mob {
+            id: 0, handle: handle, state: state, portrait: none, is_told: false, told_at: 0, asked: 0, riders: [], d: 0, at: [0, 0, 0], turn: 0, tilt: 0, light: 0, wet: false, rides: false, health: 0.0, was_unseen: false, is_mortal: false,
+            round: 0, looks: 0, moved: String(), is_hurt: false, is_dying: false,
+        }
+    }
+
+    fn place(self) -> [f64; 3] {
+        return [f64.nearest(self.at[0]) / 100.0, f64.nearest(self.at[1]) / 100.0, f64.nearest(self.at[2]) / 100.0]
+    }
+
+    fn entry(self, its: Portrait) -> String {
+        return its.entry(self.id, self.place(), f64.nearest(self.turn), f64.nearest(self.tilt), self.light, self.wet, self.rides)
+    }
+}
+
+fn sees(view: View?, m: Mob, more: f64) -> bool {
+    let v = view else return false
+    let p = m.place()
+    return v.has(m.d, p[0], p[2], more)
+}
+
+fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    return hypot(hypot(x, y), z)
+}
+
+// Whether a tile has places as near to one as a mob may be.
+fn near_tile(at: [f64; 3], tx: i32, tz: i32) -> bool {
+    let (x, z) = (f64(tx) * 64.0, f64(tz) * 64.0)
+    return at[0] > x - REACH and at[0] < x + 64.0 + REACH and at[2] > z - REACH and at[2] < z + 64.0 + REACH
+}
+
+// Whole degrees, from -179 to 180.
+fn degrees(v: f64) -> i64 {
+    if not (v.abs() < 1000000000.0) { return 0 }
+    let n = i64.round(v) % 360
+    return if n > 180 { n - 360 } else if n <= -180 { n + 360 } else { n }
+}
+
+fn uuid_in(t: Tag) -> Who? {
+    if let Tag.IntArray(four) = t.get("UUID") ?? Tag.End {
+        if four.len() == 4 { return some((u64(u32.wrap(four[0])) << 32 | u64(u32.wrap(four[1])), u64(u32.wrap(four[2])) << 32 | u64(u32.wrap(four[3])))) }
+    }
+    return none
+}

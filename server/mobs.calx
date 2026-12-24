@@ -39,18 +39,19 @@ pub fn entities_beside(regions: String) -> String {
     return "{regions.trim_suffix("region")}entities"
 }
 
-/// The JSON for a tile's mobs, from the entity files beside `regions`, the folder of the dimension's
-/// region files, and whether all of them could be read. `volume` must hold the tile, seen.
-pub fn mobs_in(volume: Volume, regions: String, tx: i32, tz: i32) -> (List<u8>, bool) {
-    let (chunks, is_whole) = read_chunks(entities_beside(regions), tx, tz)
+/// The JSON for a tile's mobs, from the entity files in `folder`, and whether all of them could be read. `volume` must hold the tile, seen. The UUIDs, in the same order, are
+/// for this program alone: nobody is ever sent one.
+pub fn mobs_in(volume: Volume, folder: String, tx: i32, tz: i32) -> (List<u8>, List<(u64, u64)>, bool) {
+    let (chunks, is_whole) = read_chunks(folder, tx, tz)
     var out: List<String> = []
+    var who: List<(u64, u64)> = []
     for c in chunks {
         for f in c.herd {
             // One that isn't in the open is left at that, whatever it has with it.
-            if spot_of(volume, tx, tz, f.place) != Spot.Unseen { add(volume, unpack_mob(c.bytes, f), tx, tz, f.depth, mut out) }
+            if spot_of(volume, tx, tz, f.place) != Spot.Unseen { add(volume, unpack_mob(c.bytes, f), tx, tz, f.depth, mut out, mut who) }
         }
     }
-    return ("[{out.join(",")}]".to_bytes(), is_whole)
+    return ("[{out.join(",")}]".to_bytes(), who, is_whole)
 }
 
 // A chunk's entities as they're saved, and where each mob is among them.
@@ -134,16 +135,74 @@ pub fn spot_of(volume: Volume, tx: i32, tz: i32, at: [f64; 3]) -> Spot {
     return if i >= volume.open.len() or volume.open[i] == 0 { Spot.Unseen } else { Spot.In(i) }
 }
 
-fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, out: mut List<String>) {
+/// What a mob is and how it's drawn, wherever it stands and whichever way it's turned.
+pub struct Portrait {
+    id: String
+    young: bool
+    // Its size and its name as they're sent, or nothing if it's as big as others or has no name that shows.
+    scale: String
+    name: String
+    look: List<String>
+}
+
+/// The portrait of a mob by what the game saves of it, or nothing for one that's never seen.
+pub fn portrait(id: String, parts: LinkedMap<String, Tag>) -> Portrait? {
+    if id.is_empty() or UNSEEN.any(|u| id == u) or is_hidden(parts) { return none }
+    var look: List<String> = []
+    looks(id, parts, mut look)
+    var name = String()
+    if flag(parts, "CustomNameVisible") {
+        if let n = parts.find("CustomName") {
+            let said = plain(n, 0)
+            if not said.is_empty() { name = ",\"name\":{Json.Str(said)}" }
+        }
+    }
+    return some(Portrait { id: id.copy(), young: is_young(parts), scale: scale_of(parts), name: name, look: look })
+}
+
+impl Portrait {
+    /// What it is, without `minecraft:`.
+    pub fn kind(self) -> String {
+        return self.id.trim_prefix("minecraft:")
+    }
+
+    /// Whether something of it is seen even when it's invisible.
+    pub fn shows_unseen(self) -> bool {
+        return self.id == "minecraft:armor_stand" or self.id == "minecraft:item_frame" or self.id == "minecraft:glow_item_frame"
+    }
+
+    /// Whether it's drawn another way in water.
+    pub fn swims(self) -> bool {
+        return SWIMMERS.any(|s| self.id == s)
+    }
+
+    /// Its entry in a list of mobs, without its end, so that more can be added.
+    pub fn entry(self, its_number: i64, at: [f64; 3], turn: f64, tilt: f64, light: u8, wet: bool, rides: bool) -> String {
+        var look = self.look.copy()
+        if wet and self.swims() { look.push("\"wet\":true") }
+        if rides { look.push("\"rides\":true") }
+        let what = if look.is_empty() { String() } else { ",\"look\":\{{look.join(",")}\}" }
+        return "\{\"id\":{its_number},\"type\":{Json.Str(self.id.copy())},\"at\":[{round(at[0])},{round(at[1])},{round(at[2])}],\"turn\":{round(turn)},\"head\":{round(turn)},\"tilt\":{round(tilt)},\"baby\":{self.young}{self.scale},\"light\":{light}{self.name}{what}"
+    }
+}
+
+/// The two halves of a mob's UUID, or zeros if it has none.
+pub fn uuid_of(parts: LinkedMap<String, Tag>) -> (u64, u64) {
+    if let Tag.IntArray(four) = parts.find("UUID") {
+        if four.len() == 4 { return (u64(u32.wrap(four[0])) << 32 | u64(u32.wrap(four[1])), u64(u32.wrap(four[2])) << 32 | u64(u32.wrap(four[3]))) }
+    }
+    return (u64.wrap(number(parts, "UUIDMost", 0)), u64.wrap(number(parts, "UUIDLeast", 0)))
+}
+
+fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, out: mut List<String>, who: mut List<(u64, u64)>) {
     if out.len() >= MOST { return }
     let Compound(parts) = e else { return }
-    let id = text(parts, "id")
     let at = numbers(parts, "Pos")
-    if id.is_empty() or UNSEEN.any(|u| id == u) or at.len() != 3 { return }
+    if at.len() != 3 { return }
     for v in at {
         if not (v.abs() < 30000000.0) { return }
     }
-    if is_hidden(parts) { return }
+    let mob = portrait(text(parts, "id"), parts) else return
 
     var light: u8 = 0xF0
     var wet = false
@@ -164,19 +223,8 @@ fn add(volume: Volume, e: Tag, tx: i32, tz: i32, depth: usize, out: mut List<Str
     let turns = numbers(parts, "Rotation")
     let turn = if turns.len() == 2 { turns[0] } else { 0.0 }
     let tilt = if turns.len() == 2 { turns[1] } else { 0.0 }
-    var look: List<String> = []
-    looks(id, parts, mut look)
-    if wet and SWIMMERS.any(|s| id == s) { look.push("\"wet\":true") }
-    if depth > 0 { look.push("\"rides\":true") }
-    var name = String()
-    if flag(parts, "CustomNameVisible") {
-        if let n = parts.find("CustomName") {
-            let said = plain(n, 0)
-            if not said.is_empty() { name = ",\"name\":{Json.Str(said)}" }
-        }
-    }
-    let what = if look.is_empty() { String() } else { ",\"look\":\{{look.join(",")}\}" }
-    out.push("\{\"id\":{out.len() + 1},\"type\":{Json.Str(id)},\"at\":[{round(at[0])},{round(at[1])},{round(at[2])}],\"turn\":{round(turn)},\"head\":{round(turn)},\"tilt\":{round(tilt)},\"baby\":{is_young(parts)}{scale_of(parts)},\"light\":{light}{name}{what}\}")
+    out.push("{mob.entry(i64.wrap(out.len()) + 1, [at[0], at[1], at[2]], turn, tilt, light, wet, depth > 0)}\}")
+    who.push(uuid_of(parts))
 }
 
 // How big it is next to others of its kind, if it isn't as big: its `scale` attribute, put together as
@@ -335,9 +383,9 @@ fn saddle() -> Tag {
     return t
 }
 
-// An item, by what changes how it's drawn: its kind, its dye, its trim, a banner's patterns, another
-// model, and what packs tell items apart by.
-fn item(t: Tag) -> String {
+/// An item, by what changes how it's drawn: its kind, its dye, its trim, a banner's patterns, another
+/// model, and what packs tell items apart by.
+pub fn item(t: Tag) -> String {
     let id = (t.get("id") ?? Tag.End).as_str() ?? String("minecraft:air")
     let has = t.get("components") ?? t.get("tag") ?? Tag.End
     var out = "\{\"id\":{quoted(id)}"
@@ -1023,7 +1071,6 @@ fn height_in(c: Chunk, low: Map<u16, f64>, x: usize, z: usize) -> f64 {
     }
     return f64(y) + 1.0
 }
-
 
 // How high the blocks are that one walks on lower than a whole block's top.
 fn tops(states: States) -> Map<u16, f64> {

@@ -7,6 +7,7 @@ import calcite.abi
 import calcite.{AbiError, AsyncOp, CALL_KIND_ASYNC, CAP_ACTION_AUDIT, CAP_NET_HTTP, CAP_WEB, FEATURE_WEB, GAME_MODE_SPECTATOR, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Player, RegionCtx, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Uuid, World}
 import calcite.attrs.{Access, Owner, every, export_fn, export_service, io, nbt, on, permission, plugin, save, service_fn, session}
 import calcite.kit.{CommandInput, Event, IoResult, Part, PartTargets, Text, TickCtx, command_spec, from_bytes, is_command, log, reply, result, tell, to_bytes, u64_le}
+import near.{Spot, around}
 import care.{PAUSES, STEADY, Stopwatch, end, has_world, is_alive, key, last_words, let_go, now_ms, own_pid, running, settings, start, starting, world_folder}
 import std.bytes.{base64_url, from_base64, i32_le, i64_le, put_u16_be, put_u32_be, put_u32_le, put_u64_le}
 import std.crypto.{random_bytes}
@@ -57,6 +58,7 @@ pub struct Sunstone {
     state: State
     owed: Owed
     look: Look
+    near: Near
     worn: Worn
     hiding: Hiding
     asked: Asked
@@ -65,6 +67,9 @@ pub struct Sunstone {
     arrive: Arrive
     beat: Beat
     look_round: LookRound
+    look_near: LookNear
+    told_near: ToldNear
+    swung: Swung
     mail: Mail
     delivered: Delivered
     linked: Linked
@@ -176,6 +181,20 @@ pub struct Look {
     pub yaw: f64 = 0.0
     pub pitch: f64 = 0.0
     pub flags: i32 = 0
+    pub health: f64 = 20.0
+    /// When they died, if they have, and how often they've swung an arm while the map was looked at.
+    pub died: i64 = 0
+    pub swings: i64 = 0
+}
+
+/// Whose surroundings the map wants to be told of, which is nobody's while nobody looks at any, and which entities there it
+/// doesn't know yet. It's from its answer to the last word of who's where, in the beat `n`.
+@session(per: Owner.Global)
+pub struct Near {
+    pub n: i64 = 0
+    pub port: i32 = 0
+    pub uuids: List<String> = []
+    pub wants: List<i64> = []
 }
 
 @session(per: Owner.Player)
@@ -277,7 +296,7 @@ pub fn beat(ctx: GlobalCtx) ! AbiError {
     // One thing that goes wrong doesn't keep the rest from going on, nor count as a fault of the plugin's.
     if b.n % LOOK == 1 { if let err(e) = look_after(ctx, mut s, now) { tell_once(ctx, mut s, "Something went wrong while looking after the map's server: {e.name()}.") } }
     if s.port != 0 {
-        if let err(e) = hear(ctx, mut s, mut mail) { tell_once(ctx, mut s, "The map's server can't be heard: {e.name()}.") }
+        if let err(e) = hear(ctx, mut s, mut mail, b.n) { tell_once(ctx, mut s, "The map's server can't be heard: {e.name()}.") }
         if s.greeted {
             // Someone may have built a roof while there was no map, so those changes go first.
             if b.n % TELL == 2 and s.worlds.all(|w| w.fresh) { if let err(e) = tell_players(ctx, mut s, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the players: {e.name()}.") } }
@@ -398,7 +417,7 @@ fn say(ctx: GlobalCtx, said: Json) {
     }
 }
 
-fn hear(ctx: GlobalCtx, s: mut State, mail: mut Mail) ! AbiError {
+fn hear(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64) ! AbiError {
     if s.hello != 0 {
         if let (arrived, said) = outcome(mut mail, s.hello) {
             s.hello = 0
@@ -414,6 +433,7 @@ fn hear(ctx: GlobalCtx, s: mut State, mail: mut Mail) ! AbiError {
             s.refused = if arrived { 0 } else { s.refused + 1 }
             s.told = 0
             say(ctx, said)
+            try note_near(ctx, s.port, said, n)
         }
     }
     if s.owing != 0 {
@@ -562,6 +582,63 @@ fn put_off(s: mut State, now: i64) {
 
 // Who's where.
 
+// Notes whose surroundings the map wants to know.
+fn note_near(ctx: GlobalCtx, port: i32, said: Json, n: i64) ! AbiError {
+    let (near, wants) = (said.get("near") ?? Json.Null, said.get("wants") ?? Json.Null)
+    if near.len() == 0 {
+        if not (try Near.of(ctx)).uuids.is_empty() { try Near.clear(ctx) }
+        return
+    }
+    var all = Near { n: n, port: port }
+    for i in 0..near.len() { if let uuid = (near.at(i) ?? Json.Null).as_str() { all.uuids.push(uuid) } }
+    for i in 0..wants.len() { if let handle = (wants.at(i) ?? Json.Null).as_i64() { all.wants.push(handle) } }
+    try all.put(ctx)
+}
+
+/// Tells the map what's round the players it asked about, right after `look_round` has seen where they are. It's apart from
+/// that, so that if this ever takes too long, the players are still where they are.
+@on("tick_end")
+pub fn look_near(ctx: RegionCtx, _e: Event) ! AbiError {
+    let n = (try Beats.of(ctx)).n
+    if n % TELL != 1 { return }
+    let near = try Near.of(ctx)
+    if near.uuids.is_empty() or n - near.n > STALE { return }
+    let round = n / TELL
+    var spots: List<Spot> = []
+    for (i, info) in (try ctx.server_players()).enumerate() {
+        if not near.uuids.contains(dashed(Uuid { most: info.uuid_most, least: info.uuid_least })) { continue }
+        let p = Player { raw: info.player }
+        let ok(at) = ctx.player_location(p) else continue
+        // What they have on changes seldom, so it's looked at once a second, and not of all of them at a time.
+        spots.push(Spot { player: p, world: at.world, most: info.uuid_most, least: info.uuid_least, at: [at.x, at.y, at.z], dresses: (round + i64.wrap(i)) % 4 == 0 })
+    }
+    if spots.is_empty() { return }
+    // If there isn't time for all of them, it's others who wait the next time.
+    let first = usize.wrap(round) % spots.len()
+    var turned = spots[first..].copy()
+    turned.extend(spots[..first])
+    while not turned.is_empty() {
+        let world = turned[0].world
+        let ok(name) = ctx.world_name(World { raw: world }) else return
+        _ = try post(ctx, near.port, "near", "application/octet-stream", around(ctx, name, now_ms(), turned.filter(|s| s.world == world), near.wants), ToldNear.callback())
+        turned.retain(|s| s.world != world)
+    }
+}
+
+/// Nothing comes of it: the next time is soon enough if it didn't arrive.
+@io
+pub fn told_near(_ctx: RegionCtx, _r: IoResult) ! AbiError {}
+
+/// Counts how often someone has swung an arm, while there's anybody who could see it.
+@on("player_swing")
+pub fn swung(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    if (try Near.of(ctx)).uuids.is_empty() { return }
+    var look = try Look.of(ctx, p)
+    look.swings += 1
+    try look.put(ctx, p)
+}
+
 /// Notes what each region sees of the players in it: only it can tell who sneaks or can't be seen, and which way
 /// they look.
 @on("tick_end")
@@ -574,8 +651,18 @@ pub fn look_round(ctx: RegionCtx, _e: Event) ! AbiError {
         let ok(at) = ctx.player_location(p) else continue
         let ok(body) = ctx.player_entity(p) else continue
         let ok(e) = ctx.entity_snapshot(body) else continue
-        if not (e.health > 0.0) { continue }
         var look = try Look.of(ctx, p)
+        // The game lets someone who has died lie there for a second. After that they aren't anywhere.
+        if e.health > 0.0 {
+            look.died = 0
+        } else {
+            if look.died == 0 { look.died = n }
+            if n - look.died >= LIES {
+                try look.put(ctx, p)
+                continue
+            }
+        }
+        look.health = f64(e.health)
         if look.since == 0 { look.since = n }
         look.n = n
         look.world = i64.wrap(at.world)
@@ -588,6 +675,9 @@ pub fn look_round(ctx: RegionCtx, _e: Event) ! AbiError {
         try look.put(ctx, p)
     }
 }
+
+/// How long someone who has died is still told of, in beats.
+const LIES: i64 = 20
 
 const SNEAKS: i32 = 2
 const UNSEEN: i32 = 16
@@ -617,7 +707,7 @@ fn tell_players(ctx: GlobalCtx, s: mut State, n: i64, now: i64) ! AbiError {
         for (_, vanished) in (try Hiding.of(ctx, p)).by { why.push(if vanished { "\"vanished\"" } else { "\"asked\"" }) }
         let name = try ctx.player_name(p)
         let yaw = look.yaw
-        out.push("\{\"uuid\":\"{dashed(Uuid { most: info.uuid_most, least: info.uuid_least })}\",\"name\":{quoted(name)},\"dimension\":{quoted(names[info.world])},\"at\":[{look.x:.3},{look.y:.3},{look.z:.3}],\"turn\":{yaw:.1},\"head\":{yaw:.1},\"tilt\":{look.pitch:.1},\"skin\":{quoted(try skin_of(ctx, p, n))},\"pose\":\"{if look.flags & SNEAKS != 0 { "crouching" } else { "standing" }}\",\"hidden\":[{why.join(",")}]\}")
+        out.push("\{\"uuid\":\"{dashed(Uuid { most: info.uuid_most, least: info.uuid_least })}\",\"name\":{quoted(name)},\"dimension\":{quoted(names[info.world])},\"at\":[{look.x:.3},{look.y:.3},{look.z:.3}],\"turn\":{yaw:.1},\"head\":{yaw:.1},\"tilt\":{look.pitch:.1},\"skin\":{quoted(try skin_of(ctx, p, n))},\"pose\":\"{if look.flags & SNEAKS != 0 { "crouching" } else { "standing" }}\",\"health\":{look.health:.1},\"dying\":{look.died != 0},\"swings\":{look.swings},\"hidden\":[{why.join(",")}]\}")
     }
     s.told_at = now
     s.told = i64.wrap((try post_json(ctx, s.port, "players", "\{\"at\":{now},\"players\":[{out.join(",")}]\}", DELIVERED)).raw)

@@ -1,0 +1,510 @@
+/// The mobs that visitors are shown where nobody's near whom they see: how they were at a time that says nothing of anyone.
+///
+/// The game saves the mobs of the chunks that are loaded, so whoever asks for the lists after each save would see where animals
+/// have moved, and so where somebody is, hidden or not. On a Calcite server the lists are therefore made from a copy of the
+/// game's files, in `plugins/sunstone/mobs`, and from nothing else:
+///
+/// - **All of it is taken once**, as the plugin first starts, and stays on the disk. So no list is ever read at a time that
+///   somebody's asking picks, and starting anew is no way to look again.
+/// - **A mob changes in it only near a player whom every visitor is shown** at the moment the game's save is read, by the same
+///   32 blocks as in `alive`. Both where it was and where it is count by themselves: it goes from the one place if they're near
+///   that, and comes to the other if they're near this one.
+/// - **Land that's new brings its mobs along**, once, as it does itself. What comes to be in older land where nobody lived
+///   says that somebody's there, so it's left out like any other.
+///
+/// The files are as the game writes them. Only this module writes them, on a thread of its own.
+module server.shepherd
+
+import std.bytes.{hex, put_u64_le, u64_le}
+import std.fs.{copy, is_dir, is_file, make_dir_all, read, read_text, remove_file, rename, write, write_text}
+import std.hash.{sha256}
+import std.math.{hypot}
+import std.nbt.{NbtFile, Tag, decode_named, encode_named}
+import std.nbt.region.{RegionFile}
+import std.net.{Waker}
+import std.path
+import std.thread.{Task}
+import std.time.{Timestamp}
+import server.dimensions.{Dimension, regions_in}
+import server.mobs.{entities_beside, uuid_of}
+import server.watch.{News}
+import server.world.{finished_all, has_finished}
+
+/// How near someone a place has to be, in blocks: a little less than an animal needs to go on strolling. See `alive`.
+const NEAR: f64 = 31.0
+/// How old the last word of where players are may be, in milliseconds.
+const FRESH: i64 = 1500
+/// How long after its land the mobs of a new chunk may come, in milliseconds. The game writes them one after the other.
+const TOGETHER: i64 = 60000
+/// How many times a file is read again if the game was just writing it.
+const TRIES: usize = 3
+
+/// What the shepherd is told.
+pub enum Say {
+    /// Where all are whom every visitor is shown: the number of their dimension and their place, and when, in milliseconds.
+    Here(i64, List<(usize, [f64; 3])>)
+    /// What the watcher saw.
+    Seen(News)
+    /// There's a new dimension, which goes last.
+    Found(Shared<Dimension>)
+}
+
+/// What it says.
+pub enum Kept {
+    /// All that was there has been taken, so there are lists now.
+    Ready
+    /// The mobs of these chunks have changed: the dimension, the region, and their places in that.
+    Changed(usize, i32, i32, List<u16>)
+    /// Something an owner has to know.
+    Trouble(String)
+}
+
+type Who = (u64, u64)
+
+type Place = (usize, i32, i32)
+
+/// A mob with all that rides on it, as the game saves it.
+struct One {
+    at: [f64; 3]
+    tag: Tag
+}
+
+pub struct Shepherd {
+    /// Where the copy is, and which world it's of.
+    pub folder: String
+    pub world: String
+    pub dimensions: List<Shared<Dimension>>
+    pub asked: Receiver<Say>
+    pub out: Sender<Kept>
+    pub waker: Waker
+}
+
+/// The folder of a dimension's mobs in the copy.
+pub fn herds_in(folder: String, id: String) -> String {
+    let (space, name) = id.split_once(":") ?? (String("minecraft"), id.copy())
+    return path.join(folder, "{space}/{name.replace("/", "~")}/entities")
+}
+
+impl Task for Shepherd {
+    fn run(own self) {
+        var k = self
+        var pen = Pen.new(k.folder)
+        pen.begin(k.world)
+        for d in k.dimensions { pen.add(d) }
+        k.out.send(Kept.Ready)
+        k.waker.wake()
+        loop {
+            // Which land was there already is looked up a region at a time, while there's nothing else to do.
+            let next = if pen.has_unread() { k.asked.next() } else { k.asked.wait() }
+            var changes: List<Kept> = []
+            if let say = next {
+                match say {
+                    Here(at, all) => {
+                        pen.here = all
+                        pen.here_at = at
+                    },
+                    Found(d) => pen.add(d),
+                    Seen(news) => changes = pen.see(news, now_ms()),
+                }
+            } else if pen.has_unread() { changes = pen.read_land() } else { return }
+            for n in pen.notes { changes.push(Kept.Trouble(n.copy())) }
+            pen.notes.clear()
+            if changes.is_empty() { continue }
+            for c in changes { k.out.send(c.copy()) }
+            k.waker.wake()
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+/// The copy itself. It's apart from its thread for the tests.
+pub struct Pen {
+    folder: String
+    dimensions: List<Shared<Dimension>>
+    // In which chunk each mob is, so that none is ever in two.
+    homes: Map<Who, Place>
+    // For each region the chunks whose land is finished and has been told of, a bit for each, and the regions in which that
+    // hasn't been looked up.
+    lands: Map<Place, List<u64>>
+    unread: List<Place>
+    // Chunks of new land, and until when their mobs may still come.
+    fresh: Map<Place, i64>
+    pub here: List<(usize, [f64; 3])>
+    pub here_at: i64
+    pub notes: List<String>
+}
+
+impl Pen {
+    pub fn new(folder: String) -> Pen {
+        return Pen { folder: folder.copy(), dimensions: [], homes: Map(), lands: Map(), unread: [], fresh: Map(), here: [], here_at: 0, notes: [] }
+    }
+
+    /// Looks whether what's kept is of this world. What was kept of another is put aside.
+    pub fn begin(mut self, world: String) {
+        let mark = mark_of_world(world)
+        let file = path.join(self.folder, "world")
+        let had = if let ok(some(text)) = read_text(file) { text.trim() } else { String() }
+        if had == mark { return }
+        if is_dir(self.folder) and not had.is_empty() {
+            if let err(e) = rename(self.folder, "{self.folder}-before-{now_ms()}") { self.notes.push("The mobs kept of another world can't be put aside: {e}") }
+        }
+        if let err(e) = make_dir_all(self.folder) { self.notes.push("{self.folder} can't be made, so the map has no mobs: {e}") }
+        if let err(e) = write_text(file, "{mark}\n") { self.notes.push("{file} can't be written: {e}") }
+    }
+
+    fn herds(self, d: usize) -> String {
+        return herds_in(self.folder, self.dimensions[d].value.id)
+    }
+
+    /// Takes in a dimension: all its mobs as they're saved now if it's new, and otherwise what's kept of it.
+    pub fn add(mut self, dimension: Shared<Dimension>) {
+        let d = self.dimensions.len()
+        self.dimensions.push(dimension.copy())
+        let to = self.herds(d)
+        let done = path.join(path.parent_dir(to) ?? to.copy(), "taken")
+        if let err(e) = make_dir_all(to) {
+            self.notes.push("{to} can't be made, so the map has no mobs there: {e}")
+            return
+        }
+        let from = entities_beside(dimension.value.folder)
+        if not is_file(done) {
+            for (x, z) in regions_in(from) { self.take_file(from, to, x, z) }
+            if let err(e) = write_text(done, "") { self.notes.push("{done} can't be written: {e}") }
+        }
+        for (x, z) in regions_in(to) { self.count_in(d, to, x, z) }
+        for (x, z) in regions_in(dimension.value.folder) { self.unread.push((d, x, z)) }
+    }
+
+    // Copies a region's mobs as they are. The game may be writing them, so what can't be read in the copy is taken anew.
+    fn take_file(mut self, from: String, to: String, x: i32, z: i32) {
+        let name = "r.{x}.{z}.mca"
+        if let err(e) = copy(path.join(from, name), path.join(to, name)) {
+            self.notes.push("The mobs in {name} can't be kept: {e}")
+            return
+        }
+        let ok(file) = RegionFile.open(path.join(to, name)) else return
+        var kept = file
+        for (cx, cz) in kept.chunks() {
+            if let ok(some(bytes)) = kept.read_bytes(cx, cz) { if units(bytes) != none { continue } }
+            if let bytes = read_chunk(from, cx, cz) { if let ok = kept.write_bytes(cx, cz, bytes) { continue } }
+            if let err(_) = kept.clear(cx, cz) {}
+        }
+        if let err(_) = kept.close() {}
+    }
+
+    // Notes where each mob of a region is kept.
+    fn count_in(mut self, d: usize, folder: String, x: i32, z: i32) {
+        let ok(file) = RegionFile.open_read("{folder}/r.{x}.{z}.mca") else return
+        var kept = file
+        for (cx, cz) in kept.chunks() {
+            let ok(some(bytes)) = kept.read_bytes(cx, cz) else continue
+            for one in units_or_none(bytes) { for who in one.all() { self.homes.insert(who, (d, cx, cz)) } }
+        }
+        if let err(_) = kept.close() {}
+    }
+
+    /// How many mobs are kept, with all that ride on others.
+    pub fn count(self) -> usize {
+        return self.homes.len()
+    }
+
+    pub fn has_unread(self) -> bool {
+        return not self.unread.is_empty()
+    }
+
+    /// Looks up which land is finished in one of the regions nothing is known of yet. Land that was finished while the map
+    /// wasn't running brings its mobs along now, and not when somebody next goes there.
+    pub fn read_land(mut self) -> List<Kept> {
+        let at = self.unread.pop() else return []
+        let (d, x, z) = at
+        let folder = self.dimensions[d].value.folder.copy()
+        let file = self.land_file(at)
+        var had: List<u64>? = none
+        if let ok(bytes) = read(file) {
+            if bytes.len() == 128 {
+                var all: List<u64> = []
+                for i in 0usize..16 { all.push(u64_le(bytes, i * 8)) }
+                had = some(all)
+            }
+        }
+        let bits = finished_all(folder, x, z, if let h = had { h.copy() } else { [] })
+        self.lands.insert(at, bits.copy())
+        if had != some(bits.copy()) { self.write_land(at) }
+        // The first time all of it has just been taken.
+        let before = had else return []
+        var new: List<u16> = []
+        for i in 0u16..1024 { if has(bits, i) and not has(before, i) { new.push(i) } }
+        return self.take_new(at, new)
+    }
+
+    fn land_file(self, at: Place) -> String {
+        return path.join(path.parent_dir(self.herds(at.0)) ?? "", "land.{at.1}.{at.2}")
+    }
+
+    fn write_land(mut self, at: Place) {
+        var out: List<u8> = []
+        if let bits = self.lands.find(at) { for b in bits { put_u64_le(mut out, b) } }
+        if out.len() != 128 { return }
+        let file = self.land_file(at)
+        if let err(e) = write("{file}.new", out) { self.notes.push("{file} can't be written: {e}") } else if let err(e) = rename("{file}.new", file) { self.notes.push("{file} can't be written: {e}") }
+    }
+
+    // Brings along the mobs of chunks of new land, but none that's kept somewhere already.
+    fn take_new(mut self, at: Place, chunks: List<u16>) -> List<Kept> {
+        let (d, x, z) = at
+        let from = entities_beside(self.dimensions[d].value.folder)
+        var changed: List<u16> = []
+        for i in chunks {
+            let (cx, cz) = (x * 32 + i32(i) % 32, z * 32 + i32(i) / 32)
+            let bytes = read_chunk(from, cx, cz) else continue
+            var all = self.read_kept(d, cx, cz)
+            let had = all.len()
+            for one in units_or_none(bytes) { if not one.all().any(|w| self.homes.contains(w)) { all.push(one.copy()) } }
+            if all.len() > had and self.write_kept(d, cx, cz, all, bytes) { changed.push(i) }
+        }
+        return if changed.is_empty() { [] } else { [Kept.Changed(d, x, z, changed)] }
+    }
+
+    /// Takes in what the watcher saw of the game's saves, and says which lists that changes.
+    pub fn see(mut self, news: News, now: i64) -> List<Kept> {
+        match news {
+            Found(_) => return [],
+            Saved { dimension, x, z, chunks, gone, .. } => {
+                let at = (dimension, x, z)
+                if dimension >= self.dimensions.len() { return [] }
+                if gone { return self.drop_region(at) }
+                // It isn't known yet which of it was there before, so it's taken for old.
+                if self.unread.contains(at) { return [] }
+                if not self.lands.contains(at) { self.lands.insert(at, [0; 16]) }
+                var new: List<u16> = []
+                let folder = self.dimensions[dimension].value.folder.copy()
+                for i in chunks {
+                    if let bits = self.lands.find(at) { if has(bits, i) { continue } }
+                    if has_finished(folder, x, z, [i]) { new.push(i) }
+                }
+                if new.is_empty() { return [] }
+                if let bits = mut self.lands.find(at) { for i in new { bits[usize(i) / 64] |= 1u64 << u32(i % 64) } }
+                self.write_land(at)
+                for i in new { self.fresh.insert((dimension, x * 32 + i32(i) % 32, z * 32 + i32(i) / 32), now + TOGETHER) }
+                return self.take_new(at, new)
+            },
+            Moved { dimension, x, z, chunks } => {
+                if dimension >= self.dimensions.len() { return [] }
+                var new: List<u16> = []
+                var near: List<u16> = []
+                for i in chunks {
+                    let at = (dimension, x * 32 + i32(i) % 32, z * 32 + i32(i) / 32)
+                    if (self.fresh.get(at) ?? 0) > now { new.push(i) } else if self.is_by_someone(at, now) { near.push(i) }
+                }
+                var out = self.take_new((dimension, x, z), new)
+                out.extend(self.look(dimension, near, x, z, now))
+                if self.fresh.len() > 4096 {
+                    var over: List<Place> = []
+                    for (at, until) in self.fresh { if until <= now { over.push(at) } }
+                    for at in over { _ = self.fresh.remove(at) }
+                }
+                return out
+            },
+        }
+    }
+}
+
+impl Pen {
+    // Whether a place is near someone whom every visitor is shown at this moment.
+    fn is_near(self, d: usize, at: [f64; 3], now: i64) -> bool {
+        if now - self.here_at > FRESH or self.here_at - now > FRESH { return false }
+        return self.here.any(|p| p.0 == d and hypot(hypot(p.1[0] - at[0], p.1[1] - at[1]), p.1[2] - at[2]) < NEAR)
+    }
+
+    // Whether any place in a chunk could be, or could have been when it was kept.
+    fn is_by_someone(self, at: Place, now: i64) -> bool {
+        if now - self.here_at > FRESH or self.here_at - now > FRESH { return false }
+        let (x, z) = (f64(at.1) * 16.0, f64(at.2) * 16.0)
+        return self.here.any(|p| p.0 == at.0 and p.1[0] > x - NEAR and p.1[0] < x + 16.0 + NEAR and p.1[2] > z - NEAR and p.1[2] < z + 16.0 + NEAR)
+    }
+
+    // Puts chunks right that the game has just saved, as far as they're near someone.
+    fn look(mut self, d: usize, chunks: List<u16>, x: i32, z: i32, now: i64) -> List<Kept> {
+        var out: List<Kept> = []
+        let from = entities_beside(self.dimensions[d].value.folder)
+        for i in chunks {
+            let (cx, cz) = (x * 32 + i32(i) % 32, z * 32 + i32(i) / 32)
+            let bytes = read_chunk(from, cx, cz) else continue
+            let saved = units(bytes) else continue
+            let kept = self.read_kept(d, cx, cz)
+            var mine: List<One> = []
+            for k in kept {
+                // What's told of as it is now comes below, wherever it was before.
+                if saved.any(|s| s.is_with(k) and self.is_near(d, s.at, now)) { continue }
+                // It isn't here any more, and who's shown would see that. If it's somewhere else now where they don't see it, it stays.
+                if self.is_near(d, k.at, now) and not saved.any(|s| s.is_with(k)) and not is_beside(from, cx, cz, k) { continue }
+                mine.push(k.copy())
+            }
+            for s in saved {
+                if not self.is_near(d, s.at, now) { continue }
+                for who in s.all() {
+                    if let home = self.homes.get(who) { if home != (d, cx, cz) { out.extend(self.take_out(home, who)) } }
+                }
+                mine.push(s.copy())
+            }
+            if mine == kept { continue }
+            for k in kept { for who in k.all() { _ = self.homes.remove(who) } }
+            if self.write_kept(d, cx, cz, mine, bytes) { out.push(Kept.Changed(d, x, z, [i])) }
+        }
+        return out
+    }
+
+    // Takes a mob out of where it's kept, with whatever it's on or has on it: they've gone along.
+    fn take_out(mut self, home: Place, who: Who) -> List<Kept> {
+        let (d, cx, cz) = home
+        let all = self.read_kept(d, cx, cz)
+        let left = all.filter(|o| not o.all().contains(who))
+        for o in all { if o.all().contains(who) { for w in o.all() { _ = self.homes.remove(w) } } }
+        if left.len() == all.len() or not self.write_kept(d, cx, cz, left, []) { return [] }
+        return [Kept.Changed(d, cx >> 5, cz >> 5, [u16.wrap((cz & 31) * 32 + (cx & 31))])]
+    }
+
+    // What's kept of a region goes when the game's file does, as when an owner has it made anew.
+    fn drop_region(mut self, at: Place) -> List<Kept> {
+        let (d, x, z) = at
+        let folder = self.herds(d)
+        _ = self.lands.remove(at)
+        for file in [self.land_file(at), "{folder}/r.{x}.{z}.mca"] { if is_file(file) { if let err(e) = remove_file(file) { self.notes.push("{file} can't be removed: {e}") } } }
+        var gone: List<Who> = []
+        for (who, home) in self.homes { if home.0 == d and home.1 >> 5 == x and home.2 >> 5 == z { gone.push(who) } }
+        for who in gone { _ = self.homes.remove(who) }
+        var all: List<u16> = []
+        for i in 0u16..1024 { all.push(i) }
+        return [Kept.Changed(d, x, z, all)]
+    }
+
+    fn read_kept(self, d: usize, cx: i32, cz: i32) -> List<One> {
+        let bytes = read_chunk(self.herds(d), cx, cz) else return []
+        return units_or_none(bytes)
+    }
+
+    // Writes what's kept of a chunk. `like` is the game's own chunk, for what's in it beside the mobs.
+    fn write_kept(mut self, d: usize, cx: i32, cz: i32, all: List<One>, like: List<u8>) -> bool {
+        var root = root_of(like) ?? root_of(read_chunk(self.herds(d), cx, cz) ?? []) ?? Tag.Compound(LinkedMap<String, Tag>())
+        _ = root.insert("Entities", Tag.List(all.map(|o| o.tag.copy())))
+        var bytes: List<u8> = []
+        encode_named(String(), root, mut bytes)
+        let file = "{self.herds(d)}/r.{cx >> 5}.{cz >> 5}.mca"
+        match write_chunk(file, cx, cz, bytes) {
+            ok => {},
+            err(e) => {
+                self.notes.push("{file} can't be written, so animals stay where they were: {e}")
+                return false
+            },
+        }
+        for o in all { for who in o.all() { self.homes.insert(who, (d, cx, cz)) } }
+        return true
+    }
+}
+
+impl One {
+    /// All the UUIDs of it and of what rides on it.
+    fn all(self) -> List<Who> {
+        var out: List<Who> = []
+        riders(self.tag, 0, mut out)
+        return out
+    }
+
+    fn is_with(self, other: One) -> bool {
+        let mine = self.all()
+        return other.all().any(|w| mine.contains(w))
+    }
+}
+
+fn riders(t: Tag, depth: usize, out: mut List<Who>) {
+    if let Tag.Compound(parts) = t {
+        let who = uuid_of(parts)
+        if who != (0, 0) { out.push(who) }
+        if depth > 8 { return }
+        if let Tag.List(all) = parts.find("Passengers") { for r in all { riders(r, depth + 1, mut out) } }
+    }
+}
+
+fn root_of(bytes: List<u8>) -> Tag? {
+    if bytes.is_empty() { return none }
+    var at: usize = 0
+    return match decode_named(bytes, mut at) {
+        ok((_, t)) => some(t),
+        err(_) => none,
+    }
+}
+
+// The mobs in a chunk of them, or nothing if it can't be read.
+fn units(bytes: List<u8>) -> List<One>? {
+    let root = root_of(bytes) else return none
+    var out: List<One> = []
+    if let Tag.List(all) = root.get("Entities") ?? Tag.End {
+        for t in all {
+            let place = t.get("Pos") ?? Tag.End
+            var at: [f64; 3] = [0.0; 3]
+            for k in 0usize..3 { at[k] = (place.at(k) ?? Tag.End).as_float() ?? 1e9 }
+            out.push(One { at: at, tag: t.copy() })
+        }
+    }
+    return some(out)
+}
+
+fn units_or_none(bytes: List<u8>) -> List<One> {
+    if let all = units(bytes) { return all }
+    return []
+}
+
+// Whether a mob is in one of the chunks round one.
+fn is_beside(from: String, cx: i32, cz: i32, one: One) -> bool {
+    for dz in -1..2 {
+        for dx in -1..2 {
+            if dx == 0 and dz == 0 { continue }
+            let bytes = read_chunk(from, cx + dx, cz + dz) else continue
+            if units_or_none(bytes).any(|s| s.is_with(one)) { return true }
+        }
+    }
+    return false
+}
+
+fn read_chunk(folder: String, cx: i32, cz: i32) -> List<u8>? {
+    for _ in 0..TRIES {
+        let ok(file) = RegionFile.open_read("{folder}/r.{cx >> 5}.{cz >> 5}.mca") else return none
+        var region = file
+        let is_there = region.has(cx, cz)
+        var got: List<u8>? = none
+        if let ok(bytes) = region.read_bytes(cx, cz) { got = bytes }
+        if let err(_) = region.close() {}
+        if not is_there { return none }
+        if let bytes = got { if units(bytes) != none { return some(bytes) } }
+    }
+    return none
+}
+
+fn write_chunk(file: String, cx: i32, cz: i32, bytes: List<u8>) ! String {
+    var region = match RegionFile.open(file) {
+        ok(f) => f,
+        err(e) => fail "{e}",
+    }
+    var why = String()
+    if let err(e) = region.write_bytes(cx, cz, bytes) { why = "{e}" }
+    if let err(e) = region.close() { why = "{e}" }
+    if not why.is_empty() { fail why }
+}
+
+fn has(bits: List<u64>, i: u16) -> bool {
+    return usize(i) / 64 < bits.len() and bits[usize(i) / 64] >> u32(i % 64) & 1 != 0
+}
+
+// What tells a world from another: its seed, which isn't written down as it is.
+fn mark_of_world(world: String) -> String {
+    for (file, way) in [("data/minecraft/world_gen_settings.dat", ["data", "seed"].to_list()), ("level.dat", ["Data", "WorldGenSettings", "seed"].to_list()), ("level.dat", ["Data", "RandomSeed"].to_list())] {
+        let ok(f) = NbtFile.open(path.join(world, file)) else continue
+        var t = f.root.copy()
+        for key in way { t = t.get(String(key)) ?? Tag.End }
+        if let seed = t.as_int() { return hex(sha256("a world's mobs {seed}".to_bytes()))[..32].copy() }
+    }
+    return "unknown"
+}

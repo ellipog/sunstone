@@ -1,10 +1,11 @@
 /// Players for tests/calcite/live.calx, who do what they're told on standard input, a line each:
 ///
 ///     join NAME          leave NAME         sneak NAME on|off     say NAME COMMAND
-///     walk NAME DX DZ N  back NAME          where NAME            quit
+///     walk NAME DX DZ N  back NAME          where NAME            punch NAME
+///     quit
 ///
-/// `walk` takes N steps of DX and DZ blocks, one each tick, `say` runs a command without its `/`, and `back` comes
-/// back to life. It prints what each is told in chat, with the address of a link in it, and says when they're in.
+/// `walk` takes N steps of DX and DZ blocks, one each tick, `say` runs a command without its `/`, `punch` swings an arm, and
+/// `back` comes back to life. It prints what each is told in chat, with the address of a link in it, and says when they're in.
 ///
 /// It's made of Calcite's own protocol code, so it's built inside a Calcite checkout: live.calx says how.
 module rig.mapbots
@@ -18,7 +19,7 @@ import protocol.configuration.{ServerboundFinishConfiguration, ServerboundSelect
 import protocol.handshake.{ClientIntent, ClientIntention}
 import protocol.ids.{PROTOCOL_VERSION, packet_names}
 import protocol.login.{ClientboundApplyOptions, ClientboundLoginFinished, FLAG_COMPRESSION, ServerboundHello, ServerboundLoginAcknowledged, ServerboundOptionsApplied}
-import protocol.play.{ClientboundSystemChat, ON_GROUND, PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerInput, ServerboundPlayerLoaded}
+import protocol.play.{ClientboundSystemChat, ON_GROUND, PERFORM_RESPAWN, ServerboundAcceptTeleportation, ServerboundChunkBatchReceived, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPos, ServerboundPlayerInput, ServerboundPlayerLoaded, ServerboundPunch}
 import protocol.state.{Bound, State}
 import protocol.wire.{Packet, Reader, Wire, Writer, write_packet}
 import std.env.{args}
@@ -224,6 +225,7 @@ pub fn main() {
                 "sneak" => bots[i].play(net, ServerboundPlayerInput { flags: if w[2] == "on" { SNEAK } else { 0 } }),
                 "say" => bots[i].play(net, ServerboundChatCommand { command: w[2..].join(" ") }),
                 "back" => bots[i].play(net, ServerboundClientCommand { action: PERFORM_RESPAWN }),
+                "punch" => bots[i].play(net, ServerboundPunch {}),
                 "walk" => {
                     bots[i].step = (f64.parse(w[2])!, f64.parse(w[3])!)
                     bots[i].steps = i32.parse(w[4])!

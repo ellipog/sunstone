@@ -1,6 +1,6 @@
 /// Drags the slider on a running server, and says how long that takes and what comes back. From the project's folder:
 ///
-///     calx run --release tests/history/live.calx -- SERVER CLIENT.jar MADE_FOLDER PORT [TILES_A_SIDE]
+///     calx run --release tests/history/live.calx -- SERVER CLIENT.jar MADE_FOLDER PORT [TILES_A_SIDE] [THREADS]
 ///
 /// MADE_FOLDER is what make.calx made. The server is started here, and stopped again.
 module tests.history.live
@@ -28,7 +28,7 @@ fn main() ! Error {
     let side = if a.len() > 4 { i32.parse(a[4]) ?? 12 } else { 12 }
     let story = (try read_text("{made}/story.txt") ?? String()).trim().split(" ")
     let (first, last) = (i64.parse(story[0]) ?? 0, i64.parse(story[1]) ?? 0)
-    var child = try Command.new(a[0]).args(["{made}/world", "--jar", a[1].copy(), "--port", port.copy(), "--history", "{made}/history", "--report", "--on-demand"]).stdout(Stdio.File("{made}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+    var child = try Command.new(a[0]).args(["{made}/world", "--jar", a[1].copy(), "--port", port.copy(), "--history", "{made}/history", "--report", "--on-demand", "--threads", if a.len() > 5 { a[5].copy() } else { String("4") }]).stdout(Stdio.File("{made}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
     let url = "http://127.0.0.1:{port}"
     var bad: usize = 1
     match run(url, first, last, side) {
@@ -43,9 +43,10 @@ fn main() ! Error {
 
 fn run(url: String, first: i64, last: i64, side: i32) -> usize ! Error {
     var bad: usize = 0
-    for _ in 0..200 {
+    // The first time it takes a while until all of it has been gone through.
+    for k in 0..24000 {
         unsafe { sleep(50000000) }
-        if let ok(res) = ask(url, "/history.json") { if res.0 == 200 { break } }
+        if let ok(res) = ask(url, "/history.json") { if res.0 == 200 or (k > 200 and res.0 != 503) { break } }
     }
     let (status, text) = try ask(url, "/history.json")
     println("/history.json: {status} {String.from_utf8(text) ?? "?"}")

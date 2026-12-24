@@ -1,0 +1,189 @@
+/// What the lists of mobs are made from on a Calcite server, and what of the game's saves gets into them. From the project's
+/// folder:
+///
+///     calx test tests/shepherd.calx
+module tests.shepherd
+
+import std.fs.{exists, make_dir_all, read, remove_dir_all, temp_dir, write}
+import std.nbt.{Tag, parse_snbt}
+import std.nbt.region.{RegionFile}
+import server.dimensions.{Dimension}
+import server.shepherd.{Kept, Pen, herds_in}
+import server.watch.{News}
+import tests.ground.{Ground, SKY}
+
+const NOW: i64 = 1800000000000
+
+/// A world of flat land with mobs on it, and what's kept of them.
+struct Farm {
+    dir: String
+    pen: Pen
+    now: i64
+}
+
+impl Farm {
+    fn new(mobs: List<(i32, f64, f64)>) -> Farm {
+        let dir = temp_dir()!
+        make_dir_all("{dir}/world/region")!
+        make_dir_all("{dir}/world/entities")!
+        var f = Farm { dir: dir.copy(), pen: Pen.new("{dir}/mobs"), now: NOW }
+        for cx in 0..6 { for cz in 0..4 { f.land(cx, cz) } }
+        _ = f.save(mobs)
+        f.wake()
+        return f
+    }
+
+    // Starts anew, as after a restart.
+    fn wake(mut self) {
+        self.pen = Pen.new("{self.dir}/mobs")
+        self.pen.begin("{self.dir}/world")
+        self.pen.add(Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{self.dir}/world/region", shape: SKY }))
+        while self.pen.has_unread() { _ = self.pen.read_land() }
+        assert(self.pen.notes.is_empty(), self.pen.notes.join(" | "))
+    }
+
+    fn land(self, cx: i32, cz: i32) {
+        var r = RegionFile.open("{self.dir}/world/region/r.{cx >> 5}.{cz >> 5}.mca")!
+        r.write(cx, cz, Ground.new().chunk(cx, cz))!
+        r.close()!
+    }
+
+    // Writes the mobs as the game would: each by its number, and where it is. Gives which chunks that was.
+    fn save(self, mobs: List<(i32, f64, f64)>) -> List<u16> {
+        var chunks: List<u16> = []
+        for cx in 0..8 {
+            for cz in 0..8 {
+                let mine = mobs.filter(|m| i32.saturate(m.1.floor()) >> 4 == cx and i32.saturate(m.2.floor()) >> 4 == cz)
+                var r = RegionFile.open("{self.dir}/world/entities/r.0.0.mca")!
+                if not mine.is_empty() or r.has(cx, cz) {
+                    let all = mine.map(|m| "\{id:\"minecraft:cow\",UUID:[I;7,7,7,{m.0}],Pos:[{m.1}d,64d,{m.2}d],Rotation:[0f,0f]\}").join(",")
+                    r.write(cx, cz, parse_snbt("\{DataVersion:5141,Position:[I;{cx},{cz}],Entities:[{all}]\}")!)!
+                    chunks.push(u16.wrap(cz * 32 + cx))
+                }
+                r.close()!
+            }
+        }
+        return chunks
+    }
+
+    // The game saves, and the watcher sees it.
+    fn saves(mut self, mobs: List<(i32, f64, f64)>) -> List<Kept> {
+        let chunks = self.save(mobs)
+        self.now += 300000
+        self.pen.here_at = self.now
+        return self.pen.see(News.Moved { dimension: 0, x: 0, z: 0, chunks: chunks }, self.now)
+    }
+
+    // Each mob that's kept, by its number, with where.
+    fn kept(self) -> List<(i32, f64, f64)> {
+        var out: List<(i32, f64, f64)> = []
+        let file = "{herds_in("{self.dir}/mobs", "minecraft:overworld")}/r.0.0.mca"
+        if not exists(file) { return out }
+        var r = RegionFile.open_read(file)!
+        for (cx, cz) in r.chunks() {
+            let root = r.read(cx, cz)!!
+            let all = root.get("Entities") ?? Tag.End
+            for i in 0..all.len() {
+                let m = all.at(i)!
+                let Tag.IntArray(four) = m.get("UUID")! else panic("no UUID")
+                out.push((four[3], m.get("Pos")!.at(0)!.as_float()!, m.get("Pos")!.at(2)!.as_float()!))
+            }
+        }
+        r.close()!
+        out.sort_by(|a, b| a.0.cmp(b.0))
+        return out
+    }
+
+    // All the bytes of it, to tell whether anything has been written at all.
+    fn bytes(self) -> List<u8> { return read("{herds_in("{self.dir}/mobs", "minecraft:overworld")}/r.0.0.mca")! }
+
+    fn end(own self) { remove_dir_all(self.dir)! }
+}
+
+@test
+fn saves_near_nobody_who_is_shown_change_nothing() {
+    var f = Farm.new([(1, 10.5, 10.5), (2, 60.5, 10.5)])
+    let first = f.kept()
+    assert(first == [(1, 10.5, 10.5), (2, 60.5, 10.5)])
+    let before = f.bytes()
+    // One walks, one dies, a third comes, and one goes over into another chunk, and again.
+    let later: List<List<(i32, f64, f64)>> = [[(1, 12.5, 10.5), (2, 60.5, 10.5)], [(1, 17.5, 10.5)], [(1, 17.5, 10.5), (3, 30.5, 30.5)], []]
+    for mobs in later { assert(f.saves(mobs).is_empty() and f.bytes() == before) }
+    // Nor does starting anew, or a start after more saves that nobody noticed.
+    _ = f.save([(1, 44.5, 10.5), (4, 5.5, 5.5)])
+    f.wake()
+    assert(f.kept() == first and f.bytes() == before)
+    f.end()
+}
+
+@test
+fn a_save_near_someone_who_is_shown_puts_right_what_they_see() {
+    var f = Farm.new([(1, 10.5, 10.5), (2, 70.5, 10.5), (3, 12.5, 12.5)])
+    f.pen.here = [(0, [8.0, 64.0, 8.0])]
+    // The first walks on, the second does too but far off, the third has died, and a fourth was born.
+    let said = f.saves([(1, 20.5, 10.5), (2, 75.5, 10.5), (4, 9.5, 9.5)])
+    assert(not said.is_empty())
+    assert(f.kept() == [(1, 20.5, 10.5), (2, 70.5, 10.5), (4, 9.5, 9.5)], "{f.kept()}")
+    // The same again is nothing new.
+    assert(f.saves([(1, 20.5, 10.5), (2, 75.5, 10.5), (4, 9.5, 9.5)]).is_empty())
+    f.end()
+}
+
+@test
+fn a_mob_is_never_in_two_places() {
+    var f = Farm.new([(1, 70.5, 10.5)])
+    f.pen.here = [(0, [8.0, 64.0, 8.0])]
+    // From where nobody sees it to where somebody does.
+    _ = f.saves([(1, 10.5, 10.5)])
+    assert(f.kept() == [(1, 10.5, 10.5)])
+    // And out of sight again: it stays where it was seen last, and doesn't come up elsewhere.
+    _ = f.saves([(1, 41.5, 10.5)])
+    _ = f.saves([(1, 17.5, 60.5)])
+    assert(f.kept().len() <= 1)
+    f.pen.here = []
+    let before = f.kept()
+    _ = f.saves([(1, 90.5, 10.5)])
+    assert(f.kept() == before)
+    f.end()
+}
+
+@test
+fn an_old_word_of_where_someone_is_counts_for_nothing() {
+    var f = Farm.new([(1, 10.5, 10.5)])
+    f.pen.here = [(0, [8.0, 64.0, 8.0])]
+    f.pen.here_at = NOW
+    let chunks = f.save([(1, 12.5, 10.5)])
+    assert(f.pen.see(News.Moved { dimension: 0, x: 0, z: 0, chunks: chunks }, NOW + 5000).is_empty() and f.kept() == [(1, 10.5, 10.5)])
+    // Nor does someone in another dimension.
+    f.pen.here = [(1, [8.0, 64.0, 8.0])]
+    assert(f.saves([(1, 13.5, 10.5)]).is_empty())
+    f.end()
+}
+
+@test
+fn new_land_brings_its_mobs_once_and_old_land_none() {
+    var f = Farm.new([(1, 10.5, 10.5)])
+    // Somebody nobody's told of goes where nobody has been.
+    f.land(6, 1)
+    let there: u16 = 32 + 6
+    _ = f.pen.see(News.Saved { dimension: 0, x: 0, z: 0, chunks: [there], fresh: false, gone: false }, f.now)
+    let chunks = f.save([(1, 10.5, 10.5), (2, 100.5, 20.5)])
+    assert(not f.pen.see(News.Moved { dimension: 0, x: 0, z: 0, chunks: chunks }, f.now + 2000).is_empty())
+    assert(f.kept() == [(1, 10.5, 10.5), (2, 100.5, 20.5)])
+    // From then on it's old land, where nothing changes, and nothing comes up in land that was there before.
+    let before = f.bytes()
+    _ = f.saves([(1, 10.5, 10.5), (2, 105.5, 20.5), (3, 101.5, 20.5), (4, 40.5, 40.5)])
+    _ = f.pen.see(News.Saved { dimension: 0, x: 0, z: 0, chunks: [there, 2, 34], fresh: false, gone: false }, f.now)
+    assert(f.bytes() == before)
+    f.end()
+}
+
+@test
+fn another_world_begins_anew() {
+    var f = Farm.new([(1, 10.5, 10.5)])
+    _ = f.save([(1, 14.5, 10.5)])
+    write("{f.dir}/mobs/world", "the mark of another\n".to_bytes())!
+    f.wake()
+    assert(f.kept() == [(1, 14.5, 10.5)])
+    f.end()
+}

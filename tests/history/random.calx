@@ -11,6 +11,11 @@
 /// - the tile, its summaries and its patch are the same, byte for byte, when all that isn't sent today is something else,
 ///   and so is everything that's written of those places.
 ///
+/// - and so is since when it looks as it does now, and how long it's reckoned to take, as answers go out by both.
+///
+/// With `mouths` for LOST it closes hollows in the same land that were there before anything was written down, with the very
+/// blocks that lay there otherwise, and says how often the past shows that there was one.
+///
 /// Plants and snow aren't part of the past, so they may differ. With LOST, that share of the changes is left out at random,
 /// in stretches. The sections of chunks that aren't what the rest makes of them then get a mark, as the server gives them
 /// once it finds out. Nothing that was hidden may show for that.
@@ -25,6 +30,7 @@ import server.ledger.{Change, mark_for, place_in}
 import server.levels.{summaries}
 import server.overview.{patch_then}
 import server.past.{Kin, Moment, Near, Turner}
+import server.rewind.{work_of}
 import server.states.{States, UNKNOWN as NOBODY_KNOWS, load_states}
 import server.tile.{Volume, any_inside}
 import tests.ground.{SKY}
@@ -85,6 +91,17 @@ fn main() ! Error {
         lands.push(land)
     }
 
+    if a.len() > 3 and a[3] == "mouths" {
+        var all: List<[u64; 4]> = []
+        for _ in 0..count { all.push([0; 4]) }
+        parallel for k in 0..count { all[k] = mouths(lands[k], first + u64(k), table, states) }
+        var each: [u64; 4] = [0; 4]
+        for m in all { for i in 0usize..4 { each[i] += m[i] } }
+        println("hollows closed with their own earth: {each[1]} of {each[0]} under leaves show in the past, and {each[3]} of {each[2]} in the open")
+        if each[1] + each[3] > 0 { exit(1) }
+        return
+    }
+
     var found: List<Found> = []
     for _ in 0..count { found.push(Found { text: [], checked: 0, past: 0, made_up: 0, covers: 0, right: 0, bared: 0 }) }
     parallel for k in 0..count { found[k] = tell(lands[k], first + u64(k), lost, table, states) }
@@ -101,6 +118,49 @@ fn main() ! Error {
     }
     println("{count} stories: {sum.checked} blocks of the past looked at, {sum.past} of them unlike today's, {sum.made_up} made up, {sum.right} that surely showed then and do, {sum.covers} covers left as they are now, {sum.bared} hidden then and shown for a change that was lost; {sum.text.len()} problems")
     if not sum.text.is_empty() { exit(1) }
+}
+
+// Closes hollows that were there before anything was written down with the very blocks that lay there otherwise, and counts
+// those that the past shows: with leaves over them, how many there were and how many show, and then the others.
+fn mouths(land: Area, seed: u64, table: Table, states: States) -> [u64; 4] {
+    var out: [u64; 4] = [0; 4]
+    if not any_inside(chunks_of(land, table, states)) { return out }
+    var r = Random.new(seed * 31)
+    var one = Teller.new(Story { area: land.copy(), steps: [], minute: FROM + 100, marks: [], gaps: [] }, table, states)
+    let (now, _) = one.at(u32.MAX, states)
+    let (then, _) = one.at(FROM + 30, states)
+    let earth = ["grass_block", "dirt", "coarse_dirt", "podzol", "stone", "sand", "gravel", "snow_block", "mud", "moss_block", "terracotta", "red_sand"].map(|n| usual(table, n))
+    for _ in 0..10 {
+        let (x, z) = (i32.wrap(r.range(20, 75)), i32.wrap(r.range(20, 75)))
+        var s = Story { area: land.copy(), steps: [], minute: FROM + 60, marks: [], gaps: [] }
+        var lids: List<(i32, i32, i32, u16)> = []
+        var is_leafy = false
+        for (bx, bz) in [(x, z), (x + 1, z), (x, z + 1), (x + 1, z + 1)] {
+            let c = usize.wrap(bz) * SIDE + usize.wrap(bx)
+            var y = HIGH - 1
+            var is_fine = true
+            while y > 8 and not earth.contains(land.ids[y * LAYER + c]) {
+                let id = land.ids[y * LAYER + c]
+                if table.name(id).ends_with("_leaves") { is_leafy = true }
+                // Not under water, and not in a tree.
+                if table.wet[usize(id)] or table.name(id).ends_with("_log") { is_fine = false }
+                y -= 1
+            }
+            if y <= 8 or not is_fine { continue }
+            lids.push((bx, i32.wrap(y) + FLOOR, bz, land.ids[y * LAYER + c]))
+            for k in 0usize..6 { s.area.ids[(y - k) * LAYER + c] = 0 }
+        }
+        if lids.len() < 4 { continue }
+        for l in lids { s.put(l.0, l.1, l.2, l.3) }
+        s.minute = FROM + 100
+        var two = Teller.new(s, table, states)
+        // Some of it may be seen from a side, and then it's no secret.
+        if two.at(u32.MAX, states).0 != now { continue }
+        let k: usize = if is_leafy { 0 } else { 2 }
+        out[k] += 1
+        if two.at(FROM + 30, states).0 != then { out[k + 1] += 1 }
+    }
+    return out
 }
 
 fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found {
@@ -163,6 +223,10 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
         out.text.push("the two worlds aren't the same today")
         return out
     }
+    // What the tile is reckoned to cost goes by these two, and answers go out by that.
+    let (age, age_too) = (one.age(states), two.age(states))
+    if age.0 != age_too.0 { out.text.push("since when the tile looks as it does now tells of something covered now: {age.0} and {age_too.0}") }
+    if age.1 != age_too.1 { out.text.push("how long the tile is reckoned to take tells of something covered now: {age.1} and {age_too.1} µs") }
     // Whether each part is the same today. If not, it's nothing of the past that tells them apart.
     var now_parts: List<bool> = []
     for (k, p) in first_parts.enumerate() {
@@ -173,7 +237,7 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
         let minute = FROM + u32.wrap(r.below(u64(s.minute - FROM + 2)))
         let (bytes, parts) = one.at(minute, states)
         let (bytes_too, parts_too) = two.at(minute, states)
-        // What's left out because it can't matter doesn't.
+        // What was left out once can be gone through again, as is done when a chunk has been saved since.
         if one.thinned(minute, states) != bytes { out.text.push("at {minute} it matters what's left out beforehand") }
         if bytes != bytes_too { out.text.push("at {minute} the tile tells of something covered now{difference(bytes, bytes_too, table)}") }
         for (k, p) in parts.enumerate() {
@@ -190,9 +254,10 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
         for i in 0..now.len() {
             if not sent[i] { known.ids[i] = UNKNOWN }
         }
-        // Past a cover that's shown as it is now, nothing's known of what showed then.
+        // Past a cover that's shown as it is now, nothing's known of what showed then. Nor past what may have been moved out of
+        // the way to get at one.
         for t in all {
-            if hides(s.area, sent, table, t.i) { known.ids[t.i] = UNKNOWN }
+            if hides(s.area, sent, table, t.i) or was_moved(s.area, sent, all, t.i, table, kin) { known.ids[t.i] = UNKNOWN }
         }
         let far_then = steps(then, table)
         let far_known = steps(known, table)
@@ -211,14 +276,15 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
                 if table.kinds[usize(b.id)] != SOLID or now[i] == NOTHING { out.text.push("at {minute} {table.name(b.id)} shows where something's covered now, at {where(i)}") }
                 continue
             }
-            if alike(b.id, now[i], table) or kin.without_plants(b.id) == kin.without_plants(then.ids[i]) { continue }
+            // Plants are as they are now, or gone. Nothing else is let off here, least of all what's as it was: that may have been hidden.
+            if alike(b.id, now[i], table) or kin.without_plants(b.id) == kin.without_plants(now[i]) { continue }
             out.past += 1
             // Where something hid it then there may be made-up ground, of a kind that's sent today.
             if table.kinds[usize(b.id)] == SOLID and earth[usize(b.id)] and not look_at(known, table, far_known, i).shows {
                 out.made_up += 1
                 continue
             }
-            if not alike(b.id, then.ids[i], table) {
+            if not alike(b.id, then.ids[i], table) and kin.without_plants(b.id) != kin.without_plants(then.ids[i]) {
                 if lost == 0.0 {
                     out.text.push("at {minute} {table.name(b.id)} shows at {where(i)}, where {table.name(then.ids[i])} was and {table.name(now[i])} is")
                 }
@@ -243,7 +309,8 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
             if kin.without_plants(then.ids[i]) == kin.without_plants(now[i]) or kin.without_plants(then.ids[i]) != then.ids[i] { continue }
             // A fluid with none of its sides showing isn't sent.
             if got[i] == NOTHING and table.wet[usize(then.ids[i])] { continue }
-            if hides(s.area, sent, table, i) {
+            // It's as it is now, or it isn't seen, and that's only so from when it was moved for the first time.
+            if hides(s.area, sent, table, i) or ((got[i] == NOTHING or alike(got[i], now[i], table)) and was_moved(s.area, sent, all, i, table, kin) and all.any(|t| t.i == i and t.minute < minute)) {
                 out.covers += 1
                 continue
             }
@@ -307,6 +374,31 @@ fn hides(a: Area, sent: List<bool>, table: Table, i: usize) -> bool {
     if i < LAYER { return true }
     for n in [i - LAYER, i + LAYER, i - SIDE, i + SIDE, i - 1, i + 1] {
         if n < sent.len() and not sent[n] { return true }
+    }
+    return false
+}
+
+// Whether something was taken away from a place and came back, or something small was taken away, with a cover beside it or,
+// for what's no full cube, beside what's beside it.
+fn was_moved(a: Area, sent: List<bool>, all: List<Step>, i: usize, table: Table, kin: Kin) -> bool {
+    var states: List<u16> = []
+    for t in all {
+        if t.i != i { continue }
+        if states.is_empty() { states.push(kin.without_plants(t.before)) }
+        states.push(kin.without_plants(t.after))
+    }
+    var (is_cube, is_other) = (false, false)
+    for (k, id) in states.enumerate() {
+        if id == 0 or k + 1 >= states.len() or states[k + 1] == id { continue }
+        if not kin.through[usize(id)] and not states[k + 2..].contains(id) { continue }
+        if table.kinds[usize(id)] == SOLID { is_cube = true } else { is_other = true }
+    }
+    if not is_cube and not is_other { return false }
+    let steps_to = |n: usize| [n - LAYER, n + LAYER, n - SIDE, n + SIDE, n - 1, n + 1]
+    for n in steps_to(i) {
+        if n >= sent.len() { continue }
+        if hides(a, sent, table, n) { return true }
+        if is_other { for m in steps_to(n) { if m < sent.len() and m >= LAYER and hides(a, sent, table, m) { return true } } }
     }
     return false
 }
@@ -559,10 +651,32 @@ impl Teller {
     fn thinned(mut self, minute: u32, states: States) -> List<u8> {
         self.volume.fill(self.chunks, states, SKY)
         self.volume.see(states, SKY)
-        let near = self.turner.thin(self.volume, self.near, states)
+        var near = self.turner.thin(self.volume, self.near, states)
+        for n in mut near { n.hides = [] }
         _ = self.turner.turn(mut self.volume, self.chunks, near, Moment { minute: minute, from: FROM, cut: false, started: 0, losses: [] }, states)
         self.volume.look(states)
         return self.volume.shown.bytes()
+    }
+
+    // From when on the tile looks as it does now, and how long it's reckoned to take, as server/rewind.calx has them.
+    fn age(mut self, states: States) -> (u32, u32) {
+        self.volume.fill(self.chunks, states, SKY)
+        self.volume.see(states, SKY)
+        // Only what's sent today, or higher than anything there is, is even looked up.
+        var wanted: List<Near> = []
+        for n in self.near {
+            var all: List<Change> = []
+            for c in n.all.value {
+                let (x, z) = (n.dx * 64 + 16 + i32.wrap(c.place & 63), n.dz * 64 + 16 + i32.wrap(c.place >> 6 & 63))
+                let y = i32.wrap(c.place >> 12) - 2048 - self.volume.floor
+                if x < 0 or z < 0 or x >= 96 or z >= 96 or y < 0 { continue }
+                if y >= i32.wrap(self.volume.high) or self.volume.is_sent(states, (usize.wrap(y) * SIDE + usize.wrap(z)) * SIDE + usize.wrap(x)) { all.push(c) }
+            }
+            wanted.push(Near { dx: n.dx, dz: n.dz, all: Shared(all), hides: [] })
+        }
+        let near = self.turner.thin(self.volume, wanted, states)
+        let work = work_of(self.volume, near, states)
+        return (self.turner.same_since(mut self.volume, self.chunks, near, Moment { minute: u32.MAX - 1, from: FROM, cut: false, started: 0, losses: [] }, states), work)
     }
 
     fn at(mut self, minute: u32, states: States) -> (List<u8>, List<List<u8>>) {

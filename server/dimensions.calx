@@ -15,6 +15,8 @@ pub struct Dimension {
     pub name: String
     /// The folder of its region files.
     pub folder: String
+    /// The folder of its mobs, if it isn't the one beside that. On a Calcite server it's the shepherd's.
+    pub herds: String = ""
     pub shape: Shape
 }
 

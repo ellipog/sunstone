@@ -17,7 +17,7 @@ import server.past.{Kin, Moment}
 import server.record.{Record}
 import server.rewind.{Rewinder, time_work}
 import server.line.{step_for}
-import server.slider.{CHANGE, LESS, PIECE, PLAIN, TILE}
+import server.slider.{PIECE, PLAIN, TILE}
 import server.states.{load_states}
 import server.work.{chunks_of}
 import tests.ground.{SKY}
@@ -56,7 +56,7 @@ fn main() ! Error {
             for _ in chunks_of(x, z) { chunks.push(none) }
             let nothing = chunks.copy()
             var sifted: Shared<Sieve>? = none
-            var (since, load) = (0u32, 0u32)
+            var (since, work) = (0u32, 0u32)
             for k in 0usize..5 {
                 let minute = if k == 0 { u32.MAX - 1 } else if k == 3 { u32.MAX } else { first + (last - first) / u32.wrap(k + 1) }
                 // Only what looked otherwise is ever made.
@@ -71,13 +71,13 @@ fn main() ! Error {
                 let ns = unsafe { Instant.now() }.nanos_since(begin)
                 if made.chunks.is_empty() and k == 0 { break }
                 times[k].push(f64.nearest(ns) / 1000000.0)
-                let reckoned = (if k == 3 { PLAIN } else if k == 2 { PIECE + u64(load) * LESS } else { TILE + u64(load) * CHANGE }) * slowness / 100
+                if k == 0 { work = made.work }
+                let reckoned = u64(work) * (if k == 3 { PLAIN } else if k == 2 { PIECE } else { TILE }) * slowness / 100
                 took[k] += ns
                 is_to[k] += reckoned
                 if k > 0 { continue }
                 tiles += 1
                 since = made.since
-                load = made.load
                 if since > 0 { ever += 1 }
                 for (cx, cz, c) in made.chunks {
                     for (i, at) in chunks_of(x, z).enumerate() { if at == (cx, cz) { chunks[i] = some(c.copy()) } }

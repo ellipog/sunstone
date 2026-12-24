@@ -1,0 +1,182 @@
+/// Whether what a tile of the past is reckoned to cost says anything that its answers don't. What a tile costs goes by since
+/// when it looks as it does now, by how high it is and by how much of it lamps light, and by nothing else. Answers go out by a precise clock and one tile can be asked for as
+/// often as anyone likes, so anything else could be measured: it once went by how many changes there are to go through, and
+/// one change more or less could be counted. Two pasts that look the same at every minute have to cost the same. From the
+/// project's folder:
+///
+///     calx test tests/history/ages.calx --release
+module tests.history.ages
+
+import std.fs.{remove_dir_all}
+import server.chunk.{Chunk}
+import server.dimensions.{Dimension}
+import server.ledger.{tile_key}
+import server.orders.{Errand, Fetched, Trail, Want}
+import server.past.{Kin, Moment}
+import server.rewind.{Rewinder}
+import server.states.{States}
+import tests.ground.{SKY, table}
+import tests.history.story.{START, Story}
+
+// What the server makes of a story: since when its tile looks as it does now, how long it's reckoned to take, and what it
+// looks like at each of some minutes. Nothing is what it looks like now.
+struct Told {
+    since: u32
+    work: u32
+    looks: List<List<u8>>
+}
+
+fn errand(s: Story, world: String, want: own Want, states: States) -> Errand {
+    var chunks: List<Shared<Chunk>?> = []
+    for _ in 0..36 { chunks.push(none) }
+    var trails: List<Trail> = []
+    for n in s.near(states, 0, 0) { trails.push(Trail { key: tile_key(0, n.dx, n.dz), recent: n.all.value.copy() }) }
+    let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{world}/region", shape: SKY })
+    return Errand { id: 1, want: want, dimension: d, x: 0, z: 0, chunks: chunks, sifted: none, trails: trails, books: [], parts: [] }
+}
+
+fn moment(s: Story, minute: u32) -> Moment {
+    var m = s.moment.copy()
+    m.minute = minute
+    return m
+}
+
+fn tell(s: Story, minutes: List<u32>, states: Shared<States>) -> Told {
+    let world = s.world_at(u32.MAX).world()
+    var maker = Rewinder.new(states, Shared(Kin.new(states.value)))
+    let age: Fetched = maker.make(errand(s, world, Want.Age(moment(s, u32.MAX - 1)), states.value))
+    var out = Told { since: age.since, work: age.work, looks: [] }
+    for m in minutes {
+        let made = maker.make(errand(s, world, Want.Tile(moment(s, m)), states.value))
+        out.looks.push(if made.same { List<u8>() } else { made.body.copy() })
+    }
+    remove_dir_all(world)!
+    return out
+}
+
+// Holds two pasts against each other that nobody may be able to tell apart, and says what does.
+fn compare(plain: Story, secret: Story, what: str) {
+    let states = Shared(table())
+    var minutes = plain.minutes()
+    for m in secret.minutes() { if not minutes.contains(m) { minutes.push(m) } }
+    minutes.sort()
+    let (a, b) = (tell(plain, minutes, states), tell(secret, minutes, states))
+    for (k, look) in a.looks.enumerate() { assert(look == b.looks[k], "they look different at minute {minutes[k] - START}, so this checks nothing") }
+    assert(a.looks.any(|l| not l.is_empty()), "nothing ever looked otherwise, so this checks nothing")
+    assert(a.since == b.since, "{what}: it looks as it does now since minute {a.since}, and since {b.since} with that")
+    assert(a.work == b.work and a.work > 0, "{what}: every answer looks the same, and a tile is reckoned at {a.work} µs without it and at {b.work} with it")
+}
+
+// A house that anybody can see was built.
+fn village() -> Story {
+    var s = Story.new()
+    s.wait(30)
+    s.fill((40, 46), (64, 67), (40, 46), "bricks")
+    s.wait(30)
+    return s
+}
+
+@test
+fn a_mark_where_nothing_shows_costs_nothing() {
+    var s = village()
+    // Rooms dug far below while nobody told the map, as when the plugin was off. Nothing of those sections shows, so it's
+    // never said, and the tile looks the same at every minute.
+    s.fill((20, 26), (20, 23), (20, 26), "air")
+    s.fill((20, 26), (36, 39), (20, 26), "air")
+    s.changes.retain(|c| c.0.1 >= 48)
+    compare(village(), s, "changes that are missing deep under ground")
+}
+
+// A hut that was there before anything was written down. Things come and go in it while it's shut, or don't. Later it's torn
+// down.
+fn hut(times: i32) -> Story {
+    var s = Story.new()
+    s.had_all((20, 26), (64, 68), (20, 26), "stone_bricks")
+    s.had_all((21, 25), (64, 67), (21, 25), "air")
+    s.wait(30)
+    for k in 0..times {
+        let (x, z) = (21 + k % 5, 21 + k / 5 % 5)
+        s.put(x, 64, z, "chest")
+        s.wait(2)
+        s.put(x, 64, z, "air")
+        s.wait(2)
+    }
+    s.wait(200 - u32.wrap(times) * 4)
+    s.fill((20, 26), (64, 68), (20, 26), "air")
+    s.wait(30)
+    return s
+}
+
+@test
+fn what_was_done_behind_shut_walls_costs_nothing() {
+    compare(hut(0), hut(40), "what came and went in a shut hut that was torn down later")
+}
+
+// A cellar under the ground with a hatch in it, which stands open today. What's in it shows today, but it's only seen past
+// the hatch, which is shown as it is now all along, so nothing that's done in it is ever told.
+fn cellar(times: i32) -> Story {
+    var s = village()
+    s.fill((20, 24), (60, 62), (20, 24), "air")
+    s.put(22, 63, 22, "oak_trapdoor half=top,open=false")
+    s.wait(30)
+    for k in 0..times {
+        let (x, z) = (20 + k % 5, 20 + k / 5 % 5)
+        s.put(x, 60, z, "chest")
+        s.wait(2)
+        s.put(x, 60, z, "air")
+        s.wait(2)
+    }
+    s.wait(200 - u32.wrap(times) * 4)
+    s.put(22, 63, 22, "oak_trapdoor half=top,open=true")
+    s.wait(30)
+    return s
+}
+
+@test
+fn what_was_done_under_a_shut_hatch_costs_nothing() {
+    compare(cellar(0), cellar(40), "what came and went under a hatch that stands open today")
+}
+
+// A hatch in the ground that's used all the time, over a cellar nobody sees.
+fn hatch(times: i32) -> Story {
+    var s = village()
+    s.fill((20, 24), (60, 62), (20, 24), "air")
+    s.put(22, 63, 22, "oak_trapdoor half=top,open=false")
+    s.wait(30)
+    for _ in 0..times {
+        s.put(22, 63, 22, "oak_trapdoor half=top,open=true")
+        s.wait(1)
+        s.put(22, 63, 22, "oak_trapdoor half=top,open=false")
+        s.wait(3)
+    }
+    s.wait(200 - u32.wrap(times) * 4)
+    return s
+}
+
+@test
+fn a_hatch_that_is_used_costs_nothing() {
+    compare(hatch(0), hatch(7), "a hatch in the ground that was opened and shut")
+}
+
+// The same with something small standing on the lid, that's taken away and put back each time.
+fn lid(times: i32) -> Story {
+    var s = village()
+    s.fill((20, 24), (60, 62), (20, 24), "air")
+    s.put(22, 64, 22, "torch")
+    s.wait(30)
+    for _ in 0..times {
+        s.put(22, 64, 22, "air")
+        s.put(22, 63, 22, "air")
+        s.wait(1)
+        s.put(22, 63, 22, "grass_block")
+        s.put(22, 64, 22, "torch")
+        s.wait(3)
+    }
+    s.wait(200 - u32.wrap(times) * 4)
+    return s
+}
+
+@test
+fn a_lid_with_a_torch_on_it_costs_nothing() {
+    compare(lid(1), lid(6), "a torch on a lid that was taken away each time it was opened")
+}

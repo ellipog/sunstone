@@ -5,9 +5,10 @@
 ///     calx run --release tests/history/strain.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [THREADS] [EACH] [ROUNDS]
 ///
 /// WORLD is only read. In its history EACH blocks were dug out deep under each of the 36 tiles in the middle of a region and
-/// filled again. Nothing of that shows. Unlike in clock.calx no tile of the other region has any of it beside it, as a
-/// tile takes the changes of those around it as well. The two regions change places halfway, so the land isn't what
-/// tells them apart. It wants a machine that isn't busy.
+/// filled again. Nothing of that shows. But over each tile of both regions something stood in the air meanwhile, so there's
+/// work to do for all of them, and digging would add to it. Unlike in clock.calx no tile of the other region has any of it
+/// beside it, as a tile takes the changes of those around it as well. The two regions change places halfway, so the land
+/// isn't what tells them apart. It wants a machine that isn't busy.
 module tests.history.strain
 
 import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
@@ -78,11 +79,21 @@ fn main() ! Error {
     if bad > 0 { exit(1) }
 }
 
-// A history with nothing in it but digging under one region, and what `show_something` has.
+// A history with nothing in it but a block of stone in the air over every tile of both regions, digging under one of them, and what
+// `show_something` has.
 fn write_history(s: Setup, folder: String, region: (i32, i32), each: usize, begin: i64, states: Shared<States>) ! Error {
     try make_dir_all(folder)
     var record = try Record.open(folder, states, 365, 2048, begin)
     var land = Land.new("{s.world}/{REGIONS}", states)
+    // Big enough to show in the coarsest tiles.
+    var stones: List<(i32, i32, i32)> = []
+    for o in PAIR {
+        for t in 0..64 {
+            let (x, z) = ((o.0 * 8 + t % 8) * 64 + 24, (o.1 * 8 + t / 8) * 64 + 32)
+            for k in 0..256 { stones.push((x + k % 8, 180 + k / 64, z + k / 8 % 8)) }
+        }
+    }
+    _ = record.take(body(begin, stones.map(|p| (p.0, p.1, p.2, 0u16, 14u16))), 0)
     var r = Random.new(5)
     // As many as a body has room for at a time, one round of them a minute.
     let a_round = each.min(1500)
@@ -105,6 +116,7 @@ fn write_history(s: Setup, folder: String, region: (i32, i32), each: usize, begi
         _ = record.take(body(begin + (minute + 1) * 60000, back), 0)
         if let b = record.to_bind() { _ = record.bound(bind_one(b, states.value)) }
     }
+    _ = record.take(body(begin + (BUSY_FROM - 1) * 60000, stones.map(|p| (p.0, p.1, p.2, 14u16, 0u16))), 0)
     try show_something(mut record, mut land, begin)
     if let b = record.bind_now() { _ = record.bound(bind_one(b, states.value)) }
     record.close()
@@ -128,7 +140,8 @@ fn body(time: i64, all: List<(i32, i32, i32, u16, u16)>) -> List<u8> {
 
 fn start(s: Setup, history: String) -> Child ! Error {
     var child = try Command.new(s.server).args([s.world.copy(), "--jar", s.jar.copy(), "--port", s.port.copy(), "--history", history.copy(), "--threads", s.threads.copy(), "--on-demand", "--no-previews"]).stdout(Stdio.Append("{s.out}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
-    for _ in 0..400 {
+    // On a busy machine it may take a while: what goes through the history first gets only what time nothing else wants.
+    for _ in 0..2400 {
         unsafe { sleep(50000000) }
         var one = get("{s.url}/history.json", [], 5000, 1 << 20)
         if let ok(res) = one.wait() { if res.status == 200 { return child } }
@@ -161,25 +174,29 @@ fn paths(region: (i32, i32), kind: usize) -> List<String> {
     }
 }
 
-// How long until the last of some answers is there.
-fn ask(s: Setup, all: List<String>, at: i64?) -> f64 ! Error {
+// How long until the last of some answers is there, and a tag of each.
+fn ask(s: Setup, all: List<String>, at: i64?, tags: mut List<String>) -> f64 ! Error {
     let begun = unsafe { Instant.now() }
     var out: List<Request> = []
     for p in all { out.push(get("{s.url}{p}{if let ms = at { "?at={ms}" } else { "" }}", [], 60000, 1 << 26)) }
     for r in mut out {
         let res = try r.wait()
         if res.status != 200 and res.status != 204 { fail "an answer gives {res.status}" }
+        tags.push(res.header("etag") ?? String())
     }
     return unsafe { Instant.now() }.secs_since(begun) * 1000.0
 }
 
 fn time_both(s: Setup, kind: usize, dug: usize, dug_first: bool, at: i64, t: mut Times) ! Error {
     // Today's first, in both, as anyone's page does, so that none of that has to be made any more.
-    for r in PAIR { _ = try ask(s, paths(r, kind), none) }
+    var today: List<List<String>> = [[], []]
+    for (i, r) in PAIR.enumerate() { _ = try ask(s, paths(r, kind), none, mut today[i]) }
     unsafe { sleep(500000000) }
     for turn in 0usize..2 {
         let which = if (turn == 0) == dug_first { dug } else { 1 - dug }
-        let ms = try ask(s, paths(PAIR[which], kind), some(at))
+        var then: List<String> = []
+        let ms = try ask(s, paths(PAIR[which], kind), some(at), mut then)
+        for (i, tag) in then.enumerate() { if tag == today[which][i] { fail "{paths(PAIR[which], kind)[i]} looked then as it does now, so this checks nothing" } }
         if which == dug { t.dug.push(ms) } else { t.quiet.push(ms) }
         unsafe { sleep(300000000) }
     }
@@ -252,14 +269,15 @@ fn time_behind(s: Setup, region: (i32, i32), kind: usize, load: (i64, i64, i64),
     // In the region that no overview is asked of, so that each has tiles of its own to make.
     for _ in 0..load.1 { first.push("/tile/0/2/{BUSY[1].0 * 2}/{BUSY[1].1 * 2}") }
     for _ in 0..load.2 { first.push("/tile/0/3/{BUSY[1].0}/{BUSY[1].1}") }
-    if not first.is_empty() { _ = try ask(s, first, none) }
-    _ = try ask(s, paths(region, kind), none)
+    var tags: List<String> = []
+    if not first.is_empty() { _ = try ask(s, first, none, mut tags) }
+    _ = try ask(s, paths(region, kind), none, mut tags)
     unsafe { sleep(300000000) }
     var before: List<Request> = []
     for p in first { before.push(get("{s.url}{p}?at={begin + (BUSY_FROM + 3) * 60000}", [], 60000, 1 << 26)) }
     // They're all there before the last one is asked for.
     if not first.is_empty() { unsafe { sleep(10000000) } }
-    let ms = try ask(s, paths(region, kind), some(begin + 60000))
+    let ms = try ask(s, paths(region, kind), some(begin + 60000), mut tags)
     for r in mut before { _ = try r.wait() }
     return ms
 }

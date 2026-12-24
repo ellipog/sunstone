@@ -149,6 +149,22 @@ function addLoop(v: Float32Array, loop: Loop, step: number, by: number) {
   }
 }
 
+/**
+ * An arm's swing in the game, `share` of the way through it, for someone who looks `pitch` degrees down: what's added to
+ * the channels of a player's parts.
+ */
+export function swinging(share: number, pitch: number): [string, number, number][] {
+  const body = Math.sin(Math.sqrt(share) * Math.PI * 2) * 0.2;
+  const half = Math.sin(share * Math.PI);
+  const arm = Math.sin((1 - (1 - share) ** 4) * Math.PI) * 1.2 - half * (pitch * RAD - 0.7) * 0.75;
+  const [out, ahead] = [5 - Math.cos(body) * 5, Math.sin(body) * 5];
+  return [
+    ["body", 4, body],
+    ["right_arm", 0, out], ["right_arm", 2, ahead], ["right_arm", 3, -arm], ["right_arm", 4, body * 3], ["right_arm", 5, half * -0.4],
+    ["left_arm", 0, -out], ["left_arm", 2, -ahead], ["left_arm", 3, body], ["left_arm", 4, body],
+  ];
+}
+
 const scratch = new Float32Array(CHANNELS * 256);
 
 /**

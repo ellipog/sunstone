@@ -3,14 +3,15 @@
 ///     calx run --release tests/history/crowd.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER PORT [THREADS]
 ///
 /// WORLD is only read. In its history something that everyone can see changes in every tile of four regions each minute for an
-/// hour. One visitor asks for as many overviews at different minutes as they may have waiting. Another asks for one near
-/// tile of the past and one of today, before that and in the middle of it. It wants a machine that isn't busy.
+/// hour. One visitor asks for as many overviews at different minutes as they may have waiting, and for thousands of near tiles
+/// in lists besides, so that there are enough answers for the map to find that it doesn't keep up. Another asks for one near
+/// tile of the past again and again meanwhile, and for one of today. It wants a machine that isn't busy.
 module tests.history.crowd
 
 import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
 import std.env.{args}
 import std.fs.{exists, make_dir_all, read_text}
-import std.http.{Header, Request, get}
+import std.http.{Header, Request, get, post}
 import std.process.{Command, Stdio, exit}
 import std.thread.{sleep}
 import std.time.{Instant, Timestamp}
@@ -20,8 +21,12 @@ import tests.history.town.{Land, REGIONS}
 
 /// The most that may wait at once for one visitor, as the server has it.
 const EACH_WAITS: i64 = 64
-/// How long the other one may have to wait, in milliseconds. In peace it's 120.
-const PATIENCE: f64 = 1000.0
+/// How many lists of near tiles come with those, one for each of as many minutes, and how many tiles each has. The server goes
+/// slower by how many of the last 200 answers were late, so there have to be many more than that.
+const LISTS: i64 = 4
+const LISTED: i32 = 256
+/// How long the other one may have to wait, in milliseconds. In peace it's 130.
+const PATIENCE: f64 = 300.0
 
 fn main() ! Error {
     let a = args()
@@ -62,7 +67,8 @@ fn time_one(url: String, path: String) -> f64 ! Error {
 }
 
 fn go(url: String, begin: i64) -> bool ! Error {
-    for _ in 0..400 {
+    // On a busy machine it may take a while: what goes through the history first gets only what time nothing else wants.
+    for _ in 0..2400 {
         unsafe { sleep(50000000) }
         var one = get("{url}/history.json", [], 5000, 1 << 20)
         if let ok(res) = one.wait() { if res.status == 200 { break } }
@@ -76,9 +82,20 @@ fn go(url: String, begin: i64) -> bool ! Error {
     let start = unsafe { Instant.now() }
     var many: List<Request> = []
     for k in 0i64..EACH_WAITS { many.push(get("{url}/overview/0/{k % 2 - 1}/{k / 2 % 2 - 1}?at={begin + (11 + k / 4 * 2) * 60000}", from("203.0.113.9"), 300000, 1 << 26)) }
+    for k in 0i64..LISTS {
+        var tiles: List<String> = []
+        for t in 0..LISTED { tiles.push("[0,0,{t % 16 - 8},{t / 16 - 8}]") }
+        many.push(post("{url}/tiles?at={begin + (13 + k * 4) * 60000}", from("203.0.113.9"), "[{tiles.join(",")}]".to_bytes(), 300000, 1 << 28))
+    }
     unsafe { sleep(20000000) }
-    let busy = try time_one(url, "{near}?at={begin + 7 * 60000}")
     let busy_now = try time_one(url, "/tile/0/0/2/3")
+    // Another minute each time, as nobody waits for what they've had.
+    var each: List<f64> = []
+    for k in 0i64..20 {
+        each.push(try time_one(url, "{near}?at={begin + (7 + k * 2) * 60000}"))
+        unsafe { sleep(100000000) }
+    }
+    let busy = each.max() ?? 0.0
     var answers: i32 = 0
     var tags = Set<String>()
     for r in mut many {
@@ -87,13 +104,13 @@ fn go(url: String, begin: i64) -> bool ! Error {
         tags.insert(res.header("etag") ?? String())
     }
     let all = unsafe { Instant.now() }.secs_since(start)
-    println("while somebody else asks for {EACH_WAITS} overviews: {busy:.0} ms for one of the past, {busy_now:.0} for one of today")
+    println("while somebody else asks for {EACH_WAITS} overviews and {LISTS} lists of {LISTED} near tiles: {each.map(|m| "{m:.0}").join(" ")} ms for one of the past, {busy_now:.0} for one of today")
     println("{answers} of those came, {tags.len()} of them different, in {all:.2} s")
     // And how long it goes on being slow once that's over.
-    let after = try time_one(url, "{near}?at={begin + 9 * 60000}")
+    let after = try time_one(url, "{near}?at={begin + 6 * 60000}")
     println("right after: {after:.0} ms")
-    if busy <= PATIENCE { return false }
-    println("PROBLEM: one visitor makes another wait {busy / calm:.0} times as long")
+    if busy <= PATIENCE and after <= PATIENCE { return false }
+    println("PROBLEM: one visitor makes another wait {busy.max(after) / calm:.0} times as long")
     return true
 }
 

@@ -270,6 +270,20 @@ pub fn has_finished(folder: String, rx: i32, rz: i32, only: List<u16> = []) -> b
     return found
 }
 
+/// Which chunks of a region are finished, a bit for each. Those in `known` are, as far as is known already.
+pub fn finished_all(folder: String, rx: i32, rz: i32, known: List<u64>) -> List<u64> {
+    var out: List<u64> = if known.len() == 16 { known.copy() } else { [0; 16] }
+    let file = match open_read("{folder}/r.{rx}.{rz}.mca") {
+        ok(f) => f,
+        err(_) => return out,
+    }
+    for i in 0u16..1024 {
+        if out[usize(i) / 64] >> u32(i % 64) & 1 == 0 and finished_in(file, [i]) { out[usize(i) / 64] |= 1u64 << u32(i % 64) }
+    }
+    close(file)
+    return out
+}
+
 fn finished_in(file: File, only: List<u16>) -> bool {
     let header = match file.read_part(0, HEADER) {
         ok(h) => h,

@@ -1,0 +1,183 @@
+/// What's round the players the map asks about: which entities, what those are, and what the players hold and wear. It's all
+/// read by the region they're in, a few times a second, and only while somebody looks at the map there. docs/calcite.md has
+/// what's sent.
+import calcite.abi
+import calcite.{Entity, Player, RegionCtx, RegistryEntry}
+import care.{Stopwatch}
+import std.bytes.{f64_le, put_i32_le, put_u16_le, put_u32_le, put_u64_le, u64_le}
+
+/// How far round a player to look, in blocks. An animal further than that from everybody stands still in the game.
+const REACH: f64 = 32.0
+/// How long a tick may be spent on what's round players, and on that and describing entities together, in nanoseconds.
+const LOOKING: u64 = 2500000
+const DESCRIBING: u64 = 4000000
+/// How long the game's record of an entity is, and the most that's sent of an item or an entity.
+const SNAPSHOT: usize = 96
+const LARGEST: usize = 65536
+const FULLEST: usize = 1048576
+/// The slots of what a player has on, from the feet up, and of the other hand.
+const WORN: [u32; 4] = [36, 37, 38, 39]
+const OTHER: u32 = 40
+
+/// A player to look round.
+pub struct Spot {
+    pub player: Player
+    pub world: u64
+    pub most: u64
+    pub least: u64
+    pub at: [f64; 3]
+    /// Whether what they have on is read this time, and not only what they hold.
+    pub dresses: bool
+}
+
+// A piece of a world, in whole blocks, and which players it's round.
+struct Piece {
+    world: u64
+    least: [i32; 3]
+    most: [i32; 3]
+    who: List<usize>
+}
+
+impl Piece {
+    fn round(s: Spot, i: usize) -> Piece {
+        let (x, y, z) = (s.at[0], s.at[1], s.at[2])
+        return Piece {
+            world: s.world, least: [i32.saturate((x - REACH).floor()), i32.saturate((y - REACH).floor()), i32.saturate((z - REACH).floor())],
+            most: [i32.saturate((x + REACH).floor()), i32.saturate((y + REACH).floor()), i32.saturate((z + REACH).floor())], who: [i],
+        }
+    }
+
+    fn size(self) -> i64 {
+        return i64(self.most[0] - self.least[0]) * i64(self.most[1] - self.least[1]) * i64(self.most[2] - self.least[2])
+    }
+
+    fn with(self, o: Piece) -> Piece {
+        var b = self.copy()
+        for i in 0usize..3 {
+            b.least[i] = b.least[i].min(o.least[i])
+            b.most[i] = b.most[i].max(o.most[i])
+        }
+        b.who.extend(o.who)
+        return b
+    }
+
+    // Whether it's less to look through both as one.
+    fn joins(self, o: Piece) -> bool {
+        if self.world != o.world { return false }
+        let both = self.with(o)
+        return both.size() <= self.size() + o.size() and i64(both.most[0] - both.least[0] + 32) * i64(both.most[2] - both.least[2] + 32) < 1000 * 256
+    }
+
+    fn read(self, ctx: RegionCtx, out: mut List<u8>) -> bool {
+        var b: List<u8> = []
+        for v in self.least { put_i32_le(mut b, v) }
+        for v in self.most { put_i32_le(mut b, v) }
+        return abi.entities_in_box(ctx.token, self.world, b, mut out) >= 0
+    }
+}
+
+/// The body of a `/link/near` for the players in `spots`, who are all in one world. `wants` has the entities to describe.
+pub fn around(ctx: RegionCtx, name: String, now: i64, spots: List<Spot>, wants: List<i64>) -> List<u8> {
+    let begun = Stopwatch.start()
+    var boxes: List<Piece> = []
+    for (i, s) in spots.enumerate() {
+        var b = Piece.round(s, i)
+        loop {
+            let k = boxes.position(|o| o.joins(b)) else break
+            b = boxes.remove(k).with(b)
+        }
+        boxes.push(b)
+    }
+    var seen = Set<u64>()
+    var found: List<u8> = []
+    var count: u32 = 0
+    var whole = Set<usize>()
+    var page: List<u8> = []
+    while let b = boxes.pop() {
+        if begun.gone() > LOOKING { break }
+        if not b.read(ctx, mut page) {
+            // One of them is at the edge of what's loaded, and the others needn't go without for that.
+            if b.who.len() > 1 { for i in b.who { boxes.push(Piece.round(spots[i], i)) } }
+            continue
+        }
+        for i in b.who { whole.insert(i) }
+        for k in 0..page.len() / SNAPSHOT {
+            let r = k * SNAPSHOT
+            let at = [f64_le(page, r + 32), f64_le(page, r + 40), f64_le(page, r + 48)]
+            if not b.who.any(|i| is_near(spots[i].at, at)) { continue }
+            let entity = u64_le(page, r)
+            if seen.contains(entity) { continue }
+            seen.insert(entity)
+            found.extend(page[r..r + SNAPSHOT])
+            count += 1
+        }
+    }
+    var out: List<u8> = [1, u8.wrap(name.len())]
+    out.reserve(found.len() + 4096)
+    out.extend(name.to_bytes())
+    put_u64_le(mut out, u64.wrap(now))
+    put_u16_le(mut out, u16.wrap(spots.len()))
+    for (i, s) in spots.enumerate() {
+        put_u64_le(mut out, s.most)
+        put_u64_le(mut out, s.least)
+        out.push((if whole.contains(i) { 1u8 } else { 0u8 }) | (if s.dresses { 2u8 } else { 0u8 }))
+        let items = held(ctx, s)
+        out.push(u8.wrap(items.len()))
+        for (place, item) in items {
+            out.push(place)
+            put_u32_le(mut out, u32.wrap(item.len()))
+            out.extend(item)
+        }
+    }
+    put_u32_le(mut out, count)
+    out.extend(found)
+    var told: u16 = 0
+    var papers: List<u8> = []
+    for w in wants {
+        if begun.gone() > DESCRIBING or papers.len() > FULLEST { break }
+        if describe(ctx, u64.wrap(w), mut papers) { told += 1 }
+    }
+    put_u16_le(mut out, told)
+    out.extend(papers)
+    return out
+}
+
+fn is_near(a: [f64; 3], b: [f64; 3]) -> bool {
+    let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    return x * x + y * y + z * z <= (REACH + 1.0) * (REACH + 1.0)
+}
+
+// What someone has in their hands, and on if that's wanted, each with the number of its place.
+fn held(ctx: RegionCtx, s: Spot) -> List<(u8, List<u8>)> {
+    var out: List<(u8, List<u8>)> = []
+    let ok(bag) = ctx.player_inventory(s.player) else return out
+    var slots: List<(u8, u32)> = []
+    if let ok(slot) = ctx.player_selected_slot(s.player) { slots.push((0, slot)) }
+    slots.push((1, OTHER))
+    if s.dresses { for (i, slot) in WORN.enumerate() { slots.push((u8.wrap(i) + 2, slot)) } }
+    for (place, slot) in slots {
+        // A box full of written books can be megabytes. It's drawn without them just as well, but there's no way to ask for less.
+        if let ok(item) = ctx.inventory_get(bag, slot) { if not item.is_empty() and item.len() <= LARGEST { out.push((place, item)) } }
+    }
+    return out
+}
+
+// What an entity is, and all that's saved of it, if it's in this region.
+fn describe(ctx: RegionCtx, handle: u64, out: mut List<u8>) -> bool {
+    let e = Entity { raw: handle }
+    let ok(s) = ctx.entity_snapshot(e) else return false
+    let ok(kind) = ctx.id_name(RegistryEntry { raw: s.kind }) else return false
+    var saved = match ctx.entity_nbt_read(e) {
+        ok(b) => b,
+        err(_) => return false,
+    }
+    // It's known then, and isn't asked about over and over.
+    if saved.len() > LARGEST { saved = [] }
+    put_u64_le(mut out, s.uuid_most)
+    put_u64_le(mut out, s.uuid_least)
+    out.push(u8.wrap(kind.len()))
+    out.extend(kind.to_bytes())
+    put_u32_le(mut out, u32.wrap(saved.len()))
+    out.extend(saved)
+    return true
+}

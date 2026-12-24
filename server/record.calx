@@ -81,13 +81,13 @@ struct Journal {
 }
 
 /// A change as it was told of, or as it's in a journal: in which dimension by the record's numbers, where, what was there
-/// before and after, and for one from a journal, its minute, which one and where in it.
+/// before and after, its minute, and for one from a journal, which one and where in it.
 pub struct Move {
     pub dimension: usize
     pub at: (i32, i32, i32)
     pub was: u16
     pub is: u16
-    pub minute: u32 = 0
+    pub minute: u32
     pub from: (u32, u64)?
 }
 
@@ -384,7 +384,7 @@ impl Record {
             if may_be_known {
                 if let last = known.get((tile_key(d, x >> 6, z >> 6), place_in(x, y, z))) { if k <= last { continue } }
             }
-            if self.tells { self.moves.push(Move { dimension: d, at: (x, y, z), was: before, is: after, from: none }) }
+            if self.tells { self.moves.push(Move { dimension: d, at: (x, y, z), was: before, is: after, minute: self.last, from: none }) }
             let key = self.add(d, x, y, z, before, after) else continue
             if out.is_empty() or out[out.len() - 1] != key { out.push(key) }
         }

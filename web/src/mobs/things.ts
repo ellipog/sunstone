@@ -249,16 +249,18 @@ export class Things {
     const textures: Record<string, string> = Object.create(null);
     const display: Record<string, Json> = Object.create(null);
     let flat = false;
+    let shaped = false;
     let at: string | undefined = spaced(id);
     for (let depth = 0; at && depth < 24; depth++) {
       const m: Json = own(this.blocks.look.models, at);
       if (!m) {
-        flat = at === "minecraft:builtin/generated";
+        flat = !shaped && at === "minecraft:builtin/generated";
         break;
       }
       for (const [k, v] of Object.entries<Json>(m.textures ?? {})) textures[k] ??= typeof v === "string" ? v : v.sprite;
       for (const [k, v] of Object.entries<Json>(m.display ?? {})) display[k] ??= v;
-      if (m.elements) break;
+      // Its shape is that of the first with one. How it's held may be said further up, as `block/block` says it for all blocks.
+      if (m.elements) shaped = true;
       at = m.parent && spaced(m.parent);
     }
     for (const k of Object.keys(textures)) for (let n = 0; n < 8 && typeof textures[k] === "string" && textures[k].startsWith("#"); n++) textures[k] = textures[textures[k].slice(1)];
