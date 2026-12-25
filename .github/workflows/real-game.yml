@@ -107,7 +107,7 @@ jobs:
     needs: kit
     if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -128,6 +128,9 @@ jobs:
       - name: Play
         env:
           PARTS: ${{ matrix.parts }}
+          # These machines have no graphics card, so the browser draws without one, which takes long.
+          CHROME_ANGLE: swiftshader
+          PATIENCE: "5"
         run: |
           set -u
           bad=""

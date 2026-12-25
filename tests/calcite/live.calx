@@ -40,7 +40,7 @@ import std.time.{Instant, Timestamp}
 import std.zip.{Writer, Zip}
 import std.bytes.{u16_le, u32_le}
 import std.zlib.{Format, decompress}
-import browser.{Browser, Tab}
+import browser.{Browser, Tab, patience}
 
 struct Check {
     good: i32
@@ -147,12 +147,13 @@ impl Game {
         if not self.until("bots.log", "#key=", 5000, before) { fail "{name} got no link" }
         let parts = log_of(path.join(self.folder, "bots.log")).split("#key=")
         let token = parts[parts.len() - 1].split("\"")[0].copy()
-        // By another name than everything else is asked by: on Windows Calx keeps the cookies of an answer, and sends them
-        // along with whatever is asked of the same host.
-        let at = "http://localhost:{self.port}"
-        let r = try ask("POST", "{at}/signin", [("Content-Type", "application/json"), ("Origin", at.copy())], "\{\"key\":\"{token}\"\}")
-        if r.status != 200 { fail "{name} couldn't sign in: {r.status}" }
-        return (r.header("Set-Cookie") ?? String()).split(";")[0].copy()
+        // Not by `ask`: on Windows Calx keeps the cookies of an answer, and sends them along with whatever is asked of the same
+        // host after that, so everybody would be whoever signed in last.
+        let o = try Command.new("curl").args(["-s", "-i", "--max-time", "10", "-H", "Content-Type: application/json", "-H", "Origin: {self.url()}", "--data", "\{\"key\":\"{token}\"\}", "{self.url()}/signin"]).output()
+        let answer = String.from_utf8(o.stdout.copy()) ?? String()
+        if not answer.lines()[0].contains(" 200") { fail "{name} couldn't sign in: {answer}" }
+        for l in answer.lines() { if l.to_lower_root().starts_with("set-cookie: ") { return l["set-cookie: ".len()..].split(";")[0].copy() } }
+        fail "{name} got no cookie: {answer}"
     }
 
     // The map's server outlives the game by a minute, so it's ended here as well.
@@ -534,7 +535,13 @@ fn restart(g: mut Game, a: List<String>, names: List<str>) -> bool ! Error {
     let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
     try g.console("restart")
     if os() != "windows" { return g.until("run.log", "Done (", 60000, starts) }
+    return try start_again(mut g, a, names, starts)
+}
+
+// Starts the game once more, as an owner's script does when it has ended.
+fn start_again(g: mut Game, a: List<String>, names: List<str>, starts: usize) -> bool ! Error {
     _ = g.server.wait()
+    wait(500)
     g.server = try Game.run(a, g.folder)
     if not g.until("run.log", "Done (", 60000, starts) { return false }
     for name in names {
@@ -551,13 +558,27 @@ fn put(from: String, to: String) ! Error {
     try copy(from, to)
 }
 
-// The game itself, and not the supervisor that starts it again when it crashes.
-fn game_of(g: Game) -> u32 ! Error {
-    let find = "(Get-CimInstance Win32_Process -Filter 'ParentProcessId={g.server.id()}' | Where-Object Name -ne 'conhost.exe').ProcessId"
-    let o = if os() == "windows" { try Command.new("powershell").args(["-NoProfile", "-Command", find.copy()]).output() } else { try Command.new("pgrep").args(["-P", "{g.server.id()}"]).output() }
+// Kills the game itself, and says whether it came back. A supervisor of Calcite's starts it again, but for Windows.
+fn crash(g: mut Game, a: List<String>) -> bool ! Error {
+    let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+    if os() == "windows" {
+        g.server.kill()
+        return try start_again(mut g, a, [], starts)
+    }
+    let o = try Command.new("pgrep").args(["-P", "{g.server.id()}"]).output()
     let printed = String.from_utf8(o.stdout.copy()) ?? String()
     let id = u32.parse(printed.trim().split("\n")[0].trim()) else fail "the supervisor has no game: {printed}"
-    return id
+    try attach(id)!.kill()
+    return g.until("run.log", "Done (", 60000, starts)
+}
+
+// The first who asks for a tile that has changed may get the old one, and has the new one made. So it's asked for until it's as
+// it should be, and how long that took is told.
+fn becomes<F: Fn() -> bool>(f: F, ms: u64) -> bool {
+    let begun = unsafe { Instant.now() }
+    let good = waits_for(f, ms)
+    println("        after {unsafe { Instant.now() }.secs_since(begun):.1} s")
+    return good
 }
 
 fn waits_for<F: Fn() -> bool>(f: F, ms: u64) -> bool {
@@ -1051,7 +1072,7 @@ fn asleep(a: List<String>) ! Error {
     try g.console("save-all flush")
     wait(64000)
     c.is("nothing's given up while it's paused", missing(g).is_empty(), missing(g).join(" | "))
-    c.is("and until it goes on nobody knows what was there", (try layers_at(g, tx, tz, some(from), y, y + 3)) != before)
+    c.is("and until it goes on nobody knows what was there", becomes(|| if let ok(t) = layers_at(g, tx, tz, some(from), y, y + 3) { t != before } else { false }, 30000))
     c.is("somewhere else it's as it was", (try layers_at(g, tx + 2, tz, some(from), y, y + 3)) == other)
     try g.bot("join Ann")
     wait(40000)
@@ -1085,7 +1106,7 @@ fn asleep(a: List<String>) ! Error {
         // The first who asks for a tile that has changed gets the old one, and has the new one made.
         _ = try layers_at(g, tx + 2, tz, none, y, y + 3)
         wait(2000)
-        c.is("there it's as it is now at every time before", (try layers_at(g, tx + 2, tz, some(from), y, y + 3)) == try layers_at(g, tx + 2, tz, none, y, y + 3))
+        c.is("there it's as it is now at every time before", becomes(|| if let ok(t) = layers_at(g, tx + 2, tz, some(from), y, y + 3) { if let ok(now) = layers_at(g, tx + 2, tz, none, y, y + 3) { t == now } else { false } } else { false }, 30000))
         c.is("where it was told of all along it's as it was", (try layers_at(g, tx, tz, some(from), y, y + 3)) == before and (try layers_at(g, tx, tz, some(slept), y, y + 3)) == between)
     }
     g.end(c, has_crashed: true)
@@ -1215,7 +1236,7 @@ fn history_of(g: Game) -> (i64, i64) {
 // Waits until a page shows the boards that it should and no other. Its last picture is kept.
 fn shows_boards(page: mut Tab, file: String, purple: bool, red: bool) -> bool {
     var last = String()
-    for _ in 0..30 {
+    for _ in 0..30 * patience() {
         wait(500)
         if let err(_) = page.picture(file) { continue }
         let ok(bytes) = read(file) else continue
@@ -1275,12 +1296,10 @@ fn roofs(a: List<String>) ! Error {
         try g.console("{roof} minecraft:stone")
         c.is("under a roof that isn't saved she's gone", visitor.until("Ann", false, 8000) != none)
         let (pid, _) = g.run_json()
-        let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
         match how {
             "started for a new setting" => try write_text(settings, log_of(settings).replace("threads = 2", "threads = 1")),
             "there while the game crashes" => {
-                try attach(try game_of(g))!.kill()
-                c.is("the game is started again", g.until("run.log", "Done (", 60000, starts))
+                c.is("the game is started again", try crash(mut g, a))
                 try g.console("save-off")
                 // A bot doesn't know how to wait for that, as a player's game does, so it joins again.
                 let ins = log_of(path.join(g.folder, "bots.log")).split("Ann is in").len()
