@@ -66,7 +66,7 @@ impl Browser {
         for part in ["Page", "Runtime", "Log"] { _ = try tab.call("{part}.enable", "\{\}") }
         // The map rests while its window isn't in front, and only one of them can be.
         _ = try tab.call("Emulation.setFocusEmulationEnabled", "\{\"enabled\":true\}")
-        _ = try tab.call("Emulation.setDeviceMetricsOverride", "\{\"width\":900,\"height\":600,\"deviceScaleFactor\":1,\"mobile\":false\}")
+        _ = try tab.call("Emulation.setDeviceMetricsOverride", "\{{variable("PAGE_SIZE") ?? String("\"width\":900,\"height\":600")},\"deviceScaleFactor\":1,\"mobile\":false\}")
         _ = try tab.call("Page.navigate", "\{\"url\":{Json.Str(address.copy())}\}")
         return tab
     }

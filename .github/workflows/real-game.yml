@@ -131,8 +131,14 @@ jobs:
           # These machines have no graphics card, so the browser draws without one, which takes long.
           CHROME_ANGLE: swiftshader
           PATIENCE: "5"
+          # As small as it may be without becoming a phone's.
+          PAGE_SIZE: ${{ runner.os == 'Windows' && '"width":640,"height":530' || '"width":900,"height":600' }}
         run: |
           set -u
+          # Drawing takes every core there is, and the game has to have its turn.
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -NoProfile -Command 'while ($true) { Get-Process chrome -ErrorAction SilentlyContinue | ForEach-Object { try { $_.PriorityClass = "Idle" } catch {} }; Start-Sleep -Milliseconds 500 }' > /dev/null 2>&1 &
+          fi
           bad=""
           port=25610
           for part in $PARTS; do
@@ -141,6 +147,13 @@ jobs:
             port=$((port + 1))
           done
           if [ -n "$bad" ]; then echo "::error::Failed:$bad"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: pictures ${{ matrix.parts }} ${{ runner.os }}
+          path: run-*/*.png
+          if-no-files-found: ignore
+          retention-days: 3
       - name: What the server and the map said
         if: failure()
         run: |
