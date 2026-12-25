@@ -210,11 +210,19 @@ async function begin() {
   } else if (signed) tellThem(signed.wrong === "used" ? words.account.used : words.account.failed);
   server = new Server(map, () => mobs.looking());
   // The server closes the stream when a session ends or changes, so each time it opens is a time to ask.
-  let asking = false;
+  // Neither waits for the other: it may take minutes until there's a past to ask for, and a session may end meanwhile.
+  const oneByOne = (ask: () => Promise<void>) => {
+    let asking = false;
+    return () => {
+      if (asking) return;
+      asking = true;
+      void Promise.allSettled([ask()]).then(() => (asking = false));
+    };
+  };
+  const [askAgain, learnAgain] = [oneByOne(() => askWho().then(signedIn)), oneByOne(() => past.back())];
   server.onopen = () => {
-    if (asking) return;
-    asking = true;
-    void Promise.allSettled([askWho().then(signedIn), past.learn()]).then(() => (asking = false));
+    askAgain();
+    learnAgain();
   };
   if (then) await goBack(then);
 }

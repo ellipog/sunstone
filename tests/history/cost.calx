@@ -1,7 +1,7 @@
 /// What a tile of the past costs to make, on one thread, and how that compares with what server/slider.calx reckons for it.
 /// From the project's folder:
 ///
-///     calx run --release tests/history/cost.calx -- MADE_FOLDER
+///     calx run --release tests/history/cost.calx -- MADE_FOLDER [REMOVED PLACED]
 ///
 /// What's reckoned has to be more than nearly all of them take, or answers are late, and how late goes by what was dug as well.
 module tests.history.cost
@@ -13,7 +13,7 @@ import server.chunk.{Chunk}
 import server.dimensions.{Dimension}
 import server.ledger.{Book, tile_key}
 import server.orders.{Errand, Sieve, Trail, Want}
-import server.past.{Kin, Moment}
+import server.past.{Kin, LIMITS, Limits, Moment, limit_of}
 import server.record.{Record}
 import server.rewind.{Rewinder, time_work}
 import server.line.{step_for}
@@ -42,7 +42,9 @@ fn main() ! Error {
     let slowness = step_for(speeds[10], 0)
     println("the piece of work takes {speeds[10] / 1000} µs, so this machine is reckoned at {slowness}% of the usual time")
     let d = Shared(Dimension { id: "minecraft:overworld", name: "Overworld", folder: "{a[0]}/world/{REGIONS}", shape: SKY })
-    var maker = Rewinder.new(states, Shared(Kin.new(states.value)))
+    // With shorter limits more is left of a tile's changes, and so there's more to go through.
+    let limits = if a.len() > 2 { Limits { gone: limit_of(a[1], LIMITS.gone).0, there: limit_of(a[2], LIMITS.there).0 } } else { LIMITS }
+    var maker = Rewinder.new(states, Shared(Kin.new(states.value)), limits)
     var times: List<List<f64>> = [[], [], [], [], []]
     var (took, is_to) = ([0u64; 5], [0u64; 5])
     var (kept, bytes, tiles, ever) = (0usize, 0usize, 0, 0)

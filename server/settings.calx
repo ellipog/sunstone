@@ -5,6 +5,7 @@ module server.settings
 import std.fs.{is_file, read_text, write_text}
 import std.path
 import std.toml.{Toml, parse}
+import server.past.{LIMITS, Limits, limit_in, limit_of}
 
 pub struct Settings {
     pub download_textures: bool
@@ -22,6 +23,8 @@ pub struct Settings {
     pub show_history: bool
     pub history_days: usize
     pub history_megabytes: usize
+    /// What comes and goes within so long isn't shown in the past.
+    pub history_limits: Limits
     pub previews: bool
 }
 
@@ -60,6 +63,11 @@ show-history = false
 # How many days of it to keep, and how many megabytes at most.
 history-days = 365
 history-megabytes = 2048
+# What was placed and is gone again within the first time was never there in the past, and what was removed and is back
+# within the second was there all along. With shorter times hidden ways in show, by whatever is moved or worked to open
+# them, and that goes for all that's written down already, too. Give minutes, hours or days: "12 hours".
+history-hide-placed = "1 day"
+history-hide-removed = "7 days"
 
 # Pictures of the place in links to the map, as Discord shows them. They need memory = 128 or more with 2 threads, and
 # 160 with 4.
@@ -71,7 +79,7 @@ impl Settings {
     pub fn new() -> Settings {
         return Settings {
             download_textures: true, jar: String(), packs: [], show_nether: false, threads: 2, memory: 192, show_players: true, live_mobs: true, hide_sneaking: true, hide_invisible: true,
-            hide_spectators: true, history: true, show_history: false, history_days: 365, history_megabytes: 2048, previews: true,
+            hide_spectators: true, history: true, show_history: false, history_days: 365, history_megabytes: 2048, history_limits: LIMITS, previews: true,
         }
     }
 
@@ -108,6 +116,8 @@ impl Settings {
                 "memory" => number(key, v, 16, 1048576, mut s.memory, mut wrong),
                 "history-days" => number(key, v, 1, 36500, mut s.history_days, mut wrong),
                 "history-megabytes" => number(key, v, 1, 1048576, mut s.history_megabytes, mut wrong),
+                "history-hide-placed" => time(key, v, mut s.history_limits.there, mut wrong),
+                "history-hide-removed" => time(key, v, mut s.history_limits.gone, mut wrong),
                 "jar" => {
                     if let text_of = v.as_str() { s.jar = text_of } else { wrong.push("jar in sunstone.toml must be a path in quotes.") }
                 },
@@ -149,6 +159,13 @@ fn number(key: String, v: Toml, least: i64, most: i64, to: mut usize, wrong: mut
         }
     }
     wrong.push("{key} in sunstone.toml must be a whole number from {least} to {most}.")
+}
+
+// A time that something may be gone or there for. One that's no good leaves the usual, as a shorter one shows more.
+fn time(key: String, v: Toml, to: mut u32, wrong: mut List<String>) {
+    let (minutes, why) = limit_of(v.as_str() ?? String(), to)
+    to = minutes
+    if not why.is_empty() { wrong.push("{key} in sunstone.toml {why}, so it's {limit_in(minutes)}.") }
 }
 
 /// The text of `sunstone.toml` in `folder`, which is written first if it isn't there.

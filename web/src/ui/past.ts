@@ -94,6 +94,11 @@ export class Past {
     }
   }
 
+  /** The server is there, at first or again. A moment that's on the screen is asked about anew, once there's a past to ask for. */
+  async back() {
+    if (await this.learn()) this.map.past.again();
+  }
+
   private take(from: number, to: number) {
     this.from = from;
     this.to = to;

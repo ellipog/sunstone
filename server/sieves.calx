@@ -12,13 +12,13 @@ import std.fs.{FsError, make_dir_all, open_read, remove_file, rename, write, wri
 import std.path
 import std.zstd.{xxh64}
 import server.orders.{Filed, Sieve, Sifted}
-import server.past.{LIMITS}
+import server.past.{LIMITS, Limits}
 import server.states.{States}
 
 /// The first bytes of a region's file: its kind and its version.
 const MAGIC: u64 = 0x3130564549534E53
 /// Goes up when server/past.calx leaves out something else than it did, as what was left out by another rule is of no use.
-const RULE: u64 = 2
+const RULE: u64 = 3
 /// How long the file's own head is, and that of each thing in it.
 const FRONT: usize = 16
 const HEAD: usize = 64
@@ -65,9 +65,9 @@ pub struct Sieves {
 
 impl Sieves {
     /// `folder` is where they're kept, and `names` are the dimensions' names by their numbers.
-    pub fn new(folder: String, names: List<String>, states: States) -> Sieves {
-        // And for the same limits of what lasted, as that's what was left out by.
-        var text = "{RULE} {LIMITS.gone} {LIMITS.there}"
+    /// `limits` are those of what lasted: what these files hold was left out by them, so with others none of it is of any use.
+    pub fn new(folder: String, names: List<String>, states: States, limits: Limits = LIMITS) -> Sieves {
+        var text = "{RULE} {limits.gone} {limits.there}"
         for (name, b) in states.by_name { text.push_str(" {name} {b.first} {b.count}") }
         return Sieves { folder: folder.copy(), names: names.copy(), brand: xxh64(text.to_bytes()), shelves: Map() }
     }

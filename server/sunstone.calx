@@ -34,6 +34,7 @@ import server.link.{LARGEST, Link, Stage, Step, beside}
 import server.preview.{Previews}
 import server.ready.{make_ready}
 import server.mobs.{Pretenders}
+import server.past.{LIMITS, Limits, limit_in, limit_of}
 import server.settings.{Settings}
 import server.shapes.{Outfits, Tailor}
 import server.slider.{Asked, Slider, time_in}
@@ -125,6 +126,10 @@ struct Args {
     /// For how many days the past is kept, and how many megabytes of it at most. The oldest goes first.
     history_days: usize = 365
     history_megabytes: usize = 2048
+    /// What was placed and gone again within so long was never there in the past, and what was removed and back within so long was
+    /// there all along. With shorter times hidden ways in show. In minutes, hours or days, as "12 hours".
+    history_hide_placed: String = "1 day"
+    history_hide_removed: String = "7 days"
     /// The folder with blocks.json, `data` unless it's given.
     data: String?
     /// The folder with the built web page, `web/dist` unless it's given.
@@ -340,6 +345,8 @@ fn begin(args: mut Args, folder: String) -> (Server, Link, Prepared) ! Error {
     args.record_only = not s.show_history
     args.history_days = s.history_days
     args.history_megabytes = s.history_megabytes
+    args.history_hide_placed = limit_in(s.history_limits.there)
+    args.history_hide_removed = limit_in(s.history_limits.gone)
     // Calcite says who's asking, and nobody else reaches this port from outside.
     args.behind_proxy = true
     if args.data == none { args.data = some(path.join(beside(), "data")) }
@@ -489,7 +496,9 @@ fn main() ! Error {
     _ = unsafe { Thread.spawn(Alarm { times: times, waker: try site.server.waker(), opened: site.desk.opened }) }
     // By the desk's clock, so that the alarm can go off for it.
     if let folder = args.history.copy() {
-        site.slider = some(Slider.begin(folder, not args.record_only, args.world, args.history_days, args.history_megabytes, threads, args.memory ?? MEMORY, states, dimensions, try site.server.waker(), site.desk.opened))
+        let ((there, wrong), (gone, too)) = (limit_of(args.history_hide_placed, LIMITS.there), limit_of(args.history_hide_removed, LIMITS.gone))
+        for (option, why) in [("--history-hide-placed", wrong), ("--history-hide-removed", too)] { if not why.is_empty() { println("{option} {why}.") } }
+        site.slider = some(Slider.begin(folder, not args.record_only, args.world, args.history_days, args.history_megabytes, Limits { gone: gone, there: there }, threads, args.memory ?? MEMORY, states, dimensions, try site.server.waker(), site.desk.opened))
     }
     site.retell()
     println("Sunstone: {site.server.url()}  ({args.world})")

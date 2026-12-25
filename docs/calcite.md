@@ -276,4 +276,10 @@ What it costs: earth that was moved, such as a valley filled in, looks as it doe
 
 `plugins/sunstone/sunstone.toml` is written the first time, with a line on each:
 
-`download-textures`, `jar`, `packs`, `show-nether`, `threads`, `memory`, `show-players`, `live-mobs`, `hide-sneaking`, `hide-invisible`, `hide-spectators`, `history`, `show-history`, `history-days`, `history-megabytes`, `previews`.
+`download-textures`, `jar`, `packs`, `show-nether`, `threads`, `memory`, `show-players`, `live-mobs`, `hide-sneaking`, `hide-invisible`, `hide-spectators`, `history`, `show-history`, `history-days`, `history-megabytes`, `history-hide-placed`, `history-hide-removed`, `previews`.
+
+**`history-hide-placed` and `history-hide-removed`** say what comes and goes too fast to be shown in the past: `"1 day"` and `"7 days"` unless the owner writes others, in minutes, hours or days. What was placed and is gone again within the first was never there, and what was removed and is back within the second was there all along.
+
+- **Shorter times show hidden ways in,** by whatever is moved or worked to open them, however far from them it is. That goes for all that's written down already, too, and not only for what comes. [history.md](history.md#only-what-lasted) says what shows at which times.
+- What can't be read, or is less than 10 minutes, is as usual. What's more than 36,500 days counts as that. One that's longer than `history-days` is fine: then whatever came back was there all along, and whatever went was never there.
+- The map starts again with new ones, as with most settings, and looks at every tile once more before it shows any of the past. Until then `/history.json` and `at` get 503. Visitors are never told what they are.

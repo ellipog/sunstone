@@ -18,7 +18,7 @@ import server.ledger.{Book, Change, mark_for, place_in, tile_key, tile_of}
 import server.levels.{COARSEST, parts_across}
 import server.line.{USUAL, step_for}
 import server.orders.{Errand, Fetched, Mended, Message, OVERVIEW, PART, Printed, Proof, Sieve, Trail, Want, Wish, Word}
-import server.past.{Kin, Moment}
+import server.past.{Kin, Limits, Moment}
 import server.prints.{Prints, Stamps, Sums}
 import server.prover.{Prover}
 import server.places.{read_body}
@@ -88,6 +88,8 @@ pub struct Keeper {
     pub dimensions: List<Shared<Dimension>>
     pub days: usize
     pub megabytes: usize
+    /// What lasted, as the owner has it. It never changes while this runs, so nothing's ever made by two different ones.
+    pub limits: Limits
     /// How many threads make the past, and how many bytes may be kept for it.
     pub threads: usize
     pub room: usize
@@ -302,12 +304,12 @@ impl Task for Keeper {
         _ = unsafe { Thread.spawn(Prover { proofs: firsts, out: self.back.copy(), states: self.states.copy(), stamps: stamps.copy() }) }
         let errands = Receiver<Errand>()
         var to_historians = errands.sender()
-        for _ in 0..self.threads { _ = unsafe { Thread.spawn(Historian { errands: errands.share(), out: self.back.copy(), states: self.states.copy(), kin: kin.copy(), is_behind: false }) } }
+        for _ in 0..self.threads { _ = unsafe { Thread.spawn(Historian { errands: errands.share(), out: self.back.copy(), states: self.states.copy(), kin: kin.copy(), limits: self.limits, is_behind: false }) } }
         // What's changed is looked at by a thread of its own, which only gets what time nothing else wants. How long that takes
         // goes by all that was ever changed there, under ground too, and nobody who asks for something may have to wait for it.
         let looks = Receiver<Errand>()
         var to_looker = looks.sender()
-        _ = unsafe { Thread.spawn(Historian { errands: looks, out: self.back.copy(), states: self.states.copy(), kin: kin.copy(), is_behind: true }) }
+        _ = unsafe { Thread.spawn(Historian { errands: looks, out: self.back.copy(), states: self.states.copy(), kin: kin.copy(), limits: self.limits, is_behind: true }) }
         let bindings = Receiver<Binding>()
         var to_binder = bindings.sender()
         _ = unsafe { Thread.spawn(Binder { jobs: bindings, out: self.back.copy(), states: self.states.copy() }) }
@@ -316,7 +318,7 @@ impl Task for Keeper {
             kin: kin.copy(),
             shows: self.shows, record: none, folder: self.folder.copy(), states: self.states.copy(), days: self.days, megabytes: self.megabytes, dimensions: self.dimensions.copy(), started: self.started, knows: true, early: [], early_bytes: 0, prints: Prints.new(path.join(self.folder, "prints"), self.dimensions.map(|d| d.value.id.copy()), stamps), proofs: [], looking: 0, to_scan: [], first_look: none, is_scanning: false, is_scanned: false, heard: none, odd_chunks: Map(), odd_count: 0, traced: Map(), whole: Map(), doubts: Map(),
             is_starting: true, lost_chunks: Set(), reverted: 0, failed: Set(),
-            chunks: Store.new(self.room / 8), sifted: Store.new(self.room / 8 * 5), sieves: Sieves.new(path.join(self.folder, SIEVES), self.dimensions.map(|d| d.value.id.copy()), self.states.value), news: Map(), marked: Set(), unsure: Set(), late: Set(), room: self.room, spans: Map(), weight: 0, clock: 0, needs: Map(), index: Map(), next_need: 0, queues: Map(), turns: Deque(), ages: Map(), fresh: Map(), cold: Set(),
+            chunks: Store.new(self.room / 8), sifted: Store.new(self.room / 8 * 5), sieves: Sieves.new(path.join(self.folder, SIEVES), self.dimensions.map(|d| d.value.id.copy()), self.states.value, self.limits), news: Map(), marked: Set(), unsure: Set(), late: Set(), room: self.room, spans: Map(), weight: 0, clock: 0, needs: Map(), index: Map(), next_need: 0, queues: Map(), turns: Deque(), ages: Map(), fresh: Map(), cold: Set(),
             stale: PriorityQueue(), due: Set(), aging: Map(), rests_until: 0, is_warm: false, unready: 0, torn: 0, has_told_ages: false, published: 0, asked_at: -QUIET, speeds: [], slowness: 0, out: Map(), busy: Set(), next_errand: 0, checks: [], is_checked: false, checking: 0, fits: 0, odd: 0, odd_since: u32.MAX,
             threads: self.threads, told: (0, 0), told_doubts: [], words: [], said: Set(),
         }

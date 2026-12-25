@@ -10,7 +10,7 @@ import server.chunk.{Chunk}
 import server.dimensions.{Dimension}
 import server.ledger.{tile_key}
 import server.orders.{Errand, Fetched, Filed, Sieve, Sifted, Trail, Want}
-import server.past.{Kin, Moment}
+import server.past.{Kin, LIMITS, Limits, Moment}
 import server.rewind.{Rewinder}
 import server.sieves.{Known, Sieves, read_sieve}
 import server.states.{States}
@@ -51,6 +51,29 @@ fn what_is_put_there_is_found_again() {
     // Only what's asked for is taken in, and another table of states or another dimension has none of it.
     var few = Sieves.new(folder, [String(WORLD)], states)
     assert(few.read(0, 0, -1, |x, _| x == 4).len() == 1 and few.find(0, 3, -2) == none)
+    remove_dir_all(folder)!
+}
+
+// What was left out by other limits of what lasted is of no use, and nothing's ever taken from both.
+@test
+fn with_other_limits_nothing_of_it_counts() {
+    let states = table()
+    let folder = temp_dir()!
+    var usual = Sieves.new(folder, [String(WORLD)], states)
+    usual.put(0, 0, -1, [(known(3, -2, 1), some(sieve(1, 10))), (known(4, -8, 2), some(sieve(2, 5000)))])!
+    let others = Limits { gone: LIMITS.gone, there: LIMITS.there + 1 }
+    for l in [others, Limits { gone: LIMITS.gone + 1, there: LIMITS.there }] {
+        var s = Sieves.new(folder, [String(WORLD)], states, l)
+        assert(s.read(0, 0, -1, all_of).is_empty() and s.find(0, 3, -2) == none)
+    }
+    // Once one tile of the region is written by others, none of the first is left there either.
+    var s = Sieves.new(folder, [String(WORLD)], states, others)
+    assert(s.read(0, 0, -1, all_of).is_empty())
+    s.put(0, 0, -1, [(known(3, -2, 7), some(sieve(7, 30)))])!
+    var again = Sieves.new(folder, [String(WORLD)], states, others)
+    assert(again.read(0, 0, -1, all_of) == [known(3, -2, 7)])
+    usual = Sieves.new(folder, [String(WORLD)], states)
+    assert(usual.read(0, 0, -1, all_of).is_empty())
     remove_dir_all(folder)!
 }
 

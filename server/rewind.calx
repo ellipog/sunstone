@@ -16,7 +16,7 @@ import server.levels.{join, summaries}
 import server.line.{work_for}
 import server.orders.{Errand, Fetched, Message, Sieve, Sifted, Trail}
 import server.overview.{overview, overview_over, patch_then}
-import server.past.{Kin, Moment, Near, Turner, is_settled, marks_show}
+import server.past.{Kin, LIMITS, Limits, Moment, Near, Turner, is_settled, marks_show}
 import server.sieves.{read_sieve}
 import server.states.{AIR, States, UNKNOWN}
 import server.store.{mark_of}
@@ -32,6 +32,8 @@ pub struct Historian {
     pub out: Sender<Message>
     pub states: Shared<States>
     pub kin: Shared<Kin>
+    /// What lasted, as the owner has it.
+    pub limits: Limits
     /// Whether everything else on this computer comes first, as nobody waits for what it makes.
     pub is_behind: bool
 }
@@ -56,7 +58,7 @@ impl Task for Historian {
             let errand = next else return
             let id = errand.id
             let what = "{errand.x} {errand.z} in {errand.dimension.value.id}"
-            match isolate_owned((maker.take() ?? Rewinder.new(states, self.kin), errand), make_one) {
+            match isolate_owned((maker.take() ?? Rewinder.new(states, self.kin, self.limits), errand), make_one) {
                 ok((back, made)) => {
                     maker = some(back)
                     out.send(Message.Made(made))
@@ -143,8 +145,8 @@ pub struct Rewinder {
 }
 
 impl Rewinder {
-    pub fn new(states: Shared<States>, kin: Shared<Kin>) -> Rewinder {
-        return Rewinder { states: states.copy(), reader: Reader.new(states), volume: Volume.new(), turner: Turner.new(kin) }
+    pub fn new(states: Shared<States>, kin: Shared<Kin>, limits: Limits = LIMITS) -> Rewinder {
+        return Rewinder { states: states.copy(), reader: Reader.new(states), volume: Volume.new(), turner: Turner.new(kin, limits) }
     }
 
     pub fn make(mut self, e: Errand) -> Fetched {

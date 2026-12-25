@@ -1,0 +1,130 @@
+// A real page that stands open on a day of the past while the map starts again with other limits for what lasted. Once there's
+// a past again, nothing on its screen may be what only the old limits showed. From the project's folder:
+//
+//     calx run --release tests/edges/standing.calx -- SERVER CLIENT.jar WEB MADE_FOLDER NEW_FOLDER PORT
+//
+// WEB is the built page, and MADE_FOLDER one that tests/history/make.calx made, which is only read.
+import std.bytes.{u32_le, u64_le}
+import std.env.{args}
+import std.fs.{copy_dir_all, exists, make_dir_all, read_text}
+import std.http.{post}
+import std.process.{exit}
+import std.thread
+import std.time.{Instant}
+import chrome.{Page, start_chrome}
+import run.{Setup, Site, ask, start}
+
+const SHORT: (str, str) = ("10 minutes", "1 hour")
+const USUAL: (str, str) = ("1 day", "7 days")
+
+// Of the tiles and overviews that the page has on its screen: the moment, how many there are, and how many of them the
+// server gives in another version than the page has.
+const LOOK: str = "(async () => \{ const m = window.sunstone; if (!m) return 'no map'; const all = m.land.held(m.view.x, m.view.z).map((p) => [0, p.level, p.x, p.z, p.tag]); const walk = (n) => \{ if (n.got && n.held) all.push([0, n.level, n.x, n.z, n.tag]); (n.kids ?? []).forEach(walk); \}; m.roots.forEach(walk); const r = await fetch('/tiles?at=' + m.past.shown, \{ method: 'POST', body: JSON.stringify(all) \}); if (!r.ok) return 'status ' + r.status; const b = new DataView(await r.arrayBuffer()); let others = 0, n = 0; for (let i = 0; i + 20 <= b.byteLength; i += 20 + b.getUint32(i + 8, true)) \{ n++; if (b.getUint32(i + 4, true) !== 304) others++; \} return [m.past.shown, n, others].join(' '); \})()"
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 6 { fail "it takes SERVER CLIENT.jar WEB MADE_FOLDER NEW_FOLDER PORT" }
+    let (web, made, out) = (a[2].copy(), a[3].copy(), a[4].copy())
+    if exists(out) { fail "{out} is there already; name a new folder, as this never overwrites one" }
+    try make_dir_all(out)
+    let s = Setup { server: a[0].copy(), jar: a[1].copy(), port: a[5].copy() }
+    let told = (try read_text("{made}/story.txt") ?? String()).trim().split(" ")
+    let (first, last) = (i64.parse(told[0]) ?? 0, i64.parse(told[1]) ?? 0)
+    var at: List<i64> = []
+    for k in 1i64..12 { at.push((first + (last - first) * k / 12) * 60000) }
+    try copy_dir_all("{made}/history", "{out}/history")
+
+    // Where and when something shows with short limits only.
+    var site = try begin(s, web, made, out, USUAL)
+    var usual: List<List<u64>> = []
+    for ms in at { usual.push(try tags(site.url, ms)) }
+    site.stop()
+    site = try begin(s, web, made, out, SHORT)
+    var best = (0usize, 0i64, 0i32, 0i32)
+    for (k, ms) in at.enumerate() {
+        let short = try tags(site.url, ms)
+        var n: usize = 0
+        var spot = (0i32, 0i32)
+        for (i, t) in short.enumerate() { if t != usual[k][i] { n += 1; spot = place(i) } }
+        if n > best.0 { best = (n, ms, spot.0, spot.1) }
+    }
+    if best.0 == 0 { fail "nothing shows with short limits only, so this checks nothing" }
+    let (many, moment, x, z) = best
+    println("{many} tiles are others with short limits; looking at {x}, {z} at {moment}")
+
+    var chrome = try start_chrome("{out}/chrome")
+    var page = try chrome.page()
+    var (bad, broke) = (true, String())
+    match stand(mut site, mut page, s, web, made, out, moment, x, z) {
+        ok(is_wrong) => bad = is_wrong,
+        err(e) => broke = "{e}",
+    }
+    chrome.stop()
+    site.stop()
+    if not broke.is_empty() { fail broke }
+    if bad { exit(1) }
+}
+
+// Opens the page, starts the map again with the usual limits, and watches what becomes of the screen. Says whether it's wrong.
+fn stand(site: mut Site, page: mut Page, s: Setup, web: String, made: String, out: String, moment: i64, x: i32, z: i32) -> bool ! Error {
+    try page.open("{site.url}/#{x * 16 + 8}/70/{z * 16 + 8}/90/20/50/12&then={moment}")
+    let before = try wait_for(mut page, moment, 0, 180.0)
+    println("opened: {before}")
+    if not before.starts_with("{moment} ") or not before.ends_with(" 0") { fail "the page doesn't show that moment: {before}, {page.errors}" }
+    site.stop()
+    site = try begin(s, web, made, out, USUAL)
+    // Right after, before the page has asked anew, or this would check nothing.
+    println("right after the new start: {try page.run(String(LOOK), 120.0)}")
+    let since = unsafe { Instant.now() }
+    let after = try wait_for(mut page, moment, 0, 120.0)
+    let right = after.starts_with("{moment} ") and after.ends_with(" 0")
+    println("{unsafe { Instant.now() }.secs_since(since):.1} s later: {after}")
+    if not right { println("  PROBLEM: the page still shows what only the old limits show") }
+    return not right
+}
+
+// Looks again and again until the page shows the moment, with so many tiles that are others for the server.
+fn wait_for(page: mut Page, moment: i64, others: i32, most: f64) -> String ! Error {
+    let since = unsafe { Instant.now() }
+    loop {
+        let got = try page.run(String(LOOK), 120.0)
+        if got.starts_with("{moment} ") and got.ends_with(" {others}") and not got.contains(" 0 0") { return got }
+        if unsafe { Instant.now() }.secs_since(since) > most { return got }
+        unsafe { thread.sleep(250000000) }
+    }
+}
+
+fn begin(s: Setup, web: String, made: String, out: String, l: (str, str)) -> Site ! Error {
+    let more: List<String> = ["--threads", "2", "--on-demand", "--no-previews", "--web", web.copy(), "--history", "{out}/history", "--history-hide-placed", String(l.0), "--history-hide-removed", String(l.1)]
+    let site = (try start(s, "{made}/world", "{out}/server.log", more)) else { fail "the server stopped by itself; see {out}/server.log" }
+    for _ in 0..12000 {
+        if ask("{site.url}/history.json").status == 200 { return site }
+        unsafe { thread.sleep(50000000) }
+    }
+    fail "there's no past after ten minutes"
+}
+
+fn place(i: usize) -> (i32, i32) {
+    let k = i32.wrap(i)
+    return (k % 10 - 5, k / 10 - 5)
+}
+
+// The tags of the tiles around the middle at a moment.
+fn tags(url: String, ms: i64) -> List<u64> ! Error {
+    var all: List<String> = []
+    for i in 0usize..100 {
+        let (x, z) = place(i)
+        all.push("[0,0,{x},{z}]")
+    }
+    var one = post("{url}/tiles?at={ms}", [], "[{all.join(",")}]".to_bytes(), 60000, 1 << 28)
+    let res = try one.wait()
+    if res.status != 200 { fail "a list gives {res.status}" }
+    var out: List<u64> = []
+    for _ in all { out.push(0) }
+    var i: usize = 0
+    while i + 20 <= res.body.len() {
+        out[usize(u32_le(res.body, i))] = u64_le(res.body, i + 12)
+        i += 20 + usize(u32_le(res.body, i + 8))
+    }
+    return out
+}

@@ -56,7 +56,8 @@ fn main() ! Error {
     for (i, r) in PAIR.enumerate() { try write_history(s, "{s.out}/history{i}", r, each, begin, states) }
     var all: List<Times> = []
     for name in ["the overview", "level 3", "level 2", "level 1", "a near tile", "36 near tiles at once", "all of it at once"] { all.push(Times { name: String(name), dug: [], quiet: [] }) }
-    for k in 0..usize.wrap(rounds) * 2 * all.len() {
+    // Each region is the dug one, and each is asked for first, or one couldn't tell what makes the difference.
+    for k in 0..usize.wrap(rounds.max(2)) * 2 * all.len() {
         // Each kind each time from the start, so that nothing is kept from the last.
         let (round, kind) = (k / all.len(), k % all.len())
         var child = try start(s, "{s.out}/history{round % 2}")

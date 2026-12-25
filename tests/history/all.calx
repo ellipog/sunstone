@@ -12,7 +12,8 @@
 //     random   stories on real land, with changes lost and without, against a plain model of the rule
 //     whole    a day of ten players through real servers: against a copy from then, with cellars and without, and a backup
 //     feed     changes told to a running server, before and after they are saved, and through a crash
-//     day      how many bytes a day takes, what a tile costs, and how long dragging the slider takes
+//     day      how many bytes a day takes, what a tile costs, how long dragging the slider takes, and an owner who chooses other
+//              limits for what lasted
 //     clock    whether digging shows in how long anything takes, or in when the past ends. This and `day` want a machine that
 //              isn't busy
 //     year     what a year of digging, of others looking and of asking for one tile again and again show in how long anything
@@ -22,7 +23,7 @@ import std.env.{args, variable}
 import std.fs.{absolute, copy_dir_all, exists, list, make_dir_all, read_text, remove_dir_all, write, write_text}
 import std.process.{Command, Output, exit}
 
-const PROGRAMS: [str; 17] = ["first", "random", "sheds", "whole", "feed", "make", "live", "clock", "cost", "disk", "pulse", "strain", "crowd", "year", "looked", "cold", "count"]
+const PROGRAMS: [str; 18] = ["first", "choose", "random", "sheds", "whole", "feed", "make", "live", "clock", "cost", "disk", "pulse", "strain", "crowd", "year", "looked", "cold", "count"]
 const PARTS: [str; 9] = ["build", "unit", "random", "whole", "feed", "day", "clock", "year", "disk"]
 /// The file that says a folder is this program's own.
 const MARK: str = "made by tests.history.all"
@@ -68,6 +69,7 @@ fn main() ! Error {
                 try t.run("sheds", [], "sheds")
                 try t.run("random", [world.copy(), "1", "40", "mouths"], "hollows")
                 try t.run("random", [world.copy(), "1", "20", "uses"], "hidden uses")
+                for (removed, placed) in [("1 hour", "10 minutes"), ("1 day", "6 hours"), ("30 days", "7 days")] { try t.run("random", [world.copy(), "100", "6", "uses", String(removed), String(placed)], "hidden uses, {removed} and {placed}") }
             },
             "whole" => {
                 try t.clear("whole")
@@ -83,6 +85,8 @@ fn main() ! Error {
                 try t.run("cost", ["{out}/day"], "cost")
                 try t.run("live", [server.copy(), jar.copy(), "{out}/day", port.copy(), "12"], "live")
                 try t.run("first", [server.copy(), jar.copy(), "{out}/day", port.copy()], "the first look")
+                try t.clear("choose")
+                try t.run("choose", [server.copy(), jar.copy(), "{out}/day", "{out}/choose", port.copy()], "other limits")
             },
             "clock" => {
                 try t.clear("clock")

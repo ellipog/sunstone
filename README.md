@@ -120,6 +120,7 @@ Ray traced sends rays through the blocks within about 94 blocks of the middle of
 | `--history DIR` | Shows the past that's kept in this folder, as from a Calcite server's `plugins/sunstone/history`. By itself it records nothing, since only a game says what changes | No past |
 | `--record-only` | Keeps that folder in order, and shows none of it | Left out |
 | `--history-days N`, `--history-megabytes N` | How long the past is kept, and how many megabytes of it. The oldest goes first. While someone looks at the past, it takes up to three eighths of `--memory` more, and as many threads again as `--threads` | 365, 2048 |
+| `--history-hide-placed TIME`, `--history-hide-removed TIME` | What was placed and is gone again within the first was never there in the past, and what was removed and is back within the second was there all along. Give minutes, hours or days, as `"12 hours"`. **With shorter times hidden ways in show,** by whatever is moved or worked to open them, and that goes for all that's written down already, too | `"1 day"`, `"7 days"` |
 | `--data DIR`, `--web DIR` | Where `blocks.json` and the built page are | `data`, `web/dist` |
 
 ## Links with a picture

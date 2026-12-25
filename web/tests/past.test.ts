@@ -206,3 +206,36 @@ test("land further off that's turned away or breaks off is asked for again, unti
   await new Promise((r) => setTimeout(r, 1000));
   expect(asks.length).toBe(4);
 });
+
+test("after the server was away what's shown is asked about anew, and what it makes otherwise now is taken", async () => {
+  const painted: string[] = [];
+  const { reel, turns, asked, frame } = make([{ level: 0, x: 1, z: 1, tag: "1" }, { level: 0, x: 2, z: 1, tag: "2" }], [{ level: 4, x: 8, z: 0, tag: "7" }], painted);
+  // Now is asked about by the map itself.
+  reel.again();
+  expect(asks.length).toBe(0);
+  reel.go(60000);
+  asks[0].answer(record(0, 304, 1n), record(1, 304, 2n));
+  await soon();
+  frame();
+  await soon();
+  asks[1].answer(record(0, 304, 7n));
+  await soon();
+  reel.again();
+  expect(asks.length).toBe(3);
+  expect(asks[2].moment).toBe(60000);
+  expect(asks[2].places).toEqual([[2, 0, 1, 1, "1"], [2, 0, 2, 1, "2"]]);
+  asks[2].answer(record(0, 304, 1n), record(1, 200, 3n, [1]));
+  await soon();
+  frame();
+  expect(turns.at(-1)).toEqual([60000, ["1", "3"], [undefined, "tile 2"]]);
+  expect(asked).toEqual([0, 0]);
+  await soon();
+  expect(asks.length).toBe(4);
+  asks[3].answer(record(0, 200, 8n, [...new Uint8Array(await new Response(new Blob([new Uint8Array(1)]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer())]));
+  await soon();
+  expect(painted).toEqual(["8 8"]);
+  // And then no more.
+  reel.go(60000);
+  await soon();
+  expect(asks.length).toBe(4);
+});

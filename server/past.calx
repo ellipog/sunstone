@@ -24,7 +24,7 @@
 module server.past
 
 import server.chunk.{Chunk}
-import server.ledger.{Change, FIRST_MARK, is_same_day, mark_in}
+import server.ledger.{Change, FIRST_MARK, doubles_of, is_same_day, mark_in}
 import server.room.{refill}
 import server.states.{AIR, CLOSER, FLUID, HIDDEN, LEAVES, SIZE, SOLID, States, UNKNOWN}
 import server.tile.{ACROSS, AS_LIT, AS_SAVED, LAYER, MARGIN, REACH, TILE, Volume, WIDE}
@@ -259,8 +259,8 @@ pub struct Turner {
 }
 
 impl Turner {
-    pub fn new(kin: Shared<Kin>) -> Turner {
-        return Turner { kin: kin.copy(), limits: LIMITS, was_open: [], was_shut: [], was_kinds: [], was_day: [], then_open: [], then_shut: [], level: [], earth: [], sunk: [], known_from: [] }
+    pub fn new(kin: Shared<Kin>, limits: Limits = LIMITS) -> Turner {
+        return Turner { kin: kin.copy(), limits: limits, was_open: [], was_shut: [], was_kinds: [], was_day: [], then_open: [], then_shut: [], level: [], earth: [], sunk: [], known_from: [] }
     }
 
     /// Lays the blocks there were at a moment over the tile that `v` holds, filled and seen, and finds what shows of them.
@@ -455,7 +455,7 @@ impl Turner {
     /// `when` gets the minutes from and to which something hid more than is shown instead: what's behind it wasn't seen then.
     pub fn lasting(self, all: List<Change>, start: usize, end: usize, now: u16, states: States, when: mut List<(u32, u32)>) -> List<Change> {
         let kin = self.kin.copy()
-        var s = Stays { now: now, there: kin.value.block_of(now), was: [], block: [], from: [], in_all: [], is_unsure: [], is_empty: [], next: [], back: [], last: [] }
+        var s = Stays { now: now, there: kin.value.block_of(now), was: [], block: [], from: [], in_all: [], is_unsure: [], is_empty: [], next: [], back: [], last: [], span: [], is_any_rough: false }
         for k in start..end {
             let c = all[k]
             if c.before == c.after { continue }
@@ -464,12 +464,17 @@ impl Turner {
         }
         let count = s.was.len()
         if count == 0 { return if kin.value.block_of(all[start].after) == s.there { [] } else { [all[start]] } }
+        s.measure()
         for k in 0..count { while not s.is_gone(k) and s.next[k] < count and s.is_same(k, s.next[k]) { s.swallow(k) } }
         // On a day when it went to and fro all the time, server/ledger.calx has found what was there.
         for k in 1..count {
             if s.is_gone(k) or not s.is_between(k) { continue }
             let (p, q) = (s.back[k], s.next[k])
             if not s.is_unsure[q] or not s.is_same(p, q) or not is_same_day(s.from[k], s.from[q]) { continue }
+            // Where there was mostly nothing, something was back again and again, and nobody knows when. So it wasn't gone for long.
+            if s.is_empty[p] { s.span[k] = SPLIT }
+            s.span[k].is_rough = true
+            s.is_any_rough = true
             s.join(p, q)
         }
         if count > 2 {
@@ -498,6 +503,17 @@ impl Turner {
             }
             // Those have others beside them now, and what's the same as one of them may be nearer to it.
             for n in [s.back[p], p, s.next[p], self.before(s, p), self.before(s, s.next[p])] { if n < count and not s.is_gone(n) { for t in self.turns_of(s, n, states) { line.push(t) } } }
+        }
+        // Where nobody knows which of two it was, and something else came of it, that's there from the first time on.
+        if s.is_any_rough {
+            for u in 1..count {
+                if s.is_gone(u) or s.was[u] != UNKNOWN or not s.span[u].is_split { continue }
+                let (p, q) = (s.back[u], s.next[u])
+                if s.is_same(p, q) { s.join(p, q) } else {
+                    s.make_room(u)
+                    s.is_unsure[q] = false
+                }
+            }
         }
 
         var out: List<Change> = []
@@ -539,20 +555,21 @@ impl Turner {
         var q = s.next[k]
         if q >= count or s.block[k] == UNKNOWN { return none }
         let limit = if s.is_empty[k] { self.limits.there } else { self.limits.gone }
-        let begun = s.from[q]
+        var span = s.span[q]
         var is_only_moved = true
         loop {
             is_only_moved = is_only_moved and self.is_moved(states, s.was[s.last[k]], s.was[s.last[q]])
             q = s.next[q]
-            if q >= count or (s.from[q] - begun > limit and not is_only_moved) { return none }
-            if s.is_same(k, q) { return some((s.from[q] - begun, q)) }
+            if q >= count or (span.lasts(limit) and not is_only_moved) { return none }
+            if s.is_same(k, q) { return some((span.most, q)) }
+            span = span.then(s.span[q])
         }
     }
 
     // The last time before one that the same block was there, or `GONE`. It isn't looked for further back than anything may reach.
     fn before(self, s: Stays, k: usize) -> usize {
         if k >= s.was.len() { return GONE }
-        let reach = if self.is_small(s.was[s.last[k]]) { u32.MAX } else { self.limits.gone.max(self.limits.there) }
+        let reach = if s.is_any_rough or self.is_small(s.was[s.last[k]]) { u32.MAX } else { self.limits.gone.max(self.limits.there) }
         var p = s.back[k]
         while p != GONE and not s.is_same(p, k) and s.from[k] - s.from[p] <= reach { p = s.back[p] }
         return if p != GONE and s.is_same(p, k) { p } else { GONE }
@@ -606,7 +623,7 @@ impl Turner {
                 if let r = self.moment_after(s, p, p) { line.push((s.gap(p, r), p, r)) }
                 continue
             }
-            if not s.is_long(q, long) or (s.is_empty[p] and (not s.is_between(p) or not s.is_between(q) or s.from[s.next[q]] - s.from[p] > self.limits.gone)) {
+            if not s.is_long(q, long) or (s.is_empty[p] and (not s.is_between(p) or not s.is_between(q) or s.over(p, s.next[q]).lasts(self.limits.gone))) {
                 // It may be a part of a longer moment.
                 if let r = self.moment_after(s, p, q) { line.push((s.gap(p, r), p, r)) }
                 continue
@@ -631,7 +648,7 @@ impl Turner {
         while n < s.was.len() {
             if n != s.next[k] and s.is_same(k, n) { return some(n) }
             n = s.next[n]
-            if n < s.was.len() and (s.gap(k, n) > limit or not s.is_long(k, s.gap(k, n))) { return none }
+            if n < s.was.len() and (s.over(s.next[k], n).lasts(limit) or not s.is_long(k, s.gap(k, n))) { return none }
         }
         return none
     }
@@ -652,7 +669,7 @@ impl Turner {
             var is_only_moved = true
             while k < count {
                 if s.block[k] == block {
-                    if not is_only_moved and s.from[k] - s.from[gone_at] > self.limits.gone { break }
+                    if not is_only_moved and s.over(gone_at, k).lasts(self.limits.gone) { break }
                     if s.is_lasting(k, self.limits.there) { far = k }
                     gone_at = s.next[k]
                     is_only_moved = true
@@ -1348,6 +1365,35 @@ struct Stays {
     next: List<usize>
     back: List<usize>
     last: List<usize>
+    // How long each surely was there, and whether any of them has a day in it that's summed up.
+    span: List<Span>
+    is_any_rough: bool
+}
+
+// How long something surely was there in one go. On a day when it took turns with something else all the time, and was there for
+// about as long at a time, nobody knows any more how long that was, but only that it wasn't long: see `sum_up` in
+// server/ledger.calx. Such a time splits what's before it from what's after it.
+struct Span {
+    // Up to the first of those times, after the last one, and the longest there is.
+    first: u32
+    end: u32
+    most: u32
+    is_split: bool
+    // Whether a day on which not all was written down is in it.
+    is_rough: bool
+}
+
+const SPLIT: Span = Span { first: 0, end: 0, most: 0, is_split: true, is_rough: true }
+
+impl Span {
+    // One after the other, as one.
+    fn then(self, o: Span) -> Span {
+        return Span { first: if self.is_split { self.first } else { self.first + o.first }, end: if o.is_split { o.end } else { self.end + o.end }, most: self.most.max(o.most).max(self.end + o.first), is_split: self.is_split or o.is_split, is_rough: self.is_rough or o.is_rough }
+    }
+
+    // Whether it's longer than a limit. On a day that's summed up nothing shorter than that day can be told apart, so with one in it
+    // it has to be longer than a day, whatever an owner chose.
+    fn lasts(self, limit: u32) -> bool { return self.most > (if self.is_rough { limit.max(A_DAY) } else { limit }) }
 }
 
 /// The limits of what lasted: how many minutes something may be gone and still have been there all along, and how many it may be
@@ -1358,11 +1404,41 @@ pub struct Limits {
     pub there: u32
 }
 
-/// A week, and a day.
+/// A week, and a day, if the owner hasn't chosen others.
 pub const LIMITS: Limits = Limits { gone: 10080, there: 1440 }
 
 /// What's shorter than one in so many of what's beside it is only a moment.
 pub const BRIEF: u64 = 8
+
+/// The least and the most an owner may choose, in minutes. With less than the least nearly every use of a hidden way in would show.
+const LEAST_LIMIT: u32 = 10
+const MOST_LIMIT: u32 = 52560000
+
+/// A limit as an owner writes it, such as `12 hours`, in minutes, and what's wrong with it, if anything is. One that can't be read or
+/// is too short is as `usual`, and one that's too long is as long as it may be: whatever's in doubt, more is hidden and not less.
+/// One that's longer than all that's kept is fine. Then whatever came back was there all along, and whatever went was never there.
+pub fn limit_of(text: String, usual: u32) -> (u32, String) {
+    let given = text.trim().to_lower_root()
+    let end = given.to_bytes().position(|b| b < 48 or b > 57) ?? given.len()
+    let each: u64 = match given[end..].trim() {
+        "minute" | "minutes" => 1,
+        "hour" | "hours" => 60,
+        "day" | "days" => 1440,
+        _ => 0,
+    }
+    if end == 0 or each == 0 { return (usual, "must be a time in quotes, such as \"30 minutes\", \"12 hours\" or \"7 days\"") }
+    // A number that doesn't fit is long enough as well.
+    let minutes = (u64.parse(given[..end]) ?? u64.MAX).saturating_mul(each)
+    if minutes < u64(LEAST_LIMIT) { return (usual, "can't be less than {limit_in(LEAST_LIMIT)}") }
+    if minutes > u64(MOST_LIMIT) { return (MOST_LIMIT, "can't be more than {limit_in(MOST_LIMIT)}") }
+    return (u32.wrap(minutes), String())
+}
+
+/// A limit in words, as an owner may write it.
+pub fn limit_in(minutes: u32) -> String {
+    let (n, unit) = if minutes % 1440 == 0 { (minutes / 1440, "day") } else if minutes % 60 == 0 { (minutes / 60, "hour") } else { (minutes, "minute") }
+    return "{n} {unit}{if n == 1 { "" } else { "s" }}"
+}
 
 const GONE: usize = 0xFFFFFFFF
 
@@ -1386,10 +1462,37 @@ impl Stays {
 
     fn is_same(self, a: usize, b: usize) -> bool { return self.block[a] == self.block[b] and self.block[a] != UNKNOWN }
 
-    fn how_long(self, k: usize) -> u32 { return self.from[self.next[k]] - self.from[k] }
+    fn how_long(self, k: usize) -> u32 { return self.span[k].most }
+
+    // Finds how long each surely was there. The last one is still there. A block that the table of states doesn't have is unknown too,
+    // but if it was there for more than that day it's none of those times.
+    fn measure(mut self) {
+        let count = self.was.len()
+        for k in 0..count {
+            let long = if k + 1 < count { self.from[k + 1] - self.from[k] } else { 1 << 30 }
+            let is_split = k > 0 and k + 1 < count and self.was[k] == UNKNOWN and is_same_day(self.from[k], self.from[k + 1])
+            self.is_any_rough = self.is_any_rough or is_split
+            self.span.push(if is_split { SPLIT } else { Span { first: long, end: long, most: long, is_split: false, is_rough: false } })
+        }
+    }
+
+    // How long all of what was there from one up to another one surely was there in one go.
+    fn over(self, k: usize, q: usize) -> Span {
+        if not self.is_any_rough {
+            let long = self.from[q] - self.from[k]
+            return Span { first: long, end: long, most: long, is_split: false, is_rough: false }
+        }
+        var j = self.next[k]
+        var span = self.span[k]
+        while j != q {
+            span = span.then(self.span[j])
+            j = self.next[j]
+        }
+        return span
+    }
 
     // Whether it lasted by itself. The first may have been there for ever, and the last may stay.
-    fn is_lasting(self, k: usize, long: u32) -> bool { return not self.is_between(k) or self.how_long(k) > long }
+    fn is_lasting(self, k: usize, long: u32) -> bool { return not self.is_between(k) or self.span[k].lasts(long) }
 
     // Every block that isn't air or water and was there more than once, the one that was there longest in all first.
     fn longest_first(self) -> List<u16> {
@@ -1411,8 +1514,8 @@ impl Stays {
         self.in_all = self.block.map(|b| all.get(b) ?? 0)
     }
 
-    // How long it was from the end of one to the beginning of a later one.
-    fn gap(self, k: usize, q: usize) -> u32 { return self.from[q] - self.from[self.next[k]] }
+    // How long it was from the end of one to the beginning of a later one, or the longest of that if it's split.
+    fn gap(self, k: usize, q: usize) -> u32 { return if self.next[k] == q { 0 } else { self.over(self.next[k], q).most } }
 
     // Whether one was there for so long that a gap beside it is only a moment.
     fn is_long(self, k: usize, gap: u32) -> bool { return not self.is_between(k) or u64(gap) * BRIEF < u64(self.how_long(k)) }
@@ -1428,6 +1531,7 @@ impl Stays {
     // Makes the next one a part of it.
     fn swallow(mut self, k: usize) {
         let q = self.next[k]
+        self.span[k] = self.span[k].then(self.span[q])
         self.last[k] = self.last[q]
         self.last[q] = GONE
         self.next[k] = self.next[q]
@@ -1440,6 +1544,7 @@ impl Stays {
     // Has the next one begin where this one did, which is gone then.
     fn make_room(mut self, k: usize) {
         let (p, q) = (self.back[k], self.next[k])
+        self.span[q] = self.span[k].then(self.span[q])
         self.from[q] = self.from[k]
         self.next[p] = q
         self.back[q] = p
@@ -1448,13 +1553,6 @@ impl Stays {
 
     // As one of them is shown. The last is as it is now, if it's still that block.
     fn shown(self, k: usize) -> u16 { return if self.next[k] >= self.was.len() and self.block[k] == self.there { self.now } else { self.was[self.last[k]] } }
-}
-
-// How many times a time doubles.
-fn doubles_of(long: u32) -> u32 {
-    var out: u32 = 0
-    while out < 31 and long >> out > 0 { out += 1 }
-    return out
 }
 
 // A place that hid more for a while than the past shows of it: which of the nine tiles, which of its places, where the change

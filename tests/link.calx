@@ -13,6 +13,7 @@ import server.mobs.{spot_of}
 import server.people.{People, Person, Rules, is_picture, picture_of, plain_skin, read_people}
 import server.places.{Ask, Heard, Numbers, Places, Seen, Start, Unsaved, Word, read_body, without_first}
 import server.sessions.{MORE_FOR, May, Player, SESSION_FOR, Sessions, TOKEN_FOR}
+import server.past.{limit_in, limit_of}
 import server.settings.{FIRST, Settings}
 import server.skins.{is_skin}
 import server.tile.{AS_LIT, MARGIN, Volume, WIDE}
@@ -586,6 +587,33 @@ fn a_mistake_costs_one_setting() {
     assert(s.threads == 2 and s.memory == 64 and s.hide_sneaking and not s.show_players and s.packs.is_empty() and wrong.len() == 5, "{wrong}")
     let (usual, why) = Settings.read("threads = = 3")
     assert(usual == Settings.new() and why.len() == 1)
+}
+
+// What's hidden of the past goes by two times. Whatever's in doubt, more is hidden and not less.
+@test
+fn what_comes_and_goes_is_hidden_for_as_long_as_the_owner_says() {
+    let usual = Settings.new()
+    assert((usual.history_limits.gone, usual.history_limits.there) == (10080u32, 1440u32))
+    // What's written, what it comes to in minutes, and whether the owner is told that something's wrong with it.
+    let all: List<(String, u32, bool)> = [
+        ("\"12 hours\"", 720, false), ("\"1 hour\"", 60, false), ("\"30 minutes\"", 30, false), ("\"10 minutes\"", 10, false), ("\" 3  Days \"", 4320, false), ("\"2days\"", 2880, false), ("\"36500 days\"", 52560000, false),
+        // Longer than anything that's kept is fine.
+        ("\"400 days\"", 576000, false),
+        // Too short, or nothing at all.
+        ("\"9 minutes\"", 1440, true), ("\"0 days\"", 1440, true), ("\"-3 hours\"", 1440, true), ("\"\"", 1440, true), ("\"hours\"", 1440, true), ("\"1.5 days\"", 1440, true), ("\"a day\"", 1440, true), ("\"3 weeks\"", 1440, true), ("\"5\"", 1440, true), ("5", 1440, true), ("true", 1440, true), ("[\"1 day\"]", 1440, true),
+        // Far too long.
+        ("\"36501 days\"", 52560000, true), ("\"99999999999999999999999999 minutes\"", 52560000, true), ("\"9999999999999999999 days\"", 52560000, true),
+    ]
+    for (text, minutes, is_wrong) in all {
+        let (s, wrong) = Settings.read("history-hide-placed = {text}")
+        assert(s.history_limits.there == minutes and s.history_limits.gone == 10080 and wrong.len() == (if is_wrong { 1 } else { 0 }), "{text}: {s.history_limits.there} minutes, {wrong}")
+        let same = s.history_limits == usual.history_limits
+        assert(usual.needs_start(s) != same, "{text}: the map has to start again, or it goes on by the old one")
+    }
+    let (s, wrong) = Settings.read("history-hide-removed = \"2 days\"\nhistory-hide-placed = \"1 minute\"")
+    assert((s.history_limits.gone, s.history_limits.there) == (2880u32, 1440u32) and wrong == ["history-hide-placed in sunstone.toml can't be less than 10 minutes, so it's 1 day."], "{wrong}")
+    // What's said of a limit can be written as one.
+    for minutes in [10u32, 59, 60, 61, 720, 1440, 1441, 2880, 10080, 52560000] { assert(limit_of(limit_in(minutes), 1) == (minutes, String()), limit_in(minutes)) }
 }
 
 @test

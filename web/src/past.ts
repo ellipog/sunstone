@@ -115,6 +115,18 @@ export class Reel<Made> {
     this.landAt = this.shown;
   }
 
+  /**
+   * Asks about everything that's shown once more, by its tags, as after the server was away. An owner may have it make the
+   * past otherwise since, and this page may be open for days. What's on its way to another moment asks about all of it anyway.
+   */
+  again() {
+    if (!this.shown) return;
+    this.landAt = -1;
+    if (this.goal) return;
+    this.grain = 1;
+    this.go(this.shown);
+  }
+
   private stop() {
     clearTimeout(this.timer);
     const f = this.frame;

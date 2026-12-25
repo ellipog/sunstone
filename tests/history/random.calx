@@ -1,7 +1,9 @@
 /// Makes up stories on real land, and holds the past against a plain model of the rule, and against itself with
 /// everything that's covered now changed at random. From the project's folder:
 ///
-///     calx run --release tests/history/random.calx -- WORLD FIRST_SEED STORIES [LOST]
+///     calx run --release tests/history/random.calx -- WORLD FIRST_SEED STORIES [LOST [REMOVED PLACED]]
+///
+/// REMOVED and PLACED are other limits than the usual ones, as an owner may write them: "2 days" and "1 hour".
 ///
 /// WORLD is only read. Each story digs, covers, builds and tears down on one tile for some hours. Then, for some of its
 /// minutes, it checks that
@@ -44,7 +46,7 @@ import server.chunk.{Chunk, LIGHT, Section, Span, bits_for, longs_for}
 import server.ledger.{Change, mark_for, place_in, tidy}
 import server.levels.{summaries}
 import server.overview.{patch_then}
-import server.past.{BRIEF, JUST_THEN, Kin, LIMITS, Moment, Near, Turner}
+import server.past.{BRIEF, JUST_THEN, Kin, LIMITS, Limits, Moment, Near, Turner, limit_in, limit_of}
 import server.rewind.{work_of}
 import server.states.{States, UNKNOWN as NOBODY_KNOWS, load_states}
 import server.tile.{Volume, any_inside}
@@ -99,6 +101,7 @@ fn main() ! Error {
     let first = u64.parse(a[1]) ?? 1
     let count = usize.parse(a[2]) ?? 10
     let lost = if a.len() > 3 { f64.parse(a[3]) ?? 0.0 } else { 0.0 }
+    let limits = if a.len() > 5 { Limits { gone: limit_of(a[4], LIMITS.gone).0, there: limit_of(a[5], LIMITS.there).0 } } else { LIMITS }
     let table = try read_table("data/blocks.json")
     let states = load_states("data/blocks.json")!
     let folder = "{a[0]}/dimensions/minecraft/overworld/region"
@@ -126,7 +129,7 @@ fn main() ! Error {
     if a.len() > 3 and a[3] == "uses" {
         var all: List<Used> = []
         for _ in 0..count { all.push(none_used()) }
-        parallel for k in 0..count { all[k] = use_often(lands[k], first + u64(k), table, states) }
+        parallel for k in 0..count { all[k] = use_often(lands[k], first + u64(k), table, states, limits) }
         var sum = none_used()
         for (k, u) in all.enumerate() {
             for t in u.text[..4usize.min(u.text.len())] { println("  FAILS story {first + u64(k)}: {t}") }
@@ -134,6 +137,7 @@ fn main() ! Error {
             sum.held += u.held
             sum.seen += u.seen
             sum.long += u.long
+            sum.longer += u.longer
             sum.hid += u.hid
             sum.behind += u.behind
             sum.sides += u.sides
@@ -148,7 +152,7 @@ fn main() ! Error {
             sum.enough += u.enough
             for t in u.notes { println("  story {first + u64(k)}: this took too long and doesn't show: {t}") }
         }
-        println("{count} stories: the past with {sum.held} hidden uses of things anywhere is held against the one without; {sum.seen} of {sum.long} that took too long show")
+        println("{count} stories: the past with {sum.held} hidden uses of things anywhere is held against the one without; {sum.seen} of {sum.long} that took too long for {limit_in(limits.gone)} and {limit_in(limits.there)} show, and with longer times the {sum.longer} of them that were tried are hidden")
         println("  {sum.hid} more hid something that changed just then, and a hut with one opening was closed {sum.shut} times: {sum.behind} places behind them, and the sides of {sum.sides} blocks, are as they are now at every minute for that, or as they were where they can be seen another way ({sum.other_way} times), or made-up ground that's there without that too ({sum.made_up} times)")
         println("  {sum.close} more were close to a real change of the same place, and the past differs in {sum.told} of the {sum.tried} rounds with any of those")
         println("  {sum.short} things were there for less than an eighth of the time before they stayed and don't count for that, and {sum.counted} of {sum.enough} that were there for longer do")
@@ -159,7 +163,7 @@ fn main() ! Error {
 
     var found: List<Found> = []
     for _ in 0..count { found.push(Found { text: [], checked: 0, past: 0, made_up: 0, covers: 0, right: 0, bared: 0 }) }
-    parallel for k in 0..count { found[k] = tell(lands[k], first + u64(k), lost, table, states) }
+    parallel for k in 0..count { found[k] = tell(lands[k], first + u64(k), lost, table, states, limits) }
     var sum = Found { text: [], checked: 0, past: 0, made_up: 0, covers: 0, right: 0, bared: 0 }
     for (k, f) in found.enumerate() {
         sum.checked += f.checked
@@ -181,7 +185,7 @@ fn mouths(land: Area, seed: u64, table: Table, states: States) -> [u64; 4] {
     var out: [u64; 4] = [0; 4]
     if not any_inside(chunks_of(land, table, states)) { return out }
     var r = Random.new(seed * 31)
-    var one = Teller.new(Story { area: land.copy(), steps: [], minute: FROM + 100, marks: [], gaps: [] }, table, states)
+    var one = Teller.new(Story { area: land.copy(), steps: [], minute: FROM + 100, marks: [], gaps: [] }, table, states, LIMITS)
     let (now, _) = one.at(u32.MAX, states)
     let (then, _) = one.at(FROM + 30, states)
     let earth = ["grass_block", "dirt", "coarse_dirt", "podzol", "stone", "sand", "gravel", "snow_block", "mud", "moss_block", "terracotta", "red_sand"].map(|n| usual(table, n))
@@ -208,7 +212,7 @@ fn mouths(land: Area, seed: u64, table: Table, states: States) -> [u64; 4] {
         if lids.len() < 4 { continue }
         for l in lids { s.put(l.0, l.1, l.2, l.3) }
         s.minute = FROM + 100
-        var two = Teller.new(s, table, states)
+        var two = Teller.new(s, table, states, LIMITS)
         // Some of it may be seen from a side, and then it's no secret.
         if two.at(u32.MAX, states).0 != now { continue }
         let k: usize = if is_leafy { 0 } else { 2 }
@@ -218,7 +222,7 @@ fn mouths(land: Area, seed: u64, table: Table, states: States) -> [u64; 4] {
     return out
 }
 
-fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found {
+fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States, limits: Limits) -> Found {
     var out = Found { text: [], checked: 0, past: 0, made_up: 0, covers: 0, right: 0, bared: 0 }
     var r = Random.new(seed)
     var s = Story { area: land.copy(), steps: [], minute: FROM + 5, marks: [], gaps: [] }
@@ -268,8 +272,8 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
     }
     other.steps.sort_by_key(|t| t.minute)
 
-    var one = Teller.new(s, table, states)
-    var two = Teller.new(other, table, states)
+    var one = Teller.new(s, table, states, limits)
+    var two = Teller.new(other, table, states, limits)
     let (first, first_parts) = one.at(u32.MAX, states)
     let (second, second_parts) = two.at(u32.MAX, states)
     if first != second {
@@ -286,7 +290,7 @@ fn tell(land: Area, seed: u64, lost: f64, table: Table, states: States) -> Found
         now_parts.push(p == second_parts[k])
         if p != second_parts[k] { println("  story {seed}: part {k} isn't the same today either") }
     }
-    let (stays, has_hid) = what_lasted(s, sent, table, kin)
+    let (stays, has_hid) = what_lasted(s, sent, table, kin, limits)
     var events: List<u32> = []
     for t in all { if events.is_empty() or events[events.len() - 1] != t.minute { events.push(t.minute) } }
     for _ in 0..5 {
@@ -529,7 +533,7 @@ fn raw(mine: List<Step>, now: u16, kin: Kin) -> List<Stay> {
 
 // What lasted in a place, by the rule as docs/history.md has it and nothing else. It's worked out the long way round: one step is
 // taken at a time, and each time all of it is looked through again.
-fn lasted(mine: List<Step>, now: u16, table: Table, kin: Kin) -> List<Stay> {
+fn lasted(mine: List<Step>, now: u16, table: Table, kin: Kin, limits: Limits) -> List<Stay> {
     var all = raw(mine, now, kin)
     join_up(mut all, table, kin)
     // What was there or gone for a moment only, next to how long it was before and after that.
@@ -540,9 +544,9 @@ fn lasted(mine: List<Step>, now: u16, table: Table, kin: Kin) -> List<Stay> {
             for j in i + 2..all.len() {
                 if all[j].id == UNKNOWN or block(all[j].id, table, kin) != block(all[i].id, table, kin) { continue }
                 let long = all[j].from - all[i + 1].from
-                if long > (if is_empty(all[i].id, table) { LIMITS.there } else { LIMITS.gone }) or u64(long) * BRIEF >= there_for(all, i).min(there_for(all, j)) { continue }
+                if long > (if is_empty(all[i].id, table) { limits.there } else { limits.gone }) or u64(long) * BRIEF >= there_for(all, i).min(there_for(all, j)) { continue }
                 // Not if it would seem to be nothing for longer than something may be gone.
-                if is_empty(all[i].id, table) and (i == 0 or j + 1 == all.len() or all[j + 1].from - all[i].from > LIMITS.gone) { continue }
+                if is_empty(all[i].id, table) and (i == 0 or j + 1 == all.len() or all[j + 1].from - all[i].from > limits.gone) { continue }
                 if best == none or (long, i, j) < best! { best = some((long, i, j)) }
             }
         }
@@ -569,14 +573,14 @@ fn lasted(mine: List<Step>, now: u16, table: Table, kin: Kin) -> List<Stay> {
     for (_, _, name) in names {
         var i: usize = 0
         while i < all.len() {
-            if block(all[i].id, table, kin) == name and lasts(all, i) {
+            if block(all[i].id, table, kin) == name and lasts(all, i, limits) {
                 var far = i
                 var was = i
                 for j in i + 1..all.len() {
                     if block(all[j].id, table, kin) != name { continue }
                     let is_moved = all[was + 1..j].all(|s| only_moved(all[i].id, s.id, table, kin))
-                    if not is_moved and all[j].from - all[was + 1].from > LIMITS.gone { break }
-                    if lasts(all, j) { far = j }
+                    if not is_moved and all[j].from - all[was + 1].from > limits.gone { break }
+                    if lasts(all, j, limits) { far = j }
                     was = j
                 }
                 if far > i {
@@ -587,10 +591,10 @@ fn lasted(mine: List<Step>, now: u16, table: Table, kin: Kin) -> List<Stay> {
                 loop {
                     var next_to: (usize, usize)? = none
                     for j in 0..i {
-                        if again(all, j, table, kin) == some(i) and may_join(all, j, i, table, kin) and there_for(all, j) * BRIEF >= u64(all[i].from - all[j + 1].from) { next_to = some((j, i)) }
+                        if again(all, j, table, kin) == some(i) and may_join(all, j, i, table, kin, limits) and there_for(all, j) * BRIEF >= u64(all[i].from - all[j + 1].from) { next_to = some((j, i)) }
                     }
                     if next_to == none {
-                        if let j = again(all, i, table, kin) { if may_join(all, i, j, table, kin) and there_for(all, j) * BRIEF >= u64(all[j].from - all[i + 1].from) { next_to = some((i, j)) } }
+                        if let j = again(all, i, table, kin) { if may_join(all, i, j, table, kin, limits) and there_for(all, j) * BRIEF >= u64(all[j].from - all[i + 1].from) { next_to = some((i, j)) } }
                     }
                     let both = next_to else break
                     all[both.0] = Stay { from: all[both.0].from, id: all[both.1].id }
@@ -611,8 +615,8 @@ fn lasted(mine: List<Step>, now: u16, table: Table, kin: Kin) -> List<Stay> {
         for i in 0..all.len() {
             // Up to where the same is there again, or for a time when there was nothing, up to whatever came next.
             var ways: List<usize> = []
-            if let j = again(all, i, table, kin) { if may_join(all, i, j, table, kin) { ways.push(j) } }
-            if i + 2 < all.len() and is_empty(all[i + 1].id, table) and all[i + 2].from - all[i + 1].from <= LIMITS.there and all[i].id != UNKNOWN and all[i + 2].id != UNKNOWN and block(all[i].id, table, kin) != block(all[i + 2].id, table, kin) { ways.push(i + 2) }
+            if let j = again(all, i, table, kin) { if may_join(all, i, j, table, kin, limits) { ways.push(j) } }
+            if i + 2 < all.len() and is_empty(all[i + 1].id, table) and all[i + 2].from - all[i + 1].from <= limits.there and all[i].id != UNKNOWN and all[i + 2].id != UNKNOWN and block(all[i].id, table, kin) != block(all[i + 2].id, table, kin) { ways.push(i + 2) }
             for j in ways {
                 var key = (doubles_of(all[j].from - all[i + 1].from), 0u32, 0u64, 0u32, 0u32)
                 for s in all[i + 1..j] {
@@ -647,8 +651,8 @@ fn again(all: List<Stay>, i: usize, table: Table, kin: Kin) -> usize? {
 }
 
 // Whether what's between two of the same may be left out.
-fn may_join(all: List<Stay>, i: usize, j: usize, table: Table, kin: Kin) -> bool {
-    return all[j].from - all[i + 1].from <= (if is_empty(all[i].id, table) { LIMITS.there } else { LIMITS.gone }) or all[i + 1..j].all(|s| only_moved(all[i].id, s.id, table, kin))
+fn may_join(all: List<Stay>, i: usize, j: usize, table: Table, kin: Kin, limits: Limits) -> bool {
+    return all[j].from - all[i + 1].from <= (if is_empty(all[i].id, table) { limits.there } else { limits.gone }) or all[i + 1..j].all(|s| only_moved(all[i].id, s.id, table, kin))
 }
 
 // How many minutes one was there. The first may have been there for ever, and the last may stay.
@@ -661,7 +665,7 @@ fn doubles_of(long: u32) -> u32 {
 }
 
 // Whether one lasted by itself. The first may have been there for ever, and the last may stay.
-fn lasts(all: List<Stay>, i: usize) -> bool { return i == 0 or i + 1 == all.len() or all[i + 1].from - all[i].from > LIMITS.there }
+fn lasts(all: List<Stay>, i: usize, limits: Limits) -> bool { return i == 0 or i + 1 == all.len() or all[i + 1].from - all[i].from > limits.there }
 
 // Makes one of those that are the same block and come right after each other. It's as it was in the end.
 fn join_up(all: mut List<Stay>, table: Table, kin: Kin) {
@@ -683,14 +687,14 @@ fn sent_today(a: Area, table: Table) -> List<bool> {
 }
 
 // What lasted of each place that's sent, by what was written of it, and where something hid more for a while than that does.
-fn what_lasted(s: Story, sent: List<bool>, table: Table, kin: Kin) -> (Map<usize, List<Stay>>, Set<usize>) {
+fn what_lasted(s: Story, sent: List<bool>, table: Table, kin: Kin, limits: Limits) -> (Map<usize, List<Stay>>, Set<usize>) {
     var by_place = Map<usize, List<Step>>()
     for t in s.steps { if let mine = mut by_place.find(t.i) { mine.push(t) } else { by_place.insert(t.i, [t]) } }
     var stays = Map<usize, List<Stay>>()
     var has_hid = Set<usize>()
     for (i, mine) in by_place {
         if not sent[i] { continue }
-        let left = lasted(mine, s.area.ids[i], table, kin)
+        let left = lasted(mine, s.area.ids[i], table, kin, limits)
         for (k, was) in raw(mine, s.area.ids[i], kin).enumerate() {
             let shown = there_at(left, was.from + 1)
             if k < mine.len() and (was.id == UNKNOWN or table.closes[usize(was.id)] & ~table.closes[usize(shown)] != 0) { has_hid.insert(i) }
@@ -724,6 +728,8 @@ struct Used {
     held: u64
     seen: u64
     long: u64
+    // How many of those were tried with longer limits.
+    longer: u64
     // How many times something hid what really changed behind it just then, and how many places are as they are now for that.
     hid: u64
     behind: u64
@@ -749,7 +755,7 @@ struct Used {
     notes: List<String>
 }
 
-fn none_used() -> Used { return Used { text: [], held: 0, seen: 0, long: 0, hid: 0, behind: 0, other_way: 0, made_up: 0, sides: 0, shut: 0, close: 0, told: 0, tried: 0, short: 0, counted: 0, enough: 0, notes: [] } }
+fn none_used() -> Used { return Used { text: [], held: 0, seen: 0, long: 0, longer: 0, hid: 0, behind: 0, other_way: 0, made_up: 0, sides: 0, shut: 0, close: 0, told: 0, tried: 0, short: 0, counted: 0, enough: 0, notes: [] } }
 
 // Some uses that go into a story together: what they change, where, and minutes to look at.
 struct Extra {
@@ -825,9 +831,9 @@ impl Pages {
 // past is looked at. The used places have to be the same, and so has the price. Gives those places.
 //
 // If `most` is given, only about so many of the minutes are looked at: those of the uses, and others all over the past.
-fn look_behind(out: mut Used, s: Story, one: mut Teller, pages: mut Pages, e: Extra, table: Table, states: States, most: usize? = none) -> Set<usize> {
+fn look_behind(out: mut Used, s: Story, one: mut Teller, pages: mut Pages, e: Extra, table: Table, states: States, limits: Limits, most: usize? = none) -> Set<usize> {
     let h = e.told_in(s)
-    var two = Teller.new(h, table, states, true)
+    var two = Teller.new(h, table, states, limits, true)
     var with_them = Pages { today: pages.today.copy(), kept: Map() }
     if not with_them.at(u32.MAX, mut two, table, states).0.is_empty() {
         out.text.push("the two worlds aren't the same today")
@@ -837,7 +843,7 @@ fn look_behind(out: mut Used, s: Story, one: mut Teller, pages: mut Pages, e: Ex
     if price.1 != price_too.1 { out.text.push("how long it takes tells of a use that hid something: {price_too.1} µs, and {price.1} without") }
     let sent = sent_today(s.area, table)
     let kin = one.turner.kin.value.copy()
-    let (stays, has_hid) = what_lasted(s, sent, table, kin)
+    let (stays, has_hid) = what_lasted(s, sent, table, kin, limits)
     var minutes: List<u32> = [FROM]
     for t in h.steps { for m in [t.minute, t.minute + 1] { if minutes[minutes.len() - 1] < m { minutes.push(m) } } }
     if let many = most {
@@ -966,11 +972,11 @@ fn hut_in(s: mut Story, r: mut Random, from: u32, table: Table) -> Hut? {
 
 // Closes the only opening of a hut while something in it changes, and then while nothing does. The first time all that ever
 // changed in there has to be as it is today at every minute, and the second time nothing may tell of it.
-fn close_hut(out: mut Used, s: Story, one: mut Teller, pages: mut Pages, hut: Hut, r: mut Random, table: Table, states: States) {
+fn close_hut(out: mut Used, s: Story, one: mut Teller, pages: mut Pages, hut: Hut, r: mut Random, table: Table, states: States, limits: Limits) {
     let wall = usual(table, "stone_bricks")
     for round in 0..3 {
         let changed_at = hut.minutes[r.index(hut.minutes.len())]
-        let long = 2 + u32.wrap(r.below(60))
+        let long = 2 + u32.wrap(r.below(u64(limits.there / 2 - 1).min(60)))
         // Once, or so often in a day that not all of it is written down.
         let times = if round == 1 { 12u32 } else { 1 }
         let begin = if round == 2 { changed_at + 700 } else { changed_at - u32.wrap(r.below(u64(long))) }
@@ -979,9 +985,10 @@ fn close_hut(out: mut Used, s: Story, one: mut Teller, pages: mut Pages, hut: Hu
         for k in 0..times { e.steps.extend([Step { i: hut.opening, minute: begin + k * 2 * long, before: 0, after: wall }, Step { i: hut.opening, minute: begin + (k * 2 + 1) * long, before: wall, after: 0 }]) }
         if round < 2 {
             // All of the past once, and a part of it for the other.
-            let found = look_behind(mut out, s, mut one, mut pages, e, table, states, if round == 0 { none } else { some(20usize) })
+            let found = look_behind(mut out, s, mut one, mut pages, e, table, states, limits, if round == 0 { none } else { some(20usize) })
             // The same if it was closed at other minutes and what's in it changed at another, as long as it was closed then.
-            let (before, after) = (1 + u32.wrap(r.below(40)), 1 + u32.wrap(r.below(40)))
+            let room = u64((limits.there - long - 1) / 2).min(40)
+            let (before, after) = (1 + u32.wrap(r.below(room)), 1 + u32.wrap(r.below(room)))
             if round == 0 {
                 let changed_too = begin + 1 + u32.wrap(r.below(u64(long)))
                 let moved = s.copy_with(|t| if hut.inside.contains(t.i) and t.minute == changed_at { changed_too } else { t.minute })
@@ -989,7 +996,7 @@ fn close_hut(out: mut Used, s: Story, one: mut Teller, pages: mut Pages, hut: Hu
                 e_too.places.insert(hut.opening)
                 // It's closed from before the earlier of the two on.
                 e_too.steps = [Step { i: hut.opening, minute: begin.min(changed_too) - before, before: 0, after: wall }, Step { i: hut.opening, minute: (begin + long).max(changed_too) + after, before: wall, after: 0 }]
-                var (two, three) = (Teller.new(e.told_in(s), table, states, true), Teller.new(e_too.told_in(moved), table, states, true))
+                var (two, three) = (Teller.new(e.told_in(s), table, states, limits, true), Teller.new(e_too.told_in(moved), table, states, limits, true))
                 if two.age(states) != three.age(states) { out.text.push("since when the tile is as it is now, or how long it takes, goes by when a hut was closed") }
                 var minutes: List<u32> = [begin - 1000, begin - before - 1, begin - before + 1, begin, begin + 1, changed_at, changed_at + 1, changed_too, changed_too + 1, begin + long, begin + long + 1, begin + long + after + 1, begin + 2000]
                 for m in hut.minutes { minutes.extend([m, m + 1]) }
@@ -1000,31 +1007,31 @@ fn close_hut(out: mut Used, s: Story, one: mut Teller, pages: mut Pages, hut: Hu
             out.shut += 1
             continue
         }
-        var two = Teller.new(e.told_in(s), table, states, true)
+        var two = Teller.new(e.told_in(s), table, states, limits, true)
         if let m = first_apart(mut one, mut two, [begin + 1, begin + long, begin + long + 1, hut.minutes[0], hut.minutes[1] + 1, changed_at, changed_at + 1], states) { out.text.push("at {m} the past tells that a hut was closed from {begin} for {long}, though nothing changed in it then{apart(one.at(m, states).0, two.at(m, states).0, e.told_in(s).steps, e.places, s.area, table)}") }
         out.shut += 1
     }
 }
 
 // Adds uses to a story and holds its past against the past without them.
-fn use_often(land: Area, seed: u64, table: Table, states: States) -> Used {
+fn use_often(land: Area, seed: u64, table: Table, states: States, limits: Limits) -> Used {
     var out = none_used()
     var r = Random.new(seed)
     var s = Story { area: land.copy(), steps: [], minute: FROM + 5, marks: [], gaps: [] }
     s.play(mut r, table)
     // All that's used is long back where it was by now.
     let last = s.minute
-    s.minute += 40000
+    s.minute += 40000u32.max(limits.gone * 3)
     if not any_inside(chunks_of(s.area, table, states)) { return out }
     let hut = hut_in(mut s, mut r, last, table)
     var by_place = Map<usize, List<Step>>()
     for t in s.steps { if let all = mut by_place.find(t.i) { all.push(t) } else { by_place.insert(t.i, [t]) } }
     let things = ["stone_bricks", "gravel", "scaffolding", "slime_block", "torch", "glass", "chest", "piston_head", "water", "rail", "oak_fence", "redstone_lamp"].map(|n| usual(table, n))
-    var one = Teller.new(s, table, states, true)
+    var one = Teller.new(s, table, states, limits, true)
     let (now, _) = one.at(u32.MAX, states)
     let age = one.age(states)
     var pages = Pages { today: blocks_in(now, table), kept: Map() }
-    if let h = hut { close_hut(mut out, s, mut one, mut pages, h, mut r, table, states) }
+    if let h = hut { close_hut(mut out, s, mut one, mut pages, h, mut r, table, states, limits) }
     for round in 0..5 {
         // The last two are there or gone for too long.
         let is_long = round > 2
@@ -1080,8 +1087,8 @@ fn use_often(land: Area, seed: u64, table: Table, states: States) -> Used {
                     for k in had { if k.minute < begin { here = k.after } }
                     if here == NOTHING { continue }
                     let is_gap = is_empty(one.turner.kin.value.without_plants(here), table)
-                    let limit = if is_gap { LIMITS.there } else { LIMITS.gone }
-                    let long = if is_long { limit + 1 + u32.wrap(r.below(600)) } else if times > 1 or kind < 2 { few } else if kind == 2 { some_time } else { limit - short_of }
+                    let limit = if is_gap { limits.there } else { limits.gone }
+                    let long = if is_long { limit + 1 + u32.wrap(r.below(600)) } else if times > 1 or kind < 2 { few } else if kind == 2 { some_time.min(limit) } else { limit - short_of }
                     let what = if is_gap { thing } else { 0u16 }
                     let name = block(what, table, one.turner.kin.value)
                     // Something small is there however long it's gone.
@@ -1130,9 +1137,9 @@ fn use_often(land: Area, seed: u64, table: Table, states: States) -> Used {
                 }
             }
         }
-        if not groups[1].steps.is_empty() { _ = look_behind(mut out, s, mut one, mut pages, groups[1], table, states, some(60usize)) }
+        if not groups[1].steps.is_empty() { _ = look_behind(mut out, s, mut one, mut pages, groups[1], table, states, limits, some(60usize)) }
         if not groups[2].steps.is_empty() {
-            var three = Teller.new(groups[2].told_in(s), table, states, true)
+            var three = Teller.new(groups[2].told_in(s), table, states, limits, true)
             out.tried += 1
             if first_apart(mut one, mut three, groups[2].minutes, states) != none { out.told += 1 }
         }
@@ -1140,14 +1147,22 @@ fn use_often(land: Area, seed: u64, table: Table, states: States) -> Used {
         let t = groups[0].told_in(s)
         let touched = groups[0].places.copy()
         var minutes = groups[0].minutes.copy()
-        var two = Teller.new(t, table, states, true)
+        var two = Teller.new(t, table, states, limits, true)
         if two.at(u32.MAX, states).0 != now {
             out.text.push("the two worlds aren't the same today")
             continue
         }
         if is_long {
             out.long += 1
-            if first_apart(mut one, mut two, minutes, states) != none { out.seen += 1 } else { out.notes.push(what_it_was) }
+            if first_apart(mut one, mut two, minutes, states) != none { out.seen += 1 } else { out.notes.push(what_it_was.copy()) }
+            // With limits that are longer than that it's hidden again, unless it hid something else that changed meanwhile.
+            let begun = groups[0].steps[0].minute
+            let over = groups[0].steps[1].minute
+            if s.steps.any(|k| k.minute >= begun and k.minute <= over) { continue }
+            let longer = Limits { gone: limits.gone + 700, there: limits.there + 700 }
+            var (plain, with_it) = (Teller.new(s, table, states, longer, true), Teller.new(t, table, states, longer, true))
+            out.longer += 1
+            if let m = first_apart(mut plain, mut with_it, minutes, states) { out.text.push("at {m} it still shows with {limit_in(longer.gone)} and {limit_in(longer.there)}: {what_it_was}") }
             continue
         }
         let with_uses = two.age(states)
@@ -1179,21 +1194,21 @@ fn use_often(land: Area, seed: u64, table: Table, states: States) -> Used {
         // One that was there before that as well may have been there all along.
         if had.any(|k| block(k.before, table, one.turner.kin.value) == block(t.after, table, one.turner.kin.value) or (k.minute < t.minute and block(k.after, table, one.turner.kin.value) == block(t.after, table, one.turner.kin.value))) { continue }
         tried += 1
-        let there = 1 + u32.wrap(r.below(100))
+        let there = 1 + u32.wrap(r.below(u64(limits.there.min(limits.gone / 8)).min(100)))
         for is_enough in [false, true] {
             let between = if is_enough { there * 8 - u32.wrap(r.below(2)) } else { there * 8 + 1 + u32.wrap(r.below(2)) }
             let begin = t.minute - between - there
             var e = Extra.new()
             e.steps = [Step { i: i, minute: begin, before: t.before, after: t.after }, Step { i: i, minute: begin + there, before: t.after, after: t.before }]
             e.places.insert(i)
-            var two = Teller.new(e.told_in(s), table, states, true)
+            var two = Teller.new(e.told_in(s), table, states, limits, true)
             let is_same = first_apart(mut one, mut two, [begin + 1, begin + there + 1, t.minute, t.minute + 1], states) == none
             if is_enough {
                 // A cover may be as it is now all along, and what isn't seen says nothing either way.
                 if hides(s.area, sent, table, i) or not sent[i] or not blocks_in(one.tile_at(t.minute + 1, states), table).any(|b| b.0 == i) { continue }
                 out.enough += 1
                 if not is_same { out.counted += 1 } else { out.text.push("{table.name(t.after)} at {where(i)} was there from {begin} for {there}, {between} before it stayed, and that doesn't count") }
-            } else if is_same { out.short += 1 } else { _ = look_behind(mut out, s, mut one, mut pages, e, table, states, some(20usize)) }
+            } else if is_same { out.short += 1 } else { _ = look_behind(mut out, s, mut one, mut pages, e, table, states, limits, some(20usize)) }
         }
     }
     return out
@@ -1431,7 +1446,7 @@ struct Teller {
 
 impl Teller {
     // `is_summed_up` if places that change all day are written down as the server does it.
-    fn new(s: Story, table: Table, states: States, is_summed_up: bool = false) -> Teller {
+    fn new(s: Story, table: Table, states: States, limits: Limits, is_summed_up: bool = false) -> Teller {
         let chunks = chunks_of(s.area, table, states)
         var mine: List<Shared<Chunk>> = []
         for i in 0usize..36 {
@@ -1454,7 +1469,7 @@ impl Teller {
                 near.push(Near { dx: dx, dz: dz, all: Shared(all), hides: [] })
             }
         }
-        return Teller { chunks: chunks, mine: mine, near: near, turner: Turner.new(Shared(Kin.new(states))), volume: Volume.new() }
+        return Teller { chunks: chunks, mine: mine, near: near, turner: Turner.new(Shared(Kin.new(states)), limits), volume: Volume.new() }
     }
 
     // The tile from only those changes that may matter, as the server keeps them.

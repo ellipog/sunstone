@@ -239,10 +239,11 @@ fn a_place_that_never_rests_is_kept_once_a_day() {
     for i in 0u32..1439 { all.push(Change { place: 7, minute: 6000 + i, before: u16.wrap(1 + i % 2), after: u16.wrap(2 - i % 2) }) }
     all.push(Change { place: 8, minute: 6005, before: 0, after: 9 })
     tidy(mut all)
-    // That's from one day into the next, and of each the first is there, and what it had come to.
+    // That's from one day into the next, and of each the first is there, and what it had come to. Neither was there for longer at a
+    // time, so nobody knows which it was meanwhile.
     let want: List<Change> = [
-        Change { place: 7, minute: 6000, before: 1, after: 2 }, Change { place: 7, minute: 7199, before: UNKNOWN, after: 1 }, Change { place: 7, minute: 7200, before: 1, after: 2 },
-        Change { place: 7, minute: 7201, before: 2, after: 1 }, Change { place: 7, minute: 7438, before: UNKNOWN, after: 2 }, Change { place: 8, minute: 6005, before: 0, after: 9 },
+        Change { place: 7, minute: 6000, before: 1, after: UNKNOWN }, Change { place: 7, minute: 7199, before: UNKNOWN, after: 1 }, Change { place: 7, minute: 7200, before: 1, after: 2 },
+        Change { place: 7, minute: 7201, before: 2, after: UNKNOWN }, Change { place: 7, minute: 7438, before: UNKNOWN, after: 2 }, Change { place: 8, minute: 6005, before: 0, after: 9 },
     ]
     assert(all == want, "{all}")
     // Once it's done to a day, doing it again changes nothing, whatever else has come since.

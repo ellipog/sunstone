@@ -103,7 +103,14 @@ Two things are done before that, and both go by **an eighth**:
 
 What a lever, a lamp or a door was at what time never shows, whatever the limits are, as those only become another state of themselves. In nine days of ten made-up players who build, mine and farm, 99% of all that looked otherwise than today still does with any of these, as they hardly ever tear anything down.
 
-The limits are `LIMITS` in `server/past.calx`, and nothing else goes by how long something lasted, but for the eighth above, which is `BRIEF`. A mark of them is in each sieve, so with other limits all tiles are looked at again.
+**The owner can choose others:** `history-hide-placed` for how long something may be there, and `history-hide-removed` for how long it may be gone. [calcite.md](calcite.md#settings) has how they're written. Some things to know:
+
+- **Shorter ones show hidden ways in,** as the tables say, and for all of the past that's written down, also from before the change.
+- **On a day when a place changes more than 16 times** not all of it is written down: [below](#books) is what's written instead. What stood there for such a day has to last for longer than a day to count, however short the limits are. So more may be left out than they say, and not less.
+- **Nothing's ever made by a mix of old and new ones.** The map starts again with them, and `LIMITS` in `server/past.calx` is only what's usual. A mark of them is in each file of sieves. So with others none of those is of any use, all tiles are looked at once more, and there's no past to ask for until that's done. A page that's open on a day of the past asks about all it shows once more then, by its tags.
+- **Nothing says that they were changed** but what the past then shows. Tags come from the bytes, and what a tile is reckoned at from what's left to see.
+
+Nothing else goes by how long something lasted, but for the eighth above, which is `BRIEF`.
 
 **Where changes are missing** from a section of a chunk, all of that chunk and everything within 15 columns of it is as it is now, at every time before that was found. Nothing may be seen through any of it either, as there may have been a wall. That only counts if anything of the section shows today: what nobody ever sees may have changed as it liked.
 
@@ -212,7 +219,11 @@ A tile in a page is three lengths, and then three lists, since each packs better
 - **Minutes**, each as it differs from the one before it in the list.
 - **States.** The first a place had, and what each change left, doubled. If it's odd, what was there before doesn't follow from the last change, and comes after it.
 
-Of a place that changed more than 16 times in one day, counted from midnight UTC, only a part is kept. That's a lamp on a clock, or a door that's much used. What was there between two times of the same thing goes, one thing or several, the shortest first. Then the changes between what's left are kept as they were, and of each stretch in which things went to and fro the first change, and one for all the others: from `?` to what it was in the end. So something that was built that day keeps its minute, however often a door beside it was used. If more than 16 are left even so, it's the day's first change and one for all the others. In a book it's done once the day is over, and as a tile's past is made it's done for every day. So it comes to the same whenever a book is bound, which goes by how much is dug anywhere.
+Of a place that changed more than 16 times in one day, counted from midnight UTC, only a part is kept. That's a lamp on a clock, or a door that's much used. What was there between two times of the same thing goes, one thing or several, the shortest first. Then the changes between what's left are kept as they were, and of each stretch in which things went to and fro the first change, and one for all the others: from `?` to what it was in the end. So something that was built that day keeps its minute, however often a door beside it was used.
+
+What stays that way may only have been there when the day began and ended, or for about as long at a time as what it took turns with. Then nobody could tell from it that it never stood there for long, and a clock that runs for days would show as something that was built. So it's asked whether it would stay as well if the other had been there before that day and after it. If not, the first change is to `?` too, and none of the time between those two counts for how long it lasted. Nor does it where there was mostly nothing: something was back there again and again, so it was never gone for long.
+
+If more than 16 changes are left even so, it's the day's first one, to `?`, and one for all the others. In a book it's done once the day is over, and as a tile's past is made it's done for every day. So it comes to the same whenever a book is bound, which goes by how much is dug anywhere.
 
 A book is written under another name and gets its own once all of it is on the disk. Only then do the journals and the older book that are in it go. If the program stops anywhere in between, what's there twice is found by the numbers in the names, and the older goes.
 

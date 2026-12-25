@@ -21,6 +21,7 @@ import server.keeper.{Keeper, key_of}
 import server.levels.{COARSEST, parts_across}
 import server.line.{Line}
 import server.orders.{Message, OVERVIEW, Wish, Word}
+import server.past.{Limits}
 import server.record.{minute_of}
 import server.states.{States}
 import server.store.{mark_of}
@@ -185,7 +186,7 @@ pub struct Slider {
 impl Slider {
     /// Begins to keep the past in `folder`, and to show it if it `shows`. `memory` is how many megabytes the map may use, `world` the world's folder, and
     /// `opened` what its clock counts from.
-    pub fn begin(folder: String, shows: bool, world: String, days: usize, megabytes: usize, threads: usize, memory: usize, states: Shared<States>, dimensions: List<Shared<Dimension>>, waker: Waker, opened: Instant) -> Slider {
+    pub fn begin(folder: String, shows: bool, world: String, days: usize, megabytes: usize, limits: Limits, threads: usize, memory: usize, states: Shared<States>, dimensions: List<Shared<Dimension>>, waker: Waker, opened: Instant) -> Slider {
         let orders = Receiver<Message>()
         let words = Receiver<Word>()
         // The game writes this file as it loads the world, and never again.
@@ -194,7 +195,7 @@ impl Slider {
             err(_) => 0,
         }
         let keeper = Keeper {
-            orders: orders.share(), back: orders.sender(), out: words.sender(), waker: waker, folder: folder.copy(), states: states.copy(), dimensions: dimensions.copy(), days: days, megabytes: megabytes, threads: threads, room: memory * SHARE / 3 * 2, started: started, shows: shows,
+            orders: orders.share(), back: orders.sender(), out: words.sender(), waker: waker, folder: folder.copy(), states: states.copy(), dimensions: dimensions.copy(), days: days, megabytes: megabytes, limits: limits, threads: threads, room: memory * SHARE / 3 * 2, started: started, shows: shows,
         }
         let out = orders.sender()
         _ = unsafe { Thread.spawn(keeper) }

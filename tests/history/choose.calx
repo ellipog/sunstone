@@ -1,0 +1,225 @@
+/// Whether an owner can choose other limits for what lasted, at any time: see `history-hide-placed` in server/settings.calx. From
+/// the project's folder:
+///
+///     calx run --release tests/history/choose.calx -- SERVER CLIENT.jar MADE_FOLDER NEW_FOLDER PORT
+///
+/// MADE_FOLDER is one that make.calx made, and it's only read. It checks that
+///
+/// - after a change every answer is what it would be if the limits had never been others, byte for byte, by its tag,
+/// - until all of it has been gone through again no answer of the past is given, so there's never a mix of old and new,
+/// - that holds if the map is killed in the middle of it and started with others again,
+/// - what a browser has from before the change is sent anew if it's another now, and only then,
+/// - today's tiles don't wait for any of that,
+/// - with shorter limits something shows that longer ones hide, or this would check nothing.
+module tests.history.choose
+
+import std.bytes.{u32_le, u64_le}
+import std.env.{args}
+import std.fs.{copy_dir_all, exists, make_dir_all, read_text}
+import std.http.{get, post}
+import std.process.{Child, Command, Stdio, exit}
+import std.thread.{sleep}
+import std.time.{Instant}
+
+type Limits = (str, str)
+
+// How long something may be there, and how long it may be gone.
+const USUAL: Limits = ("1 day", "7 days")
+const SHORT: Limits = ("10 minutes", "1 hour")
+const LONG: Limits = ("30 days", "400 days")
+
+struct Setup {
+    server: String
+    jar: String
+    made: String
+    out: String
+    port: String
+    url: String
+    // Minutes to ask for, in milliseconds.
+    at: List<i64>
+}
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 5 { fail "it takes SERVER CLIENT.jar MADE_FOLDER NEW_FOLDER PORT" }
+    if exists(a[3]) { fail "{a[3]} is there already; name a new folder, as this never overwrites one" }
+    let told = (try read_text("{a[2]}/story.txt") ?? String()).trim().split(" ")
+    let (first, last) = (i64.parse(told[0]) ?? 0, i64.parse(told[1]) ?? 0)
+    var at: List<i64> = []
+    for k in 1i64..7 { at.push((first + (last - first) * k / 7) * 60000) }
+    let s = Setup { server: a[0].copy(), jar: a[1].copy(), made: a[2].copy(), out: a[3].copy(), port: a[4].copy(), url: "http://127.0.0.1:{a[4]}", at: at }
+    try make_dir_all(s.out)
+    // What each comes to if there never were others.
+    var right: List<(Limits, List<u64>)> = []
+    for (k, l) in [USUAL, SHORT, LONG].enumerate() { right.push((l, try from_new(s, "{s.out}/new{k}", l))) }
+    var bad = 0
+    let (usual, short, long) = (right[0].1.copy(), right[1].1.copy(), right[2].1.copy())
+    println("{usual.len()} answers of the past; {unlike(usual, short)} of them are others with shorter limits, and {unlike(usual, long)} with longer ones")
+    if unlike(usual, short) == 0 { bad += found("nothing shows with shorter limits, so this checks nothing") }
+
+    // One history that goes from one to the other, and twice it's killed in the middle of that.
+    let folder = "{s.out}/changed"
+    try copy_dir_all("{s.made}/history", folder)
+    var had: List<u64> = []
+    var meanwhile: List<f64> = []
+    for (k, is_killed) in [(0usize, false), (1usize, false), (0usize, true), (2usize, true), (1usize, false), (0usize, false)] {
+        let (l, want) = (right[k].0, right[k].1.copy())
+        var child = try start(s, folder, l)
+        var wrong = String()
+        match is_killed {
+            true => {
+                // In the middle of it, if it takes that long.
+                unsafe { sleep(1500000000) }
+                let is_there = (status(s, "/history.json") ?? 0) == 200
+                println("killed 1.5 s after a start with {l.0} and {l.1}, {if is_there { "when it was done" } else { "in the middle of it" }}")
+            },
+            false => match go(s, had, want) {
+                ok((n, took)) => {
+                    bad += n
+                    had = want.copy()
+                    meanwhile = took
+                },
+                err(e) => wrong = "{e}",
+            },
+        }
+        child.kill()
+        _ = child.wait()
+        if not wrong.is_empty() { fail "with {l.0} and {l.1}: {wrong}" }
+    }
+    // The same tiles from the same start, when there's nothing to go through.
+    var child = try start(s, folder, USUAL)
+    var alone: List<f64> = []
+    for _ in 0..1500 {
+        if status(s, "/world.json") == some(200u32) { break }
+        unsafe { sleep(20000000) }
+    }
+    for k in 0..meanwhile.len() {
+        unsafe { sleep(20000000) }
+        alone.push(today(s, k))
+    }
+    child.kill()
+    _ = child.wait()
+    println("{meanwhile.len()} of today's tiles took {share(meanwhile, 2):.1} ms in the middle and {share(meanwhile, 10):.1} for one in ten, while all of it was gone through; without that {share(alone, 2):.1} and {share(alone, 10):.1}")
+    println("{bad} problems")
+    if bad > 0 { exit(1) }
+}
+
+// How long the so-manieth of today's tiles takes, in milliseconds.
+fn today(s: Setup, k: usize) -> f64 {
+    let asked = unsafe { Instant.now() }
+    _ = status(s, "/tile/0/0/{k % 10}/{k / 10 % 10}")
+    return unsafe { Instant.now() }.secs_since(asked) * 1000.0
+}
+
+// What one in so many takes at least.
+fn share(all: List<f64>, one_in: usize) -> f64 {
+    var sorted = all.copy()
+    sorted.sort_by(|a, b| b.total_cmp(a))
+    return if sorted.is_empty() { 0.0 } else { sorted[sorted.len() / one_in] }
+}
+
+fn found(text: String) -> i32 {
+    println("  PROBLEM: {text}")
+    return 1
+}
+
+fn unlike(a: List<u64>, b: List<u64>) -> usize {
+    var n: usize = 0
+    for (i, t) in a.enumerate() { if t != b[i] { n += 1 } }
+    return n
+}
+
+fn start(s: Setup, folder: String, l: Limits) -> Child ! Error {
+    return try Command.new(s.server).args(["{s.made}/world", String("--jar"), s.jar.copy(), String("--port"), s.port.copy(), String("--threads"), String("2"), String("--on-demand"), String("--no-previews"), String("--history"), folder.copy(), String("--history-hide-placed"), String(l.0), String("--history-hide-removed"), String(l.1)]).stdout(Stdio.Append("{s.out}/server.log")).stderr(Stdio.Stdout).ends_with_this().spawn()
+}
+
+fn status(s: Setup, path: String) -> u32? {
+    var one = get("{s.url}{path}", [], 5000, 1 << 26)
+    let ok(res) = one.wait() else return none
+    return some(res.status)
+}
+
+// The tiles around the middle, near ones and coarser ones, and overviews.
+fn tiles() -> List<(usize, i32, i32)> {
+    var out: List<(usize, i32, i32)> = []
+    for z in -5..5 { for x in -5..5 { out.push((0, x, z)) } }
+    for z in -2..2 { for x in -2..2 { out.push((1, x, z)); out.push((2, x, z)) } }
+    for z in -1..1 { for x in -1..1 { out.push((4, x, z)) } }
+    return out
+}
+
+// The tags of all of them at a moment, or now, and how many were sent. `had` are those that a browser has.
+fn ask(s: Setup, at: i64?, had: List<u64>) -> (List<u64>, usize) ! Error {
+    var all: List<String> = []
+    for (i, t) in tiles().enumerate() { all.push(if had.is_empty() { "[0,{t.0},{t.1},{t.2}]" } else { "[0,{t.0},{t.1},{t.2},\"{had[i]}\"]" }) }
+    var one = post("{s.url}/tiles{if let ms = at { "?at={ms}" } else { "" }}", [], "[{all.join(",")}]".to_bytes(), 60000, 1 << 28)
+    let res = try one.wait()
+    if res.status != 200 { fail "a list gives {res.status}" }
+    var tags: List<u64> = []
+    for _ in all { tags.push(0) }
+    var (i, sent) = (0usize, 0usize)
+    while i + 20 <= res.body.len() {
+        let (k, what, len) = (usize(u32_le(res.body, i)), u32_le(res.body, i + 4), usize(u32_le(res.body, i + 8)))
+        tags[k] = if what == 204 { 1 } else { u64_le(res.body, i + 12) }
+        if what != 200 and what != 204 and what != 304 { fail "tile {tiles()[k]} gives {what}" }
+        if what == 200 { sent += 1 }
+        i += 20 + len
+    }
+    return (tags, sent)
+}
+
+fn all_of(s: Setup) -> List<u64> ! Error {
+    var out: List<u64> = []
+    for ms in s.at { out.extend((try ask(s, some(ms), [])).0) }
+    return out
+}
+
+fn from_new(s: Setup, folder: String, l: Limits) -> List<u64> ! Error {
+    try copy_dir_all("{s.made}/history", folder)
+    var child = try start(s, folder, l)
+    var out: List<u64> = []
+    var wrong = String()
+    for _ in 0..2400 {
+        unsafe { sleep(50000000) }
+        if status(s, "/history.json") == some(200u32) { break }
+    }
+    match all_of(s) {
+        ok(all) => out = all,
+        err(e) => wrong = "{e}",
+    }
+    child.kill()
+    _ = child.wait()
+    if not wrong.is_empty() { fail "from new with {l.0} and {l.1}: {wrong}" }
+    return out
+}
+
+// One start: nothing of the past until all of it is there, today's tiles as always, and then what's right. `had` are the tags a
+// browser has from before. Gives how long today's took meanwhile, too.
+fn go(s: Setup, had: List<u64>, want: List<u64>) -> (i32, List<f64>) ! Error {
+    var bad = 0
+    var took: List<f64> = []
+    let begun = unsafe { Instant.now() }
+    var too_early = 0
+    loop {
+        unsafe { sleep(20000000) }
+        // First a tile and then whether there's a past, so that it may only have come in between.
+        let one = status(s, "/tile/0/0/1/1?at={s.at[2]}") else continue
+        let all = status(s, "/history.json") ?? 0
+        if one != 503 and all != 200 { too_early += 1 }
+        if all == 200 { break }
+        took.push(today(s, took.len()))
+        if unsafe { Instant.now() }.secs_since(begun) > 300.0 { fail "there's no past after five minutes" }
+    }
+    println("there after {unsafe { Instant.now() }.secs_since(begun):.1} s")
+    if too_early > 0 { bad += found("{too_early} answers of the past came before all of it was gone through") }
+    let got = try all_of(s)
+    let n = unlike(got, want)
+    if n > 0 { bad += found("{n} of {want.len()} answers aren't what they are if there never were others") }
+    if not had.is_empty() {
+        let many = tiles().len()
+        var sent: usize = 0
+        for (k, ms) in s.at.enumerate() { sent += (try ask(s, some(ms), had[k * many..(k + 1) * many].copy())).1 }
+        if sent != unlike(had, want) { bad += found("{sent} answers are sent to a browser that has those from before, and {unlike(had, want)} are others now") }
+    }
+    return (bad, took)
+}
