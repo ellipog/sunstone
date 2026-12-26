@@ -38,7 +38,7 @@ Calcite's plugin API gets a feature `web` and a capability `web`. Any plugin may
 3. The server listens on a free port of `127.0.0.1` and writes `run.json`: `{"port": 51234, "pid": 812, "version": "…", "folder": "…"}`. The plugin keeps `start.json` with `{"pid", "folder"}` of the one it started last.
 4. The plugin says hello, and calls `web_route("/", "127.0.0.1:51234")`.
 
-**When it ends.** Calcite stops calling plugins while nobody has been on for a minute (`pause-when-empty-seconds`), so silence alone doesn't mean that the game is gone. `hello` has the game's process ID, and `started`, the time in milliseconds when it loaded the world. That one stays the same when the plugin is loaded again, and tells a change that isn't saved yet from one that a crash or a backup undid. After 60 quiet seconds the map's server ends if that process is gone, or if players were on at the last word. Otherwise it stays, and the map is there on an empty server too.
+**When it ends.** Calcite stops calling plugins while nobody has been on for a minute (`pause-when-empty-seconds`), so silence alone doesn't mean that the game is gone. `hello` has the game's process ID, and `started`, the time in milliseconds when it loaded the world. That one stays the same when the plugin is loaded again, and tells a change that isn't saved yet from one that a crash or a backup undid. A server that can't keep up gives plugins little or no time either. So after 60 quiet seconds the map's server ends only if that process is gone. Otherwise it stays, and the map is there on an empty server too. After 10 quiet seconds it shows nobody, as nobody knows where they are.
 
 Its output goes to `plugins/sunstone/log.txt`, and what an owner must know is passed on to the game's console.
 

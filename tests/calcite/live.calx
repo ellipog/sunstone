@@ -14,6 +14,8 @@
 //               and a sheep that carries almost a megabyte
 //     busy      someone who builds a roof over herself, vanishes, sneaks and looks on, many times, while mobs take up 30 to 45 ms
 //               of each tick. No visitor may ever hear of a place she's only at while she hides. It takes VANISH, and four minutes
+//     late      a server that can't keep up at all, with ticks of 65 ms and more: whoever is shown is shown and moves, whoever hides
+//               is gone, and the map stays. It takes VANISH, and a Calcite that calls plugins in a late tick too
 //     stall     the game stands still for twelve seconds and catches up: nobody is shown where they were before that
 //     saves     what the game saves while somebody hidden is alone among animals changes no list, and near somebody shown it does
 //     roofs     someone under a roof the game hasn't saved, with saving turned off, while the map's server is killed, starts for
@@ -298,6 +300,7 @@ fn main() ! Error {
         "shut" => try shut(a),
         "crowd" => try crowd(a),
         "busy" => try busy_ticks(a),
+        "late" => try too_late(a),
         "stall" => try stall(a),
         "saves" => try saves(a),
         "roofs" => try roofs(a),
@@ -865,6 +868,71 @@ impl Watch {
     }
 }
 
+// Puts so many armor stands in a shut box that a tick takes between `low` and `high` milliseconds, whatever the machine, and says how
+// long one takes then.
+fn load(g: Game, bx: i32, bz: i32, low: f64, high: f64) -> f64 ! Error {
+    try g.console("fill {bx - 12} 130 {bz - 12} {bx + 12} 136 {bz + 12} minecraft:stone hollow")
+    try g.console("gamerule max_entity_cramming 0")
+    for k in 0..250 { try g.console("summon minecraft:armor_stand {bx - 11 + k % 22}.5 131 {bz - 11 + k / 22}.5 \{NoGravity:1b,Invulnerable:1b\}") }
+    var there = 250
+    var took = 0.0
+    for _ in 0..16 {
+        if took > high {
+            let less = i32.saturate(f64(there) * (1.0 - (low + high) / 2.0 / took)).max(1)
+            try g.console("kill @e[type=minecraft:armor_stand,limit={less},sort=random]")
+            there -= less
+        } else if took >= low { break } else {
+            // As many again, or as many as it seems to take.
+            let more = if took < low / 2.0 { there } else { i32.saturate(f64(there) * ((low + high) / 2.0 / took - 1.0)).max(1) }
+            try g.console("execute as @e[type=minecraft:armor_stand,limit={more},sort=random] at @s run summon minecraft:armor_stand ~ ~ ~ \{NoGravity:1b,Invulnerable:1b\}")
+            there += more
+        }
+        // It's told of the last ten seconds.
+        wait(11500)
+        took = try tick_time(g)
+        println("        {there} armor stands, and a tick takes {took:.1} ms")
+    }
+    return took
+}
+
+fn too_late(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    let took = try load(g, bx, bz, 65.0, 95.0)
+    c.is("the game can't keep up", took >= 60.0, "{took:.1} ms")
+    let (pid, _) = g.run_json()
+    var eye = Watch.on(try g.listen())
+    let (x, z) = (f64(bx) + 0.5, f64(bz) + 0.5)
+    let begun = unsafe { Instant.now() }
+    var (shown, told, gone) = (0, 0usize, 0)
+    var slowest: u64 = 0
+    for k in 0usize..12 {
+        let (ax, az) = (x - 6.0 + f64.nearest(k), z + 4.0)
+        try g.console("tp Ann {ax} 150 {az}")
+        let asked = unsafe { Instant.now() }
+        if eye.sees(ax, az, 10000) { shown += 1 }
+        slowest = slowest.max(unsafe { Instant.now() }.nanos_since(asked) / 1000000)
+        eye.catch_up()
+        let from = eye.all.len()
+        let hides = ["vanish Ann", "gamemode spectator Ann"][k % 2]
+        try g.console("{hides}\ntp Ann {ax} 150 {az + 5.0}")
+        if eye.until("Ann", false, 10000) != none { gone += 1 }
+        wait(600)
+        told += eye.times(from, ax, az + 5.0)
+        try g.console("tp Ann {ax} 150 {az}\nunvanish Ann\ngamemode survival Ann")
+    }
+    c.is("she's shown wherever she goes", shown == 12, "{shown} of 12")
+    println("        after {slowest} ms at the most")
+    c.is("and gone when she hides", gone == 12, "{gone} of 12")
+    c.is("where she goes then isn't told of once", told == 0, "{told} times")
+    // The map takes the game for gone after a minute of silence, unless it's still running.
+    while unsafe { Instant.now() }.secs_since(begun) < 80.0 { wait(500) }
+    c.is("the map is the same all along", g.run_json().0 == pid and pid != 0, "{pid} and {g.run_json().0}")
+    let now = try tick_time(g)
+    c.is("the game still can't keep up", now >= 55.0, "{now:.1} ms")
+    g.end(c)
+}
+
 // How long a tick has taken in the last ten seconds, in milliseconds.
 fn tick_time(g: Game) -> f64 ! Error {
     let before = log_of(path.join(g.folder, "run.log")).len()
@@ -880,10 +948,7 @@ fn tick_time(g: Game) -> f64 ! Error {
 fn busy_ticks(a: List<String>) ! Error {
     var c = Check { good: 0, bad: 0 }
     let (g, bx, bz) = try with_ann(a, mut c)
-    try g.console("fill {bx - 12} 130 {bz - 12} {bx + 12} 136 {bz + 12} minecraft:stone hollow")
-    try g.console("gamerule max_entity_cramming 0")
-    for k in 0..250 { try g.console("summon minecraft:armor_stand {bx - 11 + k % 22}.5 131 {bz - 11 + k / 22}.5 \{NoGravity:1b,Invulnerable:1b\}") }
-    for _ in 0..4 { try g.console("execute as @e[type=minecraft:armor_stand] at @s run summon minecraft:armor_stand ~ ~ ~ \{NoGravity:1b,Invulnerable:1b\}") }
+    _ = try load(g, bx, bz, 30.0, 43.0)
     try g.console("save-all flush")
     var eye = Watch.on(try g.listen())
     let (x, z) = (f64(bx) + 0.5, f64(bz) + 0.5)
@@ -1794,7 +1859,8 @@ fn secret(a: List<String>) ! Error {
     // The past goes as far as the last whole minute.
     _ = waits_for(|| history_of(g).1 >= revealed + 60000, 90000)
     let since = try layers_at(g, tx, tz, some(revealed + 60000), 60, 220)
-    c.is("  and has it from then on", since == shown, "{since.len()} and {shown.len()}")
+    // Water may have gone on running for a moment after it was first shown.
+    c.is("  and has it from then on", since == shown or since == try layers_at(g, tx, tz, none, 60, 220), "{since.len()} and {shown.len()}")
 
     // The setting is turned off while Eve goes on.
     _ = try all_of(g, x, z)
@@ -2871,6 +2937,8 @@ fn under(a: List<String>) ! Error {
                 g.server.kill_tree()
             }
             _ = g.server.wait()
+            // The game itself may be a moment behind its supervisor, and has the world until it's gone.
+            wait(1500)
             g.server = try Game.run(a, g.folder)
             c.is("the server starts again once it's {how}", g.until("run.log", "Done (", 60000, ready) and g.up(60000))
             for name in ["Ann", "Bea"] {

@@ -140,10 +140,9 @@ pub struct Link {
     waiting: List<Waiting>
     waker: Waker
     stage: Stage
-    // When the plugin was last heard, the game, and whether anyone was on then.
+    // When the plugin was last heard, and the game.
     heard_at: Instant
     game: Process?
-    had_people: bool
     // When the last list of players came, and the time it says it's from.
     listed_at: Instant
     listed_for: i64
@@ -234,7 +233,7 @@ impl Link {
         var link = Link {
             folder: folder.copy(), key: sha256(key.to_bytes()), settings: settings, text: text, sessions: Sessions.open(path.join(folder, "sessions.json"), now_ms()),
             people: People.new(), places: none, herds: Herds.new(), shown: [], gear: Map(), to_sorter: to_sorter, sorted: sorted, stock: [], turns: 0, were: Map(), last: Map(), firm: Map(), crowd: none, hands: [], shows: [], arrivals: [], run: none, whole: none, gaps: [], hides: none, early: none, views: [], words: Receiver(), numbers: Map(), grounds: Map(), grounds_of: [], skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
-            heard_at: unsafe { Instant.now() }, game: none, had_people: false, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), world: String(), lines: [], said: Set(), closing: [], heard: Heard.new(), laid: Heard.new(), sent: Map(), is_greeted: false, follows: none, begins: 0, journal: none, changes: [], has_news: false, has_moved: false, has_here: false, is_over: false,
+            heard_at: unsafe { Instant.now() }, game: none, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), world: String(), lines: [], said: Set(), closing: [], heard: Heard.new(), laid: Heard.new(), sent: Map(), is_greeted: false, follows: none, begins: 0, journal: none, changes: [], has_news: false, has_moved: false, has_here: false, is_over: false,
         }
         for w in wrong { link.tell(w) }
         return link
@@ -558,7 +557,6 @@ impl Link {
         self.listed_at = unsafe { Instant.now() }
         var all = read_people(root)
         self.has_news = true
-        self.had_people = not all.is_empty()
         var on = Set<String>()
         for p in all { on.insert(p.uuid.copy()) }
         self.sessions.see(on, now)
@@ -956,10 +954,9 @@ impl Link {
         if self.is_over and self.lines.is_empty() { return true }
         if unsafe { Instant.now() }.secs_since(self.heard_at) < QUIET { return false }
         if self.is_over { return true }
-        // An empty server calls no plugins, so there silence means nothing as long as the game runs.
-        if let g = self.game {
-            if g.running() and not self.had_people { return false }
-        }
+        // The game calls no plugins while nobody's on, nor for as long as it can't keep up. So as long as it runs, silence means
+        // nothing. Where the plugin has been turned off, nobody can reach this any more, and it ends with the game.
+        if let g = self.game { if g.running() { return false } }
         println("The game hasn't been heard for a minute, so the map ends.")
         return true
     }

@@ -21,7 +21,7 @@ env:
   CALX_RELEASE: v0.1.0-nightly.202612240800
   CALX_NO_INCR: "1"
   # Calcite with web pages for plugins, which no release has yet.
-  CALCITE: 6749b9296d8f34399d83291f2fd5d5637dbf548e
+  CALCITE: 9a27acfcddf41db68d2f0c704560b9d2fad3d7e7
 
 defaults:
   run:
@@ -116,7 +116,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         # Without those that want a machine of their own to measure on: shut, crowd, radar, seam, flood, secret-busy and
         # secret-time.
-        parts: [players, restarts pause, map hello burst, roofs, textures empty, page, history, asleep, mobs saves, busy, stall handover, worlds others, under, secret, secret-runs, secret-far, secret-show, secret-backup, secret-without, secret-last secret-gap]
+        parts: [players, restarts pause, map hello burst, roofs, textures empty, page, history, asleep, mobs saves, busy, late, stall handover, worlds others, under, secret, secret-runs, secret-far, secret-show, secret-backup, secret-without, secret-last secret-gap]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -136,7 +136,7 @@ jobs:
           CHROME_ANGLE: swiftshader
           PATIENCE: "5"
           # As small as it may be without becoming a phone's.
-          PAGE_SIZE: ${{ runner.os == 'Windows' && '"width":640,"height":530' || '"width":900,"height":600' }}
+          PAGE_SIZE: '"width":640,"height":530'
         run: |
           set -u
           # Drawing takes every core there is, and the game has to have its turn.
