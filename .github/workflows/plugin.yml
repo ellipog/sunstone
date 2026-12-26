@@ -1,0 +1,189 @@
+# Builds the plugin for every system Calcite runs on and joins the builds into one `sunstone.calcite`, which is what goes to
+# owners and to the plugin store. It publishes nothing: the file is an artifact of the run.
+name: Plugin for all systems
+
+on:
+  push:
+    tags: ["v*"]
+    branches: [linux-windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CALX: 0.1.0-nightly.202612242106
+  CALX_NO_INCR: "1"
+  # Calcite with web pages for plugins, which no release has yet.
+  CALCITE: 6749b9296d8f34399d83291f2fd5d5637dbf548e
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu that Calcite supports, so that it runs on glibc 2.35 and later. x86-64-v2 is for processors
+          # without AVX2, as Calcite's Legacy builds are.
+          - { target: linux-x64, os: ubuntu-22.04, calx: linux-x64.tar.gz, cpu: x86-64-v2 }
+          - { target: linux-arm64, os: ubuntu-22.04-arm, calx: linux-arm64.tar.gz }
+          - { target: windows-x64, os: windows-2025, calx: windows-x64.zip, cpu: x86-64-v2 }
+          - { target: windows-arm64, os: windows-11-arm, calx: windows-arm64.zip }
+          - { target: macos-arm64, os: macos-15, calx: macos-arm64.tar.gz }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ellipog/calcite
+          ref: ${{ env.CALCITE }}
+          path: calcite
+          persist-credentials: false
+          sparse-checkout: plugins/sdk
+
+      # The page has to be the same bytes in every build.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+
+      # Calx builds with the clang on the path. Ubuntu 22.04 ships LLVM 14, so the Linux builds
+      # take an image's LLVM 18 or later, or else clang-20 and lld-20 from apt.llvm.org.
+      - name: Install clang and lld
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          llvm=""
+          for d in $(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V); do
+            ver=${d#/usr/lib/llvm-}
+            ver=${ver%/bin}
+            if [[ "$ver" =~ ^[0-9]+$ ]] && [ "$ver" -ge 18 ] && [ -x "$d/clang" ] && [ -x "$d/ld.lld" ] && [ -x "$d/wasm-ld" ]; then
+              llvm="$d"
+            fi
+          done
+          if [ -z "$llvm" ]; then
+            apt_opts="-o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
+            codename=$(lsb_release -cs)
+            wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+            echo "deb http://apt.llvm.org/$codename/ llvm-toolchain-$codename-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list > /dev/null
+            for try in 1 2 3; do
+              if sudo timeout 300 apt-get $apt_opts update && sudo timeout 600 apt-get $apt_opts install -y --no-install-recommends clang-20 lld-20; then
+                llvm=/usr/lib/llvm-20/bin
+                break
+              fi
+              echo "apt-get failed or hung on try $try"
+              sleep 15
+            done
+            [ -n "$llvm" ] || exit 1
+          fi
+          echo "$llvm" >> "$GITHUB_PATH"
+          "$llvm/clang" --version | head -1
+
+      # Puts the MSVC libraries the linker needs on the environment: whatever Visual Studio's
+      # vcvars64.bat, or vcvarsarm64.bat on Arm, sets or changes is kept for the steps after.
+      - name: MSVC environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tools = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+          $vcvars = "vcvars64.bat"
+          if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64") {
+            $tools = "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+            $vcvars = "vcvarsarm64.bat"
+          }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires $tools -property installationPath
+          if (-not $vs) { throw "there's no Visual Studio with the C++ tools" }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /c "`"$vs\VC\Auxiliary\Build\$vcvars`" > nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "$vcvars failed" }
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$' -and $before[$matches[1]] -ne $matches[2]) {
+              "$($matches[1])=$($matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+            }
+          }
+
+      - name: Install calx ${{ env.CALX }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ env.CALX }}
+          ARCHIVE: calx-${{ env.CALX }}-${{ matrix.calx }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/calx-release"
+          mkdir -p "$dir"
+          cd "$dir"
+          gh release download "v$VERSION" -R ellipog/calx -p "$ARCHIVE" -p "$ARCHIVE.sha256"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            shasum -a 256 -c "$ARCHIVE.sha256"
+          else
+            sha256sum -c "$ARCHIVE.sha256"
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z x "$ARCHIVE" > /dev/null
+          else
+            tar -xzf "$ARCHIVE"
+          fi
+          echo "$dir/calx/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        env:
+          CPU: ${{ matrix.cpu }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CPU" ]; then export CALX_CPU="$CPU"; fi
+          calx run --release tools/pack.calx -- calcite/plugins/sdk out
+          mv out/sunstone.calcite "${{ matrix.target }}.calcite"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: one-${{ matrix.target }}
+          path: ${{ matrix.target }}.calcite
+          retention-days: 7
+
+  join:
+    name: one file for all
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ellipog/calcite
+          ref: ${{ env.CALCITE }}
+          path: calcite
+          persist-credentials: false
+          sparse-checkout: .github/actions
+      - uses: ./calcite/.github/actions/setup-calx
+        with:
+          release: v${{ env.CALX }}
+          toolchain: "true"
+          calcite_dir: calcite
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: one-*
+          merge-multiple: true
+      - name: Join
+        run: calx run --release tools/join.calx -- joined linux-x64.calcite linux-arm64.calcite windows-x64.calcite windows-arm64.calcite macos-arm64.calcite
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunstone
+          path: joined/sunstone.calcite
+          retention-days: 14
+      # Laid out in folders, for `calcite --pack-plugin`. The store takes only what that packed.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: joined/package
+          retention-days: 14

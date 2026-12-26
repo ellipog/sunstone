@@ -657,7 +657,7 @@ fn a_new_run_begins_with_what_the_last_one_saved_at_its_end() {
 @test
 fn what_changed_while_the_game_ran_without_the_plugin_shows() {
     // What's at 40 6 and 41 6 is too far from Eve to be copied.
-    var p = Play.new("", [(40, 6), (41, 6)])
+    var p = Play.new("", [(40, 6), (41, 6), (43, 6)])
     let eve: List<(f64, f64)> = [(40.0, 40.0)]
     p.word([], eve)
     p.put(40, 80, 40, "air", "bricks")
@@ -694,12 +694,15 @@ fn what_changed_while_the_game_ran_without_the_plugin_shows() {
     assert(p.seen(644, 81, 100) == some(0) and p.seen(644, 80, 100) == some(p.state("bricks")))
     // Nor is what's saved while the game's time stands still at a tick from then, with the plugin there.
     let now = p.second
+    // Nothing has ever happened at 43 6, so nothing else keeps that back.
     p.put(660, 82, 100, "air", "bricks")
+    p.put(692, 82, 100, "air", "bricks")
     p.changes.clear()
-    p.write([(41, 6)], some(stopped + 1500))
+    p.write([(41, 6), (43, 6)], some(stopped + 1500))
     p.second = now + 1
     p.new_run()
     assert(p.seen(660, 82, 100) != some(p.state("bricks")))
+    assert(p.seen(692, 82, 100) != some(p.state("bricks")), "the time by the clock counts as well")
     p.end()
 }
 
