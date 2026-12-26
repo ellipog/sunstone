@@ -16,7 +16,7 @@ Sunstone is a 3D map of your world that opens in any browser. It's on the addres
 
 **To begin with**
 
-1. Install it and start the server. It fetches Minecraft's textures from Mojang the first time, about 40 MB.
+1. Install it and start the server. The first time it fetches Minecraft's textures from Mojang, about 40 MB, and then reads the whole world once before the map opens, some seconds for each gigabyte. What anybody has built by then is on the map, hidden players too.
 2. Open the address players join by in a browser, with its port.
 3. In the game, `/map` gives a link that opens the map where you stand.
 
