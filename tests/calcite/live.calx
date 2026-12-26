@@ -598,6 +598,22 @@ impl Pasture {
         return out
     }
 
+    // Each mob in the lists round a place, with the tile whose list it's in.
+    fn each(self, x: f64, z: f64) -> List<String> ! Error {
+        var out: List<String> = []
+        for dz in -1..2 {
+            for dx in -1..2 {
+                let whole = try self.list(x + f64(dx * 64), z + f64(dz * 64))
+                let ok(all) = parse(whole) else {
+                    out.push("{dx},{dz} isn't a list: {whole}")
+                    continue
+                }
+                for i in 0..all.len() { out.push("{dx},{dz} {all.at(i) ?? Json.Null}") }
+            }
+        }
+        return out
+    }
+
     // The list of the tile a place is in, unpacked.
     fn list(self, x: f64, z: f64) -> String ! Error {
         let r = try ask("GET", "{self.url}/entities/0/{i32.saturate(x.floor()) >> 6}/{i32.saturate(z.floor()) >> 6}", [])
@@ -647,7 +663,16 @@ fn saves(a: List<String>) ! Error {
     wait(1500)
 
     // Eve is alone with it.
+    let early = try v.lists(x, z)
+    let early_each = try v.each(x, z)
+    wait(2500)
+    _ = try v.lists(x, z)
+    wait(700)
     let before = try v.lists(x, z)
+    let each = try v.each(x, z)
+    println("        before anything happens round Eve the first answer is {if early == before { "the same as" } else { "OLDER than" }} the later one, with {each.len()} mobs")
+    for m in early_each { if not each.contains(m) { println("        only in the first: {m}") } }
+    for m in each { if not early_each.contains(m) { println("        only in the later: {m}") } }
     for step in 1..6 {
         try g.console("tp @e[tag=a] {x + 4.0 - f64(step)} 150 {z + f64(step)}")
         if step == 2 { try g.console("summon minecraft:pig {x - 5.0} 150 {z} \{NoAI:1b\}") }
@@ -657,7 +682,9 @@ fn saves(a: List<String>) ! Error {
         // Twice, as the first to ask after a save may get what was made before it.
         _ = try v.lists(x, z)
         wait(400)
-        c.is("save {step} while Eve is hidden there changes no list, to the byte", (try v.lists(x, z)) == before)
+        let now = try v.lists(x, z)
+        let now_each = try v.each(x, z)
+        c.is("save {step} while Eve is hidden there changes no list, to the byte", now == before, "gone: {each.filter(|m| not now_each.contains(m)).join(" ")}, new: {now_each.filter(|m| not each.contains(m)).join(" ")}, {before} and {now}")
     }
     let (pid, _) = g.run_json()
     try attach(u32.wrap(pid))!.kill()
