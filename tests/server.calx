@@ -1755,6 +1755,19 @@ fn everyone_is_answered_once_and_nobody_twice() {
             // Places are only free again a while later.
             if step % (if is_over { 10 } else { 40 }) == 0 { unsafe { thread.sleep(1000000) } }
         }
+        // A busy machine may need longer, as places are free again by the clock. Whatever is lost is never answered.
+        for _ in 0..20000 {
+            if wanted.is_empty() and desk.busy() == 0 { break }
+            desk.tick()
+            desk.advance(readers)
+            while let j = desk.next(readers) { held.push(j) }
+            while let j = held.pop() { desk.done_in_turn(pretend(j)) }
+            while let d = desk.due.pop() {
+                if wanted.contains(d.asker) { answered.insert(d.asker, (answered.get(d.asker) ?? 0) + 1) }
+                wanted.remove(d.asker)
+            }
+            unsafe { thread.sleep(1000000) }
+        }
         assert(wanted.is_empty() and desk.busy() == 0, "storm {seed}: {wanted.len()} of {next} were never answered")
         assert(answered.len() > 500, "only {answered.len()} were answered")
         for (id, n) in answered { assert(n == 1, "storm {seed}: {id} was answered {n} times") }

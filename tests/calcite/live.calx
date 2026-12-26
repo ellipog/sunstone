@@ -1641,14 +1641,16 @@ fn textures(a: List<String>) ! Error {
     let begun = unsafe { Instant.now() }
     c.is("the map starts again for new settings", waits_for(|| g.run_json().0 != first and g.run_json().0 != 0, 40000))
     var shares: List<String> = []
+    var came: f64? = none
     while unsafe { Instant.now() }.secs_since(begun) < 180.0 {
         let now = says(g)
+        if came == none and exists(path.join(folder, "cache/client-26.4.1.jar")) { came = some(unsafe { Instant.now() }.secs_since(begun)) }
         if now.contains("\"starting\":\"textures\"") and not shares.contains(now) { shares.push(now.copy()) }
         if now.starts_with("200") { break }
         wait(50)
     }
     // With a very fast line it may be there before anybody can ask.
-    c.is("it says how much of the jar has come", shares.len() > 1 or unsafe { Instant.now() }.secs_since(begun) < 8.0, shares.join(" "))
+    c.is("it says how much of the jar has come", shares.len() > 1 or (came ?? 180.0) < 8.0, "{shares.join(" ")}, and it was there after {came ?? 180.0:.1} s")
     if not shares.is_empty() { println("        such as {shares[shares.len() / 2]}, {shares.len()} times in all") }
     c.is("and the map comes up", says(g).starts_with("200"))
     c.is("the jar is Mojang's", try read(path.join(folder, "cache/client-26.4.1.jar")) == try read(a[4]))
@@ -3843,6 +3845,8 @@ fn first_hours(a: List<String>) ! Error {
     println("        with her there: {log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()}")
     // And the game restarts hot while she's there.
     c.is("the game goes on in another process", try restart(g, ["Eve", "Ann"]))
+    // On Windows that's a stop and a start, and the plugin that hides her knows nothing of that.
+    if os() == "windows" { try g.console("vanish Eve") }
     wait(9000)
     _ = try all_of(g, x, z)
     wait(1500)
