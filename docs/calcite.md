@@ -271,7 +271,7 @@ A chunk that changes says that somebody is there: that they build, or only that 
 - **It counts once,** for what the game had saved when it was asked for. Whatever changes later waits again. The game may take ten seconds to save something, so wait that long after pasting.
 - The past gets the change with the time of the command.
 - **It says nothing of what waited:** the answer is the same and comes at once, whether anything did or not, and no log has how much it was or where. It doesn't say when it's done either.
-- `POST /link/show` has what's asked for: `{"dimension": "minecraft:overworld", "area": [X, Z, RADIUS], "at": 1798152686792}`, or no `area` for all of it. `at` is when, in milliseconds: nothing that's saved later counts, however late it comes. The plugin says it again until the map's server has answered.
+- `POST /link/show` has what's asked for: `{"dimension": "minecraft:overworld", "area": [X, Z, RADIUS], "at": 1798152686792}`, or no `area` for all of it. `at` is when, in milliseconds: nothing that's saved after that second counts, however late it comes. The plugin says it again until the map's server has answered.
 - **A large world is gone through bit by bit,** half of the time, so it shows region by region. What's left is in `plugins/sunstone/land/asked`, and is gone on with after a stop.
 - **While the world is being read for the first time** it says so and does nothing, as all of it is shown after that anyway.
 
@@ -282,6 +282,7 @@ A chunk that changes says that somebody is there: that they build, or only that 
 - A block at the edge of a renewed chunk may have changed because of one beyond it that still waits: a fence that joins on to it, or water that comes from there. The light of a lamp doesn't cross over, since only lamps that are sent give any. But daylight that comes in under a roof or a tree from the side may be less or more than what's shown beyond the edge explains.
 - At an edge between a renewed chunk and one that waits, a building may be cut off.
 - If a chunk is missing that was there before, its old version was lost while somebody changed something there.
+- That a very large edit is going on somewhere in a dimension, also one that somebody hidden makes: what changes near shown players then shows after three seconds or so instead of one and a half.
 
 ## Signing in
 
