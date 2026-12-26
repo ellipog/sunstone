@@ -65,6 +65,7 @@
 //     seam      whether answers of the past take as long and are the same while somebody watches animals that move. It wants a
 //               machine that isn't busy
 //     settings-slip  the owner has nobody shown, and then makes a slip in another line of the same file
+//     settings-later  whether that holds once the map has started again, and whether an owner who wants players shown gets them back
 //     show      starts everything with one bot who walks about, and stays up until NEW_FOLDER/stop is there
 //
 // CALCITE is the server's program. BOTS is tests/calcite/bots.calx, built in a Calcite checkout: copy it to
@@ -136,7 +137,7 @@ impl Game {
         if a.len() > 10 and (a[0] == "secret-far" or a[0] == "secret-show") { try copy(a[10], path.join(folder, "plugins/mason.calcite")) }
         if begun {
             try begin_early(path.join(folder, "plugins/sunstone"))
-            try write_text(path.join(folder, "plugins/sunstone/sunstone.toml"), "show-history = true\n")
+            try write_text(path.join(folder, "plugins/sunstone/sunstone.toml"), "show-history = true\nshow-players = true\n")
         }
         if exists(a[4]) { try copy(a[4], path.join(folder, "plugins/sunstone/cache/client-26.4.1.jar")) }
         let server = try Game.run(a, folder)
@@ -332,6 +333,7 @@ fn main() ! Error {
         "secret-backup" => try secret_backup(a),
         "empty" => try empty(a),
         "settings-slip" => try settings_slip(a),
+        "settings-later" => try settings_later(a),
         other => fail "there's no part called {other}",
     }
 }
@@ -1614,7 +1616,7 @@ fn textures(a: List<String>) ! Error {
     b[4] = "none"
     let g = try Game.start(b)
     let folder = path.join(g.folder, "plugins/sunstone")
-    try write_text(path.join(folder, "sunstone.toml"), "download-textures = false\n")
+    try write_text(path.join(folder, "sunstone.toml"), "download-textures = false\nshow-players = true\n")
     c.is("without a jar it says that it's stuck", waits_for(|| says(g).contains("\{\"stuck\":\"textures\"\}"), 20000), says(g))
     let page = try ask("GET", "{g.url()}/", [])
     c.is("and the page is there all the same", page.status == 200 and page.body.len() > 1000)
@@ -1624,7 +1626,7 @@ fn textures(a: List<String>) ! Error {
 
     // The owner changes their mind, and does nothing but save the file.
     let (first, _) = g.run_json()
-    try write_text(path.join(folder, "sunstone.toml"), "download-textures = true\n")
+    try write_text(path.join(folder, "sunstone.toml"), "download-textures = true\nshow-players = true\n")
     let begun = unsafe { Instant.now() }
     c.is("the map starts again for new settings", waits_for(|| g.run_json().0 != first and g.run_json().0 != 0, 40000))
     var shares: List<String> = []
@@ -3010,7 +3012,7 @@ fn history(a: List<String>) ! Error {
     let early = try ask("GET", "{g.url()}/history.json", [])
     c.is("though none to see for the first ten minutes", early.status == 404, "{early.status} {text(early)}")
     let (first, _) = g.run_json()
-    try write_text(path.join(folder, "sunstone.toml"), "history = false\n")
+    try write_text(path.join(folder, "sunstone.toml"), "history = false\nshow-players = true\n")
     c.is("the map starts again without one", waits_for(|| g.run_json().0 != first and g.run_json().0 != 0, 40000) and g.up() and history_of(g).0 == 0)
     c.is("what there was is still there", exists(path.join(folder, "history/about.json")))
     try remove_dir_all(path.join(folder, "history"))
@@ -3027,7 +3029,7 @@ fn history(a: List<String>) ! Error {
     println("        after {f64.nearest(i64.wrap(unsafe { Instant.now() }.nanos_since(saved_at) / 1000000)) / 1000.0:.1} s")
     wait(1000)
     let (second, _) = g.run_json()
-    try write_text(path.join(folder, "sunstone.toml"), "history = true\n")
+    try write_text(path.join(folder, "sunstone.toml"), "history = true\nshow-players = true\n")
     c.is("and again with one", waits_for(|| g.run_json().0 != second and g.run_json().0 != 0, 40000) and g.up() and waits_for(|| exists(path.join(folder, "history/prints")), 20000))
     // Nobody's shown it unless the owner says so, though it's written down.
     let old = unsafe { Timestamp.now() }.unix_ms - 1200000
@@ -3035,7 +3037,7 @@ fn history(a: List<String>) ! Error {
     let many = try ask("POST", "{g.url()}/tiles?at={old}", [("Content-Type", "application/json")], "[[0,0,{x >> 6},{z >> 6}]]")
     c.is("which nobody can see", (try ask("GET", "{g.url()}/history.json", [])).status == 404 and single.status == 404 and many.status == 404, "{single.status} and {many.status}")
     let (third, _) = g.run_json()
-    try write_text(path.join(folder, "sunstone.toml"), "show-history = true\n")
+    try write_text(path.join(folder, "sunstone.toml"), "show-history = true\nshow-players = true\n")
     c.is("until it's to be shown", waits_for(|| g.run_json().0 != third and g.run_json().0 != 0, 40000) and g.up())
     c.is("which began an hour ago", waits_for(|| history_of(g).0 > 0, 10000))
     let from = history_of(g).0
@@ -3495,7 +3497,7 @@ fn flood(a: List<String>) ! Error {
     var medians: List<u64> = []
     for is_live in [true, false] {
         if not is_live {
-            try write_text(path.join(g.folder, "plugins/sunstone/sunstone.toml"), "live-mobs = false\n")
+            try write_text(path.join(g.folder, "plugins/sunstone/sunstone.toml"), "live-mobs = false\nshow-players = true\n")
             wait(4000)
             c.is("the map is still there", g.up())
             wait(2000)
@@ -3647,4 +3649,57 @@ fn settings_slip(a: List<String>) ! Error {
     }
     println("        the console: {log_of(path.join(g.folder, "run.log")).lines().filter(|l| l.contains("[sunstone]")).join("\n                     ")}")
     g.end(c)
+}
+
+// Whether what held before a slip in the settings still holds once the map has started again, and whether an owner who wants players
+// shown gets them back at once.
+fn settings_later(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, _, _) = try with_ann(a, mut c)
+    let file = path.join(g.folder, "plugins/sunstone/sunstone.toml")
+    let log = path.join(g.folder, "run.log")
+    let usual = log_of(file)
+    wait(4000)
+    let alarm = log_of(log).lines().filter(|l| l.contains("is empty, or can't be opened"))
+    c.is("a start with a good file is no reason to warn anybody", alarm.is_empty(), alarm.join(" / "))
+    // Nobody is shown, and there are no pictures. Then the end of the file is lost, from right before show-players on.
+    let careful = usual.replace("show-players = true", "show-players = false").replace("previews = true", "previews = false")
+    let (first, _) = g.run_json()
+    try write_text(file, careful)
+    c.is("the map starts again for that", another(g, first) and g.up(40000))
+    var visitor = Watch.on(try listens(g))
+    c.is("  and nobody is shown", visitor.until("Ann", true, 12000) == none)
+    let (second, _) = g.run_json()
+    try write_text(file, careful.split("# Show who's on.")[0].copy())
+    let is_new = waits_for(|| g.run_json().0 != second and g.run_json().0 != 0, 30000)
+    println("        the map {if is_new { "started again by itself, as previews are on again" } else { "went on" }}")
+    c.is("the map is up", g.up(40000))
+    visitor = Watch.on(try listens(g))
+    let after = visitor.until("Ann", true, 15000)
+    c.is("with the rest of the file gone nobody is shown, also after the map has started again", after == none, "Ann is on the map {after ?? 0} ms later")
+    // The owner wants them back, from there and from a file that couldn't be read.
+    for (what, text_of) in [("from a file without the line", String("threads = 2\n")), ("from one that can't be read", String("threads = = 2\n"))] {
+        try write_text(file, careful)
+        wait(6000)
+        _ = g.up(40000)
+        try write_text(file, text_of)
+        wait(6000)
+        _ = g.up(40000)
+        try write_text(file, usual)
+        wait(3000)
+        _ = g.up(40000)
+        visitor = Watch.on(try listens(g))
+        c.is("{what}: once the owner writes show-players = true Ann is there", visitor.until("Ann", true, 20000) != none)
+    }
+    println("        the console: {log_of(log).lines().filter(|l| l.contains("[sunstone]")).join("\n                     ")}")
+    g.end(c)
+}
+
+// Opens a stream, also if the map is just starting again.
+fn listens(g: Game) -> EventSource ! Error {
+    for _ in 0..80 {
+        if let ok(s) = g.listen() { return s }
+        wait(500)
+    }
+    return try g.listen()
 }

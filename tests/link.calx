@@ -590,10 +590,12 @@ fn a_mistake_costs_one_setting() {
         let (none_of_it, why) = Settings.read(String(text))
         assert(not none_of_it.show_players and not none_of_it.live_mobs and not none_of_it.previews and not none_of_it.show_history and none_of_it.hide_secret_building and why.len() == 1, "{text}: {why}")
     }
-    // A name that's misspelled may be the one that hides everybody.
-    let (slip, two) = Settings.read("show-player = false\n")
-    assert(not slip.show_players and two.len() == 2)
-    assert(Settings.read("colour = 1\nshow-players = true").0.show_players and Settings.read("# nothing\n").0.show_players)
+    // Where the line isn't there it may have been cut off, or its name misspelled, and that holds after every new start as well.
+    for text in ["show-player = false\n", "# nothing\n", "threads = 2\nlive-mobs = true\n"] {
+        let (s2, says) = Settings.read(String(text))
+        assert(not s2.show_players and says.any(|w| w.contains("show-players = true")), "{text}: {says}")
+    }
+    assert(Settings.read("colour = 1\nshow-players = true").0.show_players)
 }
 
 // What's hidden of the past goes by two times. Whatever's in doubt, more is hidden and not less.
@@ -612,12 +614,12 @@ fn what_comes_and_goes_is_hidden_for_as_long_as_the_owner_says() {
         ("\"36501 days\"", 52560000, true), ("\"99999999999999999999999999 minutes\"", 52560000, true), ("\"9999999999999999999 days\"", 52560000, true),
     ]
     for (text, minutes, is_wrong) in all {
-        let (s, wrong) = Settings.read("history-hide-placed = {text}")
+        let (s, wrong) = Settings.read("show-players = true\nhistory-hide-placed = {text}")
         assert(s.history_limits.there == minutes and s.history_limits.gone == 10080 and wrong.len() == (if is_wrong { 1 } else { 0 }), "{text}: {s.history_limits.there} minutes, {wrong}")
         let same = s.history_limits == usual.history_limits
         assert(usual.needs_start(s) != same, "{text}: the map has to start again, or it goes on by the old one")
     }
-    let (s, wrong) = Settings.read("history-hide-removed = \"2 days\"\nhistory-hide-placed = \"1 minute\"")
+    let (s, wrong) = Settings.read("show-players = true\nhistory-hide-removed = \"2 days\"\nhistory-hide-placed = \"1 minute\"")
     assert((s.history_limits.gone, s.history_limits.there) == (2880u32, 1440u32) and wrong == ["history-hide-placed in sunstone.toml can't be less than 10 minutes, so it's 1 day."], "{wrong}")
     // What's said of a limit can be written as one.
     for minutes in [10u32, 59, 60, 61, 720, 1440, 1441, 2880, 10080, 52560000] { assert(limit_of(limit_in(minutes), 1) == (minutes, String()), limit_in(minutes)) }
@@ -627,7 +629,7 @@ fn what_comes_and_goes_is_hidden_for_as_long_as_the_owner_says() {
 fn only_who_is_shown_changes_without_a_new_start() {
     let usual = Settings.new()
     let (lax, _) = Settings.read("hide-sneaking = false\nhide-invisible = false\nhide-spectators = false\nshow-players = false\nhide-secret-building = false")
-    let (small, _) = Settings.read("memory = 64")
+    let (small, _) = Settings.read("memory = 64\nshow-players = true")
     assert(not usual.needs_start(lax) and usual.needs_start(small) and lax != usual)
     // What hidden players build is held back unless the owner says otherwise in words that can be read.
     assert(usual.hide_secret_building and not lax.hide_secret_building and Settings.read("hide-secret-building = \"no\"").0.hide_secret_building)

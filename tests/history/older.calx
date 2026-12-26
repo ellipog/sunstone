@@ -19,7 +19,7 @@ import server.states.{States, load_states}
 import tests.history.game.{Game, body, now}
 import tests.history.town.{Land, REGIONS}
 
-const SETTINGS: str = "download-textures = false\npreviews = false\nhistory = true\nshow-history = true\n"
+const SETTINGS: str = "show-players = true\ndownload-textures = false\npreviews = false\nhistory = true\nshow-history = true\n"
 const HOUR: i64 = 3600000
 
 fn main() ! Error {

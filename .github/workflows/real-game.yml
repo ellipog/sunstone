@@ -116,7 +116,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         # Without those that want a machine of their own to measure on: shut, crowd, radar, seam, flood, secret-busy and
         # secret-time.
-        parts: [players settings-slip, restarts pause, map hello burst, roofs, textures empty, page, history, asleep, mobs saves, busy, late, stall handover, worlds others, under, secret, secret-runs, secret-far, secret-show, secret-backup, secret-without, secret-last secret-gap]
+        parts: [players, settings-slip settings-later, restarts pause, map hello burst, roofs, textures empty, page, history, asleep, mobs saves, busy, late, stall handover, worlds others, under, secret, secret-runs, secret-far, secret-show, secret-backup, secret-without, secret-last secret-gap]
     steps:
       - uses: actions/download-artifact@v4
         with:

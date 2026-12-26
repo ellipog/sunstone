@@ -21,7 +21,7 @@ import server.journal.{Begun, Journal, clear}
 import server.people.{People, Person, Rules, is_picture, read_people}
 import server.places.{Ask, Glimpse, Heard, Numbers, Places, Scout, Start, Word, read_body}
 import server.sessions.{May, Player, Session, Sessions, write_private}
-import server.settings.{Settings, names_players, settings_text, trouble_in}
+import server.settings.{Settings, settings_text, trouble_in}
 import server.skins.{Skins}
 import server.states.{States}
 import server.textures.{version_of}
@@ -529,11 +529,7 @@ impl Link {
                 return
             }
         }
-        var (settings, wrong) = Settings.read(text)
-        if settings.show_players and not self.settings.show_players and not names_players(text) {
-            settings.show_players = false
-            wrong.push("sunstone.toml has no show-players any more, so the map goes on showing no players. Write show-players = true to have them shown.")
-        }
+        let (settings, wrong) = Settings.read(text)
         self.text = text.copy()
         self.good = text
         for w in wrong { self.tell(w) }

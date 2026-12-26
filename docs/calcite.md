@@ -334,7 +334,7 @@ What it costs: earth that was moved, such as a valley filled in, looks as it doe
 
 ## Settings
 
-**A slip in the file never shows more than before.** A file that can't be read, or is empty, changes nothing while the map runs: what was in it before goes on holding, and the console says so. The same goes for `show-players = false` if that line is missing all at once. If the file is like that as the map starts, nobody is shown until it's mended. A new text holds once it has been the same for a second, as an editor may be in the middle of writing it.
+**A slip in the file never shows more than before.** A file that can't be read, or is empty, changes nothing while the map runs: what was in it before goes on holding, and the console says so. If the file is like that as the map starts, nobody is shown until it's mended. The same goes for a file that doesn't say `show-players`, at any time: the line may have been cut off or misspelled, and it may have been `false`. A new text holds once it has been the same for a second, as an editor may be in the middle of writing it.
 
 `plugins/sunstone/sunstone.toml` is written the first time, with a line on each:
 

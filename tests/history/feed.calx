@@ -47,7 +47,7 @@ fn main() ! Error {
     if r.bad > 0 { exit(1) }
 }
 
-const SETTINGS: str = "download-textures = false\npreviews = false\nhistory = true\nshow-history = true\n"
+const SETTINGS: str = "show-players = true\ndownload-textures = false\npreviews = false\nhistory = true\nshow-history = true\n"
 
 // A level sheet of one block, ten deep and so many wide.
 fn sheet(x: i32, y: i32, z: i32, wide: i32, was: u16, is: u16) -> List<(i32, i32, i32, u16, u16)> {

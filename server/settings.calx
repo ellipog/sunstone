@@ -138,15 +138,14 @@ impl Settings {
                     }
                     if fine { s.packs = all } else { wrong.push("packs in sunstone.toml must be a list of paths, as [\"packs/one.zip\"].") }
                 },
-                _ => {
-                    wrong.push("sunstone.toml has {key}, which isn't a setting.")
-                    // It may be this one, misspelled.
-                    if doc.get("show-players") == none {
-                        s.show_players = false
-                        wrong.push("As there's no show-players in it, the map shows no players until one of the two is mended.")
-                    }
-                },
+                _ => wrong.push("sunstone.toml has {key}, which isn't a setting."),
             }
+        }
+        // The file is written with this in it. Where it's gone, the file may have been cut off, or its name misspelled, and it may
+        // have been false.
+        if doc.get("show-players") == none {
+            s.show_players = false
+            wrong.push("sunstone.toml doesn't say show-players, so the map shows no players. Write show-players = true to have them shown.")
         }
         return (s, wrong)
     }
@@ -162,11 +161,6 @@ impl Settings {
         same.hide_spectators = self.hide_spectators
         return same != self
     }
-}
-
-/// Whether `text` says itself if players are shown. A file that's only half there may lack just that.
-pub fn names_players(text: String) -> bool {
-    return if let ok(d) = parse(text) { d.get("show-players") != none } else { false }
 }
 
 /// Why nothing in `text` can be gone by, if that's so. An editor may empty a file before it writes it.
