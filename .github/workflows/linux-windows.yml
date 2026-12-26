@@ -3,7 +3,7 @@ name: Linux and Windows
 
 on:
   push:
-    branches: [linux-windows]
+    branches: [linux-windows, next]
   workflow_dispatch:
 
 permissions:
@@ -35,6 +35,9 @@ jobs:
         group:
           - { name: server, files: tests/server.calx }
           - { name: link, files: tests/link.calx tests/journal.calx }
+          - { name: waiting land, files: tests/warden.calx }
+          - { name: live mobs, files: tests/alive.calx tests/alive_leaks.calx tests/shepherd.calx tests/shepherd_leaks.calx }
+          - { name: the past, files: tests/history/ages.calx tests/history/beside.calx tests/history/sieves.calx tests/history/stacks.calx tests/history/stills.calx tests/history/turns.calx }
           - { name: net, files: tests/net.calx tests/mojang.calx, release: --release }
           - { name: preview, files: tests/preview.calx, release: --release }
           - { name: history, files: tests/history/had.calx tests/history/held.calx tests/history/ledger.calx tests/history/line.calx tests/history/past.calx tests/history/prints.calx tests/history/record.calx tests/history/told.calx }

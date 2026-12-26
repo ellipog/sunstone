@@ -4,7 +4,7 @@ name: Real game
 
 on:
   push:
-    branches: [linux-windows]
+    branches: [linux-windows, next]
   workflow_dispatch:
 
 permissions:
@@ -81,16 +81,18 @@ jobs:
           cp out/sunstone.calcite kit/
           calx build --release tests/calcite/live.calx -o kit/live.exe
           calx build --release tests/calcite/recorder.calx -o kit/recorder.exe
-          # The plugin that hides somebody, packed by Calcite itself.
+          # The plugin that hides somebody and the one that builds, packed by Calcite itself.
           if [ "$RUNNER_OS" = Windows ]; then lib=windows-x64.dll; else lib=linux-x64.so; fi
-          mkdir -p vanish/src vanish/built vanish/package/native
-          cp tests/calcite/vanish/vanish.calx vanish/src/
-          cp tests/calcite/vanish/plugin.toml vanish/package/
-          printf '[package]\nname = "vanish"\nversion = "0.1.0"\nallow_unsafe_modules = ["calcite.abi"]\n\n[dependencies]\ncalcite = { path = "../../calcite/plugins/sdk" }\n' > vanish/src/calx.toml
-          (cd vanish/src && calx build --plugin --release vanish.calx -o "../built/$lib")
-          cp "vanish/built/$lib" vanish/package/native/
-          kit/calcite.exe --pack-plugin vanish/package
-          cp vanish/package.calcite kit/vanish.calcite
+          for p in vanish mason; do
+            mkdir -p "$p/src" "$p/built" "$p/package/native"
+            cp "tests/calcite/$p/$p.calx" "$p/src/"
+            cp "tests/calcite/$p/plugin.toml" "$p/package/"
+            printf '[package]\nname = "%s"\nversion = "0.1.0"\nallow_unsafe_modules = ["calcite.abi"]\n\n[dependencies]\ncalcite = { path = "../../calcite/plugins/sdk" }\n' "$p" > "$p/src/calx.toml"
+            (cd "$p/src" && calx build --plugin --release "$p.calx" -o "../built/$lib")
+            cp "$p/built/$lib" "$p/package/native/"
+            kit/calcite.exe --pack-plugin "$p/package"
+            cp "$p/package.calcite" "kit/$p.calcite"
+          done
       - name: Make a world
         run: |
           set -euo pipefail
@@ -112,7 +114,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        parts: [players, restarts pause, map hello burst, roofs, textures empty, page, history, asleep]
+        # Without those that want a machine of their own to measure on: shut, crowd, radar, seam, flood, secret-busy and
+        # secret-time.
+        parts: [players, restarts pause, map hello burst, roofs, textures empty, page, history, asleep, mobs saves, busy, stall handover, worlds others, under, secret, secret-runs, secret-far, secret-show, secret-backup, secret-without, secret-last secret-gap]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -143,7 +147,7 @@ jobs:
           port=25610
           for part in $PARTS; do
             echo "== $part"
-            kit/live.exe "$part" kit/calcite.exe kit/bots.exe kit/sunstone.calcite client.jar kit/base "run-$part" $port kit/vanish.calcite kit/recorder.exe || bad="$bad $part"
+            kit/live.exe "$part" kit/calcite.exe kit/bots.exe kit/sunstone.calcite client.jar kit/base "run-$part" $port kit/vanish.calcite kit/recorder.exe kit/mason.calcite || bad="$bad $part"
             port=$((port + 1))
           done
           if [ -n "$bad" ]; then echo "::error::Failed:$bad"; exit 1; fi

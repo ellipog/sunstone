@@ -5,7 +5,7 @@ name: Plugin for all systems
 on:
   push:
     tags: ["v*"]
-    branches: [linux-windows]
+    branches: [linux-windows, next]
   workflow_dispatch:
 
 permissions:
