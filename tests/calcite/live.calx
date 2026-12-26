@@ -2107,9 +2107,14 @@ fn secret_show(a: List<String>) ! Error {
     c.is("the console can have all of it shown", all_said.contains("has begun to show the land in minecraft:overworld as it is now"), all_said)
     c.is("  what was pasted, and the land that was made in advance", waits_for(|| if let ok(r) = ask("GET", made, []) { r.status == 200 } else { false }, 20000))
     wait(3000)
-    _ = try all_of(g, x, z)
-    wait(1500)
-    let third = try all_of(g, x, z)
+    // Until all of it is through, the overview from far off last.
+    var third = try all_of(g, x, z)
+    for _ in 0..20 {
+        wait(3000)
+        let again = try all_of(g, x, z)
+        if again == third { break }
+        third = again
+    }
     c.is("  both of them", that_of(third, pasted) != that_of(first, pasted))
 
     // From here on it all waits again, in each of these places.
