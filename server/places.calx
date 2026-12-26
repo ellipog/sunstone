@@ -683,6 +683,9 @@ impl Ground {
 /// The main thread's side: what's known, and what may be shown by it.
 pub struct Places {
     known: Map<(usize, i32, i32), Ground>
+    awaited: Map<(usize, i32, i32), Awaited>
+    // The number of the last change that was passed on.
+    latest: u64
     states: Shared<States>
     // Whether the game's numbers for block states are the ones the map has, and which dimensions have a sky.
     knows: bool
@@ -693,15 +696,27 @@ pub struct Places {
     out: Sender<Ask>
 }
 
+// A tile that's being worked out for the first time, or again after nobody was near. What's put meanwhile isn't in what comes of it.
+struct Awaited {
+    // The last change there was as it was asked for. What's worked out from less than that was asked for before.
+    since: u64
+    news: List<(u64, i32, i32, i32)>
+    many: u64
+}
+
 impl Places {
     pub fn new(out: own Sender<Ask>, states: Shared<States>) -> Places {
-        return Places { known: Map(), states: states.copy(), knows: false, lost: Map(), near: [], is_ready: false, out: out }
+        return Places { known: Map(), awaited: Map(), latest: 0, states: states.copy(), knows: false, lost: Map(), near: [], is_ready: false, out: out }
     }
 
     /// Has what was written down of a run of the game read. What's known goes by another run, or by none.
     pub fn begin(mut self, s: own Start) {
         self.is_ready = false
         self.knows = s.knows
+        self.known.clear()
+        self.awaited.clear()
+        self.latest = 0
+        for (t, _) in self.near { self.awaited.insert(t, Awaited { since: 0, news: [], many: 0 }) }
         self.out.send(Ask.Begin(s))
     }
 
@@ -723,6 +738,10 @@ impl Places {
             if not tiles.contains(t) { gone.push(t) }
         }
         for t in gone { _ = self.known.remove(t) }
+        gone.clear()
+        for (t, _) in self.awaited { if not tiles.contains(t) { gone.push(t) } }
+        for t in gone { _ = self.awaited.remove(t) }
+        for t in tiles { if not self.known.contains(t) and not self.awaited.contains(t) { self.awaited.insert(t, Awaited { since: self.latest, news: [], many: 0 }) } }
         self.near = near.copy()
         self.out.send(Ask.Near(near))
     }
@@ -747,6 +766,7 @@ impl Places {
     /// Takes in changes to dimension `d`, if that's on the map. The thread works out what they come to. Until it has, no place
     /// they may have closed is taken for open: this is on the main thread, so that no word of where players are gets ahead of it.
     pub fn changed(mut self, note: own Note, d: usize?, now: i64) {
+        self.latest = self.latest.max(note.number)
         if let n = d { self.mark(n, note, now) }
         self.out.send(Ask.Changed(note))
     }
@@ -769,7 +789,7 @@ impl Places {
                 tiles.clear()
                 last = some((x >> 4, z >> 4))
                 // As far as a tile's margin goes, which is a chunk.
-                for tz in ((z >> 4) - 1) >> 2..(((z >> 4) + 1) >> 2) + 1 { for tx in ((x >> 4) - 1) >> 2..(((x >> 4) + 1) >> 2) + 1 { if self.known.contains((d, tx, tz)) { tiles.push((d, tx, tz)) } } }
+                for tz in ((z >> 4) - 1) >> 2..(((z >> 4) + 1) >> 2) + 1 { for tx in ((x >> 4) - 1) >> 2..(((x >> 4) + 1) >> 2) + 1 { if self.known.contains((d, tx, tz)) or self.awaited.contains((d, tx, tz)) { tiles.push((d, tx, tz)) } } }
             }
             if tiles.is_empty() { continue }
             let (was, is) = (u32_le(note.body, at + 12), u32_le(note.body, at + 16))
@@ -791,6 +811,13 @@ impl Places {
     // Notes for some tiles that something changed in or beside them, and what of that may have closed something.
     fn add(mut self, tiles: List<(usize, i32, i32)>, news: List<(u64, i32, i32, i32)>, now: i64) {
         for t in tiles {
+            if let a = mut self.awaited.find(t) {
+                a.news.extend(news)
+                if a.news.len() > MOST_NEW {
+                    a.many = a.many.max(a.news[a.news.len() - 1].0)
+                    a.news.clear()
+                }
+            }
             if let k = mut self.known.find(t) {
                 if k.changed == 0 { k.changed = now }
                 k.news.extend(news)
@@ -813,8 +840,17 @@ impl Places {
     pub fn hear(mut self, word: Word, now: i64) {
         match word {
             Known(d, x, z, seen, upto) => {
-                if not self.near.any(|n| n.0 == (d, x, z)) { return }
+                // What was still on its way as the game began anew is of the run before.
+                if not self.is_ready or not self.near.any(|n| n.0 == (d, x, z)) { return }
                 var fresh = Ground { seen: seen.copy(), changed: 0, news: [], many: 0 }
+                if let a = self.awaited.find((d, x, z)) {
+                    // Asked for before everybody left, and what has changed since isn't known. Another is on its way.
+                    if upto < a.since { return }
+                    fresh.news = a.news.filter(|n| n.0 > upto)
+                    if a.many > upto { fresh.many = a.many }
+                    if fresh.many != 0 or not fresh.news.is_empty() { fresh.changed = now }
+                }
+                _ = self.awaited.remove((d, x, z))
                 // What has come since then isn't in it yet.
                 if let had = self.known.find((d, x, z)) {
                     fresh.news = had.news.filter(|n| n.0 > upto)

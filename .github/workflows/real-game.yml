@@ -134,7 +134,7 @@ jobs:
           PARTS: ${{ matrix.parts }}
           # These machines have no graphics card, so the browser draws without one, which takes long.
           CHROME_ANGLE: swiftshader
-          PATIENCE: "5"
+          PATIENCE: "12"
           # As small as it may be without becoming a phone's.
           PAGE_SIZE: '"width":640,"height":530'
         run: |

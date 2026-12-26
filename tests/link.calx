@@ -733,3 +733,40 @@ fn changes_that_come_twice_count_once() {
     let none_left = without_first(b, all, 9)
     assert(read_body(none_left)!.count == 0 and none_left == body([]))
 }
+
+// A spot is worked out on a thread of its own, from what had changed when that began. What's put meanwhile isn't in what comes of it,
+// and that has to count too where nothing had been known of the spot before: as somebody comes back to it, or as the game goes on
+// after it stood still.
+@test
+fn a_roof_that_is_put_while_a_spot_is_worked_out_counts() {
+    let asks = Receiver<Ask>()
+    var p = Places.new(asks.sender(), Shared(table()))
+    p.begin(Start { id: 1, folder: "", run: 1, sent: Map(), knows: true })
+    p.hear(Word.Begun(Begun { id: 1, run: 1, heard: Map(), last: 0, number: 1, size: none }, false, ""), NOW)
+    let g = Ground.new()
+    let bare = Shared(seen_with(g, []))
+    let at = [30.5, f64(GROUND + 1), 30.5]
+    let spot: List<(usize, [f64; 3])> = [(0, at)]
+    let roof = body([((30, GROUND + 4, 30), state("stone"))])
+    // Nobody has been there yet, and it's worked out from before the roof.
+    p.follow(spot)
+    p.changed(Note { number: 1, at: NOW, log: 1, to: 1, body: roof.copy() }, some(0), NOW)
+    p.hear(Word.Known(0, 0, 0, bare.copy(), 0), NOW)
+    assert(p.open_now(0, at, NOW) == none, "a roof that came meanwhile isn't known of")
+    // From after it, it's as it's seen.
+    p.hear(Word.Known(0, 0, 0, bare.copy(), 1), NOW)
+    assert(p.open_now(0, at, NOW) == some(true))
+    // Everybody leaves while it's worked out again, the roof comes, and then somebody is back before that's through.
+    p.follow([])
+    p.changed(Note { number: 2, at: NOW, log: 1, to: 2, body: roof.copy() }, some(0), NOW)
+    p.follow(spot)
+    p.hear(Word.Known(0, 0, 0, bare.copy(), 1), NOW)
+    assert(p.open_now(0, at, NOW) == none, "what was asked for before that counts")
+    p.hear(Word.Known(0, 0, 0, bare.copy(), 2), NOW)
+    assert(p.open_now(0, at, NOW) == some(true))
+    // And as the game begins anew: what's still on its way is of the run before.
+    p.begin(Start { id: 2, folder: "", run: 2, sent: Map(), knows: true })
+    p.hear(Word.Known(0, 0, 0, bare.copy(), 2), NOW)
+    p.hear(Word.Begun(Begun { id: 2, run: 2, heard: Map(), last: 0, number: 1, size: none }, false, ""), NOW)
+    assert(p.open_now(0, at, NOW) == none)
+}
