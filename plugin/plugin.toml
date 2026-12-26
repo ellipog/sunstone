@@ -1,5 +1,24 @@
 id = "sunstone"
 name = "Sunstone"
 version = "0.1.0"
-api_version = "1.22"
+api_version = "1.28"
 capabilities = ["action_audit", "commands", "events", "messaging", "net_http", "persistence", "web"]
+
+# What Calcite's plugin store shows. The server doesn't read it.
+[directory]
+summary = "A live 3D map of your world in the browser, on the address players join by. It keeps hidden players hidden."
+category = "utility"
+tags = ["map", "web-map", "live-map", "3d"]
+homepage = "https://github.com/ellipog/sunstone"
+source = "https://github.com/ellipog/sunstone"
+issues = "https://github.com/ellipog/sunstone/issues"
+license = "MIT"
+notes = "The first release."
+description_file = "assets/description.md"
+commands = ["/map", "/map signout", "/map show all [dimension]", "/map show area <x> <z> <radius> [dimension]"]
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.2.0"
+players = "no_client_install"

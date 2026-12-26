@@ -10,7 +10,7 @@ This runs beside a world folder, or on a [Calcite](https://github.com/ellipog/ca
 
 ## On a Calcite server
 
-It needs a Calcite whose plugins can have web pages, which is plugin API 1.27. No release has that yet.
+It needs a Calcite whose plugins can have web pages, which is plugin API 1.28: a nightly build from 27 December 2026 or later, or 1.2, which is planned for 9 January 2027.
 
 1. Put `sunstone.calcite` in the server's `plugins` folder.
 2. Start the server.

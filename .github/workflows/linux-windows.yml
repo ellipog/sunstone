@@ -15,9 +15,9 @@ concurrency:
 
 env:
   CXX: clang++
-  CALX_RELEASE: v0.1.0-nightly.202612221955
+  CALX_RELEASE: v0.1.0-nightly.202612242106
   # Calcite with web pages for plugins, which no release has yet.
-  CALCITE: 6749b9296d8f34399d83291f2fd5d5637dbf548e
+  CALCITE: 18be8c05285ef483077738a78510ddbb830de450
 
 defaults:
   run:

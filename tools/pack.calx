@@ -67,12 +67,16 @@ fn main() ! Error {
     try write_text(path.join(package, "plugin.toml"), about)
     try write(path.join(package, "native/{platform}.{library}"), try read(lib))
     try write(path.join(package, "assets/map.zip"), packed)
+    // What the plugin store says of it.
+    let listing = try read("plugin/description.md")
+    try write(path.join(package, "assets/description.md"), listing)
 
     var all = Writer.new()
     all.add("plugin.toml", about.to_bytes())
     all.add("native/{platform}.{library}", try read(lib), level: 9)
     // It's packed already.
     all.add("assets/map.zip", packed, level: 0)
+    all.add("assets/description.md", listing, level: 9)
     let bytes = all.finish()
     let file = path.join(out, "sunstone.calcite")
     try write(file, bytes)
