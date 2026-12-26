@@ -1524,6 +1524,42 @@ fn a_save_after_the_opening_is_not_taken_for_what_was_built_before() {
     p.end()
 }
 
+/// If nothing can be written just as the land is to be opened, none of it is on the map, and the owner is told. It opens once there's
+/// room again, with all that's known by then, and nothing's missing.
+@test
+fn if_nothing_can_be_written_at_the_opening_it_opens_later() {
+    var p = Play.new()
+    remove_dir_all(p.land)!
+    p.start_only()
+    let folder = p.dimension.value.folder.copy()
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word([], eve)
+    _ = p.read_round()
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], eve)
+    p.second += 1
+    p.write([(2, 2)])
+    close_to_writing(folder, true)
+    p.ward.take(Wish.Open, p.now())
+    p.wait(8, [], eve)
+    var (troubles, others) = (0, 0)
+    for w in p.ward.words { match w { Trouble(_) => troubles += 1, Told(_) | Opened => others += 1, _ => {} } }
+    p.ward.words.clear()
+    assert(troubles > 0 and others == 0 and p.chunk(2, 2) == none and p.chunk(9, 9) == none, "{troubles} {others}")
+    close_to_writing(folder, false)
+    p.wait(12, [], eve)
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")) and p.chunk(9, 9) != none and unknown_in(p).is_empty(), "{p.seen(40, 80, 40)} {unknown_in(p).join(", ")}")
+    // From then on it waits as anything does.
+    _ = p.told()
+    p.put(41, 80, 40, "air", "stone")
+    p.word([], eve)
+    p.second += 11
+    p.save([(2, 2)])
+    p.wait(8, [], eve)
+    assert(p.seen(41, 80, 40) == some(0) and p.ward.late.2 == 0 and p.told().0.is_empty())
+    p.end()
+}
+
 /// With half of the world read there's as little on the map with somebody hidden in it as without. And once it's open it's the same to
 /// the byte but for what she has built by then.
 @test
