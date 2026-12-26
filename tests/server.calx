@@ -540,7 +540,11 @@ fn every_read_is_whole_while_chunks_are_saved() {
     var reader = Reader.new(states)
     var held: Shared<Chunk>? = none
     var kinds = Set<u16>()
-    for _ in 0..600 {
+    let begun = unsafe { Instant.now() }
+    var reads = 0
+    // As often as it takes to see both, on a machine that writes slowly.
+    while reads < 600 or (kinds.len() < 2 and unsafe { Instant.now() }.secs_since(begun) < 30.0) {
+        reads += 1
         let got = reader.chunks("{world}/region", [(1, 1)], [held.copy()])
         assert(not got.torn, "a read found nothing whole")
         let c = got.chunks[0].copy()

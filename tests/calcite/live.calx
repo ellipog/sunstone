@@ -1109,9 +1109,14 @@ fn mobs(a: List<String>) ! Error {
     c.is("the heap is on the map", waits_for(|| if let ok(seen) = layers_at(g, (bx + 10) >> 6, (bz - 10) >> 6, none, 153, 153) { seen.contains("153:") } else { false }, 20000))
     wait(1500)
     var v = try Pasture.on(g, x + 80.0, z)
-    _ = try v.lists(x, z)
-    wait(700)
-    let first = try v.lists(x, z)
+    // The animals under the floor of stone have its shadow once that's on the map, tile by tile.
+    var first = try v.lists(x, z)
+    for _ in 0..20 {
+        wait(3000)
+        let now = try v.lists(x, z)
+        if now == first { break }
+        first = now
+    }
     let first_there = try v.list(x + 4.0, z)
     c.is("a cow near someone who's shown is live", v.until(x + 4.0, z, 6000))
     wait(600)

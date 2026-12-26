@@ -671,7 +671,7 @@ fn look_after(ctx: GlobalCtx, s: mut State, now: i64) ! AbiError {
     // An editor may be in the middle of writing it, so it has to be the same twice, a second apart. A cut-off file can be a good one
     // that lacks the line with which the owner had turned something off.
     let text = settings()
-    if text != s.settings and text == s.seen {
+    if text != s.settings and (text == s.seen or s.settings.is_empty()) {
         s.settings = text.copy()
         s.greeted = false
     }
