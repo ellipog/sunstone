@@ -10,7 +10,7 @@ import std.bytes.{i32_le, i64_le, put_i32_le, put_i64_le, put_u32_le, u32_le}
 import std.env.{os, variable}
 import std.fs.{copy, exists, list, make_dir_all, metadata, open, read_part, remove_dir_all, remove_file, set_mode, temp_dir, write}
 import std.nbt.{Tag}
-import std.nbt.region.{RegionFile}
+import std.nbt.region.{Compression, RegionFile}
 import std.crypto.{random_bytes}
 import std.process.{Command}
 import std.time.{Timestamp}
@@ -124,6 +124,8 @@ impl Play {
         for (x, z) in chunks {
             let name = "{self.dir}/world/region/r.{x >> 5}.{z >> 5}.mca"
             var r = RegionFile.open(name)!
+            // As with `region-file-compression=lz4` in server.properties.
+            if variable("LZ4") != none { r.compression = Compression.Lz4 }
             let plain = self.ground.chunk(x, z)
             var t = plain.copy()
             if let Tag.Compound(top) = plain {

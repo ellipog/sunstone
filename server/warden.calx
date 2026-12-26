@@ -30,7 +30,7 @@ import std.panic.{isolate_owned}
 import std.path
 import std.thread.{Task}
 import std.time.{Instant, Timestamp}
-import std.zlib.{Format, compress, decompress}
+import std.zlib.{Format, compress}
 import server.chunk.{Chunk, Section, bits_for, is_finished, longs_for}
 import server.dimensions.{Dimension, regions_in}
 import server.land.{FINISHED, HEADER, KNOWN, Mark, Packed, Sheet, add_copies, begin, cut, drop_copies, folder_in, game_of, make_folder, make_private, read_new, read_sheet, slot_of, still_there, sum_of, take_back, write_new, write_sheet}
@@ -38,7 +38,7 @@ import server.places.{CHANGE, laid_over, read_body}
 import server.relight.{Lit, Shade, relit}
 import server.states.{States, UNKNOWN}
 import server.watch.{News}
-import server.world.{Reader, entry, is_place}
+import server.world.{Reader, entry, is_place, unpack}
 
 /// How near a chunk a shown player has to be, sideways and to its edge, in blocks. It's the distance for live mobs, so that land and
 /// animals change together.
@@ -88,8 +88,6 @@ const LATE: str = "late"
 /// The most changes in one body for the past, and how many bytes of them are worked out before they're handed on.
 const MOST_IN_ONE: usize = 65536
 const MOST_AT_ONCE: usize = 8 << 20
-/// The most a chunk may unpack to.
-const MOST: usize = 33554432
 
 pub enum Wish {
     /// Where players were at some time, by the names of their dimensions: those whom every visitor is shown, and all there are. All
@@ -1526,13 +1524,13 @@ fn packed_at(game: String, x: i32, z: i32, version: (u32, u32)) -> (List<u8>, St
 
 // A packed chunk's NBT.
 fn unpacked(b: List<u8>, own_file: String) -> List<u8>? {
-    let format = match b[4] & 127 {
-        1 => Format.Gzip,
-        2 => Format.Zlib,
-        3 => return some(b[5..].copy()),
-        _ => return none,
+    var flat: List<u8> = []
+    if own_file.is_empty() {
+        if let err(_) = unpack(b[4] & 127, b, 5, b.len(), mut flat) { return none }
+        return some(flat)
     }
-    let ok(flat) = decompress(if own_file.is_empty() { b[5..].copy() } else { if let ok(all) = read(own_file) { all } else { return none } }, format, MOST) else return none
+    let ok(all) = read(own_file) else return none
+    if let err(_) = unpack(b[4] & 127, all, 0, all.len(), mut flat) { return none }
     return some(flat)
 }
 

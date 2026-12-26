@@ -332,6 +332,8 @@ fn main() ! Error {
         "secret-without" => try secret_without(a),
         "secret-backup" => try secret_backup(a),
         "empty" => try empty(a),
+        "abroad" => try abroad(a),
+        "broken" => try broken(a),
         "settings-slip" => try settings_slip(a),
         "settings-later" => try settings_later(a),
         other => fail "there's no part called {other}",
@@ -2447,11 +2449,11 @@ fn secret_busy(a: List<String>) ! Error {
     var c = Check { good: 0, bad: 0 }
     let g = try with_eve(a, mut c)
     // Some thousand armor stands in a shut box, far from both.
-    try g.console("gamerule max_entity_cramming 0")
-    try g.console("execute at Ann run forceload add ~100 ~100")
-    wait(1000)
-    for k in 0..250 { try g.console("execute at Ann run summon minecraft:armor_stand ~{100 + k % 10} 300 ~{100 + k / 10 % 10} \{NoGravity:1b,Invulnerable:1b\}") }
-    for _ in 0..4 { try g.console("execute as @e[type=minecraft:armor_stand] at @s run summon minecraft:armor_stand ~ ~ ~ \{NoGravity:1b,Invulnerable:1b\}") }
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (bx, bz) = (i32.saturate(f64.parse(where[0])!.floor()) + 110, i32.saturate(f64.parse(where[2])!.floor()) + 110)
+    try g.console("forceload add {bx - 14} {bz - 14} {bx + 14} {bz + 14}")
+    wait(3000)
+    _ = try load(g, bx, bz, 30.0, 43.0)
     var spots: List<(i32, i32)> = []
     for k in 0i32..12 { spots.push((THERE - 180 + k % 4 * 120, THERE - 180 + k / 4 * 160)) }
     // So whoever asks for a tile here is the first to do so, and it's read at that moment.
@@ -3707,4 +3709,103 @@ fn listens(g: Game) -> EventSource ! Error {
         wait(500)
     }
     return try g.listen()
+}
+
+// What anybody can ask for of places nobody shown has been to: the list of dimensions and regions, and the first few of each.
+fn abroad_of(g: Game) -> List<String> ! Error {
+    var out: List<String> = []
+    var asks: List<String> = ["world.json"]
+    for d in 0i32..4 { for (x, z) in [(1, 0), (0, 0), (312, 312), (14, 0), (20, 0)] { for what in ["tile/{d}/0/{x}/{z}", "entities/{d}/{x}/{z}", "overview/{d}/{x >> 3}/{z >> 3}", "tile/{d}/3/{x >> 3}/{z >> 3}"] { asks.push(what.copy()) } } }
+    for one in asks {
+        var r = try ask("GET", "{g.url()}/{one}", [])
+        for _ in 0..50 {
+            if r.status != 503 and r.status != 429 { break }
+            wait(100)
+            r = try ask("GET", "{g.url()}/{one}", [])
+        }
+        if one == "world.json" {
+            var body = text(r)
+            if r.body.len() > 2 and r.body[0] == 0x1F { if let ok(b) = decompress(r.body, Format.Gzip, 1 << 24) { body = String.from_utf8(b) ?? String() } }
+            out.push("world.json: {body.split(",\"assets\":")[0]}")
+        } else { out.push("{one}: {r.status} {r.header("ETag") ?? ""} {r.body.len()}") }
+    }
+    return out
+}
+
+// Somebody hidden is the first ever to go to the End and the Nether, and to land that nobody has made yet, near the edge of what's
+// on the map and far from it.
+fn abroad(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try with_eve(a, mut c)
+    _ = try abroad_of(g)
+    wait(3000)
+    let first = try abroad_of(g)
+    println("        {first[0]}")
+    for (what, where) in [("the End", "in minecraft:the_end run tp Eve 100 80 0"), ("the Nether", "in minecraft:the_nether run tp Eve 8 140 8"), ("land far away", "in minecraft:overworld run tp Eve 20000 200 20000"), ("land beside what's on the map", "in minecraft:overworld run tp Eve 900 200 0")] {
+        try g.console("execute {where}")
+        wait(4000)
+        try g.console("execute at Eve run fill ~-6 ~3 ~-6 ~6 ~5 ~6 minecraft:gold_block")
+        wait(2000)
+        try g.console("save-all flush")
+        // The map looks for new dimensions every fifteen seconds or so.
+        wait(24000)
+        let now = try abroad_of(g)
+        c.is("Eve is the first in {what}: nothing says so", now == first, differences(first, now))
+    }
+    try g.console("execute in minecraft:the_end run tp Ann 100 80 0")
+    c.is("once Ann is in the End it's on the map", waits_for(|| if let ok(now) = abroad_of(g) { now[0].contains("the_end") } else { false }, 60000))
+    g.end(c)
+}
+
+// What somebody on the internet may send that no page ever would. The map stays up, gives nothing it shouldn't, and writes nothing down.
+fn broken(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, _, _) = try with_ann(a, mut c)
+    let (pid, _) = g.run_json()
+    let log = path.join(g.folder, "plugins/sunstone/log.txt")
+    let before = log_of(log).len()
+    let (least, most) = ("-9223372036854775808", "9223372036854775807")
+    var deep = String()
+    for _ in 0..20000 { deep.push_str("[") }
+    let u = g.url()
+    // The method, the address, the body, and headers.
+    var all: List<(String, String, String, List<String>)> = []
+    for p in ["tile/0/0/{least}/0", "tile/0/0/{most}/{most}", "tile/{least}/0/0/0", "tile/0/{most}/0/0", "tile/0/99999999999999999999/0/0", "tile//0/0", "tile/0/0/1.5/0", "overview/0/{least}/0", "entities/{most}/0/0", "tile/0/0/0/0?at={least}", "tile/0/0/0/0?at=x", "at/1e308/1e308/1e308/1e308/0/0/0", "at/nan/inf/-inf/0/0/0/0", "at/{most}/0/{least}/0/0/0/0/x", "at/0/0/0/0/0/0/0/%3Cscript%3Ealert(1)%3C%2Fscript%3E", "preview/x.jpg", "preview/0/0/0/0/0/0/0.jpg", "skin/..%2f..%2flink.key.png", "skin/{"0"[..].repeat(64)}.png", "..%2f..%2flink.key", "../link.key", "../../sunstone.toml", "%2e%2e/%2e%2e/server.properties", "....//link.key", "./index.html", ".hidden", "data/blocks.json", "sunstone", "version", "world.json/", "{"x"[..].repeat(7000)}", "%00", "%ff%fe", "link/hello", "link/players", "events/x"] { all.push((String("GET"), p.copy(), String(), [])) }
+    for b in [deep.copy(), "[[0,0,{least},{least}]]", "[[0,0,{most},{most}]]", "[[0,0,1e400,0]]", "[[0,0,0,0,{most}]]", "[[{least},{least},0,0]]", "[\{\}]", "null", "\"", "[[0,4,{least},0,\"x\"]]", "\u{0}\u{0}"] {
+        all.push((String("POST"), String("tiles"), b.copy(), []))
+        all.push((String("POST"), String("tiles?at=1"), b.copy(), []))
+        all.push((String("POST"), String("look"), b.copy(), []))
+        all.push((String("POST"), String("signin"), b.copy(), [String("Content-Type: application/json"), "Origin: {u}"]))
+    }
+    for h in [String("Authorization: Bearer "), "Authorization: Bearer {"0"[..].repeat(64)}", "X-Forwarded-For: 127.0.0.1", "X-Forwarded-For:", "Forwarded: for=127.0.0.1"] {
+        for p in ["link/hello", "link/players", "link/signin", "link/show", "link/arrival", "link/changes?from=0&to=1&run=1&log=1", "link/near"] { all.push((String("POST"), String(p), String("\{\"dimension\":\"minecraft:overworld\",\"players\":[]\}"), [h.copy()])) }
+    }
+    all.push((String("POST"), String("signin"), String("\{\"key\":\"x\"\}"), [String("Content-Type: application/json"), String("Origin: http://evil.example")]))
+    all.push((String("GET"), String("world.json"), String(), ["If-None-Match: {"\"1\","[..].repeat(1500)}"]))
+    all.push((String("GET"), String("world.json"), String(), ["Cookie: {"a=b; "[..].repeat(1000)}visit=x"]))
+    all.push((String("DELETE"), String("tile/0/0/0/0"), String(), []))
+    var (wrong, open): (List<String>, List<String>) = ([], [])
+    let its_key = log_of(path.join(g.folder, "plugins/sunstone/link.key")).trim()
+    let body_file = path.join(g.folder, "sent.txt")
+    for (method, p, body, headers) in all {
+        try write_text(body_file, body)
+        var how: List<String> = ["-s", "--path-as-is", "--max-time", "8", "-X", method.copy(), "-w", "\n%\{http_code\}"]
+        for h in headers { how.extend([String("-H"), h.copy()]) }
+        if method == "POST" { how.extend([String("--data-binary"), "@{body_file}"]) }
+        how.push("{u}/{p}")
+        let o = try Command.new("curl").args(how).output()
+        let answer = String.from_utf8(o.stdout.copy()) ?? String("bytes\n200")
+        let code = answer.lines()[answer.lines().len() - 1].copy()
+        let short = "{method} {p[..p.len().min(60)]} {body[..body.len().min(30)]} {headers.map(|h| h[..h.len().min(40)].copy()).join(" ")}: {code}"
+        // 503 is what a map that's busy says, and 000 is a connection that was closed without an answer.
+        if code.starts_with("5") and code != "503" { wrong.push(short.copy()) }
+        if answer.contains(its_key) or answer.contains("show-players") or answer.contains("server-port") or answer.contains("<script>alert") or (p.starts_with("link/") and code == "200") { open.push(short) }
+    }
+    println("        {all.len()} of them")
+    c.is("none of it is a mistake in the server", wrong.is_empty(), wrong.join("\n              "))
+    c.is("none of it gives anything it shouldn't", open.is_empty(), open.join("\n              "))
+    c.is("the map is still the same one, and up", g.run_json().0 == pid and g.up(5000))
+    let more = log_of(log)[before..].copy()
+    c.is("nothing of it is written down", more.trim().is_empty(), more[..more.len().min(1500)].copy())
+    g.end(c)
 }

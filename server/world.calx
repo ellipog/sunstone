@@ -432,7 +432,8 @@ impl Both {
     }
 }
 
-fn unpack(how: u8, bytes: List<u8>, from: usize, to: usize, out: mut List<u8>) ! String {
+/// Unpacks a chunk as `region-file-compression` had the game pack it. `how` is the byte before it in the region file.
+pub fn unpack(how: u8, bytes: List<u8>, from: usize, to: usize, out: mut List<u8>) ! String {
     match how {
         1 | 2 => {
             match decompress_into(bytes, from, to, if how == 1 { Format.Gzip } else { Format.Zlib }, MOST, mut out) {
