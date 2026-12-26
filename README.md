@@ -2,7 +2,7 @@
 
 # Sunstone
 
-A 3D map of a Minecraft world in the browser, read straight from the world's own files. It makes no second copy of the world, and never writes to it.
+A 3D map of a Minecraft world in the browser, read straight from the world's own files. It never writes to them. On a Calcite server it keeps a copy of land only where something has changed that visitors aren't to see yet.
 
 ![A village on the water in evening light, in the browser](art/store/2-evening.jpg)
 
@@ -10,7 +10,7 @@ This runs beside a world folder, or on a [Calcite](https://github.com/ellipog/ca
 
 ## On a Calcite server
 
-It needs a Calcite whose plugins can have web pages, which is plugin API 1.22. No release has that yet.
+It needs a Calcite whose plugins can have web pages, which is plugin API 1.27. No release has that yet.
 
 1. Put `sunstone.calcite` in the server's `plugins` folder.
 2. Start the server.
@@ -49,11 +49,15 @@ grant = ["action_audit"]
 
 **Going back in time:** the plugin writes down every block that changes, from the first time it runs, in `plugins/sunstone/history`. That's as private as the world itself. Some 50 KB a day is usual with ten players on, and `history = false` turns it off. Visitors can't see any of it yet. Looking back still gives too much away: where a hidden way in is if a lantern, a chest or a sign hangs on it, where people dig a lot, and to about 64 blocks where others are looking. `show-history = true` turns it on all the same, for trying it out where nobody has anything to hide. What's been written down by then is there from the start.
 
+**On Windows** Calcite can't restart without sending the players away, and it doesn't start by itself again after a restart or a crash. So the map is gone too until your own script has started the server again. On Linux and macOS it stays up through both.
+
 **To build `sunstone.calcite`** you need Calx, Bun and a checkout of Calcite. It's for the kind of machine it's built on:
 
 ```sh
 calx run --release tools/pack.calx -- ../calcite/plugins/sdk
 ```
+
+One file for Linux, Windows and macOS is made of a build from each by `tools/join.calx`, as `.github/workflows/plugin.yml` does.
 
 ## On a world folder
 
