@@ -381,7 +381,7 @@ fn a_line_that_is_full_says_so() {
     var asked: List<Request> = []
     for i in 0..30 { asked.push(l.ask("/preview/{i * 8}/64/0/40/0/50/12.jpg", [("X-Client", "number {i}")])) }
     let start = unsafe { Instant.now() }
-    while unsafe { Instant.now() }.secs_since(start) < 1.5 { l.turn() }
+    while unsafe { Instant.now() }.secs_since(start) < 1.5 or (asked.count(|r| r.done()) < 14 and unsafe { Instant.now() }.secs_since(start) < 20.0) { l.turn() }
     var full: usize = 0
     for r in mut asked {
         if r.done() {

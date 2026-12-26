@@ -12,6 +12,7 @@ import std.fs.{copy, exists, list, make_dir_all, metadata, open, read_part, remo
 import std.nbt.{Tag}
 import std.nbt.region.{RegionFile}
 import std.crypto.{random_bytes}
+import std.process.{Command}
 import std.time.{Timestamp}
 import server.chunk.{Chunk}
 import server.dimensions.{Dimension, regions_in}
@@ -841,13 +842,24 @@ fn what_is_put_back_after_somebody_left_waits_for_all_that_changed() {
     p.end()
 }
 
+// Whether nothing new can be made in a folder. Windows goes by lists of who may do what, and there it's kept from everybody.
+fn close_to_writing(folder: String, closed: bool) {
+    if os() != "windows" {
+        set_mode(folder, if closed { 0o500 } else { 0o700 })!
+        return
+    }
+    let how: List<String> = if closed { ["/deny", "*S-1-1-0:(WD,AD,DC)"] } else { ["/remove:d", "*S-1-1-0"] }
+    let o = Command.new("icacls").arg(folder.replace("/", "\\")).args(how).output()!
+    assert(o.status.success(), String.from_utf8(o.stdout.copy()) ?? String())
+}
+
 @test
 fn once_a_copy_could_not_be_kept_nothing_is_taken_as_it_is() {
     var p = Play.new()
     let folder = p.dimension.value.folder.copy()
-    set_mode(folder, 0o500)!
+    close_to_writing(folder, true)
     p.word([], [(40.0, 40.0)])
-    set_mode(folder, 0o700)!
+    close_to_writing(folder, false)
     p.ward.words.clear()
     p.put(40, 80, 40, "air", "bricks")
     p.second += 1
@@ -1429,13 +1441,13 @@ fn if_nothing_can_be_written_the_map_stays_as_it_is() {
     p.put(40, 80, 40, "air", "bricks")
     p.word([(40.0, 40.0)], [])
     p.second += 1
-    set_mode(folder, 0o500)!
+    close_to_writing(folder, true)
     p.save([(2, 2)])
     for _ in 0..6 {
         p.second += 1
         p.word([(40.0, 40.0)], [])
     }
-    set_mode(folder, 0o700)!
+    close_to_writing(folder, false)
     var (troubles, others) = (0, 0)
     for w in p.ward.words { match w { Trouble(_) => troubles += 1, Told(_) => others += 1, _ => {} } }
     p.ward.words.clear()

@@ -5,7 +5,7 @@
 module tests.history.stills
 
 import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
-import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import std.fs.{copy, exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
 import std.http.server.{Server}
 import std.random.{Random}
 import std.thread.{sleep}
@@ -171,6 +171,12 @@ fn without_a_word_every_minute_counts() {
     remove_dir_all(dir)!
 }
 
+// A record as it lies there, without its lock, which nobody else may read on Windows.
+fn copy_record(from: String, to: String) {
+    make_dir_all(to)!
+    for n in list(from)! { if n != "lock" { copy("{from}/{n}", "{to}/{n}")! } }
+}
+
 @test
 fn what_is_not_known_counts_as_standing_still() {
     let dir = temp_dir()!
@@ -182,12 +188,12 @@ fn what_is_not_known_counts_as_standing_still() {
     // Seen for an hour, which is written down after half of that, and then the program's killed.
     r.keep(T + 30 * MINUTE)
     r.flush()
-    copy_dir_all("{dir}/a", "{dir}/crash")!
+    copy_record("{dir}/a", "{dir}/crash")
     r.keep(T + 60 * MINUTE)
     r.close()
     for (name, seen, is_lost) in [("a", 60i64, false), ("crash", 30, false), ("crash", 0, true)] {
         let folder = "{dir}/{name}{is_lost}"
-        copy_dir_all("{dir}/{name}", folder)!
+        copy_record("{dir}/{name}", folder)
         if is_lost { remove_file("{folder}/stills")! }
         r = open(folder, states, T + 100 * MINUTE)
         // After a start all of them stand still until there's word. Without the file nobody even knows that there ever was any.
@@ -338,7 +344,7 @@ fn the_file_never_knows_of_a_change_that_the_journals_do_not() {
     _ = r.take(change(T + 5000 * MINUTE, 20, 70, 20, 1, 0), 0)
     // It's written, and in the same moment the program's killed.
     r.keep(T + 5000 * MINUTE)
-    copy_dir_all("{dir}/a", "{dir}/crash")!
+    copy_record("{dir}/a", "{dir}/crash")
     r.close()
     r = by_visits("{dir}/crash", states, T + 5001 * MINUTE)
     _ = r.take(open_only(T + 5001 * MINUTE, [(1, 1)]), 0)
