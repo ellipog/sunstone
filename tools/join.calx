@@ -1,0 +1,77 @@
+// Joins builds of the plugin for different systems into one `sunstone.calcite` that runs on all of them:
+//
+//     calx run --release tools/join.calx -- OUT_FOLDER ONE.calcite TWO.calcite...
+//
+// Each is what tools/pack.calx makes on a machine of its own, from the same source. Everything in them but the programs has
+// to be the same, to the byte. OUT_FOLDER/package has it laid out in folders, for `calcite --pack-plugin`, and
+// OUT_FOLDER/sunstone.calcite is the same packed here. The plugin store only takes what Calcite packed.
+import std.env.{args}
+import std.fs.{exists, make_dir_all, read, write}
+import std.path
+import std.zip.{Writer, Zip}
+
+/// Where the map's server, its page and its table of blocks are, in one file of their own.
+const MAP: str = "assets/map.zip"
+
+fn main() ! Error {
+    let a = args()
+    if a.len() < 3 { fail "give a new folder and two builds or more, as in: calx run --release tools/join.calx -- joined linux.calcite windows.calcite" }
+    if exists(a[0]) { fail "{a[0]} is there already; name a new folder" }
+    // What's the same in all of them, and what each has of its own.
+    var outer = Map<String, List<u8>>()
+    var inner = Map<String, List<u8>>()
+    var systems: List<String> = []
+    for (n, file) in a[1..].enumerate() {
+        let zip = try Zip.open(try read(file))
+        var mine = String()
+        for (i, e) in zip.entries().enumerate() {
+            if e.is_dir() or e.name == MAP { continue }
+            if e.name.starts_with("native/") { mine = e.name["native/".len()..].split(".")[0].copy() }
+            try add(mut outer, e.name, try zip.read(i), e.name.starts_with("native/"), n == 0, file)
+        }
+        if mine.is_empty() { fail "{file} has no library for any system" }
+        let map = try Zip.open(try zip.read_named(MAP))
+        var has_program = false
+        for (i, e) in map.entries().enumerate() {
+            if e.is_dir() { continue }
+            if e.name.starts_with("bin/{mine}/") { has_program = true }
+            try add(mut inner, e.name, try map.read(i), e.name.starts_with("bin/"), n == 0, file)
+        }
+        if not has_program { fail "{file} has a library for {mine} and no map's server for it" }
+        systems.push(mine)
+    }
+
+    // In an order that doesn't depend on the order they were named in.
+    var packed = Writer.new()
+    for (name, bytes) in sorted(inner) { packed.add(name, bytes, level: 9, mode: if name.starts_with("bin/") { 0o755 } else { 0o644 }) }
+    outer.insert(String(MAP), packed.finish())
+    var all = Writer.new()
+    for (name, bytes) in sorted(outer) {
+        let to = path.join(a[0], "package/{name}")
+        try make_dir_all(path.parent_dir(to) ?? String("."))
+        try write(to, bytes)
+        all.add(name, bytes, level: if name == MAP { 0 } else { 9 })
+    }
+    let bytes = all.finish()
+    try write(path.join(a[0], "sunstone.calcite"), bytes)
+    systems.sort()
+    println("{a[0]}/sunstone.calcite is {bytes.len() / 1024} KB, for {systems.join(", ")}.")
+}
+
+// Takes in a file. What's of one system alone may be in one of them only, and all the rest has to be in each and the same.
+fn add(all: mut Map<String, List<u8>>, name: String, bytes: List<u8>, is_own: bool, is_first: bool, file: String) ! Error {
+    if all.contains(name) {
+        if is_own { fail "{file} has {name}, and so has one before it" }
+        if all[name] != bytes { fail "{name} isn't the same in {file} as in the first one" }
+        return
+    }
+    if not is_own and not is_first { fail "{file} has {name}, and the first one hasn't" }
+    all.insert(name.copy(), bytes.copy())
+}
+
+fn sorted(all: Map<String, List<u8>>) -> List<(String, List<u8>)> {
+    var names: List<String> = []
+    for (name, _) in all { names.push(name.copy()) }
+    names.sort()
+    return names.map(|n| (n.copy(), all[n].copy()))
+}
