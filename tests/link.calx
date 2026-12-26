@@ -619,9 +619,11 @@ fn what_comes_and_goes_is_hidden_for_as_long_as_the_owner_says() {
 @test
 fn only_who_is_shown_changes_without_a_new_start() {
     let usual = Settings.new()
-    let (lax, _) = Settings.read("hide-sneaking = false\nhide-invisible = false\nhide-spectators = false\nshow-players = false")
+    let (lax, _) = Settings.read("hide-sneaking = false\nhide-invisible = false\nhide-spectators = false\nshow-players = false\nhide-secret-building = false")
     let (small, _) = Settings.read("memory = 64")
     assert(not usual.needs_start(lax) and usual.needs_start(small) and lax != usual)
+    // What hidden players build is held back unless the owner says otherwise in words that can be read.
+    assert(usual.hide_secret_building and not lax.hide_secret_building and Settings.read("hide-secret-building = \"no\"").0.hide_secret_building)
 }
 
 // What the main thread knows of tile 0 0, worked out with all changes up to `upto`.

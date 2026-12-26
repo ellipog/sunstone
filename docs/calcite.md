@@ -50,14 +50,16 @@ The plugin sends `POST` requests to the map's server at paths under `/link/`, wi
 
 | Path | Body | When |
 | --- | --- | --- |
-| `/link/hello` | `{"version", "server", "started", "changes", "settings"}` | At the start, and when settings change |
-| `/link/players` | `{"players": [PLAYER…]}` | Four times a second while anyone's on or was a moment ago, and every 20 seconds otherwise. Not before all the changes that were waiting have been passed on |
+| `/link/hello` | `{"version", "server", "started", "changes", "whole", "gaps", "settings"}`. `gaps` has between which of its ticks the game ran without the plugin, and `whole` the dimensions of which all is known that has changed since its first tick: see "Land that waits" | At the start, and when settings change |
+| `/link/players` | `{"players": [PLAYER…]}`, and `hands` if the last answer asked for it: see "Land that waits" | Four times a second while anyone's on or was a moment ago, and every 20 seconds otherwise. Not before all the changes that were waiting have been passed on |
 | `/link/near` | What's round some of the players, in bytes. See "Mobs that move" | Four times a second, for those whom the last answer to `/link/players` named, and never otherwise |
 | `/link/changes` | Blocks that changed, in bytes. See "History" | As they come, a few times a second at most |
 | `/link/signin` | `{"token", "uuid", "name", "may": ["hidden", "caves"]}` | When someone uses `/map` |
 | `/link/signout` | `{"uuid"}` | On `/map signout`, and when a player loses a permission |
+| `/link/show` | `{"dimension", "area"}`: see "Land that waits" | On `/map show` |
+| `/link/arrival` | `{"dimension", "at": [X, Z]}`: somebody is about to be there. See "Land that waits" | As a player joins, is teleported or comes back to life |
 
-An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lines for the console. That of `/link/signin` has `uuid`, `token` and `may`, and that of `/link/signout` has `uuid`. That of `/link/players` has `near` and `wants` too: see "Mobs that move".
+An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lines for the console. That of `/link/signin` has `uuid`, `token` and `may`, and that of `/link/signout` has `uuid`. That of `/link/players` has `near` and `wants` too: see "Mobs that move". With `hide-secret-building = false` it has `"hands": true` as well.
 
 - `/link/players` has `"at"`, the time in milliseconds. A list that's older than the last one is dropped.
 - **Nobody is shown after 10 seconds without a list**, since nobody knows any more who's hiding.
@@ -66,6 +68,7 @@ An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lin
 - **Whoever hides is gone at once.** Sneaking, being invisible and where they are come from one look, and game mode, vanishing and what other plugins say from after it. A look that's older than 1.5 seconds doesn't count, so nobody is shown at an old place as the game catches up.
 - **The plugin looks at players as a tick begins**, before the mobs have their turn. The game calls no plugin in the second half of a tick, and none at all while it's behind. So on a server that can't keep up for more than 10 seconds, nobody is shown until it can.
 - When changes were lost, nobody is shown in that dimension for 10 minutes: a new roof may have been among them.
+- `"others"` has where those are who aren't in the list yet, or not just now, as somebody who has only just joined: `[["minecraft:overworld", X, Z]…]`, without a name. It's only for the land round them: see "Land that waits".
 
 **What isn't saved yet.** The game passes each change on once, so the map's server keeps those that the game may not have saved, in `plugins/sunstone/unsaved`. One that starts while the game runs on, after a crash or for a new setting, reads them first, and until then it shows nobody.
 
@@ -75,7 +78,7 @@ An answer may be `{"viewers": 3, "say": ["…"]}`: how many are looking, and lin
 - **It stays small.** When the newest file has 4 MB, or is 10 minutes old, everything that still isn't saved is written to a new one, and the older ones go.
 - **Another `started` is another run.** By the time the plugin says it, the world on the disk is the one that the game goes on from, after a stop, a hot restart and a crash alike. So what the last run hadn't saved is forgotten. Changes with another `run` than the last `hello` get 409 with `{"again": true}`, and the plugin says hello again.
 - **The version is looked at again on each hello.** The game can be updated while the map runs on, and then the same numbers are other blocks. Until both are of one version, a block that changes counts as one that nobody sees past, and its players are left out.
-- **The record of the past gets none of this.** It's given what the plugin sends to this server, each change once. A body that the last server hadn't answered comes again, and is given to the record with a word that it may be there already. The record leaves out what it has.
+- **The record of the past gets none of this.** It's given what changes on the map, once it does: see "Land that waits".
 - It's as private as the world, so only this user may read it. It goes when the game has stopped.
 
 A `PLAYER` is what `/events` sends for one, but with the name of its dimension and no `id`, and with `uuid` and `hidden` added: a list of why they shouldn't show, from `sneaking`, `invisible`, `spectator`, `vanished` and `asked`.
@@ -205,6 +208,63 @@ What it costs: far from everybody who's shown, animals stand where they were whe
 
 Beside a plain world folder nobody is hidden, and the lists are the game's own, with ids that count from 1.
 
+## Land that waits
+
+A chunk that changes says that somebody is there: that they build, or only that they're near, as plants grow and water runs where chunks are loaded. So on a Calcite server the map doesn't show what the game has saved, but what has become public of it. `server/warden.calx` keeps to the rule, and `server/land.calx` has the one place that says which version of a chunk may be read.
+
+**The rule.** A chunk is renewed only while **a player whom every visitor is shown is within 32 blocks of it**, sideways and to its edge. It's the distance for live mobs, so land and animals change together. Everything else waits, whoever or whatever changed it: a hidden player, water, a command, or a shown player who changes something far away. Nothing tells of a change that waits: no tile, list, overview, picture, tag, size or event, and not the past.
+
+- **Who counts as shown** is what "Who's shown" says. Somebody who sneaks, or is in a cave or a closed room, doesn't. With `show-players = false` it's whoever would be shown if players were.
+- **What a shown player did last still comes.** The game saves a chunk up to ten seconds after it has changed. So the first save within a minute after they've gone is taken, without whatever has changed since they went.
+- **What comes, comes whole:** all that has changed in the chunk since it was last renewed, whoever did it, one to three seconds after the game has saved it.
+- **At the very first start** everything that's saved is public as it is. So it is with dimensions that have a roof when `show-nether` is turned on. Another world, by its seed, begins anew, and what was kept of the last is put aside.
+- **New land is on the map once somebody shown has been near it,** and so is a new dimension.
+- **What changed while the game ran without the plugin shows as it is now**, new land too, except in chunks that were waiting already. Nobody was there to see who did it. That only counts if it's sure:
+  - As the game stops, the plugin writes down the game's tick and the time in `plugins/sunstone/runs.json`, and as it's there again in a new process, those too. Only what was saved between the two counts, by both of them, from five seconds after the stop on. Each chunk in the game's files has the tick and the time at which it was saved. The tick only ever goes up by one, or stands still, as with `/tick freeze`. `/time set` doesn't touch it, and `/tick sprint` only makes it go faster.
+  - After a crash or a kill there's no word of a stop, and a hot restart isn't one. A crash of the map's server or a late call has nothing to do with it either. Then a chunk that has changed stays as it was, from its copy or from what has changed. If neither has it, it's missing until somebody shown goes there.
+  - So after a crash of the game, what's built without the plugin waits as well. It also waits if the plugin was taken out while the game ran.
+  - **After a backup is put back** the tick is lower than it was, so none of the land counts as changed without the plugin. The backup may have what somebody hidden had built by then, and nothing says where. So wherever the land isn't as the map last had it, it stays as it was on the map, or is missing, until somebody shown goes there or the owner uses `/map show`.
+
+**Where it's kept.** `plugins/sunstone/land` has a folder for each dimension. `r.X.Z.pub` has some 24 KB for each region: for each chunk where the public version is in the game's own file, when it was saved, its sum, and when it became public. For the sums, and to know which chunks are finished land, the map reads the whole world through once, beside everything else: for a fiftieth of a second in every tenth, which is a region or a part of one. Nothing else is needed as long as the game's file has that version. The map reads a chunk there only if the file still says so before it's read and after, so nothing new gets through by mistake.
+
+- **Copies.** The game may save a chunk within a tick or two of its first change. So all chunks within 12 of any player, hidden or not, are copied to `r.X.Z.mca` beside it before that. Where somebody joins or is taken somewhere else, the plugin says so at once, in `/link/arrival`: the game writes the land there anew within half a second. Where something changes or is saved with nobody near, as in chunks that are always loaded, round an ender pearl, or in what a command or another plugin pastes, that chunk and all within 6 of it are copied at once. Copies that say the same as the game's file go once nobody is near, within two or three minutes. Nobody can tell: tags go by what's in an answer, and the time that's given for a chunk is that at which it became public.
+- **If a copy comes too late,** the old version is fetched from where it was in the game's file, which often has it for some seconds more. It's known by its sum, as a later version may lie there too. If the game suddenly says nothing though somebody is on, as in a hot restart, the map looks for such chunks twenty times a second. If it's gone from there, it's made from the new one by putting back all blocks that have changed, and the light with them. The game's list of changes has nothing of biomes, so one that a command changes in just that moment may show. If not all that changed is known, that chunk is missing on the map until somebody shown goes there. It's never the new one. `late` in the folder counts how often each of the three happened. Chunks the game hasn't finished making aren't on the map anyway, so they don't count as missing.
+- **When all that changed is known:** the game's list of changes begins anew with each run, also after a hot restart, and what changed in the last quarter of a second before that is never told. It also holds only so many. The plugin asks for it as the first tick starts, before anything happens in it, and says in `hello` for which dimensions that was so, as `whole`. After a hot restart the new process plays on for three seconds before a plugin may say anything, and what changed meanwhile is read once they're over. So a chunk is only made from the list if the map has seen that the game's file still had the public version after this run began, and if the list hasn't run over since. The map looks at all chunks for that as the very first thing it does, and again and again while the game says nothing, as at a hot restart. Land that's made new isn't in the list either. So a chunk is only made from it if the old version was finished land, which the map finds out along with the sums. Otherwise land that a hidden player was the first to come to could show. If the map's server was killed, nothing is made from the list until the game starts again.
+- **What it takes:** a copied chunk takes what it takes in the game's files, 4 to 12 KB for most. That's up to 625 chunks, some 5 MB, for each player who's far from all others, and what waits stays until somebody shown goes there.
+- **If the disk is full,** or the folder can't be written, the map stays as it is, or a chunk goes missing on it, and the console says so. Nothing that changed meanwhile is taken as public at the next start.
+- It's as private as the world, so only this user may read it. Deleting the folder makes everything public that's saved, as at the first start.
+
+**The past** hears of a change once it shows, with that time and never the real one. It's told the difference between the old public version of a chunk and the new one. The history is also told from when to when each chunk stands still, which goes by where shown players are and by nothing else: a chunk that the last of them has left stands still a minute later, whether anything in it waits or not.
+
+**With `hide-secret-building = false`** a chunk is also renewed once a player has changed something in it with their own hands or by a command, wherever they are. Everything else still waits. **That gives away what hidden players build, where and when, and so where they are.** `"hands": {"minecraft:overworld": [[X, Z]…]}` in `/link/players` has those chunks. Turning it off or on shows nothing by itself.
+
+**Having it shown all the same.** An owner may want land on the map that no shown player will be near for a while:
+
+- a large world that was **made in advance**,
+- something that was **pasted or changed far away**, as with WorldEdit,
+- the whole world, after **a backup was put back**: until then much of the map is as it was before that, or missing.
+
+| Command | Shows |
+| --- | --- |
+| `/map show all [DIMENSION]` | All land of a dimension as the game has saved it |
+| `/map show area X Z RADIUS [DIMENSION]` | The chunks within so many blocks of a place, 10,000 at most |
+
+- **It shows what hidden players have built, too.** So whoever may use it can find out where they build and have been. That's what it says first, and it only does something with `confirm` at the end.
+- The console can use it, and whoever has `sunstone.show`. That's operators, unless a permissions plugin takes it from them.
+- Without a dimension it's the one an operator is in, and the Overworld for the console. The Nether has to be on the map already, by `show-nether`.
+- **It counts once,** for what the game had saved when it was asked for. Whatever changes later waits again. The game may take ten seconds to save something, so wait that long after pasting.
+- The past gets the change with the time of the command.
+- **It says nothing of what waited:** the answer is the same and comes at once, whether anything did or not, and no log has how much it was or where. It doesn't say when it's done either.
+- `POST /link/show` has what's asked for: `{"dimension": "minecraft:overworld", "area": [X, Z, RADIUS]}`, or no `area` for all of it. The plugin says it again until the map's server has answered.
+
+**What someone can still learn:**
+
+- When a shown player comes to a place, what has changed there says that somebody was there, or that chunks were loaded. Not who, and not when, but that it was since a shown player was last there.
+- What happens within 32 blocks of a shown player shows as it happens, also if somebody hidden does it.
+- A block at the edge of a renewed chunk may have changed because of one beyond it that still waits: a fence that joins on to it, or water that comes from there. The light of a lamp doesn't cross over, since only lamps that are sent give any. But daylight that comes in under a roof or a tree from the side may be less or more than what's shown beyond the edge explains.
+- At an edge between a renewed chunk and one that waits, a building may be cut off.
+- If a chunk is missing that was there before, its old version was lost while somebody changed something there.
+
 ## Signing in
 
 `/map` gives a link to where the player stands, looking the way they look: `http://HOST/at/X/Y/Z/…#key=TOKEN`.
@@ -221,7 +281,7 @@ Beside a plain world folder nobody is hidden, and the lists are the game's own, 
 - **They count for 24 hours** after the player was last on, since a permission can only be checked for someone who's on. After that the session sees what anyone does, until they're on again and still have it.
 - A new link ends that player's older sessions and unused links that could see more.
 - A permission may be missing for up to 10 seconds after someone joins, as a permissions plugin can take a moment. That only counts for a player who hasn't been seen with it since they joined.
-- `sunstone.map` is the permission to use `/map`. Everyone has it unless the owner says otherwise.
+- `sunstone.map` is the permission to use `/map`. Everyone has it unless the owner says otherwise. `/map show` has one of its own.
 - Both permissions to see more are for operators unless the owner says otherwise. Without HTTPS anyone on the same network can read a cookie, and the README says so.
 
 ## Links with a picture
@@ -235,7 +295,7 @@ What's after a `#` never reaches a server, so a link that's to have a preview ha
 
 ## History
 
-Calcite keeps every change of a block, with what was there before, for plugins that ask (`world_changes_watch`). The plugin passes them on, and the map's server writes them down. The past is what's there now with the changes since taken back, so no second copy of the world is needed. [history.md](history.md) has the files, the rule in full and what someone can still learn.
+Calcite keeps every change of a block, with what was there before, for plugins that ask (`world_changes_watch`). The plugin passes them on. The map's server writes down what of that shows on the map, once it does: see "Land that waits". The past is what's there now with the changes since taken back, so no second copy of the world is needed. [history.md](history.md) has the files, the rule in full and what someone can still learn.
 
 - **It starts the first time the plugin runs**, whether or not anyone looks. What was before that can't be had.
 - **It isn't shown unless the owner sets `show-history`.** Without that everything's answered as if there were no history, and `at` gets 404. It's off until looking back gives away no hidden ways in, no digging and nothing of where others look.
@@ -276,7 +336,7 @@ What it costs: earth that was moved, such as a valley filled in, looks as it doe
 
 `plugins/sunstone/sunstone.toml` is written the first time, with a line on each:
 
-`download-textures`, `jar`, `packs`, `show-nether`, `threads`, `memory`, `show-players`, `live-mobs`, `hide-sneaking`, `hide-invisible`, `hide-spectators`, `history`, `show-history`, `history-days`, `history-megabytes`, `history-hide-placed`, `history-hide-removed`, `previews`.
+`download-textures`, `jar`, `packs`, `show-nether`, `threads`, `memory`, `show-players`, `live-mobs`, `hide-secret-building`, `hide-sneaking`, `hide-invisible`, `hide-spectators`, `history`, `show-history`, `history-days`, `history-megabytes`, `history-hide-placed`, `history-hide-removed`, `previews`.
 
 **`history-hide-placed` and `history-hide-removed`** say what comes and goes too fast to be shown in the past: `"1 day"` and `"7 days"` unless the owner writes others, in minutes, hours or days. What was placed and is gone again within the first was never there, and what was removed and is back within the second was there all along.
 

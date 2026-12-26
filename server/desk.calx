@@ -3,13 +3,13 @@
 /// itself alone.
 module server.desk
 
-import std.fs.{is_file}
 import std.net.{Ip}
 import std.random.{Random}
 import std.time.{Instant}
 import server.beat.{Beat, COARSE, HERDS, NEAR_TILES, OVERVIEWS}
 import server.chunk.{Chunk}
 import server.dimensions.{Dimension, regions_in}
+import server.land.{has_region}
 import server.levels.{COARSEST, parts_across}
 import server.store.{Marks, Store, mark_of}
 import server.watch.{News}
@@ -808,7 +808,7 @@ impl Desk {
         let shift = if kind == OVERVIEW { 0u32 } else if kind == MOBS { 3u32 } else { 3 - u32.wrap(kind) }
         let (rx, rz) = (x >> shift, z >> shift)
         if self.places[d].regions.contains((rx, rz)) { return true }
-        if not is_file("{self.places[d].dimension.value.folder}/r.{rx}.{rz}.mca") { return false }
+        if not has_region(self.places[d].dimension.value.folder, rx, rz) { return false }
         self.places[d].regions.insert((rx, rz))
         return true
     }

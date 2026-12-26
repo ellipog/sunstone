@@ -28,7 +28,7 @@ import server.desk.{Changes, Desk, MEMORY, MOBS, Reply, network_of, to_keep}
 import server.dimensions.{Dimension, find_dimensions, open_packs, regions_in}
 import server.front.{Front}
 import server.jar.{Jar}
-import server.shepherd.{Kept, Say, Shepherd, herds_in, key_of}
+import server.shepherd.{Kept, Say, Shepherd, herds_in, key_of, mark_of_world}
 import server.levels.{COARSEST}
 import server.link.{LARGEST, Link, Stage, Step, beside}
 import server.preview.{Previews}
@@ -41,6 +41,7 @@ import server.slider.{Asked, Slider, time_in}
 import server.start.{PAUSES, find_jar, wait_until_ready, will_fetch}
 import server.states.{States, load_states}
 import server.store.{mark_of}
+import server.warden.{Early, Warden, Wish, Word, open_all}
 import server.watch.{News, Watcher, finished_regions}
 import server.work.{Done, Job, Worker}
 import server.world.{OLD, has_old}
@@ -80,6 +81,8 @@ const COUNTED: usize = 10000
 const TRIM_EVERY: f64 = 0.2
 /// How long the mobs' looks may take before the far view is made all the same, in seconds.
 const DRESSED_BY: f64 = 20.0
+/// How long the keeper of the land may take to end, in nanoseconds.
+const ENDS_IN: u64 = 2000000000
 /// The furthest a tile can be from the middle of a world, in tiles.
 const FURTHEST: i64 = 468750
 
@@ -255,6 +258,12 @@ struct Site {
     // Whether there are lists of mobs yet, and who keeps them, if that isn't the game itself.
     has_herds: bool
     shepherd: Sender<Say>?
+    // Who says what of the land is public, if a game is there, and what that says.
+    warden: Sender<Wish>?
+    words: Receiver<Word>
+    // Where the mobs are kept that visitors may see, and what their numbers are made with.
+    herds: String
+    key: List<u8>
 }
 
 // What's made of the jar and the world before anyone can be served.
@@ -267,9 +276,11 @@ struct Prepared {
     front: Front
     // What the person running it should know.
     notes: List<String>
+    // With a game, which chunks were still the public ones as this program started.
+    early: Early?
 }
 
-fn prepare(args: Args) -> Prepared ! Error {
+fn prepare(args: Args, seen: Early?) -> Prepared ! Error {
     let data = args.data.copy() ?? String("data")
     if not is_dir(args.world) { fail "there's no folder at {args.world}" }
     let jar = args.jar.copy() ?? String()
@@ -281,10 +292,13 @@ fn prepare(args: Args) -> Prepared ! Error {
     let table = (try read_text(blocks)) ?? String()
     var notes: List<String> = []
     var dimensions: List<Shared<Dimension>> = []
+    var found: List<Dimension> = []
+    var early = seen.copy()
     let front = {
         // The jar is only held for as long as it takes to start.
         let packs = try open_packs(jars, args.world)
-        for d in find_dimensions(args.world, packs) { dimensions.push(Shared(d.copy())) }
+        found = find_dimensions(args.world, packs)
+        for d in found { dimensions.push(Shared(d.copy())) }
         try make_front(packs.zips, jars.len(), table, mut notes)
     }
     // Making those took many times what they are, and the mobs' looks come next.
@@ -297,6 +311,15 @@ fn prepare(args: Args) -> Prepared ! Error {
         }
     } else {
         dimensions.retain(|d| d.value.shape.sky)
+    }
+    // With a game there, what's shown isn't what it has saved, but what has become public of that.
+    if let folder = args.linked {
+        dimensions.clear()
+        for d in match open_all(path.join(folder, "land"), mark_of_world(args.world), found, args.show_nether) {
+            ok(all) => all,
+            err(e) => fail "{e}",
+        } { dimensions.push(Shared(d.copy())) }
+        if let e = mut early { e.add(Early.look(path.join(folder, "land"))) }
     }
     // A dimension with nothing finished in it isn't told of until it has.
     var finished: List<List<(i32, i32)>> = []
@@ -315,7 +338,7 @@ fn prepare(args: Args) -> Prepared ! Error {
         }
     }
     if is_old { notes.push(String(OLD)) } else if dimensions.is_empty() { notes.push("There's nothing in this world to show yet. Each part of it comes once the game has made it.") }
-    return Prepared { states: states, jars: jars, table: table, dimensions: dimensions, finished: finished, front: front, notes: notes }
+    return Prepared { states: states, jars: jars, table: table, dimensions: dimensions, finished: finished, front: front, notes: notes, early: early }
 }
 
 fn listen_on(port: u16) -> Server ! Error {
@@ -331,6 +354,8 @@ fn listen_on(port: u16) -> Server ! Error {
 
 // Starts a map that belongs to a game. It listens before it's ready, and what takes long is done beside that.
 fn begin(args: mut Args, folder: String) -> (Server, Link, Prepared) ! Error {
+    // Before the game has saved anything in this run, if it can be: the plugin starts this program as the first thing it does.
+    let early = Early.look(path.join(folder, "land"))
     var server = try listen_on(0)
     server.max_body = LARGEST
     var link = try Link.open(folder, try server.waker())
@@ -354,7 +379,7 @@ fn begin(args: mut Args, folder: String) -> (Server, Link, Prepared) ! Error {
     if let err(e) = link.listens(server.port) { fail "{e}" }
     var steps = Receiver<Step<Prepared>>()
     var shares = Receiver<f64>()
-    _ = unsafe { Thread.spawn(Starter { args: args.copy(), settings: s, folder: folder.copy(), out: steps.sender(), shares: shares.sender(), waker: try server.waker() }) }
+    _ = unsafe { Thread.spawn(Starter { args: args.copy(), settings: s, folder: folder.copy(), out: steps.sender(), shares: shares.sender(), waker: try server.waker(), early: early }) }
     let p = wait_until_ready(mut server, mut link, mut steps, mut shares, args.web.copy() ?? String())
     link.follow(p.states, p.table, p.dimensions, args.world)
     return (server, link, p)
@@ -368,6 +393,7 @@ struct Starter {
     out: Sender<Step<Prepared>>
     shares: Sender<f64>
     waker: Waker
+    early: Early
 }
 
 impl Task for Starter {
@@ -383,7 +409,7 @@ impl Task for Starter {
                     args.jar = some(jar)
                     out.send(Step.At(Stage.World))
                     self.waker.wake()
-                    match prepare(args) {
+                    match prepare(args, some(self.early.copy())) {
                         ok(p) => {
                             out.send(Step.Done(p))
                             self.waker.wake()
@@ -432,7 +458,7 @@ fn main() ! Error {
         link = some(l)
         (s, p)
     } else {
-        let p = try prepare(args)
+        let p = try prepare(args, none)
         (try listen_on(args.port), p)
     }
     for note in ready.notes { tell_owner(mut link, note) }
@@ -444,6 +470,10 @@ fn main() ! Error {
     let says = Receiver<Say>()
     var kept = Receiver<Kept>()
     let to_shepherd: Sender<Say>? = if herds.is_empty() { none } else { some(says.sender()) }
+    let wishes = Receiver<Wish>()
+    let words = Receiver<Word>()
+    let to_warden: Sender<Wish>? = if args.linked == none { none } else { some(wishes.sender()) }
+    if let folder = args.linked { _ = unsafe { Thread.spawn(Warden { land: path.join(folder, "land"), dimensions: dimensions.copy(), states: states.copy(), asked: wishes, out: words.sender(), waker: try server.waker(), early: ready.early! }) } }
     let jobs = Receiver<Job>()
     var to_readers = jobs.sender()
     var results = Receiver<Done>()
@@ -489,7 +519,7 @@ fn main() ! Error {
         server: server, desk: Desk.new(dimensions, finished, room), web: web, name: name, spawn: spawn,
         about: fixed("application/json", []), front: front, previews: previews,
         behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: Map(), going: PriorityQueue(), held_bytes: 0, alarm: times.sender(), rings_at: 0, batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, names: Random.system(), listeners: [], events: Deque(), event_count: 0,
-        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link, slider: none, has_herds: to_shepherd == none, shepherd: to_shepherd,
+        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link, slider: none, has_herds: to_shepherd == none, shepherd: to_shepherd, warden: to_warden, words: words, herds: herds.copy(), key: key,
     }
     if site.shepherd != none { _ = unsafe { Thread.spawn(Shepherd { folder: herds.copy(), world: args.world.copy(), dimensions: dimensions.copy(), asked: says, out: kept.sender(), waker: try site.server.waker() }) } }
     site.desk.readers = threads
@@ -541,32 +571,9 @@ fn main() ! Error {
             site.retell()
         }
         while let p = players.next() { site.send("event: players\ndata: {p}\n\n") }
-        while let seen = news.next() {
-            let n = match seen {
-                News.Found(d) => News.Found(with_herds(d, herds, key)),
-                _ => seen.copy(),
-            }
-            if let s = mut site.slider { s.hear(n) }
-            if let k = mut site.shepherd {
-                let of_mobs = match n {
-                    News.Found(d) => {
-                        k.send(Say.Found(d.copy()))
-                        false
-                    },
-                    News.Moved { .. } => {
-                        k.send(Say.Seen(n.copy()))
-                        true
-                    },
-                    News.Saved { .. } => {
-                        k.send(Say.Seen(n.copy()))
-                        false
-                    },
-                }
-                // Which mobs the game has saved is nobody's business. The shepherd says what of it may be told.
-                if of_mobs { continue }
-            }
-            site.desk.hear(n)
-        }
+        // With a game, what it has saved is nobody's business either until the warden says so.
+        while let seen = news.next() { if let w = mut site.warden { w.send(Wish.Seen(seen.copy())) } else { site.hear(seen) } }
+        while let w = site.words.next() { site.hear_word(w) }
         while let k = kept.next() {
             match k {
                 Kept.Ready => site.has_herds = true,
@@ -575,6 +582,7 @@ fn main() ! Error {
                 Kept.Trouble(line) => tell_owner(mut site.link, line),
             }
         }
+        site.tell_warden()
         site.tell_shepherd()
         site.slide()
         site.feed()
@@ -857,17 +865,84 @@ impl Site {
     fn slide(mut self) {
         var due: List<(u32, Reply)> = []
         if let s = mut self.slider {
-            // What has come is handed on at once: whatever's still here when the program is asked to stop is lost.
-            if let l = mut self.link {
+            if let l = self.link {
                 s.hello(l.knows_states(), l.started)
                 s.heard(l.heard_ago())
-                for (b, may_be_known) in l.changes { s.changed(b.copy(), may_be_known) }
-                l.changes.clear()
             }
             due = s.turn(mut self.desk)
             while let note = s.notes.pop() { if let l = mut self.link { l.tell(note) } else { eprintln(note) } }
         }
         for (id, reply) in due { self.reply(id, reply) }
+    }
+
+    // Takes in what has changed in the world, as far as that's public.
+    fn hear(mut self, seen: News) {
+        let n = match seen {
+            News.Found(d) => News.Found(with_herds(d, self.herds, self.key)),
+            _ => seen.copy(),
+        }
+        if let s = mut self.slider { s.hear(n) }
+        if let k = mut self.shepherd {
+            let of_mobs = match n {
+                News.Found(d) => {
+                    k.send(Say.Found(d.copy()))
+                    false
+                },
+                News.Moved { .. } => {
+                    k.send(Say.Seen(n.copy()))
+                    true
+                },
+                News.Saved { .. } => {
+                    k.send(Say.Seen(n.copy()))
+                    false
+                },
+            }
+            // Which mobs the game has saved is nobody's business. The shepherd says what of it may be told.
+            if of_mobs { return }
+        }
+        self.desk.hear(n)
+    }
+
+    fn hear_word(mut self, w: Word) {
+        match w {
+            Told(n) => self.hear(n),
+            Past(b) => if let s = mut self.slider { s.changed(b.copy(), false) },
+            Ground(d) => if let l = mut self.link { l.ground(d) },
+            Trouble(line) => tell_owner(mut self.link, line),
+            Ended => {},
+        }
+    }
+
+    // Hands on to whoever says what's public all that the plugin has told of: what has changed first, and then where everybody is.
+    // The past hears of a change only once it shows.
+    fn tell_warden(mut self) {
+        if let w = mut self.warden {
+            if let l = mut self.link {
+                if let hides = l.take_rule() { w.send(Wish.Rule(hides)) }
+                if let names = l.take_whole() { w.send(Wish.Whole(names)) }
+                if let (since, gaps) = l.take_run() { w.send(Wish.Run(since, gaps)) }
+                for (name, x, z) in l.take_arrivals() { w.send(Wish.Arrival(name.copy(), x, z)) }
+                for (b, _) in l.changes { w.send(Wish.Changed(b.copy())) }
+                l.changes.clear()
+                if let c = l.take_crowd() { w.send(Wish.Here(c.at, c.shown, c.all, c.unsure)) }
+                for (name, chunks) in l.take_hands() { w.send(Wish.Hands(name.copy(), chunks.copy())) }
+                for (name, area) in l.take_shows() { w.send(Wish.Show(name.copy(), area)) }
+            }
+        }
+    }
+
+    // Has the last of it seen to, for the program's end.
+    fn end_warden(mut self) {
+        self.tell_warden()
+        if let w = mut self.warden { w.send(Wish.End) } else { return }
+        let begun = unsafe { Instant.now() }
+        loop {
+            let gone = unsafe { Instant.now() }.nanos_since(begun)
+            if gone >= ENDS_IN { return }
+            let w = unsafe { self.words.wait_for(ENDS_IN - gone) } else return
+            if let Word.Ended = w { return }
+            self.hear_word(w)
+        }
     }
 
     // Says where those are whom every visitor is shown, each time the plugin has said where all are.
@@ -1244,10 +1319,9 @@ impl Site {
         var is_over = false
         if let l = mut self.link {
             is_over = l.tick()
-            // `slide` has taken them, if the past is kept.
-            l.changes.clear()
         }
         if not is_over { return }
+        self.end_warden()
         if let s = mut self.slider { s.close() }
         if let l = mut self.link { l.close(self.server.port) }
         exit(0)

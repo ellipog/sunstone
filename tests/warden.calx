@@ -1,0 +1,1546 @@
+/// What of the land becomes public, and when. From the project's folder:
+///
+///     calx test tests/warden.calx
+///
+/// The game's files are written as the game writes them, each chunk to a free place before its old one is given up. Whatever is read
+/// goes through the same reader as every tile.
+module tests.warden
+
+import std.bytes.{i32_le, put_i32_le, put_i64_le, put_u32_le, u32_le}
+import std.env.{os, variable}
+import std.fs.{copy, exists, list, make_dir_all, metadata, open, read_part, remove_dir_all, remove_file, set_mode, temp_dir, write}
+import std.nbt.{Tag}
+import std.nbt.region.{RegionFile}
+import std.crypto.{random_bytes}
+import std.time.{Timestamp}
+import server.chunk.{Chunk}
+import server.dimensions.{Dimension, regions_in}
+import server.land.{ANYWHERE, HEADER, Mark, Where, header_of, read_sheet, where_is}
+import server.places.{CHANGE, read_body}
+import server.states.{States}
+import server.warden.{Early, Ward, Wish, began_at, chunks_near, open_all}
+import server.watch.{News}
+import server.world.{Reader, entry, finished_all, has_finished}
+import tests.ground.{GROUND, Ground, SKY, table}
+
+const OVER: str = "minecraft:overworld"
+
+/// A game with some land, and the map beside it.
+struct Play {
+    dir: String
+    // The folder of what's public.
+    land: String
+    ground: Ground
+    states: Shared<States>
+    // The time in seconds, which is a while ago, and the game's own.
+    second: i64
+    ward: Ward
+    dimension: Shared<Dimension>
+    // The changes the plugin hasn't told of yet: where, what was there, and what is.
+    changes: List<((i32, i32, i32), u16, u16)>
+    big: bool
+    // Chunks the game hasn't finished making.
+    unmade: List<(i32, i32)>
+    // Which world it is, and when the game loaded it.
+    world: String
+    run: i64
+    // Between which of its ticks the game ran without the plugin.
+    gaps: List<[i64; 4]>
+}
+
+fn body_of(changes: List<((i32, i32, i32), u16, u16)>, at: i64) -> List<u8> {
+    var b: List<u8> = [1, 19]
+    b.extend(OVER.to_bytes())
+    put_i64_le(mut b, at)
+    put_u32_le(mut b, u32.wrap(changes.len()))
+    for ((x, y, z), was, is) in changes {
+        for v in [x, y, z] { put_i32_le(mut b, v) }
+        put_u32_le(mut b, u32(was))
+        put_u32_le(mut b, u32(is))
+    }
+    return b
+}
+
+impl Play {
+    /// Land of 12 by 12 chunks from 0 0 on, all saved, and the map started beside it.
+    fn new(land: String = "", more: List<(i32, i32)> = []) -> Play {
+        let dir = temp_dir()!
+        make_dir_all("{dir}/world/region")!
+        let states = Shared(table())
+        let second = unsafe { Timestamp.now() }.unix_ms / 1000 - 1000000
+        let real = Dimension { id: OVER, name: "Overworld", folder: "{dir}/world/region", shape: SKY }
+        let at = if land.is_empty() { "{dir}/land" } else { land.copy() }
+        var p = Play { dir: dir.copy(), land: at.copy(), ground: Ground.new(), states: states.copy(), second: second, ward: Ward.new(at, states), dimension: Shared(real.copy()), changes: [], big: false, unmade: [], world: String("one"), run: 0, gaps: [] }
+        var all: List<(i32, i32)> = []
+        for z in 0..12 { for x in 0..12 { all.push((x, z)) } }
+        all.extend(more)
+        p.write(all)
+        p.second += 100
+        p.run = p.second * 1000
+        p.start()
+        return p
+    }
+
+    /// The game stops and starts again, and the map with it.
+    fn new_run(mut self) {
+        self.second += 20
+        self.run = self.second * 1000
+        self.start()
+    }
+
+    /// The game restarts hot, and the map goes on. What changed since the last word is never told.
+    fn hot_restart(mut self) {
+        self.changes.clear()
+        self.second += 1
+        self.run = self.second * 1000
+        self.ward.take(Wish.Run(self.run, self.gaps.copy()), self.now())
+    }
+
+    /// Starts the map, or starts it again while the game runs on.
+    fn start(mut self) {
+        let real = Dimension { id: OVER, name: "Overworld", folder: "{self.dir}/world/region", shape: SKY }
+        var early = Early.look(self.land)
+        let all = open_all(self.land, some(self.world.copy()), [real], false)!
+        early.add(Early.look(self.land))
+        self.dimension = Shared(all[0].copy())
+        self.ward = Ward.new(self.land, self.states)
+        self.ward.early = some(early)
+        self.ward.take(Wish.Whole([String(OVER)]), self.now())
+        self.ward.add(self.dimension)
+        self.ward.take(Wish.Run(self.run, self.gaps.copy()), self.now())
+        while self.ward.learn(self.now()) {}
+    }
+
+    fn now(self) -> i64 { return self.second * 1000 }
+
+    // The game writes these chunks.
+    fn write(self, chunks: List<(i32, i32)>, tick: i64? = none) {
+        for (x, z) in chunks {
+            let name = "{self.dir}/world/region/r.{x >> 5}.{z >> 5}.mca"
+            var r = RegionFile.open(name)!
+            let plain = self.ground.chunk(x, z)
+            var t = plain.copy()
+            if let Tag.Compound(top) = plain {
+                var all = top.copy()
+                all.insert("LastUpdate", Tag.Long(tick ?? (self.second * 20)))
+                if self.unmade.contains((x, z)) { all.insert("status", Tag.String("minecraft:structure_starts")) }
+                if self.big {
+                    // Nothing that can be packed any smaller, so that it needs a file of its own.
+                    var junk: List<i8> = []
+                    for b in random_bytes(1300000) { junk.push(i8.wrap(b)) }
+                    all.insert("junk", Tag.ByteArray(junk))
+                }
+                t = Tag.Compound(all)
+            }
+            r.write(x, z, t)!
+            r.close()!
+            // It's saved at the time of this game, and not at ours.
+            var four: List<u8> = []
+            for k in [24u32, 16, 8, 0] { four.push(u8.wrap(u32.wrap(self.second) >> k)) }
+            let f = open(name)!
+            f.write_parts([(u64(4096 + usize.wrap((x & 31) + (z & 31) * 32) * 4), four)], false)!
+            f.close()!
+        }
+    }
+
+    /// The game saves these chunks, and the watcher sees it a moment later.
+    fn save(mut self, chunks: List<(i32, i32)>) {
+        self.write(chunks)
+        self.watch(chunks)
+    }
+
+    /// Something else is written where the public version of a chunk was, so that it can't be had from there any more.
+    fn lose(self, x: i32, z: i32) {
+        let m = read_sheet(self.dimension.value.folder, x >> 5, z >> 5)!.at(x, z)
+        let name = "{self.dir}/world/region/r.{x >> 5}.{z >> 5}.mca"
+        let header = read_part(name, 0, HEADER)!
+        assert(m.place != 0 and entry(header, x, z) != (m.place, m.saved))
+        // Something newer may well be there already, of this chunk or of another.
+        let (from, to) = (m.place >> 8, (m.place >> 8) + (m.place & 255))
+        for i in 0i32..1024 {
+            let place = entry(header, i % 32, i / 32).0
+            if place != 0 and place >> 8 < to and (place >> 8) + (place & 255) > from { return }
+        }
+        let f = open(name)!
+        f.write_parts([(u64(m.place >> 8) * 4096 + 5, random_bytes(64))], false)!
+        f.close()!
+    }
+
+    fn watch(mut self, chunks: List<(i32, i32)>) {
+        for (x, z) in chunks { self.ward.take(Wish.Seen(News.Saved { dimension: 0, x: x >> 5, z: z >> 5, chunks: [u16.wrap((x & 31) + (z & 31) * 32)], fresh: false, gone: false }), self.now()) }
+    }
+
+    fn state(self, name: str) -> u16 { return u16.wrap(self.states.value.by_name["minecraft:{name}"].default) }
+
+    /// A block is changed in the game.
+    fn put(mut self, x: i32, y: i32, z: i32, was: str, is: str) {
+        self.ground.put(x, y, z, is)
+        self.changes.push(((x, y, z), self.state(was), self.state(is)))
+    }
+
+    /// The plugin's next word: what has changed, and then where everybody is.
+    fn word(mut self, shown: List<(f64, f64)>, hidden: List<(f64, f64)>, by_hand: List<(i32, i32)> = []) {
+        if not self.changes.is_empty() { self.ward.take(Wish.Changed(body_of(self.changes, self.now())), self.now()) }
+        self.changes.clear()
+        if not by_hand.is_empty() { self.ward.take(Wish.Hands(String(OVER), by_hand.copy()), self.now()) }
+        let at = |p: (f64, f64)| (String(OVER), [p.0, 64.0, p.1])
+        var all = shown.map(at)
+        all.extend(hidden.map(at))
+        self.ward.take(Wish.Here(self.now(), shown.map(at), all, []), self.now())
+        self.ward.go_on(self.now())
+    }
+
+    /// Time goes by, a second at a time, with everybody where they are.
+    fn wait(mut self, seconds: i64, shown: List<(f64, f64)>, hidden: List<(f64, f64)>) {
+        for _ in 0..seconds {
+            self.second += 1
+            self.word(shown, hidden)
+        }
+    }
+
+    /// What a tile is made from at a place, or nothing if that chunk isn't there.
+    fn seen(self, x: i32, y: i32, z: i32) -> u16? {
+        let c = self.chunk(x >> 4, z >> 4) else return none
+        for s in c.sections { if s.y == y >> 4 { return some(c.block(s, usize.wrap(x & 15), usize.wrap(y & 15), usize.wrap(z & 15))) } }
+        return some(0)
+    }
+
+    fn chunk(self, x: i32, z: i32) -> Chunk? {
+        var r = Reader.new(self.states)
+        let got = r.chunks(self.dimension.value.folder, [(x, z)], [none])
+        let c = got.chunks[0].value.copy()
+        return if c.there { some(c) } else { none }
+    }
+
+    /// What's told on since this was last asked: news of saves, and changes for the past.
+    fn told(mut self) -> (List<News>, List<List<u8>>) {
+        var (news, past) = (List<News>(), List<List<u8>>())
+        for w in self.ward.words {
+            match w {
+                Told(n) => news.push(n.copy()),
+                Past(b) => if b[0] == 1 { past.push(b.copy()) },
+                Ground(_) | Ended => {},
+                Trouble(why) => panic(why),
+            }
+        }
+        self.ward.words.clear()
+        return (news, past)
+    }
+
+    /// The bodies for the past in the order they came: which kind, how many chunks or changes, and for those that stand still or no
+    /// longer do, which.
+    fn stills(mut self) -> List<String> {
+        var out: List<String> = []
+        for w in self.ward.words {
+            if let Past(b) = w {
+                let from = 2 + usize(b[1]) + 8
+                let n = u32_le(b, from)
+                out.push(if b[0] == 3 { "3 {b[from + 12]} {n}" } else { "{b[0]} {n}" })
+            }
+        }
+        self.ward.words.clear()
+        return out
+    }
+
+    fn end(self) { remove_dir_all(self.dir)! }
+}
+
+// The changes in a body, each with its place.
+fn changes_in(b: List<u8>) -> List<((i32, i32, i32), u32, u32)> {
+    let body = read_body(b)!
+    var out: List<((i32, i32, i32), u32, u32)> = []
+    for k in 0..body.count {
+        let at = body.from + k * CHANGE
+        out.push(((i32_le(b, at), i32_le(b, at + 4), i32_le(b, at + 8)), u32_le(b, at + 12), u32_le(b, at + 16)))
+    }
+    return out
+}
+
+@test
+fn at_first_all_that_is_saved_is_public() {
+    let p = Play.new()
+    assert(p.seen(8, GROUND, 8) == some(p.state("grass_block")) and p.seen(180, GROUND, 180) != none and p.seen(200, GROUND, 8) == none)
+    assert(regions_in(p.dimension.value.folder) == [(0, 0)] and has_finished(p.dimension.value.folder, 0, 0))
+    // Nothing takes any room but the word of what's public.
+    var names = list(p.dimension.value.folder)!
+    names.sort()
+    assert(names == ["game", "r.0.0.pub"], names.join(" "))
+    let h = header_of(p.dimension.value.folder, 0, 0)!
+    assert(h.len() == HEADER)
+    // It has what's under ground too, so nobody else may look into it.
+    if os() != "windows" { assert(metadata(p.land)!.mode & 0o777 == 0o700) }
+    p.end()
+}
+
+@test
+fn what_a_hidden_player_builds_waits_for_somebody_shown() {
+    var p = Play.new()
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word([], eve)
+    let before = p.chunk(2, 2)!
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], eve)
+    p.second += 1
+    p.save([(2, 2)])
+    p.wait(8, [], eve)
+    // The game's file has it, and nobody is told of anything.
+    assert(p.told() == (List<News>(), List<List<u8>>()))
+    assert(p.chunk(2, 2)! == before and p.seen(40, 80, 40) == some(0))
+    // Ann comes by. It's all there now, with the time that it is now.
+    let ann: List<(f64, f64)> = [(60.0, 40.0)]
+    p.wait(1, ann, eve)
+    let (news, past) = p.told()
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")), "{p.seen(40, 80, 40)}")
+    assert(news.len() == 1 and past.len() == 1)
+    if let News.Saved { chunks, dimension, fresh, .. } = news[0] { assert(chunks == [2u16 + 2 * 32] and dimension == 0 and not fresh) } else { panic("no save") }
+    assert(changes_in(past[0]) == [((40, 80, 40), 0u32, u32(p.state("bricks")))] and read_body(past[0])!.time == p.now())
+    assert(p.chunk(2, 2)!.saved == u32.wrap(p.second) and p.chunk(2, 2)!.place == ANYWHERE)
+    p.end()
+}
+
+@test
+fn where_somebody_shown_is_it_goes_on_with_each_save() {
+    var p = Play.new()
+    let ann: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word(ann, [])
+    for k in 0i32..3 {
+        p.put(40 + k, 80, 40, "air", "bricks")
+        p.word(ann, [])
+        p.second += 1
+        p.save([(2, 2)])
+        p.wait(6, ann, [])
+        let (news, past) = p.told()
+        assert(news.len() == 1 and past.len() == 1 and changes_in(past[0]).len() == 1 and p.seen(40 + k, 80, 40) == some(p.state("bricks")), "{k}: {news.len()} {past.len()}")
+    }
+    // A save that changed nothing one can see is told of, but has nothing for the past.
+    p.second += 20
+    p.save([(2, 2)])
+    p.wait(6, ann, [])
+    let (_, past) = p.told()
+    assert(past.is_empty())
+    p.end()
+}
+
+@test
+fn a_copy_that_is_late_never_lets_anything_new_through() {
+    // The map hears of Eve only once the game has saved what she built.
+    var p = Play.new()
+    p.word([], [])
+    let before = p.chunk(2, 2)!
+    p.put(40, 80, 40, "air", "bricks")
+    p.write([(2, 2)])
+    assert(p.chunk(2, 2)! == before, "until somebody has seen to it it's read from where it still lies")
+    p.watch([(2, 2)])
+    p.word([], [(40.0, 40.0)])
+    // It's still where it was in the file.
+    assert(p.chunk(2, 2)! == before)
+    assert(p.told() == (List<News>(), List<List<u8>>()))
+    p.end()
+}
+
+@test
+fn what_is_gone_from_the_file_is_made_again_from_what_has_changed() {
+    var p = Play.new()
+    p.word([], [])
+    let before = p.chunk(2, 2)!
+    // It's saved twice, and others are, so that its old place has long been taken.
+    p.put(40, 80, 40, "air", "bricks")
+    p.put(41, GROUND, 40, "grass_block", "air")
+    p.put(40, 80, 40, "bricks", "stone")
+    for k in 0..4 {
+        p.second += 11
+        p.write([(2, 2), (3, 2), (4, 2), (5, 2), (6, 2)])
+        if k == 1 { p.put(42, 100, 40, "air", "stone") }
+    }
+    p.word([], [(40.0, 40.0)])
+    p.watch([(2, 2)])
+    p.wait(6, [], [(40.0, 40.0)])
+    for (x, y, z) in [(40, 80, 40), (41, GROUND, 40), (42, 100, 40), (41, GROUND - 1, 40)] { assert(p.seen(x, y, z) == state_in(before, x, y, z), "{x} {y} {z}: {p.seen(x, y, z)}") }
+    assert(p.told() == (List<News>(), List<List<u8>>()))
+    p.end()
+}
+
+// How a chunk looks: each section's blocks, and its light.
+fn looks(c: Chunk) -> List<(i32, List<u16>, List<u8>)> {
+    var out: List<(i32, List<u16>, List<u8>)> = []
+    for s in c.sections {
+        var blocks: List<u16> = []
+        for i in 0usize..4096 { blocks.push(c.block(s, i % 16, i / 256, i / 16 % 16)) }
+        var light: List<u8> = []
+        for i in 0usize..2048 { light.push(if s.sky.len > 0 { c.light[s.sky.from + i] } else { 255 }) }
+        for i in 0usize..2048 { light.push(if s.glow.len > 0 { c.light[s.glow.from + i] } else { 0 }) }
+        out.push((s.y, blocks, light))
+    }
+    return out
+}
+
+@test
+fn a_chunk_made_from_what_has_changed_has_its_old_light() {
+    // A roof goes up right at the edge of a chunk, so that the one beside it gets darker too, and isn't otherwise changed.
+    var p = Play.new()
+    p.ground.sky = true
+    p.gaps = [[p.second * 20 - 200, p.second * 20 + 100, p.now() - 1000, p.now() + 5000]]
+    p.write(chunks_near([40.0, 64.0, 40.0], 32.0))
+    p.new_run()
+    p.wait(2, [(40.0, 40.0)], [])
+    p.wait(3, [], [(5000.0, 5000.0)])
+    let before = [looks(p.chunk(2, 2)!), looks(p.chunk(3, 2)!)]
+    // The copies are gone, and so is what was in the file.
+    p.wait(130, [], [(5000.0, 5000.0)])
+    p.word([], [])
+    for z in 34..46 { for x in 34..48 { p.put(x, 80, z, "air", "stone") } }
+    p.put(45, 70, 40, "air", "glowstone")
+    for _ in 0..4 {
+        p.second += 11
+        p.write([(1, 2), (2, 2), (3, 2), (4, 2), (5, 2)])
+    }
+    p.word([], [])
+    p.watch([(2, 2), (3, 2)])
+    p.wait(6, [], [])
+    assert(p.ward.late.1 > 0 and p.ward.late.2 == 0, "{p.ward.late.0} {p.ward.late.1} {p.ward.late.2}")
+    assert([looks(p.chunk(2, 2)!), looks(p.chunk(3, 2)!)] == before)
+    p.end()
+}
+
+fn state_in(c: Chunk, x: i32, y: i32, z: i32) -> u16? {
+    for s in c.sections { if s.y == y >> 4 { return some(c.block(s, usize.wrap(x & 15), usize.wrap(y & 15), usize.wrap(z & 15))) } }
+    return some(0)
+}
+
+@test
+fn a_chunk_that_is_only_saved_again_stays_as_it_is() {
+    // The game writes chunks that somebody has come near, whether or not a block has changed.
+    var p = Play.new()
+    p.word([], [])
+    let before = p.chunk(2, 2)!
+    for _ in 0..4 {
+        p.second += 11
+        p.write([(2, 2), (3, 2), (4, 2), (5, 2), (6, 2)])
+    }
+    p.watch([(2, 2)])
+    p.wait(8, [], [(40.0, 40.0)])
+    assert(p.chunk(2, 2)! == before and p.told() == (List<News>(), List<List<u8>>()))
+    // And from there on it's held as ever.
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], [(40.0, 40.0)])
+    p.second += 11
+    p.save([(2, 2)])
+    p.wait(8, [], [(40.0, 40.0)])
+    assert(p.chunk(2, 2)! == before and p.told().0.is_empty())
+    p.end()
+}
+
+@test
+fn a_copy_stays_as_long_as_a_change_may_still_be_saved() {
+    // The game's saving is turned off for a while, and by when it's on again everybody has long gone. Another map's server may have
+    // taken over meanwhile.
+    for starts in [false, true] {
+        var p = Play.new()
+        p.word([], [(40.0, 40.0)])
+        let before = p.chunk(2, 2)!
+        p.put(40, 80, 40, "air", "bricks")
+        p.word([], [(40.0, 40.0)])
+        p.wait(70, [], [(5000.0, 5000.0)])
+        if starts {
+            p.ward.take(Wish.End, p.now())
+            p.start()
+            p.wait(70, [], [(5000.0, 5000.0)])
+        }
+        for _ in 0..4 {
+            p.second += 11
+            p.save([(2, 2), (3, 2), (4, 2), (5, 2), (6, 2)])
+            p.wait(5, [], [(5000.0, 5000.0)])
+        }
+        assert(p.chunk(2, 2)! == before, "{starts}")
+        p.end()
+    }
+}
+
+@test
+fn what_nobody_can_know_is_left_out() {
+    // Changes were lost, and the old version is gone from the file.
+    var p = Play.new()
+    p.word([], [])
+    p.put(40, 80, 40, "air", "bricks")
+    for _ in 0..4 {
+        p.second += 11
+        p.write([(2, 2), (3, 2), (4, 2), (5, 2), (6, 2)])
+    }
+    p.second += 20
+    var lost: List<u8> = [2, 19]
+    lost.extend(OVER.to_bytes())
+    put_i64_le(mut lost, p.now())
+    put_i64_le(mut lost, 5)
+    p.ward.take(Wish.Changed(lost), p.now())
+    p.changes.clear()
+    p.watch([(2, 2)])
+    p.wait(8, [], [(40.0, 40.0)])
+    assert(p.chunk(2, 2) == none)
+    // Once somebody shown is there it's there too, as something new.
+    p.wait(8, [(40.0, 40.0)], [])
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")))
+    let (_, past) = p.told()
+    assert(past.is_empty(), "nobody knows what was there, so nothing is said to have changed")
+    p.end()
+}
+
+@test
+fn what_a_shown_player_did_at_last_still_comes() {
+    // Ann puts a block down and goes. The game saves it a little later, and by then Eve has built beside it.
+    var p = Play.new()
+    p.word([(40.0, 40.0)], [])
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([(40.0, 40.0)], [])
+    p.second += 1
+    p.word([(180.0, 180.0)], [(40.0, 40.0)])
+    assert(p.seen(40, 80, 40) == some(0))
+    p.put(41, 80, 40, "air", "stone")
+    p.second += 2
+    p.word([(180.0, 180.0)], [(40.0, 40.0)])
+    p.save([(2, 2)])
+    p.wait(8, [(180.0, 180.0)], [(40.0, 40.0)])
+    let (_, past) = p.told()
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")) and p.seen(41, 80, 40) == some(0), "{p.seen(40, 80, 40)} {p.seen(41, 80, 40)}")
+    assert(past.len() == 1 and changes_in(past[0]).len() == 1)
+    // And nothing after that.
+    p.second += 20
+    p.save([(2, 2)])
+    p.wait(8, [(180.0, 180.0)], [(40.0, 40.0)])
+    assert(p.seen(41, 80, 40) == some(0) and p.told().1.is_empty())
+    p.end()
+}
+
+@test
+fn with_the_setting_off_only_their_own_hands_count() {
+    var p = Play.new()
+    p.ward.take(Wish.Rule(false), p.now())
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word([], eve)
+    // Something grows. That waits as ever.
+    p.put(60, 80, 40, "air", "poppy")
+    p.word([], eve)
+    p.second += 1
+    p.save([(3, 2)])
+    p.wait(8, [], eve)
+    assert(p.seen(60, 80, 40) == some(0) and p.told().0.is_empty())
+    // She builds.
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], eve, [(2, 2)])
+    p.second += 1
+    p.save([(2, 2)])
+    p.wait(8, [], eve)
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")) and p.seen(60, 80, 40) == some(0) and p.told().0.len() == 1)
+    // From then on it waits again.
+    p.put(41, 80, 40, "air", "poppy")
+    p.word([], eve)
+    p.second += 20
+    p.save([(2, 2)])
+    p.wait(8, [], eve)
+    assert(p.seen(41, 80, 40) == some(0) and p.told().0.is_empty())
+    p.end()
+}
+
+@test
+fn land_that_only_a_hidden_player_has_seen_is_not_there() {
+    var p = Play.new()
+    let eve: List<(f64, f64)> = [(700.0, 40.0)]
+    p.word([], eve)
+    p.second += 1
+    p.save([(43, 2), (44, 2)])
+    p.wait(8, [], eve)
+    assert(p.chunk(43, 2) == none and regions_in(p.dimension.value.folder) == [(0, 0)] and p.told().0.is_empty())
+    // One she went to at the edge of what was there before isn't either.
+    p.second += 1
+    p.save([(12, 2)])
+    p.wait(8, [], eve)
+    assert(p.chunk(12, 2) == none)
+    p.wait(1, [(700.0, 40.0)], [])
+    let (news, past) = p.told()
+    assert(p.chunk(43, 2) != none and p.chunk(12, 2) == none and past.is_empty() and news.len() == 1)
+    if let News.Saved { fresh, x, .. } = news[0] { assert(fresh and x == 1) }
+    p.end()
+}
+
+@test
+fn a_save_that_comes_while_the_game_stands_still_shows_once_it_goes_on() {
+    var p = Play.new()
+    let ann: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word(ann, [])
+    p.put(40, 80, 40, "air", "bricks")
+    p.word(ann, [])
+    p.second += 6
+    p.save([(2, 2)])
+    for _ in 0..5 {
+        p.second += 1
+        p.ward.go_on(p.now())
+    }
+    assert(p.seen(40, 80, 40) == some(0) and p.told().1.is_empty())
+    p.wait(2, ann, [])
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")) and p.told().1.len() == 1)
+    p.end()
+}
+
+@test
+fn copies_go_once_nobody_needs_them_and_nobody_can_tell() {
+    var p = Play.new()
+    let folder = p.dimension.value.folder.copy()
+    p.word([], [(40.0, 40.0)])
+    assert(exists("{folder}/r.0.0.mca") and p.told().0.is_empty())
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], [(40.0, 40.0)])
+    p.second += 1
+    p.save([(2, 2)])
+    let before = [p.chunk(2, 2)!, p.chunk(3, 3)!, p.chunk(8, 8)!]
+    let head = header_of(folder, 0, 0)!
+    p.wait(130, [], [(5000.0, 5000.0)])
+    // Only the one that isn't as the game has it is still there.
+    let s = read_sheet(folder, 0, 0)!
+    var kept: List<(i32, i32)> = []
+    for z in 0i32..12 { for x in 0i32..12 { if s.at(x, z).copied != 0 { kept.push((x, z)) } } }
+    assert(kept == [(2, 2)], "{kept}")
+    assert([p.chunk(2, 2)!, p.chunk(3, 3)!, p.chunk(8, 8)!] == before and header_of(folder, 0, 0)! == head and p.told().0.is_empty())
+    let copies = read_part("{folder}/r.0.0.mca", 0, HEADER)!
+    assert(copies.len() == HEADER)
+    p.end()
+}
+
+@test
+fn it_goes_on_as_it_was_after_a_start() {
+    var p = Play.new()
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word([], eve)
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], eve)
+    p.second += 1
+    p.save([(2, 2)])
+    p.wait(5, [], eve)
+    let before = p.chunk(2, 2)!
+    // The map is gone for a while, in which she goes on.
+    p.put(44, 80, 40, "air", "stone")
+    p.second += 30
+    p.write([(2, 2)])
+    p.new_run()
+    assert(p.chunk(2, 2)! == before)
+    p.wait(6, [], eve)
+    assert(p.chunk(2, 2)! == before and p.told().0.is_empty())
+    p.wait(6, eve, [])
+    assert(p.seen(44, 80, 40) == some(p.state("stone")) and p.seen(40, 80, 40) == some(p.state("bricks")))
+    p.end()
+}
+
+@test
+fn a_new_run_begins_with_what_the_last_one_saved_at_its_end() {
+    var p = Play.new()
+    let (ann, eve): (List<(f64, f64)>, List<(f64, f64)>) = ([(168.0, 168.0)], [(40.0, 40.0)])
+    p.word(ann, eve)
+    p.put(168, 80, 168, "air", "bricks")
+    p.put(40, 80, 40, "air", "bricks")
+    p.word(ann, eve)
+    // The game stops, and nobody hears any more of what it saves.
+    p.second += 1
+    p.write([(10, 10), (2, 2)])
+    let before = p.chunk(2, 2)!
+    p.new_run()
+    let (news, _) = p.told()
+    // Nothing says that anybody shown was still there by then, so it's as it was, for both.
+    assert(p.seen(168, 80, 168) == some(0) and p.chunk(2, 2)! == before and news.is_empty())
+    p.wait(3, ann, eve)
+    assert(p.seen(168, 80, 168) == some(p.state("bricks")) and p.chunk(2, 2)! == before)
+    p.end()
+}
+
+@test
+fn what_changed_while_the_game_ran_without_the_plugin_shows() {
+    // What's at 40 6 and 41 6 is too far from Eve to be copied.
+    var p = Play.new("", [(40, 6), (41, 6)])
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word([], eve)
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], eve)
+    p.second += 1
+    // Eve is the only one who has seen the land at 20 2, too.
+    p.save([(2, 2), (20, 2)])
+    p.wait(4, [], eve)
+    let before = p.chunk(2, 2)!
+    // It stops as it should, and saves some more as it does. Then it runs for a while without the plugin.
+    let (stopped, stopped_at) = (p.second * 20, p.now())
+    p.put(660, 80, 100, "air", "bricks")
+    p.write([(41, 6)])
+    p.second += 100
+    p.put(644, 80, 100, "air", "bricks")
+    p.put(41, 80, 40, "air", "bricks")
+    p.write([(40, 6), (2, 2), (20, 2), (21, 2), (70, 2)])
+    p.gaps = [[stopped, p.second * 20 + 100, stopped_at, p.now() + 15000]]
+    p.new_run()
+    let (news, past) = p.told()
+    assert(p.seen(644, 80, 100) == some(p.state("bricks")), "what changed then shows")
+    assert(p.chunk(2, 2)! == before, "what was held back stays so")
+    assert(p.chunk(21, 2) != none and p.chunk(70, 2) != none and p.chunk(20, 2) == none, "so does new land, unless somebody hidden had been there before")
+    // It's old if that's still in the file, or missing. Nobody was told of it.
+    assert(p.seen(660, 80, 100) != some(p.state("bricks")) and p.ward.late.0 + p.ward.late.2 == 1 and p.ward.late.1 == 0, "what was saved at the stop isn't from then: {p.seen(660, 80, 100)} {p.ward.late.0} {p.ward.late.1} {p.ward.late.2}")
+    assert(news.len() == 3 and past.is_empty(), "{news.len()} {past.len()}")
+    // It's no reason to show what comes after.
+    p.put(644, 81, 100, "air", "bricks")
+    p.word([], [])
+    p.second += 11
+    p.save([(40, 6)])
+    p.wait(6, [], [])
+    p.new_run()
+    assert(p.seen(644, 81, 100) == some(0) and p.seen(644, 80, 100) == some(p.state("bricks")))
+    // Nor is what's saved while the game's time stands still at a tick from then, with the plugin there.
+    let now = p.second
+    p.put(660, 82, 100, "air", "bricks")
+    p.changes.clear()
+    p.write([(41, 6)], some(stopped + 1500))
+    p.second = now + 1
+    p.new_run()
+    assert(p.seen(660, 82, 100) != some(p.state("bricks")))
+    p.end()
+}
+
+@test
+fn after_a_crash_nothing_is_taken_as_it_is() {
+    // Something was changed and saved in the last moment, and nobody had heard of it. Where the old version is still in the file
+    // that's shown, and where it isn't nothing is.
+    for is_long in [false, true] {
+        var p = Play.new()
+        p.word([], [])
+        let before = p.chunk(6, 6)!
+        p.put(100, 80, 100, "air", "bricks")
+        p.write([(6, 6)])
+        if is_long { for _ in 0..3 {
+            p.second += 11
+            p.write([(6, 6), (7, 6), (8, 6), (9, 6)])
+        } }
+        p.new_run()
+        assert(p.chunk(6, 6) == if is_long { none } else { some(before.copy()) }, "{is_long}")
+        assert(p.ward.late == if is_long { (0, 0, 4) } else { (1, 0, 0) }, "{p.ward.late.0} {p.ward.late.1} {p.ward.late.2}")
+        p.end()
+    }
+}
+
+@test
+fn a_server_that_stopped_too_soon_may_have_missed_something() {
+    // The last one had heard of what changed here, and this one hasn't. The old version is long gone from the file.
+    for is_done in [false, true] {
+        var p = Play.new()
+        p.word([], [])
+        if is_done { p.ward.take(Wish.End, p.now()) }
+        for _ in 0..4 {
+            p.second += 11
+            p.write([(2, 2), (3, 2), (4, 2), (5, 2), (6, 2)])
+        }
+        p.start()
+        p.put(40, 80, 40, "air", "bricks")
+        p.second += 11
+        p.save([(2, 2)])
+        p.wait(8, [], [(40.0, 40.0)])
+        assert(p.seen(40, 80, 40) == if is_done { some(0u16) } else { none }, "{is_done} {p.seen(40, 80, 40)}")
+        p.end()
+    }
+}
+
+@test
+fn a_server_that_was_killed_makes_nothing_from_the_list() {
+    // It had heard of a change, and was killed before there was a copy. The next one is told only of what comes after that.
+    var p = Play.new()
+    p.word([], [])
+    let before = looks(p.chunk(2, 2)!)
+    p.put(40, 80, 40, "air", "bricks")
+    p.changes.clear()
+    p.start()
+    // The word of the next comes too late for a copy.
+    p.put(41, 80, 40, "air", "stone")
+    for _ in 0..4 {
+        p.second += 11
+        p.write([(2, 2), (3, 2), (4, 2), (5, 2)])
+    }
+    p.lose(2, 2)
+    p.word([], [])
+    p.watch([(2, 2)])
+    p.wait(6, [], [])
+    let now = p.chunk(2, 2)
+    assert((now == none or looks(now!) == before) and p.ward.late.1 == 0, "{p.seen(40, 80, 40)} {p.ward.late.1}")
+    p.end()
+}
+
+@test
+fn a_dimension_that_was_loaded_later_has_no_whole_list() {
+    var p = Play.new()
+    p.ward.take(Wish.Whole([String("minecraft:the_end")]), p.now())
+    p.word([], [])
+    // The first of these was before anybody kept a list. The word of the other comes too late for a copy.
+    p.put(40, 80, 40, "air", "bricks")
+    p.changes.clear()
+    p.put(41, 80, 40, "air", "stone")
+    for _ in 0..4 {
+        p.second += 11
+        p.write([(2, 2), (3, 2), (4, 2), (5, 2)])
+    }
+    p.lose(2, 2)
+    p.word([], [])
+    p.watch([(2, 2)])
+    p.wait(6, [], [])
+    assert(p.chunk(2, 2) == none and p.ward.late.1 == 0, "{p.seen(40, 80, 40)}")
+    p.end()
+}
+
+@test
+fn a_chunk_is_only_made_from_the_list_once_all_of_it_has_come() {
+    var p = Play.new()
+    p.word([], [])
+    let before = looks(p.chunk(2, 2)!)
+    p.put(40, 80, 40, "air", "bricks")
+    let first = body_of(p.changes, p.now())
+    p.changes.clear()
+    // More changes, and all of it is saved a few times before any word of it. That of the last comes later still.
+    p.put(41, 80, 40, "air", "bricks")
+    p.second += 1
+    for _ in 0..4 { p.write([(2, 2), (3, 2), (4, 2), (5, 2)]) }
+    p.lose(2, 2)
+    p.ward.take(Wish.Changed(first), p.now())
+    p.watch([(2, 2)])
+    for _ in 0..4 {
+        p.second += 2
+        p.ward.go_on(p.now())
+        assert(p.seen(41, 80, 40) != some(p.state("bricks")), "nobody has told of that yet")
+    }
+    p.word([], [])
+    p.wait(8, [], [])
+    assert(looks(p.chunk(2, 2)!) == before and p.ward.late.1 > 0 and p.ward.late.2 == 0, "{p.ward.late.0} {p.ward.late.1} {p.ward.late.2}")
+    p.end()
+}
+
+@test
+fn what_is_put_back_after_somebody_left_waits_for_all_that_changed() {
+    var p = Play.new()
+    let (ann, eve): (List<(f64, f64)>, List<(f64, f64)>) = ([(40.0, 40.0)], [(40.0, 40.0)])
+    p.word(ann, eve)
+    p.put(40, 80, 40, "air", "bricks")
+    p.word(ann, eve)
+    p.word([], eve)
+    // Eve goes on, and the game saves that along with what's from before. The word of it is late.
+    p.put(41, 80, 40, "air", "bricks")
+    p.second += 1
+    p.save([(2, 2)])
+    for _ in 0..4 {
+        p.second += 2
+        p.ward.go_on(p.now())
+        assert(p.seen(41, 80, 40) == some(0), "nobody has told of that yet")
+    }
+    p.wait(8, [], eve)
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")) and p.seen(41, 80, 40) == some(0), "{p.seen(40, 80, 40)} {p.seen(41, 80, 40)}")
+    p.end()
+}
+
+@test
+fn once_a_copy_could_not_be_kept_nothing_is_taken_as_it_is() {
+    var p = Play.new()
+    let folder = p.dimension.value.folder.copy()
+    set_mode(folder, 0o500)!
+    p.word([], [(40.0, 40.0)])
+    set_mode(folder, 0o700)!
+    p.ward.words.clear()
+    p.put(40, 80, 40, "air", "bricks")
+    p.second += 1
+    let (stopped, stopped_at) = (p.second * 20, p.now())
+    p.write([(2, 2)])
+    // Not even if the game then ran without the plugin, and saved it once more: it should have been held back.
+    p.second += 100
+    p.write([(2, 2)])
+    p.gaps = [[stopped, p.second * 20 + 100, stopped_at, p.now() + 15000]]
+    p.new_run()
+    assert(p.seen(40, 80, 40) != some(p.state("bricks")) and p.seen(180, GROUND, 180) != none)
+    p.wait(8, [(40.0, 40.0)], [])
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")))
+    p.end()
+}
+
+@test
+fn what_is_kept_is_of_one_world() {
+    var p = Play.new()
+    p.word([], [(40.0, 40.0)])
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], [(40.0, 40.0)])
+    p.second += 1
+    p.save([(2, 2)])
+    p.wait(4, [], [(40.0, 40.0)])
+    assert(p.seen(40, 80, 40) == some(0))
+    // The owner puts another world there. All that's in it is public, as the first time.
+    p.world = "two"
+    let began = began_at("{p.dir}/land")
+    p.new_run()
+    assert(began > 0 and began_at("{p.dir}/land") >= began)
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")))
+    assert(list(p.dir)!.count(|n| n.starts_with("land-before-")) == 1)
+    p.end()
+}
+
+@test
+fn what_a_restart_lost_never_shows() {
+    // Eve builds in the last moment before the game starts again, where nobody had been, so there's no copy yet and nobody is ever
+    // told of it. Then she goes on there, and all of that is told. A chunk made from that alone would have the rest in it.
+    for (how, is_long) in [("hot", false), ("hot", true), ("cold", false), ("cold", true), ("cold and late", true)] {
+        var p = Play.new()
+        p.word([], [])
+        let before = looks(p.chunk(2, 2)!)
+        p.put(40, 80, 40, "air", "bricks")
+        p.write([(2, 2)])
+        if is_long { for _ in 0..3 {
+            p.second += 11
+            p.write([(2, 2), (3, 2), (4, 2), (5, 2)])
+        } }
+        if how == "hot" { p.hot_restart() } else {
+            p.changes.clear()
+            p.second += 20
+            p.run = p.second * 1000
+            if how != "cold" {
+                // The game has saved more by when the map's there.
+                p.put(41, 80, 40, "air", "stone")
+                p.second += 2
+                p.write([(2, 2)])
+            }
+            p.start()
+        }
+        for k in 0..4 {
+            p.put(42 + k, 80, 40, "air", "stone")
+            p.word([], [])
+            p.second += 11
+            p.save([(2, 2), (3, 2), (4, 2)])
+            p.wait(5, [], [(40.0, 40.0)])
+            let now = p.chunk(2, 2)
+            assert(now == none or looks(now!) == before, "{how} {is_long} {k}: {p.seen(40, 80, 40)}")
+        }
+        // Where the old version was still in the file it's still there.
+        if not is_long { assert(p.chunk(2, 2) != none, "{how}") }
+        assert(p.told().1.is_empty())
+        p.end()
+    }
+}
+
+@test
+fn where_the_old_version_was_there_may_be_a_newer_one() {
+    // The game writes a chunk to the first place that's free, so the third version often lies where the first did, and is given up
+    // for a fourth. All of it's unheard of, as while no map is running.
+    var olds = 0
+    for n in 1..7 {
+        var p = Play.new()
+        p.word([], [])
+        let before = p.chunk(2, 2)!
+        for k in 0..n {
+            p.put(40 + k, 80, 40, "air", "bricks")
+            p.second += 11
+            p.write([(2, 2)])
+        }
+        p.changes.clear()
+        p.new_run()
+        p.wait(4, [], [(40.0, 40.0)])
+        let now = p.chunk(2, 2)
+        assert(now == none or now == some(before.copy()), "after {n} saves")
+        if now != none { olds += 1 }
+        p.end()
+    }
+    assert(olds > 0)
+}
+
+@test
+fn when_the_game_falls_silent_old_versions_are_taken_at_once() {
+    // A hot restart: everything's saved, and the first words of the new run come once the old places are long taken.
+    var p = Play.new()
+    let eve: List<(f64, f64)> = [(5000.0, 5000.0)]
+    p.word([], eve)
+    let before = [p.chunk(2, 2)!, p.chunk(3, 3)!]
+    p.put(40, 80, 40, "air", "bricks")
+    p.changes.clear()
+    p.write([(2, 2)])
+    p.second += 1
+    p.ward.go_on(p.now())
+    assert(p.ward.late == (1, 0, 0), "{p.ward.late.0} {p.ward.late.1} {p.ward.late.2}")
+    p.write([(3, 3)])
+    p.second += 1
+    p.ward.go_on(p.now())
+    assert(p.ward.late == (2, 0, 0), "{p.ward.late.0} {p.ward.late.1} {p.ward.late.2}")
+    for _ in 0..3 {
+        p.second += 1
+        p.write([(2, 2), (3, 3), (4, 4)])
+        p.ward.go_on(p.now())
+    }
+    p.hot_restart()
+    p.wait(6, [], [(40.0, 40.0)])
+    assert([p.chunk(2, 2)!, p.chunk(3, 3)!] == before and p.ward.late.2 == 0)
+    p.end()
+}
+
+@test
+fn after_a_hot_restart_what_was_still_there_can_be_made_again() {
+    // The map looks on while the game is silent. What it saw as it was public once the new run had begun has only changed since then,
+    // and all of that is told. What had changed before is never told, and never shows.
+    for (is_lost, is_real_time) in [(false, false), (true, false), (false, true), (true, true)] {
+        var p = Play.new()
+        // The files are written now, so with this the times of theirs count, and a file that nobody has written to isn't read again.
+        if is_real_time { p.second = unsafe { Timestamp.now() }.unix_ms / 1000 + 5 }
+        p.word([], [(5000.0, 5000.0)])
+        let before = looks(p.chunk(2, 2)!)
+        for _ in 0..2 {
+            p.second += 1
+            p.ward.go_on(p.now())
+        }
+        if is_lost {
+            p.put(40, 80, 40, "air", "bricks")
+            p.changes.clear()
+            for _ in 0..4 { p.write([(2, 2), (3, 2), (4, 2), (5, 2)]) }
+            p.lose(2, 2)
+        }
+        p.second += 1
+        p.run = p.now()
+        p.second += 1
+        p.ward.go_on(p.now())
+        p.put(41, 80, 40, "air", "stone")
+        for _ in 0..4 { p.write([(2, 2), (3, 2), (4, 2), (5, 2)]) }
+        p.lose(2, 2)
+        p.second += 1
+        p.ward.go_on(p.now())
+        p.ward.take(Wish.Run(p.run, []), p.now())
+        p.wait(8, [], [(40.0, 40.0)])
+        let now = p.chunk(2, 2)
+        let what = "{is_lost} {is_real_time}: {p.seen(40, 80, 40)} {p.seen(41, 80, 40)}, {p.ward.late.0} {p.ward.late.1} {p.ward.late.2}"
+        if is_lost { assert(now == none and p.ward.late.1 == 0, what) } else { assert(now != none and looks(now!) == before and p.ward.late.1 > 0 and p.ward.late.2 == 0, what) }
+        assert(p.told().1.is_empty())
+        p.end()
+    }
+}
+
+@test
+fn land_that_is_only_made_now_is_never_taken_for_what_was_there() {
+    // At the edge of what's been made the game has chunks it hasn't finished. Eve comes near, the game finishes them, and the copy
+    // comes too late. No block has changed in one by the game's list, but all of it is new, and says that somebody was there.
+    var p = Play.new()
+    p.unmade = [(2, 2), (3, 2), (2, 3)]
+    p.second += 20
+    p.write([(2, 2), (3, 2), (2, 3)])
+    p.land = "{p.dir}/other"
+    p.second += 20
+    p.new_run()
+    p.word([], [])
+    assert(p.chunk(2, 2) == none and p.chunk(3, 3) != none)
+    let before = looks(p.chunk(4, 2)!)
+    // One of them goes on as it is, unfinished.
+    p.unmade = [(2, 3)]
+    p.put(41, 80, 40, "air", "bricks")
+    for _ in 0..4 {
+        p.second += 1
+        p.write([(2, 2), (3, 2), (4, 2), (5, 2), (2, 3)])
+    }
+    for (x, z) in [(2, 2), (3, 2), (4, 2), (2, 3)] { p.lose(x, z) }
+    p.word([], [])
+    p.watch([(2, 2), (3, 2), (4, 2), (5, 2), (2, 3)])
+    p.wait(8, [], [(40.0, 40.0)])
+    assert(p.chunk(2, 2) == none and p.chunk(3, 2) == none and p.chunk(2, 3) == none, "{p.seen(41, 80, 40)}")
+    // The one beside them was finished, and is made again. And nothing that anybody could see is missing.
+    assert(looks(p.chunk(4, 2)!) == before and p.ward.late.1 > 0 and p.ward.late.2 == 0, "{p.ward.late.0} {p.ward.late.1} {p.ward.late.2}")
+    assert(p.told() == (List<News>(), List<List<u8>>()))
+    p.end()
+}
+
+@test
+fn what_is_missing_still_waits_after_the_game_ran_without_the_plugin() {
+    var p = Play.new()
+    p.word([], [])
+    p.put(40, 80, 40, "air", "bricks")
+    p.changes.clear()
+    p.hot_restart()
+    for _ in 0..4 { p.write([(2, 2), (3, 2), (4, 2), (5, 2)]) }
+    p.lose(2, 2)
+    p.hot_restart()
+    p.word([], [])
+    assert(p.chunk(2, 2) == none and p.ward.late.2 > 0)
+    // Then it runs without the plugin, and saves that chunk and another.
+    let (stopped, stopped_at) = (p.second * 20, p.now())
+    p.put(180, 80, 180, "air", "bricks")
+    p.second += 100
+    p.write([(2, 2), (11, 11)])
+    p.gaps = [[stopped, p.second * 20 + 100, stopped_at, p.now() + 15000]]
+    p.new_run()
+    assert(p.chunk(2, 2) == none and p.seen(180, 80, 180) == some(p.state("bricks")), "{p.seen(40, 80, 40)} {p.seen(180, 80, 180)}")
+    p.end()
+}
+
+@test
+fn where_somebody_arrives_it_is_copied_before_anything_changes() {
+    var p = Play.new()
+    p.word([], [])
+    let before = p.chunk(2, 2)!
+    // Until somebody has seen to it, the old version is read from where it still lies.
+    p.put(100, 80, 100, "air", "bricks")
+    p.write([(6, 6)])
+    assert(p.seen(100, 80, 100) == some(0))
+    p.ward.take(Wish.Arrival(String(OVER), 40.0, 40.0), p.now())
+    assert(p.chunk(2, 2)! == before and p.ward.late == (1, 0, 0), "{p.ward.late.0} {p.ward.late.1} {p.ward.late.2}")
+    // The game restarts hot right after, and nobody says where she is before it has saved all of it a few times.
+    p.put(40, 80, 40, "air", "bricks")
+    for _ in 0..4 {
+        p.second += 1
+        p.write([(2, 2), (3, 2), (6, 6)])
+    }
+    p.hot_restart()
+    p.wait(6, [], [(40.0, 40.0)])
+    assert(p.chunk(2, 2)! == before and p.seen(100, 80, 100) == some(0) and p.ward.late == (1, 0, 0) and p.told().0.is_empty())
+    p.end()
+}
+
+@test
+fn once_the_list_of_changes_ran_over_nothing_is_made_from_it() {
+    var p = Play.new()
+    p.word([], [])
+    p.put(40, 80, 40, "air", "bricks")
+    var lost: List<u8> = [2, 19]
+    lost.extend(OVER.to_bytes())
+    put_i64_le(mut lost, p.now())
+    put_i64_le(mut lost, 5)
+    p.ward.take(Wish.Changed(lost), p.now())
+    p.changes.clear()
+    // Only after that does the game save it, and what changes from then on is told.
+    for k in 0..4 {
+        p.put(42 + k, 80, 40, "air", "stone")
+        p.second += 11
+        p.write([(2, 2), (3, 2), (4, 2), (5, 2)])
+    }
+    p.word([], [])
+    p.watch([(2, 2)])
+    p.wait(8, [], [(40.0, 40.0)])
+    assert(p.chunk(2, 2) == none and p.ward.late.1 == 0, "{p.seen(40, 80, 40)}")
+    p.end()
+}
+
+@test
+fn after_a_backup_what_was_hidden_stays_so() {
+    var p = Play.new("", [(40, 6)])
+    let (ann, eve): (List<(f64, f64)>, List<(f64, f64)>) = ([(40.0, 40.0)], [(150.0, 150.0)])
+    p.word(ann, eve)
+    // Eve has built something by the time of the backup. Ann builds after that, and somebody walks by far off.
+    p.put(150, 80, 150, "air", "gold_block")
+    p.word(ann, eve)
+    p.second += 1
+    p.save([(9, 9)])
+    p.wait(3, ann, eve)
+    let file = "{p.dir}/world/region/r.0.0.mca"
+    let far = "{p.dir}/world/region/r.1.0.mca"
+    copy(file, "{p.dir}/one")!
+    copy(far, "{p.dir}/two")!
+    p.put(40, 80, 40, "air", "bricks")
+    p.word(ann, eve)
+    p.second += 11
+    p.save([(2, 2), (3, 2), (40, 6)])
+    p.wait(3, ann, eve)
+    p.wait(3, [(650.0, 100.0)], eve)
+    // The game goes on from the backup. Its tick is lower than it was at the stop, so nothing says that it ran without the plugin.
+    remove_file(file)!
+    remove_file(far)!
+    copy("{p.dir}/one", file)!
+    copy("{p.dir}/two", far)!
+    p.ward.words.clear()
+    p.new_run()
+    // Where there's a copy it's as it was before the backup came back, and the rest is as in the game, or missing.
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")), "{p.seen(40, 80, 40)}")
+    assert(p.seen(150, 80, 150) == some(0) and p.seen(100, GROUND, 100) == some(p.state("grass_block")))
+    // Once somebody is there it's as the game has it.
+    p.wait(3, [(40.0, 40.0), (150.0, 150.0)], [])
+    assert(p.seen(40, 80, 40) == some(0) and p.seen(150, 80, 150) == some(p.state("gold_block")))
+    p.end()
+}
+
+@test
+fn the_past_gets_what_a_hot_restart_lost() {
+    var p = Play.new()
+    let ann: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word(ann, [])
+    p.put(40, 80, 40, "air", "bricks")
+    p.write([(2, 2)])
+    p.hot_restart()
+    _ = p.told()
+    p.put(41, 80, 40, "air", "stone")
+    p.word(ann, [])
+    p.wait(3, ann, [])
+    // The one that was lost comes with the renewal's time, and the one after it once that's saved.
+    let (_, past) = p.told()
+    assert(past.len() == 1 and changes_in(past[0]) == [((40, 80, 40), 0u32, u32(p.state("bricks")))], "{past.len()}")
+    p.second += 11
+    p.save([(2, 2)])
+    p.wait(3, ann, [])
+    let more = p.told().1
+    assert(more.len() == 1 and changes_in(more[0]) == [((41, 80, 40), 0u32, u32(p.state("stone")))])
+    assert(read_body(more[0])!.time > read_body(past[0])!.time and read_body(past[0])!.lost == 0)
+    p.end()
+}
+
+@test
+fn an_owner_can_have_all_of_it_shown_once() {
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    for is_all in [true, false] {
+        let area: [i32; 3]? = if is_all { none } else { some([40, 40, 20]) }
+        var p = Play.new("", [(40, 6)])
+        p.word([], eve)
+        let calm = p.stills()
+        assert(calm == ["4 0"], calm.join(", "))
+        // She builds, makes new land, and something is made far from everybody.
+        p.put(40, 80, 40, "air", "bricks")
+        p.put(100, 80, 100, "air", "bricks")
+        p.word([], eve)
+        p.second += 1
+        p.save([(2, 2), (6, 6), (12, 2), (50, 2)])
+        p.wait(4, [], eve)
+        // This isn't saved yet.
+        p.put(41, 80, 40, "air", "bricks")
+        p.word([], eve)
+        assert(p.stills().is_empty())
+        p.ward.take(Wish.Show(String(OVER), area), p.now())
+        for _ in 0..10 { p.ward.go_on(p.now()) }
+        assert(p.seen(40, 80, 40) == some(p.state("bricks")) and p.seen(41, 80, 40) == some(0))
+        assert(p.seen(100, 80, 100) == some(if is_all { p.state("bricks") } else { 0 }) and (p.chunk(12, 2) != none) == is_all and (p.chunk(50, 2) != none) == is_all, "{is_all}")
+        // The past hears of it as of now, and that those chunks were renewed.
+        for w in p.ward.words { if let Past(b) = w { if b[0] == 1 { assert(read_body(b)!.time == p.now()) } } }
+        let said = p.stills()
+        assert(said == if is_all { ["3 0 2", "1 2", "3 1 1", "3 1 1"] } else { ["3 0 1", "1 1", "3 1 1"] }, said.join(", "))
+        // What's saved after that waits again, though part of it was there before.
+        p.second += 11
+        p.save([(2, 2), (6, 6), (12, 2), (50, 2)])
+        p.wait(6, [], eve)
+        assert(p.seen(41, 80, 40) == some(0) and p.told().0.is_empty())
+        for _ in 0..4 {
+            p.put(42, 80, 40, "air", "stone")
+            p.word([], eve)
+            p.second += 11
+            p.save([(2, 2), (3, 2)])
+            p.wait(4, [], eve)
+        }
+        // What nobody is near has no copy, so one of them came late.
+        assert(p.seen(42, 80, 40) == some(0) and p.told().0.is_empty() and p.ward.late.2 == 0, "{p.seen(42, 80, 40)} {p.ward.late.0} {p.ward.late.1} {p.ward.late.2}")
+        p.end()
+    }
+}
+
+@test
+fn an_owner_gets_what_is_there_when_they_ask() {
+    var p = Play.new()
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word([], eve)
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], eve)
+    p.second += 1
+    // Its second isn't over yet, so it's shown a moment later. But not if it's saved once more by then.
+    p.save([(2, 2), (3, 2)])
+    p.ward.take(Wish.Show(String(OVER), none), p.now())
+    p.ward.go_on(p.now())
+    assert(p.seen(40, 80, 40) == some(0))
+    p.put(56, 80, 40, "air", "bricks")
+    p.word([], eve)
+    p.second += 1
+    p.save([(3, 2)])
+    p.wait(6, [], eve)
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")) and p.seen(56, 80, 40) == some(0), "{p.seen(40, 80, 40)} {p.seen(56, 80, 40)}")
+    // Nor does it come with the next save.
+    p.second += 11
+    p.save([(2, 2), (3, 2)])
+    p.wait(6, [], eve)
+    assert(p.seen(56, 80, 40) == some(0))
+    // A dimension there isn't: nothing, and nothing later.
+    p.ward.take(Wish.Show("minecraft:nowhere", none), p.now())
+    p.wait(2, [], eve)
+    assert(p.seen(56, 80, 40) == some(0))
+    p.end()
+}
+
+@test
+fn a_dimension_shows_from_when_somebody_shown_is_there() {
+    var p = Play.new()
+    let end = "{p.dir}/world/end"
+    make_dir_all(end)!
+    p.write([(0, 0)])
+    copy("{p.dir}/world/region/r.0.0.mca", "{end}/r.0.0.mca")!
+    // Eve goes there first.
+    let there = |x: f64| (String("minecraft:the_end"), [x, 64.0, 40.0])
+    p.ward.take(Wish.Seen(News.Found(Shared(Dimension { id: "minecraft:the_end", name: "The End", folder: end.copy(), shape: SKY }))), p.now())
+    p.ward.take(Wish.Here(p.now(), [], [there(40.0)], []), p.now())
+    p.second += 20
+    p.ward.take(Wish.Here(p.now(), [], [there(40.0)], []), p.now())
+    var grounds = 0
+    for w in p.ward.words { match w { Ground(_) => grounds += 1, Told(_) => panic("it's told of"), Past(b) => assert(b[2..21] == OVER.to_bytes()[..]), _ => {} } }
+    assert(grounds == 1)
+    p.ward.words.clear()
+    // After a start it isn't there either, and it isn't taken for one that was there from the beginning.
+    let all = open_all("{p.dir}/land", some(p.world.copy()), [Dimension { id: "minecraft:the_end", name: "The End", folder: end.copy(), shape: SKY }], false)!
+    assert(regions_in(all[0].folder).is_empty())
+    p.ward.take(Wish.Here(p.now(), [there(40.0)], [], []), p.now())
+    var said: List<String> = []
+    for w in p.ward.words { match w { Told(News.Found(d)) => said.push("found {d.value.id}"), Told(News.Saved { dimension, chunks, .. }) => said.push("saved {dimension} {chunks.len() > 10}"), Past(b) => said.push("past {b[0]}"), _ => said.push("?") } }
+    assert(said == ["found minecraft:the_end", "past 4", "saved 1 true"], said.join(", "))
+    p.end()
+}
+
+@test
+fn a_dimension_with_a_roof_shows_as_it_is_once_it_is_to_be_shown() {
+    let dir = temp_dir()!
+    let game = "{dir}/nether"
+    make_dir_all(game)!
+    var r = RegionFile.open("{game}/r.0.0.mca")!
+    r.write(1, 1, Ground.new().chunk(1, 1))!
+    r.close()!
+    var shape = SKY
+    shape.sky = false
+    let nether = Dimension { id: "minecraft:the_nether", name: "The Nether", folder: game.copy(), shape: shape }
+    assert(open_all("{dir}/land", some(String("one")), [nether.copy()], false)!.is_empty())
+    let all = open_all("{dir}/land", some(String("one")), [nether], true)!
+    assert(regions_in(all[0].folder) == [(0, 0)])
+    remove_dir_all(dir)!
+}
+
+@test
+fn the_past_hears_when_a_chunk_stands_still() {
+    var p = Play.new()
+    let (ann, eve): (List<(f64, f64)>, List<(f64, f64)>) = ([(40.0, 40.0)], [(40.0, 40.0)])
+    p.word(ann, [])
+    let near = chunks_near([40.0, 64.0, 40.0], 32.0).len()
+    assert(p.stills() == ["4 {near}"])
+    p.wait(3, ann, eve)
+    assert(p.stills().is_empty())
+    // Nothing Eve does says anything. All that Ann has left stands still a minute later.
+    p.word([], eve)
+    p.put(40, 80, 40, "air", "bricks")
+    p.second += 1
+    p.save([(2, 2)])
+    p.wait(58, [], eve)
+    assert(p.stills().is_empty())
+    p.wait(1, [], eve)
+    assert(p.stills() == ["3 1 {near}"])
+    p.wait(1, ann, eve)
+    assert(p.stills() == ["3 0 {near}", "1 1"])
+    // Whoever's back within that minute has never been away.
+    p.wait(40, [], eve)
+    p.wait(70, ann, eve)
+    assert(p.stills().is_empty())
+    // One that was left with something that isn't saved yet can still be renewed.
+    p.put(41, 80, 40, "air", "bricks")
+    p.word(ann, eve)
+    p.second += 1
+    p.word([], eve)
+    p.save([(2, 2)])
+    p.wait(6, [], eve)
+    assert(p.stills() == ["1 1"])
+    p.wait(54, [], eve)
+    assert(p.stills() == ["3 1 {near}"])
+    // If that never comes, it's no longer waited for.
+    p.wait(1, ann, eve)
+    _ = p.stills()
+    p.put(43, 80, 40, "air", "bricks")
+    p.word(ann, eve)
+    p.word([], eve)
+    p.wait(60, [], eve)
+    assert(p.stills() == ["3 1 {near}"])
+    p.save([(2, 2)])
+    p.wait(8, [], eve)
+    assert(p.stills().is_empty() and p.seen(43, 80, 40) == some(0))
+    // With the setting off, one is renewed for a moment.
+    p.ward.take(Wish.Rule(false), p.now())
+    p.put(42, 80, 40, "air", "bricks")
+    p.word([], eve, [(2, 2)])
+    p.second += 11
+    p.save([(2, 2)])
+    p.wait(8, [], eve)
+    // It's shown as it is, along with what nobody was near for any more.
+    let last = p.stills()
+    assert(last == ["3 0 1", "1 2", "3 1 1"], last.join(", "))
+    // A new start says it all again.
+    p.start()
+    p.word(ann, eve)
+    assert(p.stills() == ["4 {near}"])
+    p.end()
+}
+
+@test
+fn that_a_chunk_stands_still_never_says_whether_something_waits() {
+    // Ann digs under the ground or doesn't, the game saves that before or after she has gone, or never, and Eve digs there later. What
+    // the past hears of standing still is the same, to the byte and to the second.
+    let begins = unsafe { Timestamp.now() }.unix_ms / 1000 - 900000
+    var first: List<(i32, List<u8>)> = []
+    for how in ["nothing", "saved before", "saved after", "never saved", "Eve later", "Eve unsaved", "all of it"] {
+        var p = Play.new()
+        p.second = begins
+        let (ann, eve): (List<(f64, f64)>, List<(f64, f64)>) = ([(40.0, 40.0)], [(100.0, 40.0)])
+        p.word(ann, eve)
+        p.wait(2, ann, eve)
+        let digs = how == "saved before" or how == "saved after" or how == "never saved" or how == "all of it"
+        if digs { p.put(40, GROUND - 6, 40, "stone", "air") }
+        p.word(ann, eve)
+        if how == "saved before" { p.save([(2, 2)]) }
+        p.word([], eve)
+        var (got, renewed): (List<(i32, List<u8>)>, i32?) = ([], none)
+        for k in 0i32..80 {
+            if k == 3 and (how == "Eve later" or how == "Eve unsaved" or how == "all of it") { p.put(41, GROUND - 6, 40, "stone", "air") }
+            if k == 5 and (how == "saved after" or how == "Eve later" or how == "all of it") { p.save([(2, 2)]) }
+            p.wait(1, [], eve)
+            for w in p.ward.words {
+                if let Past(b) = w { if b[0] == 1 { renewed = some(k) } else { got.push((k, b.copy())) } }
+            }
+            p.ward.words.clear()
+        }
+        if how == "nothing" { first = got.copy() }
+        assert(got.len() == 2 and got == first, "{how}: {got.len()}")
+        assert((renewed != none) == (how.starts_with("saved") or how == "all of it") and (renewed ?? 0) < got[1].0, "{how}: {renewed} {got[1].0}")
+        p.end()
+    }
+}
+
+@test
+fn a_chunk_too_large_for_the_file_is_kept_the_same_way() {
+    var p = Play.new()
+    p.big = true
+    p.second += 1
+    p.write([(2, 2)])
+    p.second += 100
+    assert(exists("{p.dir}/world/region/c.2.2.mcc"))
+    p.wait(6, [(40.0, 40.0)], [])
+    let before = p.chunk(2, 2)!
+    _ = p.told()
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word([(5000.0, 5000.0)], eve)
+    assert(exists("{p.dimension.value.folder}/c.2.2.mcc"))
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], eve)
+    p.second += 1
+    p.save([(2, 2)])
+    p.wait(8, [], eve)
+    assert(p.chunk(2, 2)! == before and p.told().1.is_empty())
+    p.end()
+}
+
+@test
+fn if_nothing_can_be_written_the_map_stays_as_it_is() {
+    var p = Play.new()
+    let folder = p.dimension.value.folder.copy()
+    p.word([(40.0, 40.0)], [])
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([(40.0, 40.0)], [])
+    p.second += 1
+    set_mode(folder, 0o500)!
+    p.save([(2, 2)])
+    for _ in 0..6 {
+        p.second += 1
+        p.word([(40.0, 40.0)], [])
+    }
+    set_mode(folder, 0o700)!
+    var (troubles, others) = (0, 0)
+    for w in p.ward.words { match w { Trouble(_) => troubles += 1, Told(_) => others += 1, _ => {} } }
+    p.ward.words.clear()
+    assert(troubles > 0 and others == 0 and p.seen(40, 80, 40) == some(0), "{troubles} {others} {p.seen(40, 80, 40)}")
+    // With the next save after that it goes on.
+    p.second += 20
+    p.save([(2, 2)])
+    p.wait(6, [(40.0, 40.0)], [])
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")))
+    p.end()
+}
+
+// Has a disk run full at every possible moment: while the land is made, a copy, or the word of it. SMALL_DISK names a folder on a disk
+// of a few megabytes that nothing else is on. On macOS:
+//
+//     hdiutil create -size 6m -fs HFS+ -volname small /tmp/small.dmg && hdiutil attach /tmp/small.dmg
+//     SMALL_DISK=/Volumes/small calx test tests/warden.calx full
+@test
+fn on_a_disk_that_is_full_nothing_new_ever_shows() {
+    let disk = variable("SMALL_DISK") ?? String()
+    if disk.is_empty() { return }
+    let filler = "{disk}/filler"
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    var (holes, held, troubles) = (0, 0, 0)
+    for step in 0..14 {
+        for name in list(disk)! { if name.starts_with("land") { remove_dir_all("{disk}/{name}")! } }
+        if exists(filler) { remove_file(filler)! }
+        var p = Play.new("{disk}/land")
+        // So much room is left.
+        let left = step * 61440
+        fill_up(filler, left)
+        p.word([], eve)
+        p.put(40, 80, 40, "air", "bricks")
+        p.word([], eve)
+        p.second += 1
+        p.save([(2, 2)])
+        p.wait(6, [], eve)
+        // Then as before after another save, by when the old one is long gone, and after a start.
+        for _ in 0..3 {
+            p.second += 11
+            p.save([(2, 2), (3, 2), (4, 2)])
+            p.wait(5, [], eve)
+        }
+        let first = p.seen(40, 80, 40)
+        for w in p.ward.words { if let Trouble(_) = w { troubles += 1 } }
+        p.ward.words.clear()
+        p.new_run()
+        let second = p.seen(40, 80, 40)
+        for s in [first, second] { assert(s == none or s == some(0), "with {left} bytes: {s}") }
+        if second == none { holes += 1 } else { held += 1 }
+        p.ward.words.clear()
+        // Once there's room again and somebody shown comes, all is well.
+        remove_file(filler)!
+        p.wait(8, eve, [])
+        assert(p.seen(40, 80, 40) == some(p.state("bricks")), "with {left} bytes, and then more: {p.seen(40, 80, 40)}")
+        p.end()
+    }
+    println("{held} times it was held, {holes} times it was missing, and {troubles} words of trouble")
+    assert(held > 0 and holes > 0 and troubles > 0)
+}
+
+// Fills a disk but for so many bytes.
+fn fill_up(name: String, left: i32) {
+    // What's to be left is taken first, and given back at the end.
+    let spare: List<u8> = [7; usize.wrap(left)]
+    write("{name}.spare", spare)!
+    let f = open(name)!
+    var at: u64 = 0
+    for size in [262144usize, 4096] {
+        let block: List<u8> = [7; size]
+        loop {
+            if let err(_) = f.write_parts([(at, block.copy())], false) { break }
+            at += u64(size)
+        }
+    }
+    f.close()!
+    remove_file("{name}.spare")!
+}
+
+@test
+fn a_copy_is_only_taken_for_the_version_it_is_of() {
+    // The server ended right after it had written a copy of the next version, and before it had written down that that's public.
+    let m = Mark { place: 513, saved: 100, stamp: 200, copied: 200, sum: 0 }
+    let headers = |place: u32, time: u32| {
+        var b: List<u8> = [0; HEADER]
+        for (at, v) in [(28usize, place), (4124, time)] { for k in 0usize..4 { b[at + k] = u8.wrap(v >> (24 - u32.wrap(k) * 8)) } }
+        b
+    }
+    let none_there = headers(0, 0)
+    assert(where_is(m, 7, headers(513, 100), none_there) == Where.Game(513))
+    assert(where_is(m, 7, headers(513, 101), headers(770, 200)) == Where.Copy(770))
+    assert(where_is(m, 7, headers(769, 100), headers(770, 201)) == Where.Lost)
+    assert(where_is(m, 7, headers(769, 100), none_there) == Where.Lost)
+    assert(where_is(Mark { place: 513, saved: 100, stamp: 0, copied: 0, sum: 0 }, 7, headers(513, 100), headers(770, 200)) == Where.Nowhere)
+}
+
+@test
+fn near_goes_by_the_edge_of_a_chunk() {
+    let all = chunks_near([8.0, 70.0, 8.0], 32.0)
+    // 24 blocks to the second chunk's edge, and 40 to the third's. The corners are further off.
+    for (x, z) in [(0, 0), (2, 0), (-2, 0), (0, 2), (1, 2), (-1, -2)] { assert(all.contains((x, z)), "{x} {z}") }
+    for (x, z) in [(3, 0), (-3, 0), (2, 2), (0, 3)] { assert(not all.contains((x, z)), "{x} {z}") }
+}
+
+@test
+fn finished_is_what_is_public_of_it() {
+    var p = Play.new()
+    p.word([], [(200.0, 40.0)])
+    p.second += 1
+    p.save([(12, 2)])
+    let bits = finished_all(p.dimension.value.folder, 0, 0, [])
+    var all: List<bool> = []
+    for (x, z) in [(2i32, 2i32), (11, 11), (12, 2)] { all.push(bits[usize.wrap(z * 32 + x) / 64] >> u32.wrap((z * 32 + x) % 64) & 1 == 1) }
+    assert(all == [true, true, false])
+    p.end()
+}

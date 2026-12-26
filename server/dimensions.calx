@@ -6,6 +6,7 @@ import std.fs.{Kind, is_dir, kind, list, read}
 import std.json.{Json, parse}
 import std.path
 import server.jar.{Jar}
+import server.land.{is_public, sheet_at}
 import server.tile.{Shape}
 
 pub struct Dimension {
@@ -13,13 +14,22 @@ pub struct Dimension {
     pub id: String
     /// Such as `Nether`.
     pub name: String
-    /// The folder of its region files.
+    /// The folder of its region files. On a Calcite server it's that of what's public of them: see server/land.calx.
     pub folder: String
+    /// The game's own folder of them, if `folder` isn't that. Only what's decided and never shown may go by it.
+    pub game: String = ""
     /// The folder of its mobs, if it isn't the one beside that. On a Calcite server it's the shepherd's.
     pub herds: String = ""
     /// The key that the numbers of its mobs in lists are made with, on a Calcite server.
     pub key: List<u8> = []
     pub shape: Shape
+}
+
+impl Dimension {
+    /// The folder the game writes its region files to.
+    pub fn real(self) -> String {
+        return if self.game.is_empty() { self.folder.copy() } else { self.game.copy() }
+    }
 }
 
 /// Where a dimension's type may be written: a datapack's folder, or an archive.
@@ -185,9 +195,10 @@ fn is_own_folder(at: String) -> bool {
 /// The regions with a file in `folder`, by their coordinates.
 pub fn regions_in(folder: String) -> List<(i32, i32)> {
     var out: List<(i32, i32)> = []
-    for file in names_in(folder) {
-        if let at = region_at(file) { out.push(at) }
-    }
+    let names = names_in(folder)
+    // In a folder of what's public the regions are those with something written down.
+    let is_sheets = is_public(names)
+    for file in names { if let at = if is_sheets { sheet_at(file) } else { region_at(file) } { out.push(at) } }
     return out
 }
 

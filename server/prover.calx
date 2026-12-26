@@ -3,16 +3,16 @@
 /// the world, which may go on for hours, so that nothing waits for that.
 module server.prover
 
-import std.fs.{read_part}
 import std.panic.{isolate_owned}
 import std.thread
 import std.thread.{Task}
 import std.time.{Instant}
+import server.land.{header_of}
 import server.ledger.{Book, Change, FIRST_MARK, Pages}
 import server.orders.{Mended, Message, Printed, Proof, Trail}
 import server.prints.{Odd, Stamps, missing}
 import server.states.{States, UNKNOWN}
-import server.world.{HEADER, Reader, entry, is_place}
+import server.world.{Reader, entry, is_place}
 
 /// How many chunks are read before what they are is told.
 const AT_ONCE: usize = 64
@@ -61,7 +61,7 @@ fn do_one(given: own (Desk, Proof)) -> Desk {
     match given.1 {
         Region { dimension, folder, x, z, saved, is_first } => {
             var (known, new) = (List<u16>(), List<u16>())
-            if let ok(header) = read_part("{folder}/r.{x}.{z}.mca", 0, HEADER) {
+            if let header = header_of(folder, x, z) {
                 for i in 0u16..1024 {
                     let (place, time) = entry(header, i32(i) % 32, i32(i) / 32)
                     if not is_place(place) or time == saved[usize(i)] { continue }

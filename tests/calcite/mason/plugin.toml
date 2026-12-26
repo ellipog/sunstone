@@ -1,0 +1,4 @@
+id = "mason"
+version = "0.1.0"
+api_version = "1.20"
+capabilities = ["commands", "persistence", "world_write", "providers"]

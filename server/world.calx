@@ -14,6 +14,7 @@ import std.thread
 import std.time.{Timestamp}
 import std.zlib.{Format, decompress_into}
 import server.chunk.{Chunk, Memo, Trouble, is_finished, read_chunk, is_old}
+import server.land.{ANYWHERE, Sheet, Where, game_of, header_of, read_sheet, slot_of, still_there, where_is}
 import server.states.{States}
 
 const SECTOR: usize = 4096
@@ -43,6 +44,8 @@ pub struct Got {
 /// Reads chunks for one thread.
 pub struct Reader {
     states: Shared<States>
+    // For each folder the game's own, if it's one of what's public.
+    games: Map<String, String>
     pub memo: Memo
     nothing: Shared<Chunk>
     // What the person running the server has been told, and what they haven't yet.
@@ -54,12 +57,15 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(states: Shared<States>) -> Reader {
-        return Reader { states: states.copy(), memo: Memo.new(), nothing: Shared(Chunk.nothing()), said: Set(), new_notes: [], told_unknown: 0, flat: [] }
+        return Reader { states: states.copy(), games: Map(), memo: Memo.new(), nothing: Shared(Chunk.nothing()), said: Set(), new_notes: [], told_unknown: 0, flat: [] }
     }
 
-    /// The chunks at `wanted`, from the region files in `folder`. `held` has the version of each that's
-    /// known already, if any, which is used again if the header says it's still the one on disk.
+    /// The chunks at `wanted`, from the region files in `folder`, or the public versions of them if it's one of server/land.calx.
+    /// `held` has the version of each that's known already, if any, which is used again if the header says it's still the one on
+    /// disk.
     pub fn chunks(mut self, folder: String, wanted: List<(i32, i32)>, held: List<Shared<Chunk>?>) -> Got {
+        if not self.games.contains(folder) { self.games.insert(folder.copy(), game_of(folder) ?? String()) }
+        let game = if let at = self.games.find(folder) { at.copy() } else { String() }
         var got = Got { chunks: [], read: [], late: false, torn: false }
         got.chunks.reserve(wanted.len())
         for _ in wanted { got.chunks.push(self.nothing.copy()) }
@@ -74,9 +80,75 @@ impl Reader {
                     here.push(k)
                 }
             }
-            self.region(folder, at, wanted, held, here, mut got)
+            if game.is_empty() { self.region(folder, at, wanted, held, here, mut got) } else { self.public_region(folder, game, at, wanted, held, here, mut got) }
         }
         return got
+    }
+
+    // The same for a region of what's public. Each chunk is read from the game's file or from the copies, as server/land.calx says,
+    // and it's only taken if that says the same once it's read.
+    fn public_region(mut self, folder: String, game: String, at: (i32, i32), wanted: List<(i32, i32)>, held: List<Shared<Chunk>?>, here: own List<usize>, got: mut Got) {
+        let name = "r.{at.0}.{at.1}.mca"
+        var left = here
+        for attempt in 0..TRIES {
+            if attempt > 0 { unsafe { thread.sleep(1000000u64 << attempt) } }
+            let sheet = read_sheet(folder, at.0, at.1) else return
+            let theirs = if let ok(f) = open_read("{game}/{name}") { some(f) } else { none }
+            let ours = if let ok(f) = open_read("{folder}/{name}") { some(f) } else { none }
+            let (first, copies) = (head_in(theirs), head_in(ours))
+            var again: List<usize> = []
+            var read: List<(usize, Chunk, Where)> = []
+            for i in left {
+                let (x, z) = wanted[i]
+                let m = sheet.at(x, z)
+                if m.stamp == 0 { continue }
+                if let old = held[i] {
+                    if old.value.place == ANYWHERE and old.value.saved == m.stamp {
+                        got.chunks[i] = old.copy()
+                        continue
+                    }
+                }
+                let from = where_is(m, slot_of(x, z), first, copies)
+                var made: Chunk? = none
+                match from {
+                    Game(place) => if let f = theirs { if let ok(c) = self.one(f, game, place, x, z) { made = some(c) } },
+                    Copy(place) => if let f = ours { if let ok(c) = self.one(f, folder, place, x, z) { made = some(c) } },
+                    // The game has just saved another, and nobody has seen to it yet. The old one may still lie where it was, and what
+                    // lies there before it's read and after is what was read.
+                    Lost => if let f = theirs { if still_there(f, m) != none { if let ok(c) = self.one(f, game, m.place, x, z) { if still_there(f, m) != none { made = some(c) } } } },
+                    Nowhere => {},
+                }
+                if let c = made {
+                    var chunk = c
+                    chunk.place = ANYWHERE
+                    chunk.saved = m.stamp
+                    // Each version that becomes public has a time of its own.
+                    chunk.settled = true
+                    read.push((i, chunk, from))
+                } else { again.push(i) }
+            }
+            if not read.is_empty() {
+                let (then, copies_then) = (head_in(theirs), head_in(ours))
+                while let (i, c, from) = read.pop() {
+                    let (x, z) = wanted[i]
+                    if where_is(sheet.at(x, z), slot_of(x, z), then, copies_then) == from {
+                        got.chunks[i] = Shared(c)
+                        got.read.push(i)
+                    } else { again.push(i) }
+                }
+            }
+            if let f = theirs { close(f) }
+            if let f = ours { close(f) }
+            left = again
+            if left.is_empty() { return }
+        }
+        // Whoever keeps to the rule is at it, or says that there's nothing to be had. Until then it's as if it was being written.
+        for i in left {
+            if let old = held[i] {
+                got.chunks[i] = old.copy()
+                got.late = true
+            } else { got.torn = true }
+        }
     }
 
     // Reads the chunks at `here`, all of one region.
@@ -232,8 +304,16 @@ impl Reader {
 /// What to tell of a world, or a part of one, that's too old.
 pub const OLD: str = "Some of this world was last saved before Minecraft 1.18, so the map leaves it out. Opening the world in 1.18 or later brings each part up to date once someone goes there. Starting a server with --forceUpgrade does it all at once."
 
+// The header of a file that's open, or nothing.
+fn head_in(file: File?) -> List<u8> {
+    let f = file else return []
+    return if let ok(h) = f.read_part(0, HEADER) { h } else { [] }
+}
+
 /// Whether a region's first chunk was saved before 1.18.
 pub fn has_old(folder: String, rx: i32, rz: i32) -> bool {
+    // That's as true of the game's own file, and there it says nothing of when.
+    if let game = game_of(folder) { return read_sheet(folder, rx, rz) != none and has_old(game, rx, rz) }
     var flat: List<u8> = []
     let header = match read_part("{folder}/r.{rx}.{rz}.mca", 0, HEADER) {
         ok(h) => h,
@@ -261,58 +341,95 @@ pub fn has_old(folder: String, rx: i32, rz: i32) -> bool {
 /// someone has been near it. `only` has the chunks to look at, by their places in the region, or is empty
 /// for all of them.
 pub fn has_finished(folder: String, rx: i32, rz: i32, only: List<u16> = []) -> bool {
-    let file = match open_read("{folder}/r.{rx}.{rz}.mca") {
-        ok(f) => f,
-        err(_) => return false,
-    }
-    let found = finished_in(file, only)
-    close(file)
+    let both = Both.open(folder, rx, rz) else return false
+    let found = both.has_finished(only)
+    both.close()
     return found
 }
 
 /// Which chunks of a region are finished, a bit for each. Those in `known` are, as far as is known already.
 pub fn finished_all(folder: String, rx: i32, rz: i32, known: List<u64>) -> List<u64> {
     var out: List<u64> = if known.len() == 16 { known.copy() } else { [0; 16] }
-    let file = match open_read("{folder}/r.{rx}.{rz}.mca") {
-        ok(f) => f,
-        err(_) => return out,
-    }
+    let both = Both.open(folder, rx, rz) else return out
     for i in 0u16..1024 {
-        if out[usize(i) / 64] >> u32(i % 64) & 1 == 0 and finished_in(file, [i]) { out[usize(i) / 64] |= 1u64 << u32(i % 64) }
+        if out[usize(i) / 64] >> u32(i % 64) & 1 == 0 and both.has_finished([i]) { out[usize(i) / 64] |= 1u64 << u32(i % 64) }
     }
-    close(file)
+    both.close()
     return out
 }
 
-fn finished_in(file: File, only: List<u16>) -> bool {
-    let header = match file.read_part(0, HEADER) {
-        ok(h) => h,
-        err(_) => return false,
-    }
-    var flat: List<u8> = []
-    for k in 0u16..1024 {
-        // From the middle out to the edges, more or less, as the edges are finished last.
-        let i = (k + 528) % 1024
-        if not only.is_empty() and not only.contains(i) { continue }
-        let (place, _) = entry(header, i32(i) % 32, i32(i) / 32)
-        if not is_place(place) { continue }
-        let bytes = match file.read_part(u64(place >> 8) * u64(SECTOR), usize(place & 255) * SECTOR) {
-            ok(b) => b,
-            err(_) => continue,
+// The files a region's chunks are in: the game's, and that of the copies if it's a region of what's public.
+struct Both {
+    theirs: File?
+    ours: File?
+    sheet: Sheet?
+    first: List<u8>
+    copies: List<u8>
+}
+
+impl Both {
+    fn open(folder: String, rx: i32, rz: i32) -> Both? {
+        let name = "r.{rx}.{rz}.mca"
+        let game = game_of(folder)
+        var sheet: Sheet? = none
+        if game != none {
+            sheet = read_sheet(folder, rx, rz)
+            if sheet == none { return none }
         }
-        if bytes.len() < 5 { continue }
-        let length = i32_be(bytes, 0)
-        // One in a file of its own is so big that it's surely finished.
-        if bytes[4] & 128 != 0 { return true }
-        if length < 1 or 4 + usize.wrap(length) > bytes.len() { continue }
-        flat.clear()
-        match unpack(bytes[4], bytes, 5, 4 + usize.wrap(length), mut flat) {
-            ok => {},
-            err(_) => continue,
-        }
-        if is_finished(flat) { return true }
+        let theirs = if let ok(f) = open_read("{game ?? folder.copy()}/{name}") { some(f) } else { none }
+        var ours: File? = none
+        if sheet != none { if let ok(f) = open_read("{folder}/{name}") { ours = some(f) } }
+        let (first, copies) = (head_in(theirs), head_in(ours))
+        return some(Both { theirs: theirs, ours: ours, sheet: sheet, first: first, copies: copies })
     }
-    return false
+
+    fn close(own self) {
+        var b = self
+        if let f = b.theirs.take() { close(f) }
+        if let f = b.ours.take() { close(f) }
+    }
+
+    // A chunk's sectors, from the file that has it.
+    fn sectors(self, x: i32, z: i32) -> List<u8> {
+        var place = entry(self.first, x, z).0
+        var is_ours = false
+        if let s = self.sheet {
+            match where_is(s.at(x, z), slot_of(x, z), self.first, self.copies) {
+                Game(at) => place = at,
+                Copy(at) => {
+                    place = at
+                    is_ours = true
+                },
+                _ => return [],
+            }
+        }
+        if not is_place(place) { return [] }
+        let (at, len) = (u64(place >> 8) * u64(SECTOR), usize(place & 255) * SECTOR)
+        if is_ours { if let f = self.ours { if let ok(b) = f.read_part(at, len) { return b } } } else if let f = self.theirs { if let ok(b) = f.read_part(at, len) { return b } }
+        return []
+    }
+
+    fn has_finished(self, only: List<u16>) -> bool {
+        var flat: List<u8> = []
+        for k in 0u16..1024 {
+            // From the middle out to the edges, more or less, as the edges are finished last.
+            let i = (k + 528) % 1024
+            if not only.is_empty() and not only.contains(i) { continue }
+            let bytes = self.sectors(i32(i) % 32, i32(i) / 32)
+            if bytes.len() < 5 { continue }
+            let length = i32_be(bytes, 0)
+            // One in a file of its own is so big that it's surely finished.
+            if bytes[4] & 128 != 0 { return true }
+            if length < 1 or 4 + usize.wrap(length) > bytes.len() { continue }
+            flat.clear()
+            match unpack(bytes[4], bytes, 5, 4 + usize.wrap(length), mut flat) {
+                ok => {},
+                err(_) => continue,
+            }
+            if is_finished(flat) { return true }
+        }
+        return false
+    }
 }
 
 fn unpack(how: u8, bytes: List<u8>, from: usize, to: usize, out: mut List<u8>) ! String {
@@ -357,7 +474,7 @@ pub fn written(folder: String, wanted: List<(i32, i32)>) -> List<u32> {
     var out: List<u32> = []
     for (x, z) in wanted {
         let at = (x >> 5, z >> 5)
-        if not headers.contains(at) { headers.insert(at, if let ok(h) = read_part("{folder}/r.{at.0}.{at.1}.mca", 0, HEADER) { h } else { [] }) }
+        if not headers.contains(at) { headers.insert(at, header_of(folder, at.0, at.1) ?? []) }
         out.push(if let h = headers.find(at) { entry(h, x, z).1 } else { 0 })
     }
     return out

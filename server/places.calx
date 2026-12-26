@@ -583,7 +583,7 @@ fn state_in(c: Chunk, cell: u32) -> u16 {
 
 /// A chunk with some of its blocks changed. `news` has each one's place and its new state, in the order of their
 /// heights. A height the chunk has no section for is outside the world.
-fn laid_over(c: Chunk, news: List<(u32, u16)>) -> Chunk {
+pub fn laid_over(c: Chunk, news: List<(u32, u16)>) -> Chunk {
     var out = c.copy()
     for n in 0..out.sections.len() {
         let s = out.sections[n]
@@ -627,6 +627,7 @@ fn laid_over(c: Chunk, news: List<(u32, u16)>) -> Chunk {
 /// What was known at a moment of the places round some players.
 pub struct Glimpse {
     names: Map<String, usize>
+    grounds: List<usize>
     tiles: Map<(usize, i32, i32), Shared<Seen>>
 }
 
@@ -638,7 +639,8 @@ impl Glimpse {
 
     /// Whether a place is known to be open.
     pub fn is_open(self, d: usize, at: [f64; 3]) -> bool {
-        let seen = self.tiles.find((d, i32.saturate(at[0].floor()) >> 6, i32.saturate(at[2].floor()) >> 6)) else return false
+        if d >= self.grounds.len() { return false }
+        let seen = self.tiles.find((self.grounds[d], i32.saturate(at[0].floor()) >> 6, i32.saturate(at[2].floor()) >> 6)) else return false
         return seen.value.is_open(seen.value.seat(at))
     }
 }
@@ -726,11 +728,13 @@ impl Places {
     }
 
     /// What's known just now of the places round some players, for another thread to look at. `names` has the numbers of the
-    /// dimensions.
-    pub fn glimpse(self, round: List<(usize, [f64; 3])>, names: Map<String, usize>, now: i64) -> Glimpse {
-        var out = Glimpse { names: names.copy(), tiles: Map() }
+    /// dimensions on the map, and `grounds` the one each of those has here.
+    pub fn glimpse(self, round: List<(usize, [f64; 3])>, names: Map<String, usize>, grounds: List<usize>, now: i64) -> Glimpse {
+        var out = Glimpse { names: names.copy(), grounds: grounds.copy(), tiles: Map() }
         if not self.is_ready { return out }
-        for (d, at) in round {
+        for (n, at) in round {
+            if n >= grounds.len() { continue }
+            let d = grounds[n]
             if now < (self.lost.get(d) ?? 0) { continue }
             for t in tiles_round(d, at, [-AROUND, 0.0, AROUND]) {
                 if out.tiles.contains(t) { continue }
@@ -1163,7 +1167,7 @@ impl Desk {
                 first.push(at)
             }
             // The heads of the files say which chunks aren't worth reading.
-            for (i, saved) in written(self.dimensions[d].value.folder, wanted).enumerate() {
+            for (i, saved) in written(self.dimensions[d].value.real(), wanted).enumerate() {
                 if saved == 0 or now - first[i] <= SETTLED { continue }
                 let one = (d, w, wanted[i].0, wanted[i].1)
                 if i64(saved) * 1000 > first[i] { due.push(one) } else if now - first[i] > LATE { last.push(one) }
@@ -1180,7 +1184,7 @@ impl Desk {
             }
             var none_held: List<Shared<Chunk>?> = []
             for _ in some_of_them { none_held.push(none) }
-            let got = self.reader.chunks(self.dimensions[d].value.folder, some_of_them, none_held)
+            let got = self.reader.chunks(self.dimensions[d].value.real(), some_of_them, none_held)
             _ = self.reader.take_notes()
             for (k, c) in got.chunks.enumerate() { _ = self.unsaved.settle(w, some_of_them[k].0, some_of_them[k].1, c.value, now) }
         }
@@ -1207,7 +1211,7 @@ impl Desk {
         let wanted = chunks_of(tx, tz)
         var held: List<Shared<Chunk>?> = []
         for (x, z) in wanted { held.push(if let c = self.chunks.find((d, x, z)) { some(c.copy()) } else { none }) }
-        let got = self.reader.chunks(dimension.value.folder, wanted, held)
+        let got = self.reader.chunks(dimension.value.real(), wanted, held)
         _ = self.reader.take_notes()
         for i in got.read { self.chunks.insert((d, wanted[i].0, wanted[i].1), got.chunks[i].copy()) }
         let marks = got.chunks.map(|c| (c.value.place, c.value.saved))

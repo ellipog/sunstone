@@ -1,0 +1,117 @@
+/// Whether what the past is told of a renewal leads exactly from the old public version of a chunk to the new one, on land that a
+/// game has made and changed. From the project's folder:
+///
+///     calx run --release tests/land_past.calx -- REGIONS_BEFORE REGIONS_AFTER NEW_FOLDER data/blocks.json
+///
+/// The two are the region folders of one world at two times. Somebody who's shown goes everywhere.
+module tests.land_past
+
+import std.bytes.{i32_le, u32_le}
+import std.env.{args}
+import std.fs.{copy, copy_dir_all, exists, list, make_dir_all}
+import std.path
+import std.process.{exit}
+import std.time.{Timestamp}
+import server.chunk.{Chunk}
+import server.dimensions.{Dimension, regions_in}
+import server.land.{read_sheet}
+import server.places.{CHANGE, read_body}
+import server.states.{load_states}
+import server.tile.{Shape}
+import server.warden.{Ward, Wish, open_all}
+import server.world.{Reader}
+
+const OVER: str = "minecraft:overworld"
+
+fn now_ms() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+
+// The blocks of a chunk, by their places as in a body, without the air.
+fn blocks_of(c: Chunk, x: i32, z: i32) -> Map<(i32, i32, i32), u32> {
+    var out = Map<(i32, i32, i32), u32>()
+    for s in c.sections {
+        for i in 0i32..4096 {
+            let (bx, by, bz) = (i % 16, i / 256, i / 16 % 16)
+            let state = c.block(s, usize.wrap(bx), usize.wrap(by), usize.wrap(bz))
+            if state != 0 { out.insert((x * 16 + bx, s.y * 16 + by, z * 16 + bz), u32(state)) }
+        }
+    }
+    return out
+}
+
+fn public_blocks(reader: mut Reader, folder: String, x: i32, z: i32) -> Map<(i32, i32, i32), u32> {
+    let got = reader.chunks(folder, [(x, z)], [none])
+    return blocks_of(got.chunks[0].value, x, z)
+}
+
+fn main() ! Error {
+    let a = args()
+    if exists(a[2]) { fail "{a[2]} is there already" }
+    let (game, land) = (path.join(a[2], "region"), path.join(a[2], "land"))
+    try make_dir_all(a[2])
+    try copy_dir_all(a[0], game)
+    let states = Shared(try load_states(a[3]))
+    let real = Dimension { id: OVER, name: "Overworld", folder: game.copy(), shape: Shape { sky: true, low: -64, roof: 320 } }
+    let all = match open_all(land, none, [real], false) { ok(l) => l, err(e) => fail "{e}" }
+    let folder = all[0].folder.copy()
+    var ward = Ward.new(land, states)
+    ward.add(Shared(all[0].copy()))
+    ward.take(Wish.Run(now_ms(), []), now_ms())
+    // What's public now, and then the game goes on.
+    var reader = Reader.new(states)
+    var chunks: List<(i32, i32)> = []
+    var before: List<Map<(i32, i32, i32), u32>> = []
+    for (rx, rz) in regions_in(folder) {
+        let s = read_sheet(folder, rx, rz) else continue
+        for i in 0i32..1024 { if s.at(i % 32, i / 32).stamp != 0 { chunks.push((rx * 32 + i % 32, rz * 32 + i / 32)) } }
+    }
+    for (x, z) in chunks { before.push(public_blocks(mut reader, folder, x, z)) }
+    // Somebody hidden goes everywhere first, so that there's a copy of all of it.
+    for (x, z) in chunks { ward.take(Wish.Arrival(String(OVER), f64(x) * 16.0 + 8.0, f64(z) * 16.0 + 8.0), now_ms()) }
+    for name in try list(a[1]) { try copy(path.join(a[1], name), path.join(game, name)) }
+    var (changes, bodies, wrong, renewed, new) = (0usize, 0usize, 0usize, 0usize, 0usize)
+    // What wasn't finished then is new land, of which the past has nothing to be told.
+    let was_empty = before.map(|b| b.is_empty())
+    let begun = now_ms()
+    for (x, z) in chunks {
+        // Everybody stands in the middle of a chunk, so each comes near at some time.
+        let at = (String(OVER), [f64(x) * 16.0 + 8.0, 70.0, f64(z) * 16.0 + 8.0])
+        ward.take(Wish.Here(now_ms(), [at.copy()], [at], []), now_ms())
+        ward.go_on(now_ms())
+    }
+    var where = Map<(i32, i32), usize>()
+    for (k, c) in chunks.enumerate() { where.insert(c, k) }
+    println("copies that came late: {ward.late.0} from the file, {ward.late.1} from what changed, {ward.late.2} missing")
+    for w in ward.words {
+        if let Past(b) = w {
+            if b[0] != 1 { continue }
+            let body = read_body(b)!
+            bodies += 1
+            if body.time < begun / 1000 * 1000 { wrong += 1 }
+            for k in 0..body.count {
+                let at = body.from + k * CHANGE
+                let (x, y, z) = (i32_le(b, at), i32_le(b, at + 4), i32_le(b, at + 8))
+                let n = where.get((x >> 4, z >> 4)) else {
+                    wrong += 1
+                    continue
+                }
+                let (was, is) = (u32_le(b, at + 12), u32_le(b, at + 16))
+                // Each change has to go on from what the ones before it left.
+                if (before[n].get((x, y, z)) ?? 0) != was { wrong += 1 }
+                if is == 0 { _ = before[n].remove((x, y, z)) } else { before[n].insert((x, y, z), is) }
+                changes += 1
+            }
+        }
+    }
+    for (k, (x, z)) in chunks.enumerate() {
+        let now = public_blocks(mut reader, folder, x, z)
+        if was_empty[k] {
+            new += 1
+            if not before[k].is_empty() { wrong += 1 }
+        } else if now != before[k] {
+            wrong += 1
+            if wrong < 5 { println("the chunk at {x} {z} has {now.len()} blocks, and by the changes {before[k].len()}") }
+        } else { renewed += 1 }
+    }
+    println("{chunks.len()} chunks, {changes} changes in {bodies} bodies. {renewed} chunks are what the changes lead to, {new} are new land, and {wrong} things are wrong")
+    if wrong > 0 or changes == 0 { exit(1) }
+}

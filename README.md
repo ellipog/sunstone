@@ -22,6 +22,7 @@ The first start fetches Minecraft's textures from Mojang, about 40 MB. The page 
 | --- | --- |
 | `/map` | Gives a link that opens the map where you stand and signs you in. It works once, within 5 minutes |
 | `/map signout` | Signs you out everywhere |
+| `/map show all`, `/map show area X Z RADIUS` | For operators and the console: shows land as it is now, for a world made in advance, after WorldEdit, or after a backup was put back. **It also shows what hidden players have built.** It says so first, and does it with `confirm` at the end |
 | `plugins/sunstone/sunstone.toml` | The settings, with a line on each. Save the file, and the map takes them in within half a minute |
 
 | Permission | Lets someone | Who has it |
@@ -29,10 +30,13 @@ The first start fetches Minecraft's textures from Mojang, about 40 MB. The page 
 | `sunstone.map` | Use `/map` | Everyone |
 | `sunstone.see.hidden` | See players others aren't told of, and why they aren't | Operators |
 | `sunstone.see.caves` | See what's under ground. The map can't show that yet | Operators |
+| `sunstone.show` | Use `/map show`, and with it find out where hidden players build | Operators |
 
 **Who's shown:** everyone but those who sneak, are invisible, are in spectator mode, are hidden by another plugin, or stand where the map shows nothing, as in a cave or a closed house. A vanish plugin hides someone through the service `sunstone.hide`, as `tests/calcite/vanish/` does.
 
 **What moves:** players, with what they hold and wear, their blows and who's hurt, and the animals and other mobs within 32 blocks of a player whom everybody is shown. All other mobs stand where they were when a shown player was last near them, or when the plugin first ran, since one that moves would tell that somebody is near. `live-mobs = false` in the settings keeps all of them still. Somebody who hides close to somebody who's shown can still be given away by an animal that follows them, or by a blow from nowhere.
+
+**Where the land changes:** what's built, dug or grown shows once a player whom everybody is shown is within 32 blocks of it. Until then the map stays as it was there, so it doesn't give away where somebody hidden is. A place where only hidden players go never changes. `hide-secret-building = false` in the settings lets the map show at once what hidden players change themselves, and with that where they are and what they build.
 
 **Without HTTPS, anyone on the same network, or on the way between, can read the cookie `/map` gives you**, and see what you may see until you sign out. To have HTTPS, put a web server such as Caddy in front, have it pass on the `Host` it's asked for, and write its address in `calcite.properties` as `plugin-web-url`. That hasn't been tried yet.
 

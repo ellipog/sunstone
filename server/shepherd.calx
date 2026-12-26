@@ -197,7 +197,7 @@ impl Pen {
             self.notes.push("{to} can't be made, so the map has no mobs there: {e}")
             return
         }
-        let from = entities_beside(dimension.value.folder)
+        let from = entities_beside(dimension.value.real())
         if not is_file(done) {
             // Which land there was goes down first. If nothing can be written there, nothing is taken: it would be taken again at
             // every start, and each would say what has changed.
@@ -360,7 +360,7 @@ impl Pen {
     // Brings along the mobs of chunks of new land, but none that's kept somewhere already.
     fn take_new(mut self, at: Place, chunks: List<u16>) -> List<Kept> {
         let (d, x, z) = at
-        let from = entities_beside(self.dimensions[d].value.folder)
+        let from = entities_beside(self.dimensions[d].value.real())
         var changed: List<u16> = []
         for i in chunks {
             let (cx, cz) = (x * 32 + i32(i) % 32, z * 32 + i32(i) / 32)
@@ -434,7 +434,7 @@ impl Pen {
     // Puts chunks right that the game has just saved, as far as they're near someone.
     fn look(mut self, d: usize, chunks: List<u16>, x: i32, z: i32, now: i64) -> List<Kept> {
         var out: List<Kept> = []
-        let from = entities_beside(self.dimensions[d].value.folder)
+        let from = entities_beside(self.dimensions[d].value.real())
         for i in chunks {
             let (cx, cz) = (x * 32 + i32(i) % 32, z * 32 + i32(i) / 32)
             let bytes = read_chunk(from, cx, cz) else continue
@@ -612,8 +612,8 @@ fn has(bits: List<u64>, i: u16) -> bool {
     return usize(i) / 64 < bits.len() and bits[usize(i) / 64] >> u32(i % 64) & 1 != 0
 }
 
-// What tells a world from another: its seed, which isn't written down as it is. Nothing if it can't be read.
-fn mark_of_world(world: String) -> String? {
+/// What tells a world from another: its seed, which isn't written down as it is. Nothing if it can't be read.
+pub fn mark_of_world(world: String) -> String? {
     for (file, way) in [("data/minecraft/world_gen_settings.dat", ["data", "seed"].to_list()), ("level.dat", ["Data", "WorldGenSettings", "seed"].to_list()), ("level.dat", ["Data", "RandomSeed"].to_list())] {
         let ok(f) = NbtFile.open(path.join(world, file)) else continue
         var t = f.root.copy()

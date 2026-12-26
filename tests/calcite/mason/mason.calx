@@ -1,0 +1,66 @@
+/// A plugin that pastes something large, for tests/calcite/live.calx: `/paste X Z SIZE HEIGHT RATE` from the console puts a block of
+/// gold there, SIZE by SIZE and HEIGHT high from 120 on, with at most RATE blocks a tick, as an editor of worlds does. The game loads
+/// the chunks for it by itself, with nobody near.
+///
+/// It also hands out permissions, as an owner's plugin for that does: `/deny NAME` takes `sunstone.show` from somebody, and `/undeny
+/// NAME` gives it back.
+import calcite.{AbiError, BlockPos, GlobalCtx, Player, RegionCtx}
+import calcite.attrs.{Owner, command, override, plugin, session}
+import calcite.kit.{Source, Text}
+import calcite.world_tools.{Edit}
+
+@plugin(id: "mason", name: "Mason", version: "0.1.0")
+pub struct Mason {
+    paste: Paste
+    denied: Denied
+    deny: Deny
+    undeny: Undeny
+    check: Check
+}
+
+@session(per: Owner.Player)
+pub struct Denied {
+    pub yes: bool = false
+}
+
+fn set(ctx: GlobalCtx, who: Player, yes: bool) ! AbiError {
+    try (Denied { yes: yes }).put(ctx, who)
+    try ctx.permission_invalidate()
+}
+
+@command("deny")
+pub fn deny(ctx: GlobalCtx, _src: Source, who: Player) -> Text ! Text {
+    match set(ctx, who, true) { ok => {}, err(e) => fail Text.plain("They can't be denied it: {e.name()}.") }
+    return Text.plain("They're denied it.")
+}
+
+@command("undeny")
+pub fn undeny(ctx: GlobalCtx, _src: Source, who: Player) -> Text ! Text {
+    match set(ctx, who, false) { ok => {}, err(e) => fail Text.plain("They can't be given it back: {e.name()}.") }
+    return Text.plain("They have it again.")
+}
+
+@override("permissions", replace: true)
+pub fn check(ctx: RegionCtx, op: u32, input: List<u8>) -> List<u8> {
+    if op != 0 or input.len() < 8 { return [2] }
+    let node = String.from_utf8(input[8..].copy()) else return [2]
+    if node != "sunstone.show" { return [2] }
+    var raw: u64 = 0
+    for k in 0usize..8 { raw |= u64(input[k]) << u32.wrap(k * 8) }
+    let ok(d) = Denied.of(ctx, Player { raw: raw }) else return [0]
+    return [if d.yes { 0 } else { 2 }]
+}
+
+fn lay(ctx: GlobalCtx, x: i32, z: i32, size: i32, height: i32, rate: i32) ! AbiError {
+    let world = try ctx.world_by_name(String("minecraft:overworld"))
+    let gold = try ctx.block_state_resolve(String("minecraft:gold_block"))
+    var edit = Edit.new()
+    edit.fill(BlockPos { x: x, y: 120, z: z }, BlockPos { x: x + size - 1, y: 119 + height, z: z + size - 1 }, gold)
+    _ = try edit.queue(ctx, world, rate: rate)
+}
+
+@command("paste")
+pub fn paste(ctx: GlobalCtx, _src: Source, x: i32, z: i32, size: i32, height: i32, rate: i32) -> Text ! Text {
+    match lay(ctx, x, z, size, height, rate) { ok => {}, err(e) => fail Text.plain("It can't be pasted: {e.name()}.") }
+    return Text.plain("It's being pasted.")
+}

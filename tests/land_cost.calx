@@ -1,0 +1,105 @@
+/// What it costs to keep to the rule of what land is public, on land that a game has made. From the project's folder:
+///
+///     calx run --release tests/land_cost.calx -- WORLD/dimensions/minecraft/overworld/region NEW_FOLDER data/blocks.json
+///
+/// It says how long the first start takes, somebody who comes from far away, one who walks and a hundred who stand still, and how
+/// much is on the disk after each. The land has to go 16 chunks each way from 4096 4096.
+module tests.land_cost
+
+import std.env.{args}
+import std.fs.{copy_dir_all, exists, list, metadata, is_dir}
+import std.path
+import std.time.{Instant, Timestamp}
+import server.dimensions.{Dimension}
+import server.states.{load_states}
+import server.tile.{Shape}
+import server.warden.{Ward, Wish, open_all}
+import server.watch.{finished_regions}
+
+const OVER: str = "minecraft:overworld"
+
+fn size_of(folder: String) -> (u64, usize) {
+    var (sum, count) = (0u64, 0usize)
+    let ok(names) = list(folder) else return (0, 0)
+    for n in names {
+        let at = path.join(folder, n)
+        if is_dir(at) {
+            let (s, c) = size_of(at)
+            sum += s
+            count += c
+        } else if let ok(m) = metadata(at) {
+            sum += m.size
+            count += 1
+        }
+    }
+    return (sum, count)
+}
+
+fn now_ms() -> i64 { return unsafe { Timestamp.now() }.unix_ms }
+
+fn ms(begun: Instant) -> f64 { return unsafe { Instant.now() }.secs_since(begun) * 1000.0 }
+
+fn say(what: String, took: f64, land: String) {
+    let (bytes, files) = size_of(land)
+    println("{what}: {took:.1} ms, {bytes / 1024} KB in {files} files")
+}
+
+fn main() ! Error {
+    let a = args()
+    if exists(a[1]) { fail "{a[1]} is there already" }
+    try copy_dir_all(a[0], path.join(a[1], "region"))
+    let game = path.join(a[1], "region")
+    let land = path.join(a[1], "land")
+    let states = Shared(try load_states(a[2]))
+    let real = Dimension { id: OVER, name: "Overworld", folder: game.copy(), shape: Shape { sky: true, low: -64, roof: 320 } }
+    var begun = unsafe { Instant.now() }
+    let all = match open_all(land, none, [real], false) { ok(l) => l, err(e) => fail "{e}" }
+    say("the first start", ms(begun), land)
+    begun = unsafe { Instant.now() }
+    let there = finished_regions(all[0].folder).len()
+    println("  {there} regions looked through in {ms(begun):.1} ms, and {size_of(game).0 / 1048576} MB of land")
+    begun = unsafe { Instant.now() }
+    var ward = Ward.new(land, states)
+    ward.add(Shared(all[0].copy()))
+    ward.take(Wish.Run(now_ms(), []), now_ms())
+    say("a new run", ms(begun), land)
+    // Beside everything else it finds out what each chunk is known by, and whether it's finished land, a part at a time.
+    var (slowest, all_parts, parts) = (0.0, 0.0, 0)
+    loop {
+        begun = unsafe { Instant.now() }
+        if not ward.learn(now_ms()) { break }
+        slowest = slowest.max(ms(begun))
+        all_parts += ms(begun)
+        parts += 1
+    }
+    println("  the sums of all that land: {all_parts:.0} ms in {parts} parts, one every tenth of a second, and {slowest:.1} ms for the slowest")
+    let at = |x: f64, z: f64| (String(OVER), [x, 70.0, z])
+    let one = at(4096.0, 4096.0)
+    begun = unsafe { Instant.now() }
+    ward.take(Wish.Here(now_ms(), [], [one], []), now_ms())
+    say("somebody comes from far away", ms(begun), land)
+    var (most, sum) = (0.0, 0.0)
+    for k in 0..40 {
+        let p = at(4096.0 - f64(k) * 4.0, 4096.0)
+        begun = unsafe { Instant.now() }
+        ward.take(Wish.Here(now_ms(), [], [p], []), now_ms())
+        most = most.max(ms(begun))
+        sum += ms(begun)
+    }
+    say("  and walks 160 blocks, 40 words, {most:.1} ms for the slowest, all", sum, land)
+    // A hundred, spread over what there is.
+    var many: List<(String, [f64; 3])> = []
+    for k in 0..100 { many.push(at(3850.0 + f64(k % 10) * 50.0, 3850.0 + f64(k / 10) * 50.0)) }
+    begun = unsafe { Instant.now() }
+    ward.take(Wish.Here(now_ms(), many.copy(), many.copy(), []), now_ms())
+    say("a hundred come, all shown", ms(begun), land)
+    begun = unsafe { Instant.now() }
+    for _ in 0..100 { ward.take(Wish.Here(now_ms(), many.copy(), many.copy(), []), now_ms()) }
+    say("  and stand there, a word", ms(begun) / 100.0, land)
+    begun = unsafe { Instant.now() }
+    ward.take(Wish.Here(now_ms(), [], [], []), now_ms())
+    say("all go", ms(begun), land)
+    begun = unsafe { Instant.now() }
+    ward.go_on(now_ms() + 120000)
+    say("  and a while later", ms(begun), land)
+}

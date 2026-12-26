@@ -221,7 +221,7 @@ impl Maker {
         self.volume.fill(chunks, self.states.value, job.dimension.value.shape)
         self.volume.see(self.states.value, job.dimension.value.shape)
         let herds = job.dimension.value.herds.copy()
-        let (list, is_whole) = mobs_in(self.volume, if herds.is_empty() { entities_beside(job.dimension.value.folder) } else { herds }, job.dimension.value.key, job.x, job.z)
+        let (list, is_whole) = mobs_in(self.volume, if herds.is_empty() { entities_beside(job.dimension.value.real()) } else { herds }, job.dimension.value.key, job.x, job.z)
         // Without the mobs of a chunk that's just being saved, it's good until it's asked for again.
         if not is_whole { done.late = true }
         return list

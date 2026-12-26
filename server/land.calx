@@ -1,0 +1,349 @@
+/// Which version of the land visitors are shown, and in which file it is.
+///
+/// On a Calcite server the map doesn't show what the game has saved, but what has become public of that: a chunk is only renewed
+/// while a player whom every visitor is shown is near it. docs/calcite.md has the rule, and `server/warden.calx` keeps to it. This
+/// module has what's written down of it, and the one place that says where a chunk may be read from.
+///
+/// Each dimension has a folder in `plugins/sunstone/land`. In it are:
+///
+/// - `game`, with the path of the game's own region files. A folder without it is one of those itself, as beside a plain world.
+/// - `r.X.Z.pub` for each region with anything public in it: for each of its chunks where the public version is in the game's
+///   file, when it was saved and its sum, when it became public, and whether there's a copy of it.
+/// - `r.X.Z.mca` with the copies, and `c.X.Z.mcc` for one that's too long for that, as the game has them.
+/// - `r.X.Z.new` for a region with new chunks that nobody shown has been near yet, a bit for each.
+///
+/// **A chunk is read from the game's file only if that still has the very version that's public**, by the place and the time in
+/// its header, before it's read and after. The game writes a chunk that has changed to another place in the file. So nothing new
+/// is ever read by mistake, however late a copy is made: without one there's nothing to be had.
+module server.land
+
+import std.bytes.{put_u32_be, put_u32_le, put_u64_le, u32_be, u32_le, u64_le}
+import std.env.{os}
+import std.fs.{File, FsError, copy, is_dir, is_file, make_dir_all, metadata, open, read, read_part, read_text, remove_file, rename, set_mode, write, write_text}
+import std.path
+import server.store.{mark_of}
+
+const SECTOR: usize = 4096
+/// A region file's header: where each chunk is, then when each was saved.
+pub const HEADER: usize = 8192
+/// The place that's given for a public chunk, wherever it really is: that says when it was last saved.
+pub const ANYWHERE: u32 = 513
+const GAME: str = "game"
+const MAGIC: u64 = 0x3130425550444E4C
+const CHUNKS: usize = 1024
+const EACH: usize = 24
+
+/// What's written down of a chunk.
+pub struct Mark {
+    /// Where the game's file has the public version, and when it was saved, or 0 and 0 if that has it no more.
+    pub place: u32
+    pub saved: u32
+    /// When it became public, in seconds since 1970, or 0 if nothing of it is. A later version always has a later one.
+    pub stamp: u32
+    /// The stamp of the version there's a copy of, or 0.
+    pub copied: u32
+    /// A sum of the public version as it's packed in the game's file, or 0 if nobody has read it yet. By that it's known again if it
+    /// still lies where it was once the game has written another.
+    pub sum: u64
+}
+
+/// What's written down of a region.
+pub struct Sheet {
+    marks: List<Mark>
+}
+
+/// A chunk's number in its region, by its place in the world.
+pub fn slot_of(x: i32, z: i32) -> usize {
+    return usize.wrap((x & 31) + (z & 31) * 32)
+}
+
+impl Sheet {
+    pub fn new() -> Sheet {
+        return Sheet { marks: [Mark { place: 0, saved: 0, stamp: 0, copied: 0, sum: 0 }; CHUNKS] }
+    }
+
+    pub fn at(self, x: i32, z: i32) -> Mark {
+        return self.marks[slot_of(x, z)]
+    }
+
+    pub fn put(mut self, x: i32, z: i32, m: Mark) {
+        self.marks[slot_of(x, z)] = m
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.marks.all(|m| m.stamp == 0)
+    }
+
+    /// The header of a region file as it would be if that had what's public, and nothing else.
+    pub fn header(self) -> List<u8> {
+        var out: List<u8> = []
+        out.reserve(HEADER)
+        for m in self.marks { put_u32_be(mut out, if m.stamp == 0 { 0 } else { ANYWHERE }) }
+        for m in self.marks { put_u32_be(mut out, m.stamp) }
+        return out
+    }
+}
+
+fn sheet_file(folder: String, rx: i32, rz: i32) -> String {
+    return "{folder}/r.{rx}.{rz}.pub"
+}
+
+/// What's written down of a region, or nothing if that can't be read. Then none of it is public.
+pub fn read_sheet(folder: String, rx: i32, rz: i32) -> Sheet? {
+    let ok(b) = read(sheet_file(folder, rx, rz)) else return none
+    let size = 8 + CHUNKS * EACH
+    if b.len() != size + 8 or u64_le(b, 0) != MAGIC or mark_of(b[..size].copy()) != u64_le(b, size) { return none }
+    var out = Sheet { marks: [] }
+    out.marks.reserve(CHUNKS)
+    for i in 0..CHUNKS {
+        let at = 8 + i * EACH
+        out.marks.push(Mark { place: u32_le(b, at), saved: u32_le(b, at + 4), stamp: u32_le(b, at + 8), copied: u32_le(b, at + 12), sum: u64_le(b, at + 16) })
+    }
+    return some(out)
+}
+
+/// The new chunks of a region that nobody shown has been near yet, a bit for each. None if there's no word of any.
+pub fn read_new(folder: String, rx: i32, rz: i32) -> List<u64> {
+    var out: List<u64> = [0; CHUNKS / 64]
+    let ok(b) = read("{folder}/r.{rx}.{rz}.new") else return out
+    if b.len() == CHUNKS / 8 { for i in 0..CHUNKS / 64 { out[i] = u64_le(b, i * 8) } }
+    return out
+}
+
+pub fn write_new(folder: String, rx: i32, rz: i32, bits: List<u64>) ! FsError {
+    let file = "{folder}/r.{rx}.{rz}.new"
+    var b: List<u8> = []
+    for w in bits { put_u64_le(mut b, w) }
+    try write("{file}.part", b)
+    try rename("{file}.part", file)
+}
+
+/// Writes it down, all of it or nothing.
+pub fn write_sheet(folder: String, rx: i32, rz: i32, s: Sheet) ! FsError {
+    let file = sheet_file(folder, rx, rz)
+    if s.is_empty() {
+        if is_file(file) { try remove_file(file) }
+        return
+    }
+    var b: List<u8> = []
+    b.reserve(16 + CHUNKS * EACH)
+    put_u64_le(mut b, MAGIC)
+    for m in s.marks {
+        for v in [m.place, m.saved, m.stamp, m.copied] { put_u32_le(mut b, v) }
+        put_u64_le(mut b, m.sum)
+    }
+    let mark = mark_of(b)
+    put_u64_le(mut b, mark)
+    try write("{file}.new", b)
+    try rename("{file}.new", file)
+}
+
+/// The game's own folder if `folder` is one of what's public, or nothing if it's the game's itself.
+pub fn game_of(folder: String) -> String? {
+    let ok(some(text)) = read_text(path.join(folder, GAME)) else return none
+    let at = text.trim()
+    return if at.is_empty() { none } else { some(at) }
+}
+
+/// Whether a folder's files, by their names, are those of what's public.
+pub fn is_public(names: List<String>) -> bool {
+    return names.any(|n| n == GAME)
+}
+
+/// The coordinates in the name of a region's sheet, if it's one.
+pub fn sheet_at(name: String) -> (i32, i32)? {
+    let bits = name.split(".")
+    if bits.len() != 4 or bits[0] != "r" or bits[3] != "pub" { return none }
+    let x = i32.parse(bits[1]) else { return none }
+    let z = i32.parse(bits[2]) else { return none }
+    return some((x, z))
+}
+
+/// Makes a folder one of what's public, once all there is at first is written down in it.
+pub fn begin(folder: String, game: String) ! FsError {
+    try write_text(path.join(folder, "{GAME}.new"), "{game}\n")
+    try rename(path.join(folder, "{GAME}.new"), path.join(folder, GAME))
+}
+
+/// Whether there's anything of a region.
+pub fn has_region(folder: String, rx: i32, rz: i32) -> bool {
+    return if game_of(folder) != none { read_sheet(folder, rx, rz) != none } else { is_file("{folder}/r.{rx}.{rz}.mca") }
+}
+
+/// A region's header, as far as it's public.
+pub fn header_of(folder: String, rx: i32, rz: i32) -> List<u8>? {
+    if game_of(folder) != none { return if let s = read_sheet(folder, rx, rz) { some(s.header()) } else { none } }
+    return if let ok(h) = read_part("{folder}/r.{rx}.{rz}.mca", 0, HEADER) { some(h) } else { none }
+}
+
+/// Where a chunk may be read from.
+pub enum Where {
+    /// Nothing of it is public.
+    Nowhere
+    /// The game's file, at this place.
+    Game(u32)
+    /// The file with the copies, at this place.
+    Copy(u32)
+    /// The version that's public is in neither of them.
+    Lost
+}
+
+fn entry(header: List<u8>, slot: usize) -> (u32, u32) {
+    return (if slot * 4 + 4 <= header.len() { u32_be(header, slot * 4) } else { 0 }, if slot * 4 + 4100 <= header.len() { u32_be(header, 4096 + slot * 4) } else { 0 })
+}
+
+/// Says where the public version of a chunk is, by its mark and the headers of both files. This is the only place that decides it.
+pub fn where_is(m: Mark, slot: usize, game: List<u8>, copies: List<u8>) -> Where {
+    if m.stamp == 0 { return Where.Nowhere }
+    if m.place != 0 and entry(game, slot) == (m.place, m.saved) { return Where.Game(m.place) }
+    // A copy says which version it is. Another one may be there already, or still, if this was written down a moment before or after.
+    let (place, stamp) = entry(copies, slot)
+    return if m.copied == m.stamp and stamp == m.stamp and place != 0 { Where.Copy(place) } else { Where.Lost }
+}
+
+/// A chunk as it is in a region file, packed: its length, how it's packed, and its bytes. With it is the file of its own that a
+/// very large one has, or nothing. `stamp` is that of the version it is.
+pub struct Packed {
+    pub slot: usize
+    pub stamp: u32
+    pub bytes: List<u8>
+    pub own_file: String
+}
+
+/// Cuts a chunk out of a region file, packed as it is. It says whether it's there, and not whether it's the right one.
+pub fn cut(file: File, place: u32) -> List<u8>? {
+    let ok(b) = file.read_part(u64(place >> 8) * u64(SECTOR), usize(place & 255) * SECTOR) else return none
+    if b.len() < 5 { return none }
+    let len = u32_be(b, 0)
+    if len < 1 or usize(len) > b.len() - 4 { return none }
+    return some(b[..4 + usize(len)].copy())
+}
+
+/// Adds copies to a region's file of them. As the game does it: each goes to a free place first, and only then the header says
+/// where it is, so that whoever reads meanwhile has the old one or the new one. Gives the header from before: until more is written
+/// `take_back` can have it as it was with that.
+pub fn add_copies(folder: String, rx: i32, rz: i32, all: List<Packed>) -> List<u8> ! FsError {
+    if all.is_empty() { return [] }
+    let name = "{folder}/r.{rx}.{rz}.mca"
+    let size = if let ok(m) = metadata(name) { m.size } else { 0u64 }
+    var header: List<u8> = [0; HEADER]
+    if size >= u64(HEADER) { header = try read_part(name, 0, HEADER) }
+    let before = header.copy()
+    // Which sectors are taken.
+    var used: List<bool> = [true, true]
+    for slot in 0..CHUNKS {
+        let (place, _) = entry(header, slot)
+        for s in place >> 8..(place >> 8) + (place & 255) {
+            while used.len() <= usize(s) { used.push(false) }
+            used[usize(s)] = true
+        }
+    }
+    for p in all {
+        if p.own_file.is_empty() { continue }
+        let to = "{folder}/c.{rx * 32 + i32.wrap(p.slot % 32)}.{rz * 32 + i32.wrap(p.slot / 32)}.mcc"
+        try copy(p.own_file, "{to}.new")
+        try rename("{to}.new", to)
+    }
+    let file = try open(name)
+    var why: FsError? = none
+    for p in all {
+        let count = (p.bytes.len() + SECTOR - 1) / SECTOR
+        var at: usize = 2
+        while at < used.len() {
+            var free: usize = 0
+            while free < count and (at + free >= used.len() or not used[at + free]) { free += 1 }
+            if free == count { break }
+            at += free + 1
+        }
+        while used.len() < at + count { used.push(false) }
+        for s in at..at + count { used[s] = true }
+        var whole = p.bytes.copy()
+        while whole.len() < count * SECTOR { whole.push(0) }
+        if let err(e) = file.write_parts([(u64(at) * u64(SECTOR), whole)], false) {
+            why = some(e)
+            break
+        }
+        put_at(mut header, p.slot * 4, u32.wrap(at) << 8 | u32.wrap(count))
+        put_at(mut header, 4096 + p.slot * 4, p.stamp)
+    }
+    if why == none { if let err(e) = file.write_parts([(0u64, header)], false) { why = some(e) } }
+    if let err(e) = file.close() { why = some(e) }
+    if let e = why { fail e }
+    return before
+}
+
+/// Has a region's copies be what they were before the last were added, as what goes with those couldn't be written down.
+pub fn take_back(folder: String, rx: i32, rz: i32, before: List<u8>) {
+    if before.is_empty() { return }
+    let ok(file) = open("{folder}/r.{rx}.{rz}.mca") else return
+    if let err(_) = file.write_parts([(0u64, before.copy())], false) {}
+    if let err(_) = file.close() {}
+}
+
+/// Lets go of some copies. If none are left the file goes too.
+pub fn drop_copies(folder: String, rx: i32, rz: i32, slots: List<usize>) ! FsError {
+    let name = "{folder}/r.{rx}.{rz}.mca"
+    if not is_file(name) { return }
+    var header = try read_part(name, 0, HEADER)
+    if header.len() < HEADER {
+        try remove_file(name)
+        return
+    }
+    for s in slots {
+        put_at(mut header, s * 4, 0)
+        let own_file = "{folder}/c.{rx * 32 + i32.wrap(s % 32)}.{rz * 32 + i32.wrap(s / 32)}.mcc"
+        if is_file(own_file) { try remove_file(own_file) }
+    }
+    var is_empty = true
+    for s in 0..CHUNKS { is_empty = is_empty and entry(header, s).0 == 0 }
+    if is_empty {
+        try remove_file(name)
+        return
+    }
+    let file = try open(name)
+    var why: FsError? = none
+    if let err(e) = file.write_parts([(0u64, header)], false) { why = some(e) }
+    try file.close()
+    if let e = why { fail e }
+}
+
+fn put_at(b: mut List<u8>, at: usize, v: u32) {
+    var four: List<u8> = []
+    put_u32_be(mut four, v)
+    for i in 0usize..4 { b[at + i] = four[i] }
+}
+
+/// The version that was public, from the game's own file though that has another by now. The game frees the place of the old one
+/// only once the new one is written, so for a while it still lies there. It's known by its sum: something else may lie there by now,
+/// also a later version of the same chunk.
+pub fn still_there(file: File, m: Mark) -> List<u8>? {
+    if m.place == 0 or m.sum == 0 { return none }
+    let b = cut(file, m.place) else return none
+    return if sum_of(b) == m.sum & ~(KNOWN | FINISHED) { some(b) } else { none }
+}
+
+/// Two bits that a sum leaves free: whether it's known if the chunk is finished land, and whether it is.
+pub const KNOWN: u64 = 2
+pub const FINISHED: u64 = 1
+
+/// The sum of a packed chunk, or 0 for one that's in a file of its own, of which there's nothing here to tell it by.
+pub fn sum_of(b: List<u8>) -> u64 {
+    return if b.len() < 5 or b[4] & 128 != 0 { 0 } else { (mark_of(b) | 4) & ~(KNOWN | FINISHED) }
+}
+
+/// The folder for a dimension in the one for all of what's public.
+pub fn folder_in(land: String, id: String) -> String {
+    let (space, name) = id.split_once(":") ?? (String("minecraft"), id.copy())
+    return path.join(land, "{space}/{name.replace("/", "~")}")
+}
+
+/// Makes the folder of a dimension, if it isn't there.
+pub fn make_folder(folder: String) ! FsError {
+    try make_dir_all(folder)
+}
+
+/// Makes the folder for all of what's public, which only this user may look into: the copies have what's under ground too.
+pub fn make_private(land: String) ! FsError {
+    if not is_dir(land) { try make_dir_all(land) }
+    if os() != "windows" { if let err(e) = set_mode(land, 0o700) { eprintln("{land} can't be kept from others: {e}") } }
+}

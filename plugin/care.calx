@@ -16,6 +16,8 @@ import unpack.{FOLDER, program}
 pub const PAUSES: [i64; 6] = [0, 2000, 5000, 15000, 30000, 60000]
 /// How long it has to have run for the next stop to count as the first, in milliseconds.
 pub const STEADY: i64 = 60000
+/// Has between which of the game's ticks it ran without the plugin.
+const RUNS: str = "runs.json"
 /// How long the log may get before it's put aside as the map's server starts, in bytes.
 const LOG_MOST: u64 = 4194304
 
@@ -81,6 +83,65 @@ pub fn world_folder() -> String {
     }
     if name.is_empty() { name = "world" }
     return if universe == "." { name } else { path.join(universe, name) }
+}
+
+/// Notes that the game runs with the plugin from this tick on, in a new process that began `at` some time, in milliseconds. If its
+/// last run with it came to a proper end, it ran without it from then until now, and that's written down. If this can't be,
+/// nothing's known of the time before.
+pub fn note_start(tick: i64, at: i64) {
+    let file = path.join(FOLDER, RUNS)
+    var gaps: List<[i64; 4]> = []
+    if let j = runs() {
+        gaps = gaps_in(j)
+        let last = j.get("stopped") ?? Json.Null
+        if let its_tick = (last.at(0) ?? Json.Null).as_i64() { if let its_time = (last.at(1) ?? Json.Null).as_i64() { gaps.push([its_tick, tick, its_time, at]) } }
+    }
+    // An older world may have been put back, which goes on from an earlier tick.
+    gaps = gaps.filter(|g| g[0] < tick).map(|g| [g[0], g[1].min(tick), g[2], g[3]])
+    while gaps.len() > 64 { _ = gaps.remove(0) }
+    if not write_runs(gaps, "null") { if let err(_) = remove_file(file) {} }
+}
+
+/// Notes that the game stops properly, at this tick.
+pub fn note_stop(tick: i64) {
+    let j = runs() else return
+    _ = write_runs(gaps_in(j), "[{tick},{now_ms()}]")
+}
+
+/// When the game ran without the plugin, as JSON: from which of its ticks to which, and from which time to which.
+pub fn without_us() -> String {
+    return shown(if let j = runs() { gaps_in(j) } else { [] })
+}
+
+fn runs() -> Json? {
+    let ok(some(text)) = read_text(path.join(FOLDER, RUNS)) else return none
+    let ok(j) = parse(text) else return none
+    return if is_here(j) { some(j) } else { none }
+}
+
+fn gaps_in(j: Json) -> List<[i64; 4]> {
+    var out: List<[i64; 4]> = []
+    let all = j.get("gaps") ?? Json.Null
+    for i in 0..all.len() {
+        let one = all.at(i) ?? Json.Null
+        var four: [i64; 4] = [0; 4]
+        for k in 0usize..4 { four[k] = (one.at(k) ?? Json.Null).as_i64() ?? 0 }
+        if four[1] > four[0] and four[3] > four[2] { out.push(four) }
+    }
+    return out
+}
+
+fn shown(all: List<[i64; 4]>) -> String {
+    return "[{all.map(|g| "[{g[0]},{g[1]},{g[2]},{g[3]}]").join(",")}]"
+}
+
+fn write_runs(all: List<[i64; 4]>, stopped: String) -> bool {
+    let file = path.join(FOLDER, RUNS)
+    if let err(_) = make_dir_all(FOLDER) { return false }
+    let folder = if let ok(at) = real_path(FOLDER) { at } else { String() }
+    if let err(_) = write_text("{file}.new", "\{\"gaps\":{shown(all)},\"stopped\":{stopped},\"folder\":{Json.Str(folder)}\}\n") { return false }
+    if let err(_) = rename("{file}.new", file) { return false }
+    return true
 }
 
 // Whether what a file tells of belongs to this folder. A copy of a server's folder has the original's files in it, and that

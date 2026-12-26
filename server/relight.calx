@@ -1,0 +1,217 @@
+/// How light it was in a chunk before some blocks changed, in it or beside it.
+///
+/// The game saves its light with each chunk, and light goes up to 15 blocks far. So when an old version is made from a new one by
+/// putting blocks back, the new light would still have the shade of a roof that nobody may know of. Here the light is worked out
+/// for both, as the game does it. Where the two are the same the saved light stays, and elsewhere it's the old one.
+module server.relight
+
+import server.chunk.{Chunk}
+import server.states.{CLOSER, FLUID, LEAVES, SIZE, SOLID, States, UNKNOWN}
+
+// Three chunks each way, with the one it's about in the middle.
+const ACROSS: usize = 48
+const LAYER: usize = ACROSS * ACROSS
+const DOWN: usize = 0
+
+/// What the light has to know of each state besides its kind.
+pub struct Shade {
+    // Whether light from straight above ends in it, though it goes on through it.
+    dims: List<bool>
+    // Whether none goes through at all.
+    shut: List<bool>
+}
+
+impl Shade {
+    pub fn new(states: States) -> Shade {
+        var out = Shade { dims: [false; 65536], shut: [false; 65536] }
+        for i in 0usize..65536 { out.shut[i] = states.kinds[i] & SOLID != 0 }
+        for (name, b) in states.by_name {
+            for id in b.first..b.first + b.count {
+                let i = usize(id)
+                out.dims[i] = states.kinds[i] & FLUID != 0 or states.kinds[i] & SIZE == LEAVES or name.ends_with(":ice") or name.ends_with("frosted_ice") or name.ends_with("cobweb")
+                if name.ends_with("tinted_glass") { out.shut[i] = true }
+            }
+        }
+        return out
+    }
+}
+
+/// The light of a section, as it's saved: half a byte for each place. `sky` or `glow` is empty if nothing has to change in it.
+pub struct Lit {
+    pub y: i32
+    pub sky: List<u8>
+    pub glow: List<u8>
+}
+
+// The blocks of nine chunks. A place in a chunk that isn't there lets no light through.
+struct Cube {
+    ids: List<u16>
+    there: [bool; 9]
+}
+
+/// How light the chunk in the middle was, in the sections where that's not as it's saved with it now. `now` has the nine chunks as
+/// the game has them and `was` as they were, row by row from the north west.
+pub fn relit(now: List<Chunk>, was: List<Chunk>, states: States, shade: Shade) -> List<Lit> {
+    var (low, high) = (i32.MAX, i32.MIN)
+    for k in 0usize..18 {
+        let c = if k < 9 { now[k].copy() } else { was[k - 9].copy() }
+        if not c.there { continue }
+        for s in c.sections {
+            low = low.min(s.y)
+            high = high.max(s.y)
+        }
+    }
+    if low > high { return [] }
+    let tall = usize.wrap(high - low + 1) * 16
+    let (a, b) = (cube(now, low, tall), cube(was, low, tall))
+    var is_same = a.there == b.there
+    for i in 0..a.ids.len() { if is_same and a.ids[i] != b.ids[i] { is_same = false } }
+    if is_same { return [] }
+    let (sky_now, sky_was) = (daylight(a, tall, states, shade), daylight(b, tall, states, shade))
+    let (glow_now, glow_was) = (lamplight(a, tall, states, shade), lamplight(b, tall, states, shade))
+    let middle = now[4].copy()
+    // Sections above the last one with light of the sky are all lit, and dark ones below it aren't.
+    var lit = i32.MIN
+    for s in middle.sections { if s.sky.len > 0 { lit = lit.max(s.y) } }
+    var out: List<Lit> = []
+    for s in middle.sections {
+        var (sky, glow): (List<u8>, List<u8>) = ([0; 2048], [0; 2048])
+        var (sky_differs, glow_differs) = (false, false)
+        let from = usize.wrap(s.y - low) * 16
+        for i in 0usize..4096 {
+            let at = ((from + i / 256) * ACROSS + 16 + i / 16 % 16) * ACROSS + 16 + i % 16
+            let saved_sky = if s.sky.len > 0 { half(middle.light[s.sky.from + i / 2], i) } else if s.y < lit { 0u8 } else { 15 }
+            let saved_glow = if s.glow.len > 0 { half(middle.light[s.glow.from + i / 2], i) } else { 0u8 }
+            let (l, g) = (if sky_now[at] == sky_was[at] { saved_sky } else { sky_was[at] }, if glow_now[at] == glow_was[at] { saved_glow } else { glow_was[at] })
+            sky_differs = sky_differs or l != saved_sky
+            glow_differs = glow_differs or g != saved_glow
+            sky[i / 2] |= if i % 2 == 0 { l } else { l * 16 }
+            glow[i / 2] |= if i % 2 == 0 { g } else { g * 16 }
+        }
+        if sky_differs or glow_differs { out.push(Lit { y: s.y, sky: if sky_differs { sky } else { [] }, glow: if glow_differs { glow } else { [] } }) }
+    }
+    return out
+}
+
+// The lower half of a byte for an even place, and the upper one for an odd.
+fn half(b: u8, i: usize) -> u8 {
+    return if i % 2 == 0 { b & 15 } else { b / 16 }
+}
+
+fn cube(all: List<Chunk>, low: i32, tall: usize) -> Cube {
+    var out = Cube { ids: [0; tall * LAYER], there: [false; 9] }
+    for (k, c) in all.enumerate() {
+        out.there[k] = c.there
+        if not c.there { continue }
+        for s in c.sections {
+            if s.states.len == 0 or s.y < low or usize.wrap(s.y - low) * 16 >= tall { continue }
+            // All of one kind, as most of the sky and the ground are.
+            let one: u16? = if s.blocks.len == 0 { some(c.block(s, 0, 0, 0)) } else { none }
+            if one == some(0) { continue }
+            for y in 0usize..16 {
+                for z in 0usize..16 {
+                    let row = ((usize.wrap(s.y - low) * 16 + y) * ACROSS + k / 3 * 16 + z) * ACROSS + k % 3 * 16
+                    for x in 0usize..16 { out.ids[row + x] = one ?? c.block(s, x, y, z) }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The place beside one over side `d`: down, up, north, south, west and east.
+fn next_to(i: usize, d: usize, tall: usize) -> usize? {
+    let (x, z, y) = (i % ACROSS, i / ACROSS % ACROSS, i / LAYER)
+    return match d {
+        0 => if y > 0 { some(i - LAYER) } else { none },
+        1 => if y + 1 < tall { some(i + LAYER) } else { none },
+        2 => if z > 0 { some(i - ACROSS) } else { none },
+        3 => if z + 1 < ACROSS { some(i + ACROSS) } else { none },
+        4 => if x > 0 { some(i - 1) } else { none },
+        _ => if x + 1 < ACROSS { some(i + 1) } else { none },
+    }
+}
+
+fn is_there(c: Cube, i: usize) -> bool {
+    return c.there[i / ACROSS % ACROSS / 16 * 3 + i % ACROSS / 16]
+}
+
+// Whether light gets from one state over its side `d` into another.
+fn passes(states: States, shade: Shade, from: u16, to: u16, d: usize) -> bool {
+    if shade.shut[usize(to)] { return false }
+    return not is_shut(states, from, d) and not is_shut(states, to, d ^ 1)
+}
+
+fn is_shut(states: States, id: u16, d: usize) -> bool {
+    return states.kinds[usize(id)] & CLOSER != 0 and u32(states.closes[usize(id)]) >> u32.wrap(d) & 1 != 0
+}
+
+// The sky's light: 15 wherever nothing at all is over it, and one less with each step from there.
+fn daylight(c: Cube, tall: usize, states: States, shade: Shade) -> List<u8> {
+    var out: List<u8> = [0; tall * LAYER]
+    // Down to where the sky goes in each column.
+    var ends: List<usize> = [0; LAYER]
+    for column in 0..LAYER {
+        if not is_there(c, column) {
+            ends[column] = tall
+            continue
+        }
+        var y = tall
+        var above: u16 = 0
+        while y > 0 {
+            let id = c.ids[(y - 1) * LAYER + column]
+            if id != 0 and (shade.dims[usize(id)] or not passes(states, shade, above, id, DOWN)) { break }
+            if id == 0 and above != 0 and not passes(states, shade, above, id, DOWN) { break }
+            y -= 1
+            out[y * LAYER + column] = 15
+            above = id
+        }
+        ends[column] = y
+    }
+    var levels: List<List<u32>> = []
+    for _ in 0..16 { levels.push([]) }
+    for column in 0..LAYER {
+        if ends[column] >= tall { continue }
+        // It goes on from the lowest of them, and from those beside a column where the sky ends higher up.
+        var top = ends[column]
+        for d in 2usize..6 { if let n = next_to(column, d, 1) { if is_there(c, n) { top = top.max(ends[n]) } } }
+        for y in ends[column]..top.min(tall - 1) + 1 { levels[15].push(u32.wrap(y * LAYER + column)) }
+    }
+    spread(c, tall, states, shade, mut out, mut levels)
+    return out
+}
+
+// The light of whatever glows.
+fn lamplight(c: Cube, tall: usize, states: States, shade: Shade) -> List<u8> {
+    var out: List<u8> = [0; tall * LAYER]
+    var levels: List<List<u32>> = []
+    for _ in 0..16 { levels.push([]) }
+    for i in 0..c.ids.len() {
+        let id = c.ids[i]
+        if id == 0 or id == UNKNOWN { continue }
+        let glow = states.glows[usize(id)]
+        if glow == 0 { continue }
+        out[i] = glow
+        levels[usize(glow)].push(u32.wrap(i))
+    }
+    spread(c, tall, states, shade, mut out, mut levels)
+    return out
+}
+
+fn spread(c: Cube, tall: usize, states: States, shade: Shade, out: mut List<u8>, levels: mut List<List<u32>>) {
+    for l in 0usize..14 {
+        let level = 15 - l
+        var at: usize = 0
+        while at < levels[level].len() {
+            let i = usize(levels[level][at])
+            at += 1
+            if usize(out[i]) != level { continue }
+            for d in 0usize..6 {
+                let n = next_to(i, d, tall) else continue
+                if usize(out[n]) >= level - 1 or not is_there(c, n) or not passes(states, shade, c.ids[i], c.ids[n], d) { continue }
+                out[n] = u8.wrap(level - 1)
+                levels[level - 1].push(u32.wrap(n))
+            }
+        }
+    }
+}

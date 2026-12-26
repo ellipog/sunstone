@@ -20,6 +20,25 @@
 //               a new setting and is killed in the middle of a burst, and while the game crashes and starts again
 //     empty     a folder with nothing in it but the plugin: the world is made and the jar fetched
 //     hello     what the plugin says of the game, after a reload and after a hot restart. It takes RECORDER too
+//     handover  blocks that change right before a hot restart, which the map has to hear of. It takes RECORDER too
+//     secret    what somebody hidden builds far from everybody who's shown: nothing a visitor can ask for changes by it, to the byte,
+//               until somebody shown comes. Then the past has it from then on. And the same with the setting off. BASE has to have
+//               land round 4096 4096 too, 16 chunks each way, and it takes VANISH
+//     secret-runs  the same while the map and the game stop, start and are killed
+//     secret-busy  the same while mobs take up most of each tick, by somebody who goes from place to place and builds at once
+//     secret-far   the same for land that changes with nobody near at all: chunks that are always loaded, an ender pearl, a command, and
+//               another plugin that pastes more than the game's list of changes holds. It takes MASON after RECORDER, which is
+//               tests/calcite/mason packed
+//     secret-time  whether how long a tile takes says that its land is being kept back
+//     secret-gap   somebody hidden arrives and builds in the seconds after a hot restart in which the plugin can't say anything yet,
+//               where there's no copy: it never shows, nothing goes missing, and the map hears of all of it afterwards
+//     secret-backup  a world that's put back as it was some days before, with what somebody hidden had built by then, while its time
+//               stood still for a while too
+//     secret-without  the game runs without the plugin for a while: after a proper stop what changed then shows, but for what was held,
+//               and after a kill nothing does
+//     secret-show  the owner's command to show land as it is now: who may use it, what it says, and that it holds once. It takes MASON
+//     secret-last  what somebody hidden builds in the last moment before a hot restart, where there's no copy yet, and what somebody
+//               shown builds then: the first never shows, and the second is in the past without that beginning anew
 //     page      the page in two browsers: signing in, following someone who hides, a hot restart, and losing a permission. It
 //               takes Chrome, and port 8210 for it
 //     textures  without a client jar: turned off, and then fetched from Mojang, 40 MB
@@ -28,8 +47,9 @@
 //     history   the page goes back in time, to before a board in the air was put and another taken away. It takes Chrome, and
 //               port 8229 for it, and two minutes. Then the plugin is loaded again and the game restarts, and it has to be the
 //               same after that
-//     asleep    what's changed from the console and saved while an empty server has paused: it's in the past once the server goes
-//               on. If it's stopped or killed before that, only what that was about has lost its past. It takes five minutes
+//     asleep    what's changed from the console and saved while an empty server has paused: nobody's there, so it waits, and the past
+//               stays what it was. It's in the past once somebody's back. If the server is stopped or killed before that, it goes on
+//               waiting, and no past is lost. It takes five minutes
 //     under     somebody digs a little right under the grass just as the server is stopped, restarted or killed, and as the plugin is
 //               loaded again: whether the past over it goes, which would tell where they dug. It takes five minutes
 //     radar     whether how long a visitor waits for a sheep in the open says how many mobs are in a shut box under somebody
@@ -110,6 +130,7 @@ impl Game {
         try copy(a[3], path.join(folder, "plugins/sunstone.calcite"))
         if foreign != 0 { for name in ["run.json", "start.json"] { try write_text(path.join(folder, "plugins/sunstone/{name}"), "\{\"port\":1,\"pid\":{foreign},\"version\":\"another\",\"folder\":\"/another/server/plugins/sunstone\"\}") } }
         if a.len() > 8 { try copy(a[8], path.join(folder, "plugins/vanish.calcite")) }
+        if a.len() > 10 and (a[0] == "secret-far" or a[0] == "secret-show") { try copy(a[10], path.join(folder, "plugins/mason.calcite")) }
         if begun {
             try begin_early(path.join(folder, "plugins/sunstone"))
             try write_text(path.join(folder, "plugins/sunstone/sunstone.toml"), "show-history = true\n")
@@ -175,7 +196,7 @@ impl Game {
     }
 
     // The map's server outlives the game by a minute, so it's ended here as well.
-    fn end(own self, tally: own Check, has_crashed: bool = false) {
+    fn end(own self, tally: own Check, has_crashed: bool = false, may_miss: bool = false) {
         var g = self
         var c = tally
         let (map_server, _) = g.run_json()
@@ -189,6 +210,10 @@ impl Game {
         c.is("the plugin had no faults", faults.is_empty() and (has_crashed or not exists(path.join(g.folder, "crash-reports"))), faults.join(" | "))
         let own_log = log_of(path.join(g.folder, "plugins/sunstone/log.txt"))
         c.is("the map had no errors", not own_log.contains("error:") and not own_log.contains("mistake"), own_log)
+        // A chunk that goes missing says that somebody changed something there.
+        let late = log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()
+        if not late.is_empty() { println("copies that came late: {late}") }
+        if not may_miss { c.is("no land went missing", late.is_empty() or late.ends_with(" 0 missing"), late) }
         println("{c.good} checks held, {c.bad} didn't")
         if c.bad > 0 { exit(1) }
     }
@@ -278,6 +303,17 @@ fn main() ! Error {
         "page" => try pages(a),
         "textures" => try textures(a),
         "hello" => try hello(a),
+        "handover" => try handover(a),
+        "secret" => try secret(a),
+        "secret-runs" => try secret_runs(a),
+        "secret-busy" => try secret_busy(a),
+        "secret-far" => try secret_far(a),
+        "secret-time" => try secret_time(a),
+        "secret-last" => try secret_last(a),
+        "secret-gap" => try secret_gap(a),
+        "secret-show" => try secret_show(a),
+        "secret-without" => try secret_without(a),
+        "secret-backup" => try secret_backup(a),
         "empty" => try empty(a),
         other => fail "there's no part called {other}",
     }
@@ -988,12 +1024,16 @@ fn mobs(a: List<String>) ! Error {
     try g.console("fill {bx + 8} 150 {bz - 12} {bx + 12} 153 {bz - 8} minecraft:stone")
     try g.console("save-all flush")
     wait(2500)
-    // From here on nothing is saved, and whatever changes on the map comes from the plugin.
+    // From here on nothing is saved, and whatever changes on the map comes from the plugin. The lists go by the light on the land too,
+    // so all of that has to be on the map.
     try g.console("save-off")
+    c.is("the heap is on the map", waits_for(|| if let ok(seen) = layers_at(g, (bx + 10) >> 6, (bz - 10) >> 6, none, 153, 153) { seen.contains("153:") } else { false }, 20000))
+    wait(1500)
     var v = try Pasture.on(g, x + 80.0, z)
     _ = try v.lists(x, z)
     wait(700)
     let first = try v.lists(x, z)
+    let first_there = try v.list(x + 4.0, z)
     c.is("a cow near someone who's shown is live", v.until(x + 4.0, z, 6000))
     wait(600)
     v.catch_up()
@@ -1006,7 +1046,7 @@ fn mobs(a: List<String>) ! Error {
         try g.console("tp @e[tag=a] {x + 4.0 + f64(step)} 150 {z}")
         c.is("  it goes a block on", v.until(x + 4.0 + f64(step), z, 1500))
     }
-    c.is("the lists are the same whether anything moves or not", (try v.lists(x, z)) == first)
+    c.is("the lists are the same whether anything moves or not", (try v.lists(x, z)) == first, "{first_there} | {try v.list(x + 4.0, z)}")
     c.is("nothing the game calls it by is told", not v.mobs.any(|t| t.contains("uuid") or t.contains("UUID") or t.contains("Tags")))
 
     // Blows, and who gets them.
@@ -1065,7 +1105,7 @@ fn mobs(a: List<String>) ! Error {
     wait(300)
     v.forget()
     let before = try v.lists(x, z)
-    c.is("  and the lists are what they were all along", before == first)
+    c.is("  and the lists are what they were all along", before == first, "{first_there} | {try v.list(x + 4.0, z)}")
     for step in 1..6 {
         try g.console("tp @e[tag=a] {x + 9.0} 150 {z + f64(step)}")
         wait(300)
@@ -1505,6 +1545,892 @@ fn hello(a: List<String>) ! Error {
     g.end(c)
 }
 
+// Blocks that change right before a hot restart: how many of them the map hears of. The recorder takes the place of its server and
+// stays through all restarts, as that does.
+fn handover(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, bx, bz) = try with_ann(a, mut c)
+    try record(g, a)
+    try g.console("gamerule random_tick_speed 0")
+    wait(2000)
+    for (k, later) in [0u64, 0, 100, 200, 300, 600].enumerate() {
+        // Stone alone is counted, as water and the like go on by themselves.
+        _ = settle(g, 3000)
+        let (before, starts) = (blocks_line(g, "1"), log_of(path.join(g.folder, "run.log")).split("Done (").len())
+        // A row of ten in each tick or so, for a second, and then it restarts after so long.
+        for n in 0..20 {
+            try g.console("fill {bx - 20 + n} {151 + k} {bz} {bx - 20 + n} {151 + k} {bz + 9} minecraft:stone")
+            wait(50)
+        }
+        wait(later)
+        try g.console("restart")
+        let begun = unsafe { Instant.now() }
+        c.is("the game restarts", g.until("run.log", "Done (", 40000, starts))
+        let took = unsafe { Instant.now() }.nanos_since(begun) / 1000000
+        wait(1500)
+        let after = settle(g, 3000)
+        let came = blocks_line(g, "1") - before
+        println("{later} ms after the last of 200 blocks it restarts, in {took} ms: {came} of them are heard of")
+        // What changes in the last two ticks before a restart may never be told, which is ten blocks each here. Now and then lava and
+        // water make one more nearby.
+        c.is("all of them are heard of, but for the last tenth of a second", came >= (if later < 100 { 180 } else { 200 }) and came < 210, "{came}, and {after.1} told of as lost by now")
+    }
+    g.end(c)
+}
+
+// Where somebody hidden builds, far from where everybody is at first.
+const THERE: i32 = 4096
+
+// All a visitor can ask for that has to do with a place: tiles near and far, the lists of what lives there, the far view, the page for
+// a link to it with its picture, and what the map says of itself. Each with its status, its tag and what's in it.
+fn all_of(g: Game, x: i32, z: i32) -> List<String> ! Error {
+    var asks: List<String> = ["world.json", "overview/0/{x >> 9}/{z >> 9}", "overview/0/{(x >> 9) - 1}/{(z >> 9) - 1}", "at/{x}/90/{z}/120/0/40/12.0"]
+    for dz in -2..3 {
+        for dx in -2..3 {
+            asks.push("tile/0/0/{(x >> 6) + dx}/{(z >> 6) + dz}")
+            asks.push("entities/0/{(x >> 6) + dx}/{(z >> 6) + dz}")
+        }
+    }
+    for level in 1i32..4 { for dz in -1..2 { for dx in -1..2 { asks.push("tile/0/{level}/{(x >> u32.wrap(6 + level)) + dx}/{(z >> u32.wrap(6 + level)) + dz}") } } }
+    var out: List<String> = []
+    var k: usize = 0
+    while k < asks.len() {
+        // All of them are asked for at once, so that they're ready when their turn comes here.
+        if k == 0 {
+            var ahead: List<Request> = []
+            for a in asks { ahead.push(request(String("GET"), "{g.url()}/{a}", [], [], 20000, 1 << 26, redirects: 0)) }
+            for h in mut ahead { if let err(_) = h.wait() {} }
+        }
+        var r = try ask("GET", "{g.url()}/{asks[k]}", [])
+        for _ in 0..100 {
+            if r.status != 503 and r.status != 429 { break }
+            wait(100)
+            r = try ask("GET", "{g.url()}/{asks[k]}", [])
+        }
+        if asks[k] == "world.json" {
+            // What it says of the land, and apart from that the addresses of what things look like, which come a moment after a start.
+            var body = text(r)
+            if r.body.len() > 2 and r.body[0] == 0x1F { if let ok(b) = decompress(r.body, Format.Gzip, 1 << 24) { body = String.from_utf8(b) ?? String() } }
+            let (land, looks) = body.split_once(",\"assets\":") ?? (body.copy(), String())
+            out.push("world.json: {r.status} {land}")
+            out.push("world.json's looks: {hex(sha256(looks.to_bytes()))[..16]}")
+        } else { out.push("{asks[k]}: {r.status} {r.header("ETag") ?? ""} {r.body.len()} {hex(sha256(r.body))[..16]}") }
+        if asks[k].starts_with("at/") {
+            // The picture has an address of its own in it.
+            if let (_, rest) = text(r).split_once("/preview/") { if let (address, _) = rest.split_once("\"") { asks.push("preview/{address}") } }
+        }
+        k += 1
+    }
+    return out
+}
+
+// What isn't the same any more, without what it was.
+fn differences(a: List<String>, b: List<String>) -> String {
+    var out: List<String> = []
+    for (i, line) in a.enumerate() { if i >= b.len() or b[i] != line { out.push(line.split(": ")[0].copy()) } }
+    return if a.len() != b.len() { "{a.len()} and {b.len()} answers" } else { out.join(", ") }
+}
+
+// Someone who hears which tiles have changed.
+struct Ears {
+    s: EventSource
+    tiles: List<String>
+}
+
+impl Ears {
+    fn catch_up(mut self) {
+        while let ok(true) = self.s.ready() {
+            let ok(some(e)) = self.s.next() else return
+            if e.event == "tiles" { self.tiles.push(e.data.copy()) }
+        }
+    }
+
+    // Whether anything was said of where somebody hidden builds, which is 60 tiles and more from everything else.
+    fn heard_of_there(mut self) -> String {
+        self.catch_up()
+        for t in self.tiles {
+            let ok(j) = parse(t) else return t.copy()
+            for word in ["tiles", "regions"] {
+                let all = j.get(word) ?? Json.Null
+                for i in 0..all.len() {
+                    let far = ((all.at(i) ?? Json.Null).at(0) ?? Json.Null).as_i64() ?? 0
+                    if far >= (if word == "tiles" { 30 } else { 4 }) { return t.copy() }
+                }
+            }
+        }
+        return String()
+    }
+}
+
+// Ann stands at the spawn where everybody sees her, and Eve has vanished.
+fn with_eve(a: List<String>, c: mut Check) -> Game ! Error {
+    let g = try Game.start(a, more: [("view-distance", String("8")), ("simulation-distance", String("8"))], begun: true)
+    c.is("the map comes up", g.up())
+    for name in ["Ann", "Eve"] {
+        try g.bot("join {name}")
+        c.is("{name} joins", g.until("bots.log", "{name} is in", 10000))
+    }
+    try g.console("vanish Eve")
+    for line in ["gamemode creative Eve", "gamerule spawn_mobs false", "gamerule max_block_modifications 1000000", "op Eve", "kill @e[type=!player]"] { try g.console(String(line)) }
+    var visitor = Watch.on(try g.listen())
+    c.is("visitors see Ann", visitor.until("Ann", true, 10000) != none)
+    c.is("  and not Eve", visitor.until("Eve", false, 5000) != none)
+    return g
+}
+
+// Everything a hidden player might do, a line each.
+fn deeds(x: i32, z: i32) -> List<(String, List<String>)> {
+    return [
+        ("goes there and builds at once", ["execute in minecraft:overworld run tp Eve {x}.5 140 {z}.5", "fill {x - 5} 120 {z - 5} {x + 5} 130 {z + 5} minecraft:bricks"]),
+        ("builds a tower", ["fill {x - 2} 60 {z - 2} {x + 2} 200 {z + 2} minecraft:gold_block"]),
+        ("has lamps lit at the edge of a chunk", ["fill {x} 141 {z} {x} 141 {z + 20} minecraft:redstone_block", "fill {x} 142 {z} {x} 142 {z + 20} minecraft:redstone_lamp"]),
+        ("lets water run down", ["fill {x + 14} 150 {z + 14} {x + 17} 150 {z + 17} minecraft:water"]),
+        ("puts fences across the edges of chunks", ["fill {x - 1} 210 {z - 20} {x} 210 {z + 20} minecraft:oak_fence"]),
+        ("blows something up", ["fill {x + 30} 100 {z + 30} {x + 34} 100 {z + 34} minecraft:tnt", "setblock {x + 32} 101 {z + 32} minecraft:redstone_block"]),
+        ("has something far off changed by command", ["fill {x - 200} 130 {z - 200} {x - 190} 135 {z - 190} minecraft:diamond_block"]),
+        ("takes the ground away", ["fill {x - 40} 40 {z - 40} {x - 20} 160 {z - 20} minecraft:air"]),
+        ("goes where nobody has ever been", ["execute in minecraft:overworld run tp Eve 9000 200 9000", "fill 9000 100 9000 9010 100 9010 minecraft:stone"]),
+        ("goes to the End, which isn't on the map", ["execute in minecraft:the_end run tp Eve 0 100 0"]),
+        ("comes back", ["execute in minecraft:overworld run tp Eve {x}.5 140 {z}.5"]),
+    ]
+}
+
+fn secret(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try with_eve(a, mut c)
+    let (x, z) = (THERE, THERE)
+    _ = try all_of(g, x, z)
+    wait(2000)
+    let first = try all_of(g, x, z)
+    c.is("there's land there to begin with", first.any(|l| l.starts_with("tile/0/0/64/64: 200")), first.join("\n"))
+    var ears = Ears { s: try g.listen(), tiles: [] }
+    for (what, lines) in deeds(x, z) {
+        for line in lines { try g.console(line) }
+        wait(1500)
+        try g.console("save-all flush")
+        wait(4500)
+        let now = try all_of(g, x, z)
+        c.is("Eve {what}: nothing changes", now == first, differences(first, now))
+        c.is("  and nothing is told of it", ears.heard_of_there().is_empty(), ears.heard_of_there())
+    }
+    let (tx, tz) = (x >> 6, z >> 6)
+    let hidden_until = unsafe { Timestamp.now() }.unix_ms
+    let plain = try layers_at(g, tx, tz, none, 60, 220)
+    // The past goes by whole minutes.
+    wait(61000 - u64.wrap(hidden_until % 60000))
+    let revealed = unsafe { Timestamp.now() }.unix_ms / 60000 * 60000
+
+    // Somebody shown comes by.
+    try g.console("gamemode creative Ann")
+    try g.console("execute in minecraft:overworld run tp Ann {x}.5 220 {z}.5")
+    let came = unsafe { Instant.now() }
+    c.is("once Ann is there it shows", waits_for(|| if let ok(now) = layers_at(g, tx, tz, none, 60, 220) { now != plain } else { false }, 20000))
+    println("        after {unsafe { Instant.now() }.secs_since(came):.1} s")
+    wait(3000)
+    let shown = try layers_at(g, tx, tz, none, 60, 220)
+    c.is("  and is told of", not ears.heard_of_there().is_empty())
+    try g.console("execute in minecraft:overworld run tp Ann 0 200 0")
+    wait(65000)
+    // What the past shows goes by rules of its own, so it's held against itself: minute by minute since before Eve came, it may not
+    // say when anything was built.
+    let past = try layers_at(g, tx, tz, some(revealed - 600000), 60, 220)
+    var steps: List<String> = []
+    for k in 0..10 { if (try layers_at(g, tx, tz, some(revealed - 60000 * i64(k)), 60, 220)) != past { steps.push("{k} minutes before") } }
+    c.is("the past of before that says nothing of it, nor when it was", steps.is_empty() and past != shown, steps.join(", "))
+    println("        {past.len()} letters of the past, {plain.len()} of the land as it was then")
+    // The past goes as far as the last whole minute.
+    _ = waits_for(|| history_of(g).1 >= revealed + 60000, 90000)
+    let since = try layers_at(g, tx, tz, some(revealed + 60000), 60, 220)
+    c.is("  and has it from then on", since == shown, "{since.len()} and {shown.len()}")
+
+    // The setting is turned off while Eve goes on.
+    _ = try all_of(g, x, z)
+    wait(1500)
+    let second = try all_of(g, x, z)
+    ears.tiles.clear()
+    let build = "fill {x - 5} 170 {z - 5} {x + 5} 172 {z + 5} minecraft:emerald_block"
+    try g.console(build)
+    try g.console("save-all flush")
+    wait(4500)
+    let settings = path.join(g.folder, "plugins/sunstone/sunstone.toml")
+    try write_text(settings, "{log_of(settings)}\nhide-secret-building = false\n")
+    c.is("the map takes in the setting", g.until("run.log", "hold from now on", 40000))
+    try g.console("save-all flush")
+    wait(5000)
+    var now = try all_of(g, x, z)
+    c.is("turning the setting off shows nothing by itself", now == second, differences(second, now))
+    try g.console("fill {x + 40} 170 {z} {x + 42} 172 {z + 2} minecraft:emerald_block")
+    wait(1500)
+    try g.console("save-all flush")
+    wait(5000)
+    now = try all_of(g, x, z)
+    c.is("nor does what the console changes", now == second, differences(second, now))
+    try g.bot("say Eve setblock {x + 1} 175 {z + 1} minecraft:emerald_block")
+    c.is("what Eve does herself shows now", waits_for(|| if let ok(l) = layers_at(g, tx, tz, none, 60, 220) { l != shown } else { false }, 20000))
+    try write_text(settings, log_of(settings).replace("hide-secret-building = false", "hide-secret-building = true"))
+    // That's said once only. The plugin looks at the file once a second.
+    wait(5000)
+    _ = try all_of(g, x, z)
+    wait(1500)
+    let third = try all_of(g, x, z)
+    try g.bot("say Eve setblock {x + 1} 177 {z + 1} minecraft:emerald_block")
+    wait(1500)
+    try g.console("save-all flush")
+    wait(5000)
+    now = try all_of(g, x, z)
+    c.is("and then it waits again", now == third, differences(third, now))
+    g.end(c)
+}
+
+// The tiles round some places in a world where nobody has ever been: BASE itself, on a map of its own.
+fn untouched(a: List<String>, g: Game, spots: List<(i32, i32)>, c: mut Check) -> List<List<String>> ! Error {
+    var before: List<List<String>> = []
+    let folder = path.join(g.folder, "plugins/sunstone")
+    var app = String()
+    for name in try list(folder) { if name.starts_with("app-") { app = path.join(folder, name) } }
+    var plain = try Command.new(path.join(app, "sunstone")).args([try absolute(path.join(a[5], "world")), "--jar", try absolute(a[4]), "--port", "8211", "--data", path.join(app, "data"), "--web", path.join(app, "web"), "--on-demand", "--no-previews"]).stdout(Stdio.File(path.join(g.folder, "plain.log"))).stderr(Stdio.Stdout).ends_with_this().spawn()
+    let there = "http://127.0.0.1:8211"
+    c.is("a map of the world as it was comes up", waits_for(|| if let ok(r) = ask("GET", "{there}/world.json", []) { r.status == 200 } else { false }, 30000))
+    for (x, z) in spots { before.push(try tiles_of(there, x, z)) }
+    plain.kill()
+    _ = plain.wait()
+    c.is("  and has land there", before.all(|b| b.any(|l| l.contains(": 200"))))
+    return before
+}
+
+// Nobody is near any of this, hidden or not. All of it waits, and nothing may go missing.
+fn secret_far(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try with_eve(a, mut c)
+    var spots: List<(i32, i32)> = []
+    for z in 0i32..3 { for x in 0i32..3 { spots.push((THERE - 160 + x * 160, THERE - 160 + z * 160)) } }
+    let before = try untouched(a, g, spots, mut c)
+    let ways = [
+        ("chunks are kept loaded", ["forceload add {THERE - 200} {THERE - 200} {THERE - 60} {THERE - 60}"].to_list(), 12000u64),
+        ("something is built in them", ["fill {THERE - 180} 130 {THERE - 180} {THERE - 80} 134 {THERE - 80} minecraft:gold_block"], 4000),
+        ("a pearl flies out of them", ["execute as Eve run summon minecraft:ender_pearl {THERE - 100} 220 {THERE - 100}", "data modify entity @e[type=minecraft:ender_pearl,limit=1] Owner set from entity Eve UUID", "data modify entity @e[type=minecraft:ender_pearl,limit=1] Motion set value [1.5d,0.6d,1.5d]"], 8000),
+        ("another plugin pastes something", ["paste {THERE + 40} {THERE - 150} 96 40 4096"], 9000),
+        ("another plugin pastes more than the list of changes holds", ["paste {THERE - 200} {THERE + 20} 256 60 65536"], 20000),
+    ]
+    for (what, lines, ms) in ways {
+        for line in lines { try g.console(line) }
+        wait(ms)
+        try g.console("save-all flush")
+        wait(3500)
+        var other: List<String> = []
+        for (k, (x, z)) in spots.enumerate() {
+            let now = try tiles_of(g.url(), x, z)
+            if now != before[k] { other.push(differences(before[k], now)) }
+        }
+        let late = log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()
+        c.is("{what}: nothing changes", other.is_empty(), "{other.join(", ")}; {late}")
+        println("        {late}")
+    }
+    // All of that has really happened.
+    for (k, (x, z)) in [(THERE - 130, THERE - 130), (THERE + 88, THERE - 100), (THERE - 70, THERE + 150), (THERE + 50, THERE + 270)].enumerate() {
+        let (y, what) = (if k == 0 { 132 } else { 125 }, "place {k} is there")
+        try g.console("forceload add {x} {z}")
+        wait(1500)
+        try g.console("execute if block {x} {y} {z} minecraft:gold_block run say {what}")
+        c.is("what was changed at {x} {z} is there in the game", g.until("run.log", what, 5000))
+    }
+    println(log_of(path.join(g.folder, "plugins/sunstone/log.txt")).lines().filter(|l| l.contains("missing") or l.contains("land")).join("\n"))
+    g.end(c)
+}
+
+// Says a line in the console and gives what's said to it, with how long that took in milliseconds.
+fn answer_to(g: Game, line: String) -> (String, u64) ! Error {
+    let log = path.join(g.folder, "run.log")
+    let before = log_of(log).len()
+    try g.console(line)
+    let begun = unsafe { Instant.now() }
+    while unsafe { Instant.now() }.secs_since(begun) < 3.0 {
+        let all = log_of(log)
+        if all.len() > before {
+            for l in all[before..].lines() {
+                let (_, spoken) = l.split_once("]: ") else continue
+                if not l.contains("Saved the game") { return (spoken.copy(), unsafe { Instant.now() }.nanos_since(begun) / 1000000) }
+            }
+        }
+        wait(2)
+    }
+    return (String(), 3000)
+}
+
+// The same for somebody in the game.
+fn told_to(g: Game, name: str, line: String) -> String ! Error {
+    let log = path.join(g.folder, "bots.log")
+    let before = log_of(log).len()
+    try g.bot("say {name} {line}")
+    wait(1200)
+    return log_of(log)[before..].trim()
+}
+
+// What was said of one address in `all_of`.
+fn that_of(all: List<String>, address: String) -> List<String> { return all.filter(|l| l.starts_with(address)) }
+
+// What is said in the console without anything coming of it, each with a part of the answer. X Z is a place where something waits.
+const TRIES: str = ##"
+map show all = This shows visitors all land in minecraft:overworld as the game has saved it, also what hidden players have built
+map show all the_end = This shows visitors all land in minecraft:the_end
+map show area X Z 50 = within 50 blocks of X Z
+map show all minecraft:nowhere confirm = There's no dimension called minecraft:nowhere
+map show area X Z 50 nowhere confirm = There's no dimension
+map show area X Z 0 confirm = The radius has to be from 1 to 10000
+map show area X Z -20 confirm = The radius has to be
+map show area X Z 2000000000 confirm = The radius has to be
+map show area X Z 99999999999 confirm = nteger
+map show area X Z far confirm = nteger
+map show area X Z
+map show area 40000000 0 50 confirm = outside the world
+map show all overworld surely confirm = It goes like this
+map show all the_nether confirm = The Nether isn't on the map
+map show
+map show area
+"##
+
+fn secret_show(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try with_eve(a, mut c)
+    try g.bot("join Ben")
+    c.is("Ben joins", g.until("bots.log", "Ben is in", 10000))
+    try g.console("op Ann")
+    let (x, z) = (THERE, THERE)
+    _ = try all_of(g, x, z)
+    wait(1500)
+    let first = try all_of(g, x, z)
+    // Eve builds in two places, an editor pastes something, and land is made in advance where nobody has been.
+    try g.console("execute in minecraft:overworld run tp Eve {x}.5 200 {z}.5")
+    wait(700)
+    try g.console(gold(x, z, 180))
+    try g.console("fill {x + 90} 180 {z + 90} {x + 100} 182 {z + 100} minecraft:gold_block")
+    try g.console("paste {x - 150} {z - 150} 48 10 4096")
+    try g.console("forceload add 7000 7000 7060 7060")
+    wait(9000)
+    try g.console("save-all flush")
+    wait(3500)
+    let made = "{g.url()}/tile/0/0/{7030 >> 6}/{7030 >> 6}"
+    let nothing_there = (try ask("GET", made, [])).status
+    var now = try all_of(g, x, z)
+    c.is("all of that waits", now == first and nothing_there != 200, "{differences(first, now)} {nothing_there}")
+
+    // Everything that mustn't do anything.
+    var reply = try told_to(g, "Ben", "map show all confirm")
+    c.is("a player who isn't an operator has no such command", reply.contains("command.unknown"), reply)
+    reply = try told_to(g, "Ann", "map show all")
+    c.is("an operator has it", reply.contains("To do it"), reply)
+    let (taken, _) = try answer_to(g, "deny Ann")
+    c.is("  until it's taken from them", taken.contains("denied it"), taken)
+    wait(500)
+    reply = try told_to(g, "Ann", "map show all confirm")
+    c.is("  and then they don't", reply.contains("command.unknown"), reply)
+    for one in TRIES.trim().replace("X Z", "{x} {z}").lines() {
+        let (line, answer) = one.split_once(" = ") ?? (one.copy(), String())
+        let (answered, _) = try answer_to(g, line)
+        c.is("\"{line}\" does nothing but answer", answered.contains(answer) and not answered.contains("has begun"), answered)
+    }
+    wait(3000)
+    now = try all_of(g, x, z)
+    c.is("and nothing shows by any of them", now == first and (try ask("GET", made, [])).status == nothing_there, differences(first, now))
+
+    // The answer is the same and comes as fast where something waits as where nothing does.
+    var ears = Ears { s: try g.listen(), tiles: [] }
+    var (nothing, something) = (List<u64>(), List<u64>())
+    var texts: List<String> = []
+    for k in 0i32..6 {
+        let (one, quick) = try answer_to(g, "map show area {20000 + k * 100} {20000} 10 confirm")
+        nothing.push(quick)
+        texts.push(one.replace("{20000 + k * 100} 20000", "THERE"))
+        wait(300)
+        let (two, other) = try answer_to(g, "map show area {x + 95 + k} {z + 95} 1 confirm")
+        something.push(other)
+        texts.push(two.replace("{x + 95 + k} {z + 95}", "THERE").replace("within 1 ", "within 10 "))
+        wait(300)
+    }
+    nothing.sort()
+    something.sort()
+    c.is("where something waits the answer is the same as where nothing does", texts.all(|t| t == texts[0]) and texts[0].contains("has begun to show"), texts.join(" | "))
+    c.is("  and as fast", something[3] <= nothing[3] + 60 and nothing[3] <= something[3] + 60, "{something[3]} and {nothing[3]} ms")
+    wait(5000)
+    c.is("what was asked for shows", not ears.heard_of_there().is_empty())
+    now = try all_of(g, x, z)
+    let tile = "tile/0/0/{x >> 6}/{z >> 6}:"
+    c.is("  and nothing beside it", that_of(now, tile) == that_of(first, tile) and (try ask("GET", made, [])).status == nothing_there)
+
+    // An operator who has it again, for the place where Eve built first.
+    let (given, _) = try answer_to(g, "undeny Ann")
+    c.is("they're given it again", given.contains("have it again"), given)
+    wait(500)
+    reply = try told_to(g, "Ann", "map show area {x} {z} 20")
+    c.is("an operator is warned first", reply.contains("To do it") and reply.contains("confirm"), reply)
+    reply = try told_to(g, "Ann", "map show area {x} {z} 20 confirm")
+    c.is("  and then it's begun", reply.contains("has begun to show the land in minecraft:overworld within 20 blocks"), reply)
+    wait(4000)
+    _ = try all_of(g, x, z)
+    wait(1500)
+    let second = try all_of(g, x, z)
+    c.is("what Eve built there shows", that_of(second, tile) != that_of(first, tile))
+    let pasted = "tile/0/0/{(x - 110) >> 6}/{(z - 110) >> 6}:"
+    c.is("  and what was pasted doesn't yet", that_of(second, pasted) == that_of(first, pasted) and that_of(first, pasted).len() == 1 and that_of(first, tile).len() == 1)
+
+    // All of it, from the console.
+    let (all_said, _) = try answer_to(g, "map show all confirm")
+    c.is("the console can have all of it shown", all_said.contains("has begun to show the land in minecraft:overworld as it is now"), all_said)
+    c.is("  what was pasted, and the land that was made in advance", waits_for(|| if let ok(r) = ask("GET", made, []) { r.status == 200 } else { false }, 20000))
+    wait(3000)
+    _ = try all_of(g, x, z)
+    wait(1500)
+    let third = try all_of(g, x, z)
+    c.is("  both of them", that_of(third, pasted) != that_of(first, pasted))
+
+    // From here on it all waits again, in each of these places.
+    try g.console(gold(x, z, 190))
+    try g.console("fill {x - 150} 140 {z - 150} {x - 120} 141 {z - 120} minecraft:diamond_block")
+    try g.console("fill 7010 200 7010 7040 201 7040 minecraft:diamond_block")
+    let new_land = (try ask("GET", made, [])).header("ETag")
+    for _ in 0..2 {
+        wait(2000)
+        try g.console("save-all flush")
+        wait(4000)
+    }
+    now = try all_of(g, x, z)
+    c.is("what changes after that waits again", now == third and (try ask("GET", made, [])).header("ETag") == new_land, differences(third, now))
+    // Nobody who reads the logs learns what waited.
+    let logs = "{log_of(path.join(g.folder, "run.log")).lines().filter(|l| l.contains("[sunstone]") or l.contains("map has begun")).join("\n")}\n{log_of(path.join(g.folder, "plugins/sunstone/log.txt"))}"
+    c.is("no log says how much waited, or where", not logs.contains("chunk") and not logs.contains("held") and not logs.contains("waited"), logs)
+    g.end(c)
+}
+
+// Stops the game as an owner does, and the map with it.
+fn stop_both(g: mut Game) ! Error {
+    let (pid, _) = g.run_json()
+    try g.console("stop")
+    _ = g.server.wait()
+    try attach(u32.wrap(pid))!.kill()
+    wait(500)
+}
+
+fn start_again(a: List<String>, g: mut Game, c: mut Check) ! Error {
+    let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+    g.server = try Game.run(a, g.folder)
+    c.is("the game is started again", g.until("run.log", "Done (", 60000, starts) and g.up(40000))
+}
+
+// Starts the game without the plugin, has something changed in some places, and stops it again.
+fn without_plugin(a: List<String>, g: mut Game, c: mut Check, places: List<(i32, i32)>) ! Error {
+    let file = path.join(g.folder, "plugins/sunstone.calcite")
+    try rename(file, path.join(g.folder, "sunstone.calcite"))
+    let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+    g.server = try Game.run(a, g.folder)
+    c.is("the game runs without the plugin", g.until("run.log", "Done (", 60000, starts))
+    for (x, z) in places { try g.console("forceload add {x - 6} {z - 6} {x + 6} {z + 6}") }
+    wait(6000)
+    let had = log_of(path.join(g.folder, "run.log")).split("Successfully filled").len()
+    for (x, z) in places { try g.console(gold(x, z, 150)) }
+    c.is("  and something changes meanwhile", g.until("run.log", "Successfully filled", 10000, had + places.len() - 1))
+    try g.console("forceload remove all")
+    wait(3000)
+    try g.console("stop")
+    _ = g.server.wait()
+    try rename(path.join(g.folder, "sunstone.calcite"), file)
+}
+
+fn secret_without(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    var g = try with_eve(a, mut c)
+    // Eve builds in one corner of that land, and the others are too far from her to be copied.
+    let (hers, free, later) = ((THERE + 180, THERE + 180), (THERE - 220, THERE - 220), (THERE - 220, THERE + 180))
+    let before = try untouched(a, g, [hers, free, later], mut c)
+    try g.console("execute in minecraft:overworld run tp Eve {hers.0}.5 200 {hers.1}.5")
+    wait(700)
+    try g.console(gold(hers.0, hers.1, 140))
+    wait(3000)
+    try stop_both(mut g)
+    try without_plugin(a, mut g, mut c, [hers, free, (7030, 7030)])
+    try start_again(a, mut g, mut c)
+    println("        {runs_of(g)}")
+    _ = waits_for(|| if let ok(now) = tiles_of(g.url(), free.0, free.1) { now != before[1] } else { false }, 15000)
+    c.is("what changed without the plugin shows", (try tiles_of(g.url(), free.0, free.1)) != before[1])
+    c.is("  new land too", (try ask("GET", "{g.url()}/tile/0/0/{7030 >> 6}/{7030 >> 6}", [])).status == 200)
+    c.is("  but not where something was held back", (try tiles_of(g.url(), hers.0, hers.1)) == before[0])
+    // Now the game is killed, and then runs without the plugin.
+    let (pid, _) = g.run_json()
+    g.server.kill_tree()
+    if let left = attach(u32.wrap(pid)) { if let err(_) = left.kill() {} }
+    _ = g.server.wait()
+    wait(500)
+    try without_plugin(a, mut g, mut c, [later, (8030, 8030)])
+    try start_again(a, mut g, mut c)
+    println("        {runs_of(g)}")
+    wait(5000)
+    var shows = false
+    for _ in 0..5 {
+        // A chunk may be missing where the old version is gone, but it's never the new one.
+        if not (try layers_at(g, later.0 >> 6, later.1 >> 6, none, 150, 151)).is_empty() { shows = true }
+        wait(700)
+    }
+    println("        {differences(before[2], try tiles_of(g.url(), later.0, later.1))}; {log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()}")
+    c.is("after a kill nothing of that shows", not shows and (try ask("GET", "{g.url()}/tile/0/0/{8030 >> 6}/{8030 >> 6}", [])).status != 200)
+    g.end(c, has_crashed: true, may_miss: true)
+}
+
+fn runs_of(g: Game) -> String { return log_of(path.join(g.folder, "plugins/sunstone/runs.json")).trim() }
+
+fn secret_backup(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    var g = try with_eve(a, mut c)
+    let (x, z) = (THERE, THERE)
+    _ = try all_of(g, x, z)
+    wait(1500)
+    let first = try all_of(g, x, z)
+    let (world, backup) = (path.join(g.folder, "world"), path.join(g.folder, "then/world"))
+    try make_dir_all(path.join(g.folder, "then"))
+    try g.console("execute in minecraft:overworld run tp Eve {x}.5 140 {z}.5")
+    wait(1000)
+    try g.console(gold(x, z, 100))
+    // While the game's time stands still, all that's saved has one tick.
+    for line in ["tick freeze", "time set 6000"] { try g.console(String(line)) }
+    wait(500)
+    try g.console(gold(x, z, 110))
+    wait(1500)
+    try g.console("save-all flush")
+    wait(1500)
+    for line in ["tick unfreeze", "tick sprint 2000", "time set 18000"] { try g.console(String(line)) }
+    try g.console(gold(x, z, 120))
+    wait(4000)
+    var now = try all_of(g, x, z)
+    c.is("with its time stopped, set and hurried nothing changes", now == first, differences(first, now))
+    try stop_both(mut g)
+    try copy_dir_all(world, backup)
+    try start_again(a, mut g, mut c)
+    now = try all_of(g, x, z)
+    c.is("nor after a start", now.filter(|l| not l.starts_with("world.json's looks")) == first.filter(|l| not l.starts_with("world.json's looks")), differences(first, now))
+    println("        {runs_of(g)}")
+    // Some time goes by, in which there's more. Then the backup is put back.
+    for name in ["Eve", "Ann"] {
+        let ins = log_of(path.join(g.folder, "bots.log")).split("{name} is in").len()
+        try g.bot("join {name}")
+        c.is("{name} is back", g.until("bots.log", "{name} is in", 20000, ins))
+        if name == "Eve" { try g.console("vanish Eve") }
+    }
+    wait(2000)
+    try g.console(gold(x, z, 130))
+    try g.console("tick sprint 1200")
+    wait(4000)
+    try stop_both(mut g)
+    try rename(world, path.join(g.folder, "world-later"))
+    try copy_dir_all(backup, world)
+    try start_again(a, mut g, mut c)
+    println("        {runs_of(g)}")
+    // What she had built by the time of the backup is in the world by now, and it's never told.
+    var shows = false
+    for _ in 0..6 {
+        now = try all_of(g, x, z)
+        for (i, line) in now.enumerate() { if line.starts_with("tile/0/0/64/64: 200") and line != first[i] { shows = true } }
+        wait(700)
+    }
+    c.is("the backup doesn't show it either", not shows)
+    println("        otherwise than before the backup: {differences(first, now)}; {log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()}")
+    // That's when an owner needs the command. After it the map is as one of the backup itself would be.
+    let (answered, _) = try answer_to(g, "map show all confirm")
+    c.is("the owner has all of it shown", answered.contains("has begun"), answered)
+    wait(6000)
+    var plain = a.copy()
+    plain[5] = path.join(g.folder, "then")
+    let there = try untouched(plain, g, [(x, z), (x - 150, z)], mut c)
+    for (k, (tx, tz)) in [(x, z), (x - 150, z)].enumerate() {
+        _ = try tiles_of(g.url(), tx, tz)
+        wait(1500)
+        let shown = try tiles_of(g.url(), tx, tz)
+        c.is("  and it's as the backup is", shown == there[k], differences(there[k], shown))
+    }
+    g.end(c, has_crashed: true, may_miss: true)
+}
+
+// The new process of a hot restart is on trial for three seconds, in which no plugin may do anything outside. It plays on meanwhile.
+fn secret_gap(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try with_eve(a, mut c)
+    let spots: List<(i32, i32)> = [(THERE - 190, THERE - 190), (THERE + 190, THERE - 190), (THERE - 190, THERE + 190), (THERE + 190, THERE + 190)]
+    let before = try untouched(a, g, spots, mut c)
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (bx, bz) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
+    c.is("there's a history", waits_for(|| history_of(g).0 > 0, 30000))
+    let calm = unsafe { Timestamp.now() }.unix_ms - 60000
+    for (k, (x, z)) in spots.enumerate() {
+        let late = [100u64, 900, 1700, 2600][k]
+        let took = log_of(path.join(g.folder, "run.log")).split("Took over").len()
+        try g.console("restart")
+        c.is("the game restarts", g.until("run.log", "Took over", 40000, took))
+        let over = unsafe { Instant.now() }
+        wait(late)
+        let filled_before = log_of(path.join(g.folder, "run.log")).split("Successfully filled").len()
+        try g.console("execute in minecraft:overworld run tp Eve {x}.5 200 {z}.5")
+        try g.console("fill {x - 6} 190 {z - 6} {x + 6} 194 {z + 6} minecraft:gold_block")
+        // And something near Ann, which has to be in the past all the same.
+        try g.console("fill {bx - 3} {170 + i32.wrap(k)} {bz - 3} {bx + 3} {170 + i32.wrap(k)} {bz + 3} minecraft:emerald_block")
+        c.is("{late} ms after that Eve builds", g.until("run.log", "Successfully filled", 5000, filled_before))
+        var worst = String()
+        while unsafe { Instant.now() }.secs_since(over) < 9.0 {
+            let now = try tiles_of(g.url(), x, z)
+            if now != before[k] { worst = now.filter(|l| not before[k].contains(l)).join(" | ") }
+            wait(120)
+        }
+        for n in 0..3 {
+            try g.console("fill {x - 6} {196 + n} {z - 6} {x + 6} {196 + n} {z + 6} minecraft:diamond_block")
+            wait(600)
+            try g.console("save-all flush")
+        }
+        wait(3000)
+        let now = try tiles_of(g.url(), x, z)
+        if now != before[k] { worst = now.filter(|l| not before[k].contains(l)).join(" | ") }
+        c.is("  nothing of that shows, then or later", worst.is_empty(), "{worst}; {log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()}")
+    }
+    wait(12000)
+    _ = try layers_at(g, bx >> 6, bz >> 6, none, 170, 174)
+    wait(1500)
+    let (today, past) = ((try layers_at(g, bx >> 6, bz >> 6, none, 170, 174)), (try layers_at(g, bx >> 6, bz >> 6, some(calm), 170, 174)))
+    c.is("what was built near Ann in those seconds shows", today.split(" ").len() >= 4, "{today.len()}")
+    c.is("  and isn't in the past, which hasn't begun anew", past.is_empty() and missing(g).is_empty(), "{past.len()}; {missing(g).join(" | ")}")
+    g.end(c)
+}
+
+// The game's list of changes ends with a hot restart, and what changed since the plugin last read it is lost.
+fn secret_last(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try with_eve(a, mut c)
+    var spots: List<(i32, i32)> = []
+    for k in 0i32..5 { spots.push((THERE - 190 + k * 90, THERE - 190 + k * 90)) }
+    let before = try untouched(a, g, spots, mut c)
+    let where = log_of(path.join(g.folder, "bots.log")).split("Ann is in at ")[1].lines()[0].split(" ")
+    let (bx, bz) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
+    let (tx, tz) = (bx >> 6, bz >> 6)
+    // Something Ann is near at, a minute before the first of it.
+    c.is("there's a history", waits_for(|| history_of(g).0 > 0, 30000))
+    let calm = unsafe { Timestamp.now() }.unix_ms - 60000
+    var built = 0
+    for (k, (x, z)) in spots.enumerate() {
+        let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+        // All in one tick, or in the few before.
+        try g.console("execute in minecraft:overworld run tp Eve {x}.5 200 {z}.5")
+        wait([0u64, 60, 120, 180, 240][k])
+        try g.console("fill {x - 6} 190 {z - 6} {x + 6} 194 {z + 6} minecraft:gold_block")
+        try g.console("fill {bx - 3} {170 + i32.wrap(k)} {bz - 3} {bx + 3} {170 + i32.wrap(k)} {bz + 3} minecraft:emerald_block")
+        try g.console("restart")
+        c.is("the game restarts", g.until("run.log", "Done (", 40000, starts))
+        // Then she goes on there, and all of that is told.
+        for n in 0..3 {
+            try g.console("fill {x - 6} {196 + n} {z - 6} {x + 6} {196 + n} {z + 6} minecraft:diamond_block")
+            wait(700)
+            try g.console("save-all flush")
+        }
+        var worst = String()
+        for _ in 0..8 {
+            wait(500)
+            let now = try tiles_of(g.url(), x, z)
+            if now != before[k] { worst = differences(before[k], now) }
+        }
+        if log_of(path.join(g.folder, "run.log")).contains("Successfully filled 845 block(s)") { built += 1 }
+        c.is("place {k}: nothing shows, and nothing is missing", worst.is_empty(), "{worst}; {log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()}")
+    }
+    c.is("she did build there", built > 0)
+    wait(15000)
+    // Whoever asks first gets what was there before.
+    _ = try layers_at(g, tx, tz, none, 170, 175)
+    wait(1500)
+    let (today, past) = ((try layers_at(g, tx, tz, none, 170, 175)), (try layers_at(g, tx, tz, some(calm), 170, 175)))
+    c.is("what was built near Ann in those moments shows", today.split(" ").len() >= 5, "{today.len()}")
+    c.is("  and isn't in the past", past.is_empty(), "{past.len()}")
+    c.is("  which hasn't begun anew", missing(g).is_empty(), missing(g).join(" | "))
+    g.end(c)
+}
+
+// Each tile is asked for once by somebody new, right after the map's server has started. First nobody is near that land. Then Eve is
+// there and everything is copied, and has been changed.
+fn secret_time(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try with_eve(a, mut c)
+    let edge = (THERE - 192) >> 6
+    // Each with the times there, and those of the view round the spawn, asked for in the same breath: that's made ahead and is sent at
+    // once, so it only says whether this machine had other things to do.
+    var rows: List<(String, List<u64>, List<u64>)> = [("nobody is there", [], []), ("Eve is there", [], []), ("Eve has built there", [], [])]
+    for (stage, (what, _, _)) in rows.copy().enumerate() {
+        if stage == 1 { try g.console("execute in minecraft:overworld run tp Eve {THERE}.5 200 {THERE}.5") }
+        if stage == 2 { for y in [160, 170, 180] { try g.console("fill {THERE - 80} {y} {THERE - 80} {THERE + 80} {y + 1} {THERE + 80} minecraft:gold_block") } }
+        wait(3000)
+        try g.console("save-all flush")
+        wait(3000)
+        // The plugin waits longer each time before it starts another one, up to a minute.
+        for _ in 0..2 {
+            let (pid, _) = g.run_json()
+            try attach(u32.wrap(pid))!.kill()
+            if not waits_for(|| g.run_json().0 != pid and g.run_json().0 != 0, 70000) or not g.up() { fail "the map didn't come back" }
+            wait(2500)
+            for k in 0i32..36 {
+                for is_there in [k % 2 == 0, k % 2 == 1] {
+                    let begun = unsafe { Instant.now() }
+                    let r = try ask("GET", if is_there { "{g.url()}/tile/0/0/{edge + k % 6}/{edge + k / 6}" } else { "{g.url()}/tile/0/0/{k % 6 - 3}/{k / 6 - 3}" }, [])
+                    let took = unsafe { Instant.now() }.nanos_since(begun) / 10000
+                    if is_there { rows[stage].1.push(took) } else { rows[stage].2.push(took) }
+                    if r.status != 200 { c.is("{what}: the tile is there", false, "{r.status}") }
+                    if is_there and took > 1150 { println("        {what}: tile {k} took {f64(u32.wrap(took)) / 100.0:.2} ms") }
+                    wait(15)
+                }
+            }
+        }
+    }
+    for (what, times, others_times) in rows {
+        for (name, some_of) in [(what.copy(), times.copy()), (String("  round the spawn"), others_times.copy())] {
+            var all = some_of.copy()
+            all.sort()
+            println("{name}: {f64(u32.wrap(all[all.len() / 10])) / 100.0:.2} ms for the quickest tenth, {f64(u32.wrap(all[all.len() / 2])) / 100.0:.2} in the middle, {f64(u32.wrap(all[all.len() * 9 / 10])) / 100.0:.2} for the slowest tenth, {f64(u32.wrap(all[all.len() - 1])) / 100.0:.2} at most, of {all.len()}")
+        }
+    }
+    // Nobody may tell the one from the other, not by the slower ones either.
+    var alone = rows[0].1.copy()
+    alone.sort()
+    for (what, times, _) in rows[1..] {
+        var all = times.copy()
+        all.sort()
+        for (name, at) in [("the quickest tenth", all.len() / 10), ("in the middle", all.len() / 2), ("the slowest tenth", all.len() * 9 / 10)] { c.is("{what}: {name}, a tile takes as long as with nobody there", all[at] <= alone[at] + 50 and alone[at] <= all[at] + 50, "{all[at]} and {alone[at]} hundredths of a ms") }
+    }
+    g.end(c)
+}
+
+// The tiles round a place, near ones alone.
+fn tiles_of(url: String, x: i32, z: i32) -> List<String> ! Error {
+    var out: List<String> = []
+    for dz in -1..2 {
+        for dx in -1..2 {
+            let r = try ask("GET", "{url}/tile/0/0/{(x >> 6) + dx}/{(z >> 6) + dz}", [])
+            out.push("{(x >> 6) + dx} {(z >> 6) + dz}: {r.status} {r.header("ETag") ?? ""} {hex(sha256(r.body))[..16]}")
+        }
+    }
+    return out
+}
+
+fn secret_busy(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try with_eve(a, mut c)
+    // Some thousand armor stands in a shut box, far from both.
+    try g.console("gamerule max_entity_cramming 0")
+    try g.console("execute at Ann run forceload add ~100 ~100")
+    wait(1000)
+    for k in 0..250 { try g.console("execute at Ann run summon minecraft:armor_stand ~{100 + k % 10} 300 ~{100 + k / 10 % 10} \{NoGravity:1b,Invulnerable:1b\}") }
+    for _ in 0..4 { try g.console("execute as @e[type=minecraft:armor_stand] at @s run summon minecraft:armor_stand ~ ~ ~ \{NoGravity:1b,Invulnerable:1b\}") }
+    var spots: List<(i32, i32)> = []
+    for k in 0i32..12 { spots.push((THERE - 180 + k % 4 * 120, THERE - 180 + k / 4 * 160)) }
+    // So whoever asks for a tile here is the first to do so, and it's read at that moment.
+    let before = try untouched(a, g, spots, mut c)
+    var (slow, soon, late) = (0.0, 0, 0)
+    for (k, (x, z)) in spots.enumerate() {
+        try g.console("execute in minecraft:overworld run tp Eve {x}.5 200 {z}.5")
+        try g.console("fill {x - 6} 190 {z - 6} {x + 6} 194 {z + 6} minecraft:gold_block")
+        if k % 3 == 1 { try g.console("save-all flush") }
+        for _ in 0..6 {
+            wait(400)
+            let now = try tiles_of(g.url(), x, z)
+            if now != before[k] {
+                soon += 1
+                println("place {k}: {now.filter(|l| not before[k].contains(l)).join(" | ")}")
+                break
+            }
+        }
+        if k % 4 == 3 { slow = slow.max(try tick_time(g)) }
+    }
+    println("a tick took {slow:.1} ms")
+    c.is("the game was busy", slow > 20.0, "{slow:.1} ms")
+    c.is("nothing shows of what she has just built", soon == 0, "{soon} of 12")
+    // By then the game has saved all of it.
+    wait(12000)
+    try g.console("save-all flush")
+    wait(5000)
+    for (k, (x, z)) in spots.enumerate() { if (try tiles_of(g.url(), x, z)) != before[k] { late += 1 } }
+    c.is("nor later, and nothing is missing", late == 0, "{late} of 12")
+    let lost = log_of(path.join(g.folder, "plugins/sunstone/log.txt")).lines().filter(|l| l.contains("land"))
+    c.is("the owner has nothing to hear of", lost.is_empty(), lost.join(" | "))
+    g.end(c)
+}
+
+fn gold(x: i32, z: i32, y: i32) -> String {
+    return "fill {x - 5} {y} {z - 5} {x + 5} {y + 1} {z + 5} minecraft:gold_block"
+}
+
+fn secret_runs(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    var g = try with_eve(a, mut c)
+    let (x, z) = (THERE, THERE)
+    _ = try all_of(g, x, z)
+    wait(2000)
+    let first = try all_of(g, x, z)
+    try g.console("execute in minecraft:overworld run tp Eve {x}.5 140 {z}.5")
+    wait(1000)
+    var k = 0
+    for how in ["the map's server is killed", "the plugin is loaded again", "the game restarts hot", "the map starts for a new setting", "the game stops and starts", "both stop at once", "both are killed at once"] {
+        k += 1
+        // Each time something is changed that's saved before, something right at that moment, and something after.
+        try g.console(gold(x, z, 100 + k * 12))
+        wait(1500)
+        try g.console("save-all flush")
+        wait(1000)
+        try g.console(gold(x, z, 103 + k * 12))
+        let (pid, _) = g.run_json()
+        let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
+        match how {
+            "the map's server is killed" => {
+                try attach(u32.wrap(pid))!.kill()
+                c.is("another one is started", another(g, pid))
+            },
+            "the plugin is loaded again" => {
+                try g.console("plugin reload sunstone")
+                c.is("it's loaded again", g.until("run.log", "eloaded", 10000))
+            },
+            "the game restarts hot" => {
+                try g.console("restart")
+                c.is("the game goes on in another process", g.until("run.log", "Done (", 60000, starts))
+            },
+            "the map starts for a new setting" => {
+                let settings = path.join(g.folder, "plugins/sunstone/sunstone.toml")
+                try write_text(settings, "{log_of(settings)}\nthreads = 1\n")
+                c.is("another one is started for that", another(g, pid))
+            },
+            _ => {
+                if how == "both are killed at once" { g.server.kill_tree() } else { try g.console("stop") }
+                if how != "the game stops and starts" { try attach(u32.wrap(pid))!.kill() }
+                _ = g.server.wait()
+                wait(1000)
+                g.server = try Game.run(a, g.folder)
+                c.is("the game is started again", g.until("run.log", "Done (", 60000, starts))
+                c.is("  and the map with it", g.up(40000))
+                let first_look = (try all_of(g, x, z)).filter(|l| not l.starts_with("world.json's looks"))
+                c.is("  before anybody is there it's the same", first_look == first.filter(|l| not l.starts_with("world.json's looks")), differences(first, first_look))
+                for name in ["Eve", "Ann"] {
+                    let ins = log_of(path.join(g.folder, "bots.log")).split("{name} is in").len()
+                    try g.bot("join {name}")
+                    c.is("  {name} is back", g.until("bots.log", "{name} is in", 20000, ins))
+                    if name == "Eve" { try g.console("vanish Eve") }
+                }
+            },
+        }
+        wait(1500)
+        try g.console(gold(x, z, 106 + k * 12))
+        wait(1500)
+        try g.console("save-all flush")
+        wait(4500)
+        var now = try all_of(g, x, z)
+        // Whoever asks first after a start may be told to come back.
+        for _ in 0..5 {
+            if now == first { break }
+            wait(1000)
+            now = try all_of(g, x, z)
+        }
+        c.is("{how}: nothing changes there", now == first, differences(first, now))
+    }
+    let its_log = log_of(path.join(g.folder, "plugins/sunstone/log.txt"))
+    println(its_log.lines().filter(|l| l.contains("land")).join("\n"))
+    g.end(c, has_crashed: true)
+}
+
 // Puts the recorder in the place of the map's server.
 fn record(g: Game, a: List<String>) ! Error {
     let folder = path.join(g.folder, "plugins/sunstone")
@@ -1741,6 +2667,9 @@ fn asleep(a: List<String>) ! Error {
     // only be made now.
     let (x, z) = ((px >> 6) * 64 + 4, (pz >> 6) * 64 + 20)
     try g.console("forceload add {x} {z} {x + 150} {z + 12}")
+    // She's beside the sheets on the first, not under them, and far from the other. She'll be there again whenever she comes back.
+    try g.console("gamemode creative Ann")
+    try g.console("tp Ann {x + 30}.5 {y} {z + 5}.5")
     wait(8000)
     try g.console("save-all flush")
     c.is("the map has read the world there", is_read(g, x, z) and is_read(g, x + 128, z))
@@ -1767,17 +2696,24 @@ fn asleep(a: List<String>) ! Error {
     try g.console("save-all flush")
     wait(64000)
     c.is("nothing's given up while it's paused", missing(g).is_empty(), missing(g).join(" | "))
-    c.is("and until it goes on nobody knows what was there", (try layers_at(g, tx, tz, some(from), y, y + 3)) != before)
+    c.is("the past is what it was", (try layers_at(g, tx, tz, some(from), y, y + 3)) == before)
+    c.is("and today says nothing of it, as nobody's there", (try layers_at(g, tx, tz, none, y + 1, y + 1)).is_empty())
     c.is("somewhere else it's as it was", (try layers_at(g, tx + 2, tz, some(from), y, y + 3)) == other)
     try g.bot("join Ann")
     wait(40000)
     c.is("it goes on, and nothing's missing", missing(g).is_empty(), missing(g).join(" | "))
+    // The first who asks for a tile that has changed gets the old one, and has the new one made.
+    _ = try layers_at(g, tx, tz, none, y, y + 3)
+    wait(2000)
     c.is("before the first sheet it's as it was again", (try layers_at(g, tx, tz, some(from), y, y + 3)) == before)
     // Ann may have changed nothing, so the tile is the same with the first sheet and without the second.
     let between = try layers_at(g, tx, tz, some(slept), y, y + 3)
     c.is("between the two it's neither the one nor the other", not between.is_empty() and between != before and between != try layers_at(g, tx, tz, none, y, y + 3))
 
-    // The next time it's stopped before anybody comes, and the time after that it's killed. Nobody tells of what was changed then.
+    c.is("today has the second sheet, now that somebody's there", not (try layers_at(g, tx, tz, none, y + 1, y + 1)).is_empty())
+
+    // The next time it's stopped before anybody comes, and the time after that it's killed. Nobody tells of what was changed then, but
+    // it isn't on the map, so nothing's missing in the past.
     for (k, how) in ["stopped", "killed"].enumerate() {
         if k == 0 { try g.bot("leave Ann") }
         c.is("it pauses again before it's {how}", g.until("run.log", "pausing", 40000, naps + 1 + k))
@@ -1794,12 +2730,12 @@ fn asleep(a: List<String>) ! Error {
         wait(3000)
         try g.console("save-all flush")
         wait(25000)
-        let lines = missing(g)
-        c.is("something's missing in one chunk", not lines.is_empty() and lines.all(|l| l.contains("changed in 1 chunk ")), lines.join(" | "))
+        c.is("nothing's given up", missing(g).is_empty(), missing(g).join(" | "))
+        c.is("what changed meanwhile doesn't show", (try layers_at(g, tx + 2, tz, none, y + 1, y + 3)).is_empty())
         // The first who asks for a tile that has changed gets the old one, and has the new one made.
         _ = try layers_at(g, tx + 2, tz, none, y, y + 3)
         wait(2000)
-        c.is("there it's as it is now at every time before", (try layers_at(g, tx + 2, tz, some(from), y, y + 3)) == try layers_at(g, tx + 2, tz, none, y, y + 3))
+        c.is("there it's as it was all along", (try layers_at(g, tx + 2, tz, some(from), y, y + 3)) == other)
         c.is("where it was told of all along it's as it was", (try layers_at(g, tx, tz, some(from), y, y + 3)) == before and (try layers_at(g, tx, tz, some(slept), y, y + 3)) == between)
     }
     g.end(c, has_crashed: true)
@@ -1807,6 +2743,7 @@ fn asleep(a: List<String>) ! Error {
 
 // Six new blocks a tick are dug two blocks under the grass, where nobody sees them, for a second and up to the very moment that
 // the server stops, restarts hot, is killed, or loads the plugin again. Over another tile there's as much to see and nobody digs.
+// Somebody everyone's shown stands at each of the two, as the map only goes on with the land where such a player is.
 fn under(a: List<String>) ! Error {
     var c = Check { good: 0, bad: 0 }
     // It never pauses, and nobody's thrown out for losing the ground under their feet.
@@ -1819,6 +2756,8 @@ fn under(a: List<String>) ! Error {
     let (px, py, pz) = (i32.saturate(f64.parse(where[0])!.floor()), i32.saturate(f64.parse(where[1])!.floor()), i32.saturate(f64.parse(where[2])!.floor()))
     let (tx, tz, high) = (px >> 6, pz >> 6, py + 60)
     let (x, z) = (tx * 64 + 16, tz * 64 + 16)
+    try g.bot("join Bea")
+    c.is("so does Bea", g.until("bots.log", "Bea is in", 10000))
     try g.console("forceload add {x} {z} {x + 175} {z + 31}")
     wait(8000)
     // A field of grass over earth in both, with its top in the middle of a section, so that what's under it is in the same one.
@@ -1828,6 +2767,7 @@ fn under(a: List<String>) ! Error {
         try g.console("fill {at} {top - 7} {z} {at + 31} {top - 1} {z + 31} minecraft:stone")
         try g.console("fill {at} {top} {z} {at + 31} {top} {z + 31} minecraft:grass_block")
     }
+    try stand(g, x, top, z)
     wait(2000)
     try g.console("save-all flush")
     c.is("the map has read the world there", is_read(g, x, z) and is_read(g, x + 128, z))
@@ -1880,6 +2820,12 @@ fn under(a: List<String>) ! Error {
             _ = g.server.wait()
             g.server = try Game.run(a, g.folder)
             c.is("the server starts again once it's {how}", g.until("run.log", "Done (", 60000, ready) and g.up(60000))
+            for name in ["Ann", "Bea"] {
+                let ins = log_of(path.join(g.folder, "bots.log")).split("{name} is in").len()
+                try g.bot("join {name}")
+                c.is("  {name} is back", g.until("bots.log", "{name} is in", 20000, ins))
+            }
+            try stand(g, x, top, z)
         }
         wait(3000)
         try g.console("save-all flush")
@@ -1904,6 +2850,14 @@ fn under(a: List<String>) ! Error {
         }
     }
     g.end(c, has_crashed: true)
+}
+
+// Puts Ann on the first field of `under` and Bea on the other, beside the bricks and not under them.
+fn stand(g: Game, x: i32, top: i32, z: i32) ! Error {
+    for (name, at) in [("Ann", x), ("Bea", x + 128)] {
+        try g.console("gamemode creative {name}")
+        try g.console("tp {name} {at + 25}.5 {top + 1} {z + 25}.5")
+    }
 }
 
 // From the blocks that change in the game to the page: a purple board in the air that's there when the history begins and is
@@ -1938,7 +2892,11 @@ fn history(a: List<String>) ! Error {
     try g.console("fill {purple} minecraft:magenta_concrete")
     wait(1000)
     try g.console("save-all flush")
-    wait(3000)
+    // The past only has what comes after it has begun, and a change counts from when it's on the map.
+    let saved_at = unsafe { Instant.now() }
+    c.is("the purple board is on the map", waits_for(|| if let ok(seen) = layers_at(g, (x - 8) >> 6, z >> 6, none, y, y) { not seen.is_empty() and not seen.contains("gives") } else { false }, 20000))
+    println("        after {f64.nearest(i64.wrap(unsafe { Instant.now() }.nanos_since(saved_at) / 1000000)) / 1000.0:.1} s")
+    wait(1000)
     let (second, _) = g.run_json()
     try write_text(path.join(folder, "sunstone.toml"), "history = true\n")
     c.is("and again with one", waits_for(|| g.run_json().0 != second and g.run_json().0 != 0, 40000) and g.up() and waits_for(|| exists(path.join(folder, "history/prints")), 20000))

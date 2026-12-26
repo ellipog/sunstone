@@ -6,9 +6,9 @@
 import calcite.abi
 import calcite.{AbiError, AsyncOp, CALL_KIND_ASYNC, CAP_ACTION_AUDIT, CAP_NET_HTTP, CAP_WEB, FEATURE_WEB, GAME_MODE_SPECTATOR, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Player, RegionCtx, STATUS_CONFLICT, STATUS_NOT_FOUND, STATUS_STALE_HANDLE, Uuid, World}
 import calcite.attrs.{Access, Owner, Priority, every, export_fn, export_service, io, message, nbt, on, permission, plugin, save, service_fn, session}
-import calcite.kit.{CommandInput, Delivery, Event, IoResult, Part, PartTargets, Text, TickCtx, To, command_spec, from_bytes, is_command, log, reply, result, tell, to_bytes, u64_le}
+import calcite.kit.{CommandInput, Delivery, Event, IoResult, Part, PartTargets, Text, TickCtx, To, arg_spec, arg_text, arg_value, command_spec, from_bytes, is_command, log, need, reply, result, suggest, tell, to_bytes, u64_le}
 import near.{Spot, around, papers}
-import care.{PAUSES, STEADY, Stopwatch, end, has_world, is_alive, key, last_words, let_go, now_ms, own_pid, running, settings, start, starting, world_folder}
+import care.{PAUSES, STEADY, Stopwatch, end, has_world, is_alive, key, last_words, let_go, note_start, note_stop, now_ms, own_pid, running, settings, start, starting, without_us, world_folder}
 import std.bytes.{base64_url, from_base64, i32_le, i64_le, put_u16_be, put_u32_be, put_u32_le, put_u64_le}
 import std.crypto.{random_bytes}
 import std.fs.{is_dir, list}
@@ -58,6 +58,7 @@ pub struct Sunstone {
     see_hidden: SeeHidden
     see_caves: SeeCaves
     use_map: UseMap
+    show_land: ShowLand
     beats: Beats
     state: State
     owed: Owed
@@ -70,16 +71,24 @@ pub struct Sunstone {
     sure: Sure
     arrive: Arrive
     beat: Beat
+    begun: Begun
+    started: Started
+    first_tick: FirstTick
+    stopping: Stopping
     round: Round
     turn: Turn
     begin_near: BeginNear
     look_near: LookNear
     told_near: ToldNear
     swung: Swung
+    moved_off: MovedOff
+    revived: Revived
+    joined: Joined
     mail: Mail
     delivered: Delivered
     linked: Linked
     signed_out: SignedOut
+    show_command: ShowCommand
     map_command: MapCommand
     hide: HideService
 }
@@ -95,6 +104,10 @@ pub struct SeeCaves {}
 /// Use `/map`.
 @permission("sunstone.map")
 pub struct UseMap {}
+
+/// Have the map show land as it is now, also what hidden players have built.
+@permission("sunstone.show", default: Access.Op, level: 2)
+pub struct ShowLand {}
 
 // What's remembered.
 
@@ -137,6 +150,16 @@ pub struct Watched {
     pub unsure: i64 = 0
     pub unsure_to: i64 = 0
     pub asks: bool = false
+    /// Whether the game has kept what changes here since before its first tick.
+    pub whole_from_start: bool = false
+}
+
+/// A chunk in which a player has changed something themselves.
+@nbt
+pub struct Worked {
+    pub name: String = ""
+    pub x: i32 = 0
+    pub z: i32 = 0
 }
 
 @session(per: Owner.Global)
@@ -168,6 +191,17 @@ pub struct State {
     /// The word that someone's sessions have to end, while it's on its way.
     pub owing: i64 = 0
     pub worlds: List<Watched> = []
+    /// Whether the map wants to know in which chunks players change something themselves, and those it hasn't been told of.
+    /// What an owner wants shown that the map hasn't said it has heard of, as it's told, and the word of the first while it's on its
+    /// way.
+    pub shows: List<String> = []
+    pub showing: i64 = 0
+    pub hands: bool = false
+    /// Whether it has been written down that the game runs with the plugin.
+    pub noted: bool = false
+    /// Whether the plugin has just been loaded, and the map's server is to be greeted at once.
+    pub is_new: bool = false
+    pub worked: List<Worked> = []
     /// What the owner has been told, so that it's said once.
     pub said: List<String> = []
 }
@@ -177,6 +211,12 @@ pub struct State {
 @save(per: Owner.Global)
 pub struct Owed {
     pub uuids: List<String> = []
+}
+
+/// Whether the game's process has begun to run, and hasn't had its first tick. It's looked at in every tick, so it's by itself.
+@session(per: Owner.Global)
+pub struct Begun {
+    pub waits: bool = false
 }
 
 /// What a region last saw of a player.
@@ -281,8 +321,10 @@ impl Part for Arrive {
         }
         // Whatever was said to the last version may be otherwise in this one.
         s.greeted = false
+        s.is_new = true
         s.hello = 0
         s.told = 0
+        s.showing = 0
         s.routed = 0
         s.said = []
         // An update can have brought another build of the map's server, so it's looked for anew, by its version.
@@ -327,8 +369,16 @@ pub fn beat(ctx: GlobalCtx) ! AbiError {
     // tell. A hot restart goes on counting the beats, so the first one of the new process may be any. If it can't be done yet,
     // the look around does it later, and says what's wrong.
     if s.worlds.is_empty() and not s.app.is_empty() { if let err(_) = watch_worlds(ctx, mut s) {} }
+    // What the game saves from here on is no longer from a time without the plugin.
+    if not s.noted {
+        note_start(try ctx.server_tick(), s.started)
+        s.noted = true
+    }
     // One thing that goes wrong doesn't keep the rest from going on, nor count as a fault of the plugin's.
-    if b.n % LOOK == 1 { if let err(e) = look_after(ctx, mut s, now) { tell_once(ctx, mut s, "Something went wrong while looking after the map's server: {e.name()}.") } }
+    if b.n % LOOK == 1 or s.is_new {
+        s.is_new = false
+        if let err(e) = look_after(ctx, mut s, now) { tell_once(ctx, mut s, "Something went wrong while looking after the map's server: {e.name()}.") }
+    }
     if s.port != 0 {
         if let err(e) = hear(ctx, mut s, mut mail, b.n) { tell_once(ctx, mut s, "The map's server can't be heard: {e.name()}.") }
         if s.greeted {
@@ -336,11 +386,42 @@ pub fn beat(ctx: GlobalCtx) ! AbiError {
             // read, the map is told so, and leaves everybody in that dimension where they were.
             if let err(e) = pass_on(ctx, mut s, mut mail, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the blocks that change: {e.name()}.") }
             if b.n % TELL == 2 { if let err(e) = tell_players(ctx, mut s, b.n, now) { tell_once(ctx, mut s, "The map's server can't be told of the players: {e.name()}.") } }
+            if s.showing == 0 and not s.shows.is_empty() { if let ok(op) = post_json(ctx, s.port, "show", s.shows[0], DELIVERED) { s.showing = i64.wrap(op.raw) } }
         }
     }
     if b.n % TELL == 1 { if let err(e) = ask_round(ctx, s) { tell_once(ctx, mut s, "The players can't be looked at: {e.name()}.") } }
     if mail.all.len() != letters { try mail.put(ctx) }
     try s.put(ctx)
+}
+
+/// Notes that the game begins to run, and hasn't had a tick yet. No world can be reached here.
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try Begun { waits: true }.put(ctx)
+    var s = try State.of(ctx)
+    if s.app.is_empty() { return }
+    note_start(try ctx.server_tick(), s.started)
+    s.noted = true
+    try s.put(ctx)
+}
+
+/// Has the game keep what changes from the very first tick on: what's asked for here holds before anything happens in the tick. The
+/// beat comes too late for that. After a hot restart the new process runs for three seconds before any task of a plugin's does, and
+/// what changes meanwhile would be lost.
+@on("tick_start")
+pub fn first_tick(ctx: GlobalCtx, _e: Event) ! AbiError {
+    if not (try Begun.of(ctx)).waits { return }
+    try Begun { waits: false }.put(ctx)
+    var s = try State.of(ctx)
+    if s.app.is_empty() or not s.worlds.is_empty() { return }
+    if let ok = watch_worlds(ctx, mut s) { for w in mut s.worlds { w.whole_from_start = true } }
+    try s.put(ctx)
+}
+
+/// Notes that the game stops as it should. After a crash there's no word of that, and a hot restart doesn't come by here either.
+@on("server_stopping")
+pub fn stopping(ctx: GlobalCtx, _e: Event) ! AbiError {
+    if (try State.of(ctx)).noted { note_stop(try ctx.server_tick()) }
 }
 
 fn tell_once(ctx: GlobalCtx, s: mut State, line: String) {
@@ -469,7 +550,15 @@ fn hear(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64) ! AbiError {
             s.refused = if arrived { 0 } else { s.refused + 1 }
             s.told = 0
             say(ctx, said)
+            if arrived { s.hands = (said.get("hands") ?? Json.Null).as_bool() == some(true) }
             try note_near(ctx, s.port, said, n)
+        }
+    }
+    if s.showing != 0 {
+        if let (arrived, said) = outcome(mut mail, s.showing) {
+            s.showing = 0
+            say(ctx, said)
+            if arrived and not s.shows.is_empty() { _ = s.shows.remove(0) }
         }
     }
     if s.owing != 0 {
@@ -589,7 +678,9 @@ fn look_after(ctx: GlobalCtx, s: mut State, now: i64) ! AbiError {
         // How far the changes have come, so that a new one notices if any of them are missing in what the last one kept.
         var far: List<String> = []
         for w in s.worlds { if w.heard > 0 { far.push("{quoted(w.name)}:\{\"log\":{w.world},\"to\":{w.heard}\}") } }
-        let body = "\{\"version\":{quoted(version)},\"server\":\{\"pid\":{s.game}\},\"started\":{s.started},\"changes\":\{{far.join(",")}\},\"settings\":{quoted(s.settings)}\}"
+        // Of which dimensions all is known that has changed since the game began to run.
+        let whole = s.worlds.filter(|w| w.whole_from_start).map(|w| quoted(w.name)).join(",")
+        let body = "\{\"version\":{quoted(version)},\"server\":\{\"pid\":{s.game}\},\"started\":{s.started},\"changes\":\{{far.join(",")}\},\"gaps\":{without_us()},\"whole\":[{whole}],\"settings\":{quoted(s.settings)}\}"
         s.hello = i64.wrap((try post_json(ctx, s.port, "hello", body, DELIVERED)).raw)
     }
     try watch_worlds(ctx, mut s)
@@ -605,6 +696,7 @@ fn stopped(ctx: GlobalCtx, s: mut State, now: i64) {
     s.greeted = false
     s.hello = 0
     s.told = 0
+    s.showing = 0
     for w in mut s.worlds { fell_short(mut w) }
     if soon { put_off(mut s, now) } else { s.next_start = now }
     // It ends by itself for new settings, and says so.
@@ -672,6 +764,31 @@ pub fn begin_near(ctx: RegionCtx, _e: Event) ! AbiError {
         turn.rests = n + RESTS
     } else { turn.tries += 1 }
     try turn.put(ctx, p)
+}
+
+/// Tells the map where somebody is about to be, as they join, are taken somewhere else or come back to life. The game writes the land
+/// there anew within half a second, and the map has to copy what was there before that. The word that says who's where is too late.
+@on("player_teleport")
+pub fn moved_off(ctx: RegionCtx, e: Event) ! AbiError { try tell_arrival(ctx, e.get("to_world"), e.get("to")) }
+
+@on("player_respawn")
+pub fn revived(ctx: RegionCtx, e: Event) ! AbiError { try tell_arrival(ctx, e.get("world"), e.get("at")) }
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    let ok(at) = ctx.player_location(p) else return
+    try tell_arrival(ctx, some(at.world), some([at.x, at.y, at.z]))
+}
+
+fn tell_arrival(ctx: RegionCtx, world: u64?, at: List<f64>?) ! AbiError {
+    let w = world else return
+    let a = at else return
+    if a.len() < 3 { return }
+    let s = try State.of(ctx)
+    if not s.greeted or s.port == 0 { return }
+    let ok(name) = ctx.world_name(World { raw: w }) else return
+    _ = try post_json(ctx, s.port, "arrival", "\{\"dimension\":{quoted(name)},\"at\":[{a[0]:.0},{a[2]:.0}]\}", ToldNear.callback())
 }
 
 /// Tells the map what's round the players it asked about, or more of the entities it asked about. That's after the mobs have had
@@ -786,6 +903,8 @@ fn tell_players(ctx: GlobalCtx, s: mut State, n: i64, now: i64) ! AbiError {
     // It hasn't answered the last one yet. The next has newer places anyway.
     if s.told != 0 and now - s.told_at < 2000 { return }
     var out: List<String> = []
+    // Where those are who aren't told of yet, or not just now: the land round them is seen to all the same.
+    var others: List<String> = []
     var names = Map<u64, String>()
     s.asks.clear()
     for info in all {
@@ -795,7 +914,10 @@ fn tell_players(ctx: GlobalCtx, s: mut State, n: i64, now: i64) ! AbiError {
         let one = if look.by != 0 and look.n >= n - 1 - TELL { look.by } else { i64.wrap(info.player) }
         if not s.asks.contains(one) { s.asks.push(one) }
         // Without a fresh look nobody knows whether they're hiding, so they're left out.
-        if look.since == 0 or n - look.n > STALE or now - look.at > OLD or n - look.since < NEW or look.world != i64.wrap(info.world) { continue }
+        if look.since == 0 or n - look.n > STALE or now - look.at > OLD or n - look.since < NEW or look.world != i64.wrap(info.world) {
+            if look.since != 0 { if let ok(name) = ctx.world_name(World { raw: u64.wrap(look.world) }) { others.push("[{quoted(name)},{look.x:.0},{look.z:.0}]") } }
+            continue
+        }
         if not names.contains(info.world) {
             let ok(name) = ctx.world_name(World { raw: info.world }) else continue
             names.insert(info.world, name)
@@ -817,7 +939,17 @@ fn tell_players(ctx: GlobalCtx, s: mut State, n: i64, now: i64) ! AbiError {
     // One that's new may not be watched yet.
     if not s.worlds.is_empty() { for (_, name) in names { if not s.worlds.any(|w| w.name == name) { unsure.push(quoted(name)) } } }
     s.told_at = now
-    s.told = i64.wrap((try post_json(ctx, s.port, "players", "\{\"at\":{now},\"after\":\{{after.join(",")}\},\"unsure\":[{unsure.join(",")}],\"players\":[{out.join(",")}]\}", DELIVERED)).raw)
+    let hands = hands_in(s.worked)
+    s.worked.clear()
+    s.told = i64.wrap((try post_json(ctx, s.port, "players", "\{\"at\":{now},\"after\":\{{after.join(",")}\},\"unsure\":[{unsure.join(",")}]{hands},\"others\":[{others.join(",")}],\"players\":[{out.join(",")}]\}", DELIVERED)).raw)
+}
+
+// The chunks players have changed something in themselves, by their dimensions' names, or nothing if there are none.
+fn hands_in(all: List<Worked>) -> String {
+    var names: List<String> = []
+    for w in all { if not names.contains(w.name) { names.push(w.name.copy()) } }
+    if names.is_empty() { return "" }
+    return ",\"hands\":\{{names.map(|n| "{quoted(n)}:[{all.filter(|w| w.name == n).map(|w| "[{w.x},{w.z}]").join(",")}]").join(",")}\}"
 }
 
 /// A player's skin as `wide/HASH` or `slim/HASH`, or nothing for one who has none of their own.
@@ -861,6 +993,8 @@ fn watch_worlds(ctx: GlobalCtx, s: mut State) ! AbiError {
         let raw = i64.wrap(world.raw)
         if s.worlds.any(|w| w.name == name and w.world == raw) { continue }
         try ctx.world_changes_watch(world, 1)
+        // One that has been loaded anew has a list of its own, which begins now. The map has to know that.
+        if s.worlds.any(|w| w.name == name and w.whole_from_start) { s.greeted = false }
         s.worlds.retain(|w| w.name != name)
         s.worlds.push(Watched { name: name.copy(), world: raw })
     }
@@ -929,9 +1063,10 @@ fn pass_on(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64, now: i64) ! Abi
                 }
             }
         }
-        // A few times a second is often enough, unless many are waiting.
-        if w.op == 0 and now >= w.wait and (w.more or w.lost > 0 or w.unsure > 0 or not w.fresh or n % TELL == 2) and begun.gone() < READING {
-            if let err(e) = send_changes(ctx, s.port, s.started, mut w, n, now, begun) {
+        // The game writes a chunk soon after its first change, and the map has to copy what was there before that. But whatever is
+        // on its way has to have had its answer by when the players are told of.
+        if w.op == 0 and now >= w.wait and (w.more or w.lost > 0 or w.unsure > 0 or not w.fresh or n % TELL >= 2) and begun.gone() < READING {
+            if let err(e) = send_changes(ctx, mut s, mut w, n, now, begun) {
                 // A dimension that isn't loaded any more is watched anew if it comes back.
                 if e.code == STATUS_NOT_FOUND or e.code == STATUS_STALE_HANDLE {
                     w.world = 0
@@ -948,7 +1083,8 @@ fn pass_on(ctx: GlobalCtx, s: mut State, mail: mut Mail, n: i64, now: i64) ! Abi
     s.worlds.retain(|w| w.world != 0)
 }
 
-fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, n: i64, now: i64, begun: Stopwatch) ! AbiError {
+fn send_changes(ctx: GlobalCtx, s: mut State, w: mut Watched, n: i64, now: i64, begun: Stopwatch) ! AbiError {
+    let (port, run) = (s.port, s.started)
     let name = w.name.to_bytes()
     let kind = "application/octet-stream"
     if w.unsure > 0 or w.lost > 0 {
@@ -996,6 +1132,7 @@ fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, n: i64, now
         }
         let since = first ?? i64_le(p, 40)
         first = some(since)
+        let theirs = if s.hands { own_causes(p, 40 + count * 56) } else { List<bool>() }
         if pages == 0 { begins = start_at }
         var taken: usize = 0
         for k in 0..count {
@@ -1006,6 +1143,7 @@ fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, n: i64, now
             taken += 1
             // Where it is and its states before and after stand side by side there, as they do in the body.
             if i32_le(p, r + 32) == 0 { changes.extend(p[r + 8..r + 28]) }
+            if not theirs.is_empty() and i32_le(p, r + 32) == 0 { note_worked(mut s.worked, w.name, theirs, p, r) }
         }
         if taken < count {
             at = start_at + i64.wrap(taken)
@@ -1037,6 +1175,116 @@ fn send_changes(ctx: GlobalCtx, port: i32, run: i64, w: mut Watched, n: i64, now
     w.then = at
     w.kept = kept
     w.gone = gone
+}
+
+// Which of a page's causes are what a player did themselves, or had a command do. The causes come after the changes: each has a kind,
+// flags of which 1 says that there's somebody who did it, that one's UUID and a place, and then two texts.
+fn own_causes(p: List<u8>, from: usize) -> List<bool> {
+    var out: List<bool> = []
+    var at = from
+    for _ in 0..i32_le(p, 36) {
+        if p.len() < at + 40 { return out }
+        out.push((i32_le(p, at) == 1 or i32_le(p, at) == 3) and i32_le(p, at + 4) & 1 != 0)
+        at += 36
+        for _ in 0..2 {
+            if p.len() < at + 4 { return out }
+            at += 4 + usize.wrap(i32_le(p, at).max(0))
+        }
+    }
+    return out
+}
+
+/// How many chunks that players have worked in are kept for the next word of who's where. The rest wait like any other.
+const MOST_WORKED: usize = 500
+
+// Notes the chunk of the change at `r` in a page, if a player did that themselves.
+fn note_worked(all: mut List<Worked>, name: String, theirs: List<bool>, p: List<u8>, r: usize) {
+    let cause = i32_le(p, r + 36)
+    if cause < 0 or usize.wrap(cause) >= theirs.len() or not theirs[usize.wrap(cause)] or all.len() >= MOST_WORKED { return }
+    let (x, z) = (i32_le(p, r + 8) >> 4, i32_le(p, r + 16) >> 4)
+    if not all.any(|w| w.x == x and w.z == z and w.name == name) { all.push(Worked { name: name.copy(), x: x, z: z }) }
+}
+
+// Showing land.
+
+/// `/map show all [DIMENSION] [confirm]` and `/map show area X Z RADIUS [DIMENSION] [confirm]`, for operators and the console. What
+/// it says is the same whether anything there waited or not, and it says so at once: otherwise it would be a way of asking where
+/// hidden players build without showing it to anybody.
+pub struct ShowCommand {}
+
+/// How far round a place it goes at most, in blocks, and how far from the middle of a world a place may be.
+const FURTHEST_SHOWN: i32 = 10000
+const WORLD_ENDS: i32 = 30000000
+
+impl Part for ShowCommand {
+    fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+        // The dimension and the word come in one, as either of them may be left out.
+        let rest = arg_spec("rest", String("greedy_string"), LinkedMap<String, Tag>(), true)
+        targets.insert("map show all", (try ctx.command_register(command_spec(["map", "show", "all"], [rest.copy()], 0, String("sunstone.show"), "global"))).raw)
+        var args: List<Tag> = []
+        for name in ["x", "z", "radius"] { args.push(arg_spec(name, String("integer"), LinkedMap<String, Tag>(), false)) }
+        args.push(rest)
+        targets.insert("map show area", (try ctx.command_register(command_spec(["map", "show", "area"], args, 3, String("sunstone.show"), "global"))).raw)
+    }
+
+    fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+        if not is_command(kind) { return none }
+        let is_all = part_targets.matches(String("map show all"), target)
+        if not is_all and not part_targets.matches(String("map show area"), target) { return none }
+        let ok(cmd) = CommandInput.read(data) else return none
+        let ctx = GlobalCtx { token: token }
+        if let (_, partial) = cmd.suggest {
+            if let err(e) = suggest(ctx, endings(ctx, partial)) { return some(e.code) }
+            return some(0)
+        }
+        let (text, is_wrong) = match show(ctx, cmd, is_all) {
+            ok(t) => (t, false),
+            err(t) => (t, true),
+        }
+        if let err(e) = reply(ctx, text, is_wrong) { return some(e.code) }
+        return some(0)
+    }
+}
+
+// How a command may go on: a dimension the game has, and the word that has it done.
+fn endings(ctx: GlobalCtx, partial: String) -> List<String> {
+    var out: List<String> = []
+    if let (first, _) = partial.split_once(" ") { out.push("{first} confirm") } else {
+        out.push("confirm")
+        if let ok(s) = State.of(ctx) { for w in s.worlds { out.push(w.name.copy()) } }
+    }
+    return out.filter(|o| o.starts_with(partial))
+}
+
+fn show(ctx: GlobalCtx, cmd: CommandInput, is_all: bool) -> Text ! Text {
+    var words: List<String> = []
+    for w in ((try arg_text(cmd, "rest")) ?? String()).split(" ") { if not w.is_empty() { words.push(w.copy()) } }
+    let is_sure = not words.is_empty() and words[words.len() - 1] == "confirm"
+    if is_sure { _ = words.pop() }
+    let usage = if is_all { "/map show all [DIMENSION]" } else { "/map show area X Z RADIUS [DIMENSION]" }
+    if words.len() > 1 { fail Text.plain("It goes like this: {usage}") }
+    var name = String("minecraft:overworld")
+    if words.is_empty() {
+        // Whoever is in the game means where they are.
+        if let p = cmd.sender.player() { for info in try ctx.server_players() { if info.player == p.raw { name = try ctx.world_name(World { raw: info.world }) } } }
+    } else { name = if words[0].contains(":") { words[0].copy() } else { "minecraft:{words[0]}" } }
+    if let err(_) = ctx.world_by_name(name) { fail Text.plain("There's no dimension called {name}.") }
+    var (area, place, again) = (String(), String(), String("/map show all"))
+    if not is_all {
+        let (x, z, far) = (try need(try arg_value<i32>(cmd, "x"), "x"), try need(try arg_value<i32>(cmd, "z"), "z"), try need(try arg_value<i32>(cmd, "radius"), "radius"))
+        if far < 1 or far > FURTHEST_SHOWN { fail Text.plain("The radius has to be from 1 to {FURTHEST_SHOWN} blocks. For more than that there's /map show all.") }
+        if x < -WORLD_ENDS or x > WORLD_ENDS or z < -WORLD_ENDS or z > WORLD_ENDS { fail Text.plain("That place is outside the world.") }
+        area = ",\"area\":[{x},{z},{far}]"
+        place = " within {far} blocks of {x} {z}"
+        again = "/map show area {x} {z} {far}"
+    }
+    var s = try State.of(ctx)
+    if name == "minecraft:the_nether" and not s.settings.lines().any(|l| l.replace(" ", "").starts_with("show-nether=true")) { fail Text.plain("The Nether isn't on the map. That's show-nether in sunstone.toml.") }
+    if not is_sure { return Text.plain("This shows visitors all land in {name}{place} as the game has saved it, also what hidden players have built, and with that where they've been. To do it: {again} {name} confirm") }
+    if not s.greeted or s.port == 0 { fail Text.plain("The map isn't up yet. Try again in a moment.") }
+    if s.shows.len() < 100 { s.shows.push("\{\"dimension\":{quoted(name)}{area}\}") }
+    try s.put(ctx)
+    return Text.plain("The map has begun to show the land in {name}{place} as it is now. What changes from here on waits again.")
 }
 
 // Signing in.

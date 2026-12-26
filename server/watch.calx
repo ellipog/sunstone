@@ -85,8 +85,8 @@ impl Task for Watcher {
         var files: List<Files> = []
         for (i, d) in self.dimensions.enumerate() {
             ids.push(d.value.id.copy())
-            files.push(Files.new(d.value.folder, self.finished[i]))
-            files.push(Files.mobs_beside(d.value.folder))
+            files.push(Files.new(d.value.real(), self.finished[i]))
+            files.push(Files.mobs_beside(d.value.real()))
         }
         // Those with a roof, which aren't shown.
         var hidden = Set<String>()

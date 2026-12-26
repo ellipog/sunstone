@@ -1,0 +1,1696 @@
+/// Keeps to the rule of what land visitors are shown: a chunk is renewed only while a player whom every visitor is shown is near it.
+/// Whatever changes elsewhere waits, whoever or whatever changed it. docs/calcite.md has the rule, and server/land.calx what's
+/// written down of it.
+///
+/// What's told on is as if nothing else had happened: a save of the game that renews nothing is no news to anybody. And the past
+/// is told of a change only once it shows, with that time.
+///
+/// **Copies.** The game saves a chunk within a tick or two of its first change. So the public version is copied before anything can
+/// change there: as soon as any player comes near, hidden or not, and as soon as a shown one leaves. If that was too late, the old
+/// version is fetched from where it was in the file, and if it isn't there any more, it's made again from the new one and what the
+/// game said has changed. If that can't be done either, there's nothing of that chunk. It's never the new one.
+///
+/// **It's only made again if all is known that has changed since the public version.** The game's list begins anew with each run, a
+/// hot restart included, and what changed in the last quarter of a second before that is never told. So a chunk has to have been
+/// seen to still be the public one after this run began. If the list ran over, nothing is made from it for the rest of the run.
+///
+/// **When the game ran without the plugin,** nobody was there to see who did what. So what changed meanwhile is taken as it's saved,
+/// unless it was held back already. That's only so if it's sure: the plugin writes down the game's tick as the game stops, and that
+/// at which it's there again, and a chunk has the tick at which it was saved. After a crash or a kill there's no such word, and
+/// then a chunk that isn't as it was stays as it was, or is left out if that's gone.
+///
+/// Only this module writes in `plugins/sunstone/land`, on a thread of its own.
+module server.warden
+
+import std.bytes.{i32_le, put_i32_le, put_i64_le, put_u32_be, put_u32_le, u32_le}
+import std.fs.{FsError, is_dir, is_file, list, metadata, open_read, read, read_part, read_text, remove_file, rename, write_text}
+import std.nbt.{Tag, decode_named, encode_named}
+import std.net.{Waker}
+import std.panic.{isolate_owned}
+import std.path
+import std.thread.{Task}
+import std.time.{Instant, Timestamp}
+import std.zlib.{Format, compress, decompress}
+import server.chunk.{Chunk, Section, bits_for, is_finished, longs_for}
+import server.dimensions.{Dimension, regions_in}
+import server.land.{FINISHED, HEADER, KNOWN, Mark, Packed, Sheet, add_copies, begin, cut, drop_copies, folder_in, game_of, make_folder, make_private, read_new, read_sheet, slot_of, still_there, sum_of, take_back, write_new, write_sheet}
+import server.places.{CHANGE, laid_over, read_body}
+import server.relight.{Lit, Shade, relit}
+import server.states.{States, UNKNOWN}
+import server.watch.{News}
+import server.world.{Reader, entry, is_place}
+
+/// How near a chunk a shown player has to be, sideways and to its edge, in blocks. It's the distance for live mobs, so that land and
+/// animals change together.
+pub const NEAR: f64 = 32.0
+/// How far round every player chunks are copied, in chunks. Unless its owner has said otherwise the game lets things happen as far
+/// as 10 from a player. What changes further off is copied as soon as that's heard.
+pub const REACH: i32 = 12
+/// How old the word of where everybody is may be, in milliseconds.
+const FRESH: i64 = 3000
+/// How long after a save it's waited before that counts, in milliseconds: until its second is over, as the game may save a chunk twice
+/// in that. Away from everybody shown, everything that changed until then has to have been heard of, too.
+const SAVED: i64 = 1100
+/// For how long after a shown player has left the next save of a chunk may still bring what changed while they were there, in
+/// milliseconds. The game saves whatever has changed within ten seconds.
+const LEFT_FOR: i64 = 60000
+/// How often copies that aren't needed are looked for, in milliseconds.
+const TIDY_EVERY: i64 = 60000
+/// How many chunks that were held back are shown at once if an owner wants that, and for how long it's kept in mind that they want
+/// it of a dimension nobody knows, in milliseconds.
+const SHOWN_AT_ONCE: usize = 64
+const WAITS_FOR: i64 = 60000
+/// How often the sums of a region's chunks are worked out, in milliseconds, so that a large world isn't read in one go.
+const READS_EVERY: i64 = 100
+/// How long that may go on at a time, in nanoseconds, as a copy can't wait.
+const LEARNS_FOR: u64 = 20000000
+/// How long the game has to have been silent for it to be a hot restart perhaps, and until when it's looked at then, and how often, in
+/// milliseconds. It says where everybody is four times a second.
+const SILENT_FROM: i64 = 350
+const SILENT_TO: i64 = 10000
+const QUICK: i64 = 50
+/// How long ago a file has to have been written, in milliseconds, for its time to say that it's as it was read. Some systems keep the
+/// time to two seconds only.
+const SETTLED: i64 = 3000
+/// How many chunks ahead of a change with nobody near are copied, and for how long that isn't done again, in milliseconds.
+const AHEAD: i32 = 6
+const SPREAD_FOR: i64 = 50000
+/// How many ticks after the plugin's last word of it the game may still save what it has, and it's taken for the end of that run.
+const STOPS_IN: i64 = 100
+/// When something that couldn't be written is tried again, in milliseconds.
+const AGAIN: i64 = 10000
+// In the folder of all that's public: which world it's of, whether dimensions with a roof are in it and when it was begun, and in
+// the other file the run of the game that was last kept up with, with a word more if that came to a proper end. That one isn't there
+// if something couldn't be kept.
+const ABOUT: str = "about"
+const RUN: str = "run"
+const LATE: str = "late"
+/// The most changes in one body for the past, and how many bytes of them are worked out before they're handed on.
+const MOST_IN_ONE: usize = 65536
+const MOST_AT_ONCE: usize = 8 << 20
+/// The most a chunk may unpack to.
+const MOST: usize = 33554432
+
+pub enum Wish {
+    /// Where players were at some time, by the names of their dimensions: those whom every visitor is shown, and all there are. All
+    /// that had changed by then has been told of, but for the dimensions that are named last.
+    Here(i64, List<(String, [f64; 3])>, List<(String, [f64; 3])>, List<String>)
+    /// Somebody is about to be there, hidden or not: the dimension's name, x and z.
+    Arrival(String, f64, f64)
+    /// What the watcher saw of the game's own files.
+    Seen(News)
+    /// The body of a `/link/changes`.
+    Changed(List<u8>)
+    /// Chunks of a dimension in which players have changed something themselves.
+    Hands(String, List<(i32, i32)>)
+    /// Whether what a hidden player builds waits too.
+    Rule(bool)
+    /// The dimensions, by their names, of which all is told that has changed since before the game's first tick. Of another one, such
+    /// as one that was loaded later, something may have changed that nobody kept.
+    Whole(List<String>)
+    /// An owner wants land of a dimension shown as it's saved now, whoever changed it: all of it, or what's within some blocks of a
+    /// place, as `[x, z, blocks]`.
+    Show(String, [i32; 3]?)
+    /// The game is another run, which began then, or this program is new to it. And when the game ran without the plugin: between which
+    /// of its ticks, and between which times in milliseconds.
+    Run(i64, List<[i64; 4]>)
+    /// This program ends.
+    End
+}
+
+pub enum Word {
+    /// What's to be told on: chunks that were renewed, by the public number of their dimension, or a dimension that's new.
+    Told(News)
+    /// Something for the past: what changed by that, as the body of a `/link/changes`, or which chunks can be renewed just now, as
+    /// `still_body` has it.
+    Past(List<u8>)
+    /// The game has a dimension the map may know nothing of yet, and players may be in it.
+    Ground(Shared<Dimension>)
+    /// Something an owner has to know.
+    Trouble(String)
+    /// All that had been heard of is seen to, and nothing more will be.
+    Ended
+}
+
+type Place = (usize, i32, i32)
+
+// A dimension: the game's folder and the public one, which is empty if there can't be one, and its number on the map once anything
+// of it is public. And until when all that has changed in it has been heard of.
+struct Realm {
+    dimension: Shared<Dimension>
+    game: String
+    folder: String
+    number: usize?
+    heard_at: i64
+}
+
+// What an owner has asked to be shown: from which time on it's too late to be in it, and the regions that are still to be gone
+// through.
+struct Asked {
+    r: usize
+    area: [i32; 3]?
+    at: i64
+    regions: List<(i32, i32)>
+}
+
+pub struct Warden {
+    pub land: String
+    /// The dimensions as they're on the map at the start, whose folders are public ones already.
+    pub dimensions: List<Shared<Dimension>>
+    pub states: Shared<States>
+    pub asked: Receiver<Wish>
+    pub out: Sender<Word>
+    pub waker: Waker
+    /// Which chunks were still the public ones as this program started.
+    pub early: Early
+}
+
+/// Which chunks in the game's files were still the public version at some time, a bit for each, by the folder and the region.
+pub struct Early {
+    pub at: i64
+    seen: Map<String, List<u64>>
+}
+
+impl Early {
+    /// Looks through all there is in the folder of what's public. That's a few files for each region.
+    pub fn look(land: String) -> Early {
+        var out = Early { at: now_ms(), seen: Map() }
+        let ok(spaces) = list(land) else return out
+        for space in spaces {
+            let ok(names) = list(path.join(land, space)) else continue
+            for name in names {
+                let folder = path.join(path.join(land, space), name)
+                let game = game_of(folder) else continue
+                for (rx, rz) in regions_in(folder) {
+                    let s = read_sheet(folder, rx, rz) else continue
+                    let ok(header) = read_part("{game}/r.{rx}.{rz}.mca", 0, HEADER) else continue
+                    var bits: List<u64> = [0; 16]
+                    for i in 0i32..1024 {
+                        let m = s.at(i % 32, i / 32)
+                        if m.stamp != 0 and entry(header, i % 32, i / 32) == (m.place, m.saved) { bits[usize.wrap(i) / 64] |= 1u64 << u32.wrap(i % 64) }
+                    }
+                    out.seen.insert("{folder} {rx} {rz}", bits)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Takes in what another look found of regions this one had nothing of, as the first time the folder is made.
+    pub fn add(mut self, later: Early) { for (key, bits) in later.seen { if not self.seen.contains(key) { self.seen.insert(key.copy(), bits.copy()) } } }
+
+    fn has(self, folder: String, x: i32, z: i32) -> bool {
+        let bits = self.seen.find("{folder} {x >> 5} {z >> 5}") else return false
+        let slot = slot_of(x, z)
+        return bits[slot / 64] >> u32.wrap(slot % 64) & 1 != 0
+    }
+}
+
+impl Task for Warden {
+    fn run(own self) {
+        var out = self.out
+        var ward = Ward.new(self.land, self.states)
+        ward.early = some(self.early.copy())
+        for d in self.dimensions { ward.add(d) }
+        loop {
+            let pause = ward.pause(now_ms())
+            let next = if pause < 0 { self.asked.wait() } else { unsafe { self.asked.wait_for(u64.wrap(pause) * 1000000) } }
+            var orders: List<Wish> = []
+            if let o = next { orders.push(o) } else if pause < 0 { return }
+            while let o = self.asked.next() { orders.push(o) }
+            let ends = orders.any(|o| if let Wish.End = o { true } else { false })
+            let (land, dimensions, states, realms) = (self.land.copy(), self.dimensions.copy(), self.states.copy(), ward.realms.copy())
+            match isolate_owned((ward, orders), work) {
+                ok(back) => ward = back,
+                err(p) => {
+                    // What's written down is whole, so it goes on from there. But something that was heard of may be lost.
+                    eprintln("A mistake in the server stopped the keeping of the land, at {p.location}: {p.message}.")
+                    ward = Ward.new(land, states)
+                    ward.realms = realms
+                    if ward.realms.is_empty() { for d in dimensions { ward.add(d) } }
+                    ward.fall_short()
+                },
+            }
+            var told = false
+            for w in ward.words {
+                out.send(w.copy())
+                told = true
+            }
+            ward.words.clear()
+            if ends { out.send(Word.Ended) }
+            if told or ends { self.waker.wake() }
+            if ends { return }
+        }
+    }
+}
+
+fn work(given: own (Ward, List<Wish>)) -> Ward {
+    let (first, orders) = given
+    var ward = first
+    for o in orders { ward.take(o, now_ms()) }
+    ward.go_on(now_ms())
+    return ward
+}
+
+fn now_ms() -> i64 {
+    return unsafe { Timestamp.now() }.unix_ms
+}
+
+/// Has the folders of what's public made ready as the map starts, and gives the dimensions that are shown, each with its own. The
+/// first time all that's saved is public as it is, and so it is with dimensions that weren't shown before because of their roof.
+/// What's kept of another world is put aside. `world` says which one it is, if that's known.
+pub fn open_all(land: String, world: String?, all: List<Dimension>, roofed: bool) -> List<Dimension> ! String {
+    let about = path.join(land, ABOUT)
+    var had: List<String> = []
+    if let ok(some(text)) = read_text(about) { had = text.trim().split(" ") }
+    let mark = world.copy() ?? (if had.is_empty() { String("?") } else { had[0].copy() })
+    if not had.is_empty() and had[0] != "?" and had[0] != mark {
+        let aside = "{land}-before-{now_ms()}"
+        if let err(e) = rename(land, aside) { fail "{land} is of another world and can't be put aside: {e}" }
+        had = []
+    }
+    if let err(e) = make_private(land) { fail "{land} can't be made: {e}" }
+    let is_first = had.is_empty()
+    let had_roofs = had.len() > 1 and had[1] == "roofs"
+    var out: List<Dimension> = []
+    for d in all {
+        if not d.shape.sky and not roofed { continue }
+        let is_new = is_first or (not d.shape.sky and not had_roofs)
+        let was_there = game_of(folder_in(land, d.id)) != none
+        let folder = try open_land(land, d, is_new)
+        if is_new and was_there and not is_first { for (x, z) in regions_in(d.folder) { _ = adopt(folder, d.folder, x, z, [[i64.MIN, i64.MAX, 0, i64.MAX]], now_ms()) } }
+        var one = d.copy()
+        one.game = d.folder.copy()
+        one.folder = folder
+        out.push(one)
+    }
+    let since = if had.len() > 2 { had[2].copy() } else { "{now_ms()}" }
+    let now: List<String> = [mark, String(if roofed { "roofs" } else { "sky" }), since]
+    if had != now {
+        if is_first { if let err(e) = write_text(path.join(land, RUN), "0\n") { fail "{land} can't be written: {e}" } }
+        if let err(e) = write_text(about, "{now.join(" ")}\n") { fail "{about} can't be written: {e}" }
+    }
+    return out
+}
+
+/// When the map began to keep to the rule, in milliseconds, or 0 if it hasn't. What a record of the past has from before that was
+/// written down as it happened, whoever did it.
+pub fn began_at(land: String) -> i64 {
+    let ok(some(text)) = read_text(path.join(land, ABOUT)) else return 0
+    let words = text.trim().split(" ")
+    return if words.len() > 2 { i64.parse(words[2]) ?? 0 } else { 0 }
+}
+
+/// Makes the folder of a dimension's public land if there isn't one, and gives it. Then either all that's saved is public as it is,
+/// or none of it.
+pub fn open_land(land: String, d: Dimension, is_shown: bool) -> String ! String {
+    let folder = folder_in(land, d.id)
+    if game_of(folder) == some(d.folder.copy()) { return folder }
+    if let err(e) = make_folder(folder) { fail "{folder} can't be made: {e}" }
+    if game_of(folder) == none and is_shown {
+        for (x, z) in regions_in(d.folder) {
+            let ok(header) = read_part("{d.folder}/r.{x}.{z}.mca", 0, HEADER) else continue
+            var s = Sheet.new()
+            for i in 0i32..1024 {
+                let (place, saved) = entry(header, i % 32, i / 32)
+                if is_place(place) { s.put(i % 32, i / 32, Mark { place: place, saved: saved, stamp: saved.max(1), copied: 0, sum: 0 }) }
+            }
+            if let err(e) = write_sheet(folder, x, z, s) { fail "{folder} can't be written: {e}" }
+        }
+    }
+    // The world may have been moved. What's written down of it still holds.
+    if let err(e) = begin(folder, d.folder) { fail "{folder} can't be written: {e}" }
+    return folder
+}
+
+// Takes what the game saved while it ran without the plugin as public, in one region: each chunk that isn't the version that was,
+// or that's new. `gaps` has between which ticks that was, and between which times. One with a copy is held back, and stays so, and
+// so does a new one that nobody shown has been near. What the game has no more of is gone here too. Gives the chunks that are
+// otherwise now.
+fn adopt(folder: String, game: String, rx: i32, rz: i32, gaps: List<[i64; 4]>, now: i64) -> List<u16> {
+    var s = read_sheet(folder, rx, rz) ?? Sheet.new()
+    let held = read_new(folder, rx, rz)
+    let name = "{game}/r.{rx}.{rz}.mca"
+    var header: List<u8> = []
+    if let ok(h) = read_part(name, 0, HEADER) { header = h } else if not is_dir(game) or is_file(name) { return [] }
+    var (all, gone) = (List<u16>(), List<usize>())
+    let second = u32.wrap(now / 1000)
+    for i in 0i32..1024 {
+        let m = s.at(i % 32, i / 32)
+        let (place, saved) = entry(header, i % 32, i / 32)
+        if is_place(place) {
+            if gaps.is_empty() or (place, saved) == (m.place, m.saved) or (m.stamp != 0 and m.copied == m.stamp) { continue }
+            if m.stamp == 0 and held[usize.wrap(i) / 64] >> u32.wrap(i % 64) & 1 != 0 { continue }
+            let (raw, own_file) = packed_at(game, rx * 32 + i % 32, rz * 32 + i / 32, (place, saved)) else continue
+            let (_, _, tick) = whose(raw, own_file) else continue
+            // The tick alone could be wrong: while the game's time stands still, all that's saved has the same one.
+            if not gaps.any(|g| tick > g[0] and tick <= g[1] and i64(saved) * 1000 >= g[2] and i64(saved) * 1000 < g[3]) { continue }
+            s.put(i % 32, i / 32, Mark { place: place, saved: saved, stamp: second.max(m.stamp + 1), copied: 0, sum: 0 })
+        } else {
+            if m.stamp == 0 { continue }
+            s.put(i % 32, i / 32, Mark { place: 0, saved: 0, stamp: 0, copied: 0, sum: 0 })
+            gone.push(usize.wrap(i))
+        }
+        all.push(u16.wrap(i))
+    }
+    if all.is_empty() { return [] }
+    if let err(_) = write_sheet(folder, rx, rz, s) { return [] }
+    if let err(_) = drop_copies(folder, rx, rz, gone) {}
+    return all
+}
+
+/// The rule itself. It's apart from its thread for the tests.
+pub struct Ward {
+    land: String
+    realms: List<Realm>
+    states: Shared<States>
+    reader: Reader
+    // The chunks a shown player is near, and those round any player. When that was heard.
+    near: Set<Place>
+    round: Set<Place>
+    here_at: i64
+    // The chunks that players are in, for which `round` was worked out.
+    middles: List<Place>
+    // Those that the past was told can be renewed, and whether it's to be told of all of them anew.
+    open: Set<Place>
+    tells_all: bool
+    hides: bool
+    // Whether all is known that has changed since the public version, wherever there's no copy of that. And what this program saw as
+    // it started, until the first word of the game.
+    is_known: bool
+    whole: List<String>
+    pub early: Early?
+    // Whether nothing has been missed that should have been kept.
+    is_whole: bool
+    // Chunks that were left with something that may not be saved yet, and when.
+    left: Map<Place, i64>
+    // All that a shown player was near until a moment ago, with when it's said to stand still. That's the same time for each, whether
+    // anything in it waits or not.
+    resting: Map<Place, i64>
+    // Where a chunk's public version can't be had from a copy for sure: each place that has changed since, with the block it was.
+    undo: Map<Place, Map<u32, u16>>
+    // When a chunk last changed, as long as what's public of it may be from before that and the game may not have saved it.
+    changed: Map<Place, i64>
+    // Chunks to look at again, and when.
+    later: Map<Place, i64>
+    // Chunks a hidden player has worked on with their own hands, while that's shown.
+    free: Set<Place>
+    tidied_at: i64
+    // What an owner wants shown, and what of that is of a dimension that isn't known, with when it was asked for.
+    asked: List<Asked>
+    wanted: List<(String, [i32; 3]?, i64)>
+    // Chunks an owner wants shown that are still to be looked at, with when it was asked for.
+    by_owner: Map<Place, i64>
+    // Regions with chunks whose sums nobody has worked out, and when that was last gone on with.
+    unread: List<(usize, i32, i32)>
+    read_at: i64
+    // When the last word of where everybody is came, and whether anybody was on. When chunks were last looked for that the game saved
+    // since, and those that were looked at.
+    word_at: i64
+    had_people: bool
+    quick_at: i64
+    // Those that were found then, each with when it was last seen as it was public, or 0. When each region was last looked at then, with
+    // the time of its file, or -1 if that says nothing yet. And the time a region's file had when all in it was seen as it was public.
+    tried: Map<Place, i64>
+    looked: Map<(usize, i32, i32), (i64, i64)>
+    clean: Map<(usize, i32, i32), i64>
+    // Those with a copy that nobody was near at the last such look. And when all chunks around some were last copied.
+    outside: Set<Place>
+    spread: Map<Place, i64>
+    // What the light is worked out with, once that's needed.
+    shade: Shade?
+    // How many copies came too late: those that were still in the game's file, those made from what has changed, and those that are
+    // missing.
+    pub late: (i32, i32, i32)
+    late_told: (i32, i32, i32)
+    pub words: List<Word>
+}
+
+impl Ward {
+    pub fn new(land: String, states: Shared<States>) -> Ward {
+        return Ward {
+            land: land.copy(), realms: [], states: states.copy(), reader: Reader.new(states), near: Set(), round: Set(), here_at: 0, middles: [], open: Set(), tells_all: true, hides: true, is_known: false, whole: [], early: none, is_whole: true,
+            left: Map(), resting: Map(), undo: Map(), changed: Map(), later: Map(), free: Set(), tidied_at: 0, asked: [], wanted: [], by_owner: Map(), unread: [], read_at: 0, word_at: 0, had_people: false, quick_at: 0, tried: Map(), looked: Map(), clean: Map(), outside: Set(), spread: Map(), shade: none, late: (0, 0, 0), late_told: (0, 0, 0), words: [],
+        }
+    }
+
+    /// Takes in a dimension that's on the map, whose folder is a public one.
+    pub fn add(mut self, d: Shared<Dimension>) {
+        let number = self.realms.count(|r| r.number != none)
+        self.realms.push(Realm { dimension: d.copy(), game: d.value.real(), folder: d.value.folder.copy(), number: some(number), heard_at: 0 })
+    }
+
+    pub fn take(mut self, o: Wish, now: i64) {
+        match o {
+            Here(at, shown, all, unsure) => self.see(at, shown, all, unsure, now),
+            Arrival(name, x, z) => {
+                if let r = self.realm_of(name) {
+                    let (cx, cz) = (i32.saturate(x.floor()) >> 4, i32.saturate(z.floor()) >> 4)
+                    var all: List<Place> = []
+                    for bx in cx - REACH..cx + REACH + 1 { for bz in cz - REACH..cz + REACH + 1 { if not self.round.contains((r, bx, bz)) { all.push((r, bx, bz)) } } }
+                    all.sort()
+                    self.copy_all(all, now)
+                }
+            },
+            Seen(news) => self.hear(news, now),
+            Changed(body) => self.note(body, now),
+            Hands(name, all) => self.let_free(name, all, now),
+            Rule(hides) => {
+                self.hides = hides
+                if hides { self.free.clear() }
+            },
+            Show(name, area) => self.show(name, area, now),
+            Whole(names) => self.whole = names.copy(),
+            Run(since, gaps) => self.begin_run(since, gaps, now),
+            End => self.end(),
+        }
+    }
+
+    // Goes on from what the last run of the game left, or what the last server of this one did.
+    fn begin_run(mut self, since: i64, gaps: List<[i64; 4]>, now: i64) {
+        let file = path.join(self.land, RUN)
+        var had: List<String> = []
+        if let ok(some(text)) = read_text(file) { had = text.trim().split(" ") }
+        let is_same = not had.is_empty() and i64.parse(had[0]) == some(since)
+        // One that ended before its time may have heard of something that it hadn't seen to.
+        let goes_on = is_same and had.len() > 1
+        self.is_known = goes_on or (not had.is_empty() and not is_same)
+        // What this program saw as it started counts if this run had begun by then.
+        let early = if let e = self.early { if e.at >= since { some(e.copy()) } else { none } } else { none }
+        self.early = none
+        // The game says a word every few seconds at least, and it may take a moment to stop.
+        let sure: List<[i64; 4]> = if had.is_empty() { [] } else { gaps.filter(|g| g[1] > g[0] + STOPS_IN).map(|g| [g[0] + STOPS_IN, g[1], g[2], g[3]]) }
+        self.is_whole = true
+        self.near = Set()
+        self.round = Set()
+        self.middles = []
+        self.undo.clear()
+        self.left.clear()
+        self.resting.clear()
+        self.changed.clear()
+        self.free.clear()
+        self.tells_all = true
+        for r in 0..self.realms.len() {
+            let (game, folder) = (self.realms[r].game.copy(), self.realms[r].folder.copy())
+            self.realms[r].heard_at = 0
+            if folder.is_empty() { continue }
+            var regions = regions_in(folder)
+            if not sure.is_empty() { for at in regions_in(game) { if not regions.contains(at) { regions.push(at) } } }
+            for (rx, rz) in regions {
+                let is_fresh = read_sheet(folder, rx, rz) == none
+                let all = adopt(folder, game, rx, rz, sure, now)
+                if not all.is_empty() { self.tell_saved(r, rx, rz, all, is_fresh, now) }
+                // What this run has saved since then is seen to as if it had just come, as all that has changed is known. Of what's
+                // from before that, or may be, only the old version itself will do, wherever it still is.
+                let s = read_sheet(folder, rx, rz) else continue
+                let ok(header) = read_part("{game}/r.{rx}.{rz}.mca", 0, HEADER) else continue
+                var (others, older) = (List<Place>(), List<Place>())
+                for i in 0i32..1024 {
+                    let (x, z) = (rx * 32 + i % 32, rz * 32 + i / 32)
+                    let m = s.at(x, z)
+                    let is_same_there = entry(header, x, z) == (m.place, m.saved)
+                    if m.stamp != 0 and m.copied != m.stamp and not is_same_there {
+                        let was_there = goes_on or self.was_there(since, (r, x, z)) or (if let e = early { e.has(folder, x, z) } else { false })
+                        if self.is_known and self.is_whole_at(r) and was_there { others.push((r, x, z)) } else { older.push((r, x, z)) }
+                    }
+                    // Something may have changed here that the last server heard of, and the game hasn't saved.
+                    if is_same and m.copied != 0 and is_same_there { self.changed.insert((r, x, z), now) }
+                }
+                if not others.is_empty() { self.look_at(others, now) }
+                if not older.is_empty() { self.rescue(r, rx, rz, older, false, true, now) }
+            }
+        }
+        self.unread.clear()
+        for r in 0..self.realms.len() { if not self.realms[r].folder.is_empty() { for (rx, rz) in regions_in(self.realms[r].folder) { self.unread.push((r, rx, rz)) } } }
+        if let err(e) = write_text(file, "{since}\n") { self.words.push(Word.Trouble("{file} can't be written: {e}")) }
+    }
+
+    // Whether a chunk that has been saved since was seen as it was public after this run of the game had begun: the game was looked at
+    // all the while it was silent. By then the run before had written all it ever would.
+    fn was_there(self, since: i64, p: Place) -> bool {
+        let at = self.tried.get(p) ?? (if let l = self.looked.get((p.0, p.1 >> 5, p.2 >> 5)) { l.0 } else { 0 })
+        return since > 0 and at >= since
+    }
+
+    // Something that should have been kept wasn't, so what the game has saved says nothing any more of what may be shown. To write
+    // that down there may be no room.
+    fn fall_short(mut self) {
+        self.is_whole = false
+        if let err(_) = remove_file(path.join(self.land, RUN)) {}
+    }
+
+    // Notes that all that was heard of has been seen to, for the next server of this run.
+    fn end(self) {
+        let file = path.join(self.land, RUN)
+        let ok(some(text)) = read_text(file) else return
+        if self.is_whole { if let err(_) = write_text(file, "{text.trim().split(" ")[0]} done\n") {} }
+    }
+
+    // Takes in that an owner wants land shown. It's gone through a region at a time, so that nothing else has to wait for it.
+    fn show(mut self, name: String, area: [i32; 3]?, now: i64) {
+        let r = self.realm_of(name) else {
+            // It may only just have been made.
+            self.wanted.push((name.copy(), area, now))
+            return
+        }
+        var regions: List<(i32, i32)> = []
+        for (rx, rz) in regions_in(self.realms[r].game) { if is_within(area, rx * 512, rz * 512, 512) { regions.push((rx, rz)) } }
+        regions.sort()
+        self.asked.push(Asked { r: r, area: area, at: now, regions: regions })
+    }
+
+    // Goes on with that: makes what's saved the public version in one region, or in some chunks of it. A chunk that has been saved
+    // since it was asked for waits, as anything does that changes later.
+    fn show_more(mut self, now: i64) {
+        if self.asked.is_empty() { return }
+        let (r, area, at) = (self.asked[0].r, self.asked[0].area, self.asked[0].at)
+        let next = self.asked[0].regions.pop() else {
+            _ = self.asked.remove(0)
+            return
+        }
+        let (rx, rz) = next
+        let (game, folder) = (self.realms[r].game.copy(), self.realms[r].folder.copy())
+        let ok(header) = read_part("{game}/r.{rx}.{rz}.mca", 0, HEADER) else return
+        let had = read_sheet(folder, rx, rz)
+        var s = if let old = had { old.copy() } else { Sheet.new() }
+        let second = u32.wrap(now / 1000)
+        var (done, held) = (List<Place>(), List<Place>())
+        for i in 0i32..1024 {
+            let p: Place = (r, rx * 32 + i % 32, rz * 32 + i / 32)
+            let (place, saved) = entry(header, p.1, p.2)
+            let m = s.at(p.1, p.2)
+            if not is_place(place) or (m.stamp != 0 and (place, saved) == (m.place, m.saved)) or i64(saved) * 1000 > at or not is_within(area, p.1 * 16, p.2 * 16, 16) { continue }
+            if now < i64(saved) * 1000 + SAVED {
+                // Its second isn't over, in which it may be saved once more.
+                self.by_owner.insert(p, at)
+                self.later.insert(p, i64(saved) * 1000 + SAVED)
+                continue
+            }
+            // One that was tried already can't be read just now, and is looked at again by itself.
+            if self.by_owner.contains(p) { continue }
+            if m.stamp != 0 and m.copied == m.stamp {
+                // The past is told what's different.
+                if held.len() < SHOWN_AT_ONCE { held.push(p) }
+                continue
+            }
+            s.put(p.1, p.2, Mark { place: place, saved: saved, stamp: second.max(m.stamp + 1), copied: 0, sum: 0 })
+            done.push(p)
+        }
+        if held.len() == SHOWN_AT_ONCE { self.asked[0].regions.push(next) }
+        if not done.is_empty() {
+            if let err(e) = write_sheet(folder, rx, rz, s) {
+                self.cant(folder, e, [], now)
+                return
+            }
+            for p in done { _ = self.undo.remove(p) }
+            self.unread.push((r, rx, rz))
+            self.tell_saved(r, rx, rz, done.map(|p| u16.wrap(slot_of(p.1, p.2))), had == none, now)
+            let again = done.filter(|p| self.round.contains(p) or self.near.contains(p) or self.changed.contains(p))
+            self.copy_in(r, rx, rz, again, now)
+        }
+        if held.is_empty() { return }
+        for p in held { self.by_owner.insert(p, at) }
+        self.renew(r, rx, rz, read_sheet(folder, rx, rz) ?? s, false, held, [], now)
+    }
+
+    // While what hidden players build isn't held back, a chunk in which somebody has built may be renewed once, wherever it is.
+    fn let_free(mut self, name: String, all: List<(i32, i32)>, now: i64) {
+        if self.hides { return }
+        let r = self.realm_of(name) else return
+        for (x, z) in all {
+            if self.near.contains((r, x, z)) { continue }
+            self.free.insert((r, x, z))
+            self.later.insert((r, x, z), now + SAVED)
+        }
+    }
+
+    /// In how many milliseconds there's something to do, or -1 if there isn't.
+    pub fn pause(self, now: i64) -> i64 {
+        if not self.asked.is_empty() { return 0 }
+        var next = i64.MAX
+        if not self.unread.is_empty() and not self.is_silent(now) { next = self.read_at + READS_EVERY }
+        if self.is_silent(now) { next = next.min(self.quick_at + QUICK) } else if self.had_people and now <= self.word_at + SILENT_FROM { next = next.min(self.word_at + SILENT_FROM + 1) }
+        for (_, at) in self.later { next = next.min(at) }
+        for (_, at) in self.resting { next = next.min(at) }
+        if self.here_at != 0 { next = next.min(self.tidied_at + TIDY_EVERY) }
+        return if next == i64.MAX { -1 } else { (next - now).max(0) }
+    }
+
+    /// Does what has become due.
+    pub fn go_on(mut self, now: i64) {
+        self.rest(now)
+        var due: List<Place> = []
+        for (p, at) in self.later { if at <= now { due.push(p) } }
+        for p in due { _ = self.later.remove(p) }
+        due.sort()
+        if self.is_silent(now) and now - self.quick_at >= QUICK { self.look_quickly(now) }
+        self.look_at(due, now)
+        self.show_more(now)
+        if not self.unread.is_empty() and not self.is_silent(now) and now - self.read_at >= READS_EVERY { _ = self.learn(now) }
+        if self.here_at != 0 and now - self.tidied_at >= TIDY_EVERY {
+            self.tidied_at = now
+            self.tidy(now)
+        }
+    }
+
+    fn realm_of(self, name: String) -> usize? {
+        let r = self.realms.position(|r| r.dimension.value.id == name) else return none
+        return if self.realms[r].folder.is_empty() { none } else { some(r) }
+    }
+
+    // Whether the game has kept all that changed in a dimension in this run.
+    fn is_whole_at(self, r: usize) -> bool { return self.whole.contains(self.realms[r].dimension.value.id) }
+
+    // Has what nobody shown has been near for long enough stand still. Whatever changed there last has been renewed by now, or waits
+    // for the next one. The past hears of it with the time it was to be, however late this is.
+    fn rest(mut self, now: i64) {
+        var due: List<(i64, Place)> = []
+        for (p, at) in self.resting { if at <= now { due.push((at, p)) } }
+        due.sort()
+        var i: usize = 0
+        while i < due.len() {
+            let at = due[i].0
+            var all: List<Place> = []
+            while i < due.len() and due[i].0 == at {
+                let p = due[i].1
+                _ = self.resting.remove(p)
+                // Something else may have it looked at again, as an owner who wants it shown. That's no longer to do with who was there.
+                if self.left.remove(p) != none { _ = self.undo.remove(p) }
+                all.push(p)
+                i += 1
+            }
+            self.tell_still(all, true, at)
+        }
+    }
+
+    // Takes in where everybody is.
+    fn see(mut self, at: i64, shown: List<(String, [f64; 3])>, all: List<(String, [f64; 3])>, unsure: List<String>, now: i64) {
+        self.rest(now)
+        self.here_at = at
+        self.word_at = now
+        self.had_people = not all.is_empty()
+        self.tried.clear()
+        self.looked.clear()
+        for r in mut self.realms { if not unsure.contains(r.dimension.value.id) { r.heard_at = r.heard_at.max(at) } }
+        var near = Set<Place>()
+        for (name, p) in shown {
+            let r = self.realm_of(name) else continue
+            for (x, z) in chunks_near(p, NEAR) { near.insert((r, x, z)) }
+        }
+        var middles: List<Place> = []
+        for (name, p) in all {
+            let r = self.realm_of(name) else continue
+            let one: Place = (r, i32.saturate(p[0].floor()) >> 4, i32.saturate(p[2].floor()) >> 4)
+            if not middles.contains(one) { middles.push(one) }
+        }
+        middles.sort()
+        var (come, gone, keep) = (List<Place>(), List<Place>(), List<Place>())
+        for p in near { if not self.near.contains(p) { come.push(p) } }
+        for p in self.near { if not near.contains(p) { gone.push(p) } }
+        // They're in the same chunks as before for most of the time, and these are many.
+        if middles != self.middles {
+            var round = Set<Place>()
+            for (r, cx, cz) in middles { for z in cz - REACH..cz + REACH + 1 { for x in cx - REACH..cx + REACH + 1 { round.insert((r, x, z)) } } }
+            for p in round { if not self.round.contains(p) { keep.push(p) } }
+            self.round = round
+            self.middles = middles
+        }
+        keep.extend(come)
+        keep.extend(gone)
+        come.sort()
+        gone.sort()
+        keep.sort()
+        self.near = near
+        // Whatever may change from now on is copied first of all, where somebody shown is too: the past goes by what's different
+        // between the two versions. What has a copy already is only looked at.
+        self.copy_all(keep, now)
+        for p in gone {
+            self.resting.insert(p, now + LEFT_FOR)
+            // Only what has changed since it was last renewed is still to come.
+            if self.changed.remove(p) != none {
+                self.left.insert(p, now)
+                self.undo.insert(p, Map())
+            }
+        }
+        for p in come { _ = self.resting.remove(p) }
+        if self.tells_all {
+            self.tells_all = false
+            self.open.clear()
+            for r in 0..self.realms.len() { self.tell_open(r, now) }
+        } else {
+            self.tell_still(come, false, now)
+        }
+        for p in come {
+            _ = self.left.remove(p)
+            _ = self.undo.remove(p)
+        }
+        self.look_at(come, now)
+    }
+
+    // Tells of chunks that are otherwise now, or new. With the first of them the dimension is on the map.
+    fn tell_saved(mut self, r: usize, rx: i32, rz: i32, all: List<u16>, is_new: bool, now: i64) {
+        self.put_on_map(r, now)
+        self.words.push(Word.Told(News.Saved { dimension: self.realms[r].number ?? 0, x: rx, z: rz, chunks: all.copy(), fresh: is_new, gone: false }))
+    }
+
+    fn put_on_map(mut self, r: usize, now: i64) {
+        if self.realms[r].number != none { return }
+        self.realms[r].number = some(self.realms.count(|o| o.number != none))
+        self.words.push(Word.Told(News.Found(self.realms[r].dimension.copy())))
+        if not self.tells_all { self.tell_open(r, now) }
+    }
+
+    // Tells the past which chunks of a dimension can be renewed, all of them: where somebody shown is, or was until a moment ago. What
+    // isn't on the map has none.
+    fn tell_open(mut self, r: usize, now: i64) {
+        if self.realms[r].number == none { return }
+        var mine: List<(i32, i32)> = []
+        for p in self.near { if p.0 == r { mine.push((p.1, p.2)) } }
+        for (p, _) in self.resting { if p.0 == r { mine.push((p.1, p.2)) } }
+        mine.sort()
+        for (x, z) in mine { self.open.insert((r, x, z)) }
+        self.words.push(Word.Past(still_body(self.realms[r].dimension.value.id, now, mine, none)))
+    }
+
+    // Tells it that some stand still from now on, or no longer do. It goes by where those who are shown are, and never by whether
+    // anything waits there.
+    fn tell_still(mut self, all: List<Place>, still: bool, now: i64) {
+        var i: usize = 0
+        while i < all.len() {
+            let r = all[i].0
+            var mine: List<(i32, i32)> = []
+            while i < all.len() and all[i].0 == r {
+                if self.open.contains(all[i]) == still { mine.push((all[i].1, all[i].2)) }
+                i += 1
+            }
+            if mine.is_empty() or self.realms[r].number == none { continue }
+            for (x, z) in mine { if still { self.open.remove((r, x, z)) } else { self.open.insert((r, x, z)) } }
+            self.words.push(Word.Past(still_body(self.realms[r].dimension.value.id, now, mine, some(still))))
+        }
+    }
+
+    // Takes in what the watcher saw.
+    fn hear(mut self, news: News, now: i64) {
+        match news {
+            // It isn't on the map before anything of it is public.
+            Found(d) => {
+                let made = match open_land(self.land, d.value, false) {
+                    ok(folder) => folder,
+                    err(e) => {
+                        self.words.push(Word.Trouble("{e}. So {d.value.name} isn't on the map."))
+                        self.realms.push(Realm { dimension: d.copy(), game: d.value.folder.copy(), folder: String(), number: none, heard_at: 0 })
+                        return
+                    },
+                }
+                var one = d.value.copy()
+                one.game = one.folder.copy()
+                one.folder = made.copy()
+                // Something of it may be public from before.
+                var number: usize? = none
+                if not regions_in(made).is_empty() {
+                    number = some(self.realms.count(|r| r.number != none))
+                    self.words.push(Word.Told(News.Found(Shared(one.copy()))))
+                }
+                self.realms.push(Realm { dimension: Shared(one.copy()), game: one.game.copy(), folder: made, number: number, heard_at: 0 })
+                self.words.push(Word.Ground(Shared(one)))
+                for (name, area, at) in self.wanted.copy() { if name == d.value.id and now - at < WAITS_FOR { self.show(name, area, now) } }
+                self.wanted.retain(|w| w.0 != d.value.id and now - w.2 < WAITS_FOR)
+            },
+            Saved { dimension, x, z, chunks, gone, .. } => {
+                if dimension >= self.realms.len() or self.realms[dimension].folder.is_empty() { return }
+                if gone {
+                    self.drop_region(dimension, x, z)
+                    return
+                }
+                self.look_at(chunks.map(|i| (dimension, x * 32 + i32(i) % 32, z * 32 + i32(i) / 32)), now)
+            },
+            // Whether anything of that may be told is up to whoever keeps the mobs.
+            Moved { dimension, x, z, chunks } => if dimension < self.realms.len() { if let n = self.realms[dimension].number { self.words.push(Word.Told(News.Moved { dimension: n, x: x, z: z, chunks: chunks.copy() })) } },
+        }
+    }
+
+    // Takes in what has changed in the game.
+    fn note(mut self, body: List<u8>, now: i64) {
+        let b = read_body(body) else return
+        let r = self.realm_of(b.dimension) else return
+        if b.lost > 0 {
+            // From here on nobody knows what was where any more. Nor what has changed since somebody left.
+            self.is_known = false
+            self.undo.clear()
+            var all: List<Place> = []
+            for (p, _) in self.left { all.push(p) }
+            all.sort()
+            for p in all { self.forget(p, now) }
+            return
+        }
+        var last: Place? = none
+        var fresh: List<Place> = []
+        var bare = Map<Place, bool>()
+        for k in 0..b.count {
+            let at = b.from + k * CHANGE
+            let (x, y, z) = (i32_le(body, at), i32_le(body, at + 4), i32_le(body, at + 8))
+            if y < -2048 or y > 2047 { continue }
+            let p: Place = (r, x >> 4, z >> 4)
+            if last != some(p) {
+                last = some(p)
+                self.changed.insert(p, now)
+                if not self.near.contains(p) and not self.undo.contains(p) {
+                    if not bare.contains(p) { bare.insert(p, self.is_bare(p)) }
+                    if bare.get(p) == some(true) {
+                        self.undo.insert(p, Map())
+                        // Nobody is there, as with a chunk that's always loaded, or in a large edit.
+                        if not self.round.contains(p) { fresh.push(p) }
+                    }
+                }
+            }
+            if let u = mut self.undo.find(p) {
+                let cell = u32.wrap(y + 2048) << 8 | u32.wrap(z & 15) << 4 | u32.wrap(x & 15)
+                let was = u32_le(body, at + 12)
+                if not u.contains(cell) { u.insert(cell, if was < 65535 { u16.wrap(was) } else { UNKNOWN }) }
+            }
+        }
+        self.copy_ahead(fresh, now)
+    }
+
+    // Copies chunks that change with nobody near, and all those around: whatever changes them may go on there next, as a large edit
+    // does.
+    fn copy_ahead(mut self, all: List<Place>, now: i64) {
+        var wanted = Set<Place>()
+        for p in all {
+            wanted.insert(p)
+            let at: Place = (p.0, p.1 >> 2, p.2 >> 2)
+            if let when = self.spread.get(at) { if now - when < SPREAD_FOR { continue } }
+            self.spread.insert(at, now)
+            for z in at.2 * 4 - AHEAD..at.2 * 4 + 4 + AHEAD { for x in at.1 * 4 - AHEAD..at.1 * 4 + 4 + AHEAD { wanted.insert((p.0, x, z)) } }
+        }
+        var sorted: List<Place> = []
+        for p in wanted { sorted.push(p) }
+        sorted.sort()
+        self.copy_all(sorted, now)
+    }
+
+    // Whether something of a chunk is public, and there's no copy of that.
+    fn is_bare(self, p: Place) -> bool {
+        let s = read_sheet(self.realms[p.0].folder, p.1 >> 5, p.2 >> 5) else return false
+        let m = s.at(p.1, p.2)
+        return m.stamp != 0 and m.copied != m.stamp
+    }
+
+    // Looks at some chunks, and renews those that may be.
+    fn look_at(mut self, all: List<Place>, now: i64) { for ((r, rx, rz), mine) in by_regions(all) { self.look_in(r, rx, rz, mine, now) } }
+
+    // The same for chunks of one region.
+    fn look_in(mut self, r: usize, rx: i32, rz: i32, all: List<Place>, now: i64) {
+        let (game, folder) = (self.realms[r].game.copy(), self.realms[r].folder.copy())
+        let had = read_sheet(folder, rx, rz)
+        var s = if let old = had { old.copy() } else { Sheet.new() }
+        let ok(header) = read_part("{game}/r.{rx}.{rz}.mca", 0, HEADER) else return
+        let is_fresh = now - self.here_at <= FRESH and self.here_at - now <= FRESH
+        // Those that may be renewed as they are, those that may only be as they were when a shown player left, and those whose old
+        // version is to be had back.
+        var (renew, rewind, rescue) = (List<Place>(), List<Place>(), List<Place>())
+        var news: List<usize> = []
+        for p in all {
+            let (place, saved) = entry(header, p.1, p.2)
+            let m = s.at(p.1, p.2)
+            if not is_place(place) { continue }
+            if m.stamp == 0 and not self.near.contains(p) { news.push(slot_of(p.1, p.2)) }
+            let is_same = m.stamp != 0 and (place, saved) == (m.place, m.saved)
+            if is_same {
+                // The game hasn't saved it since.
+                _ = self.by_owner.remove(p)
+                continue
+            }
+            // Until all is heard of that changed before it was saved.
+            let is_near = self.near.contains(p)
+            if is_near and not is_fresh {
+                // Nobody has said for a while where anybody is. The next word will tell.
+                self.later.insert(p, now + 1000)
+                continue
+            }
+            let ripe = i64(saved) * 1000 + SAVED
+            if is_near or self.left.contains(p) or self.free.contains(p) or self.by_owner.contains(p) {
+                if now < ripe or (not is_near and self.realms[r].heard_at < ripe) {
+                    self.later.insert(p, again_at(now, ripe))
+                    if not is_near and m.stamp != 0 and m.copied != m.stamp { rescue.push(p) }
+                    continue
+                }
+                if is_near or self.free.contains(p) or self.by_owner.contains(p) { renew.push(p) } else { rewind.push(p) }
+            } else if m.stamp != 0 and m.copied != m.stamp { rescue.push(p) }
+        }
+        if not rescue.is_empty() {
+            self.rescue(r, rx, rz, rescue, true, true, now)
+            let alone = rescue.filter(|p| not self.round.contains(p))
+            self.copy_ahead(alone, now)
+        }
+        self.note_new(folder, rx, rz, news)
+        if renew.is_empty() and rewind.is_empty() { return }
+        if not rescue.is_empty() { if let again = read_sheet(folder, rx, rz) { s = again } }
+        self.renew(r, rx, rz, s, had == none, renew, rewind, now)
+    }
+
+    // Writes down that chunks are there that nobody shown has been near.
+    fn note_new(mut self, folder: String, rx: i32, rz: i32, slots: List<usize>) {
+        if slots.is_empty() { return }
+        var bits = read_new(folder, rx, rz)
+        let had = bits.copy()
+        for k in slots { bits[k / 64] |= 1u64 << u32.wrap(k % 64) }
+        if bits == had { return }
+        if let err(e) = write_new(folder, rx, rz, bits) { self.cant_copy(folder, e) }
+    }
+
+    fn forget(mut self, p: Place, now: i64) {
+        _ = self.left.remove(p)
+        _ = self.undo.remove(p)
+        self.free.remove(p)
+        _ = self.by_owner.remove(p)
+        // One that was left a moment ago says so in its own time.
+        if not self.near.contains(p) and not self.resting.contains(p) { self.tell_still([p], true, now) }
+    }
+
+    // Makes the version that's saved now the public one, for some chunks of a region. In those in `rewind`, whatever changed since a
+    // shown player left is put back as it was.
+    fn renew(mut self, r: usize, rx: i32, rz: i32, was: Sheet, is_new: bool, renew: List<Place>, rewind: List<Place>, now: i64) {
+        var s = was.copy()
+        let (game, folder, id) = (self.realms[r].game.copy(), self.realms[r].folder.copy(), self.realms[r].dimension.value.id.copy())
+        var all = renew.copy()
+        all.extend(rewind)
+        let wanted = all.map(|p| (p.1, p.2))
+        var none_held: List<Shared<Chunk>?> = []
+        for _ in all { none_held.push(none) }
+        let before = self.reader.chunks(folder, wanted, none_held)
+        let after = self.reader.chunks(game, wanted, none_held)
+        _ = self.reader.take_notes()
+        var copies: List<Packed> = []
+        var (done, large) = (List<Place>(), List<Place>())
+        var gone: List<usize> = []
+        var changes: List<u8> = []
+        let second = u32.wrap(now / 1000)
+        for (i, p) in all.enumerate() {
+            if changes.len() > MOST_AT_ONCE {
+                self.later.insert(p, now)
+                continue
+            }
+            let c = after.chunks[i].value.copy()
+            if not c.there or not c.settled or not is_place(c.place) {
+                // It's being written just now, or it isn't finished and there's nothing to show of it.
+                if after.torn or after.late or (c.there and not c.settled) { self.later.insert(p, now + 1000) }
+                continue
+            }
+            if let at = self.by_owner.get(p) {
+                // What has been saved since an owner asked for it waits like anything else.
+                if i64(c.saved) * 1000 > at and not self.near.contains(p) and not self.free.contains(p) {
+                    _ = self.by_owner.remove(p)
+                    continue
+                }
+            }
+            let had = s.at(p.1, p.2)
+            let stamp = second.max(had.stamp + 1)
+            var new = c.copy()
+            var mark = Mark { place: c.place, saved: c.saved, stamp: stamp, copied: 0, sum: 0 }
+            if i >= renew.len() {
+                var cells: Map<u32, u16>? = none
+                if let u = self.undo.find(p) { if not u.is_empty() { cells = some(u.copy()) } }
+                if let back = cells {
+                    // Something changed after they had left, and this has it. So there's a copy without that, and nothing else.
+                    let packed = self.rebuilt(r, p, (c.place, c.saved), back, stamp) else {
+                        self.later.insert(p, now + 1000)
+                        continue
+                    }
+                    copies.push(packed)
+                    mark = Mark { place: 0, saved: 0, stamp: stamp, copied: stamp, sum: 0 }
+                    var news: List<(u32, u16)> = []
+                    for (cell, state) in back { news.push((cell, state)) }
+                    news.sort()
+                    new = laid_over(c, news)
+                }
+            }
+            // Where anybody is it may change again at once, so it's copied along with that. So it is where it has changed already and
+            // the game hasn't saved it.
+            let is_pending = if let when = self.changed.get(p) { when > i64(c.saved) * 1000 + 1000 } else { false }
+            if mark.copied == 0 and (is_pending or self.near.contains(p) or self.round.contains(p)) {
+                let (raw, own_file) = packed_at(game, p.1, p.2, (c.place, c.saved)) else {
+                    self.later.insert(p, now + 1000)
+                    continue
+                }
+                if own_file.is_empty() {
+                    mark.sum = sum_of(raw)
+                    if mark.sum != 0 { mark.sum |= KNOWN | (if c.there { FINISHED } else { 0 }) }
+                    copies.push(Packed { slot: slot_of(p.1, p.2), stamp: stamp, bytes: raw, own_file: own_file })
+                    mark.copied = stamp
+                } else { large.push(p) }
+            }
+            if had.stamp != 0 and before.chunks[i].value.there { put_changes(mut changes, p, before.chunks[i].value, new) }
+            if had.copied != 0 and mark.copied == 0 { gone.push(slot_of(p.1, p.2)) }
+            s.put(p.1, p.2, mark)
+            done.push(p)
+            // What has changed since then is still to come.
+            if not is_pending { _ = self.changed.remove(p) }
+        }
+        if done.is_empty() { return }
+        self.count_late()
+        // The copies come first, and then the word that they hold. Whatever can't be written leaves all as it was.
+        let had_copies = match add_copies(folder, rx, rz, copies) {
+            ok(h) => h,
+            err(e) => {
+                self.cant(folder, e, all, now)
+                return
+            },
+        }
+        if let err(e) = write_sheet(folder, rx, rz, s) {
+            take_back(folder, rx, rz, had_copies)
+            self.cant(folder, e, all, now)
+            return
+        }
+        if let err(_) = drop_copies(folder, rx, rz, gone) {}
+        self.copy_all(large, now)
+        if done.any(|p| s.at(p.1, p.2).copied == 0) { self.unread.push((r, rx, rz)) }
+        self.put_on_map(r, now)
+        // The past hears of it first, as it may be asked for as soon as anybody knows that something has changed.
+        let freed = done.filter(|p| self.free.contains(p) or self.by_owner.contains(p))
+        self.tell_still(freed, false, now)
+        for body in bodies_of(id, i64(second) * 1000, changes) { self.words.push(Word.Past(body.copy())) }
+        for p in done {
+            _ = self.by_owner.remove(p)
+            if not self.near.contains(p) { self.forget(p, now) }
+        }
+        self.tell_saved(r, rx, rz, done.map(|p| u16.wrap(slot_of(p.1, p.2))), is_new, now)
+    }
+
+    // Says so, and tries again in a while.
+    fn cant(mut self, folder: String, e: FsError, all: List<Place>, now: i64) {
+        for p in all { self.later.insert(p, now + AGAIN) }
+        self.words.push(Word.Trouble("{folder} can't be written, so the land there stays as it is on the map: {e}"))
+    }
+
+    // A chunk of the game's as it's saved, with some blocks put back. The light goes back too, where they changed it or something
+    // in the chunks around did.
+    fn rebuilt(mut self, r: usize, p: Place, version: (u32, u32), cells: Map<u32, u16>, stamp: u32) -> Packed? {
+        let (raw, own_file) = packed_at(self.realms[r].game, p.1, p.2, version) else return none
+        // One in a file of its own may be another by the time that's copied.
+        if not own_file.is_empty() and cells.is_empty() { return none }
+        var light: List<Lit> = []
+        if not cells.is_empty() or self.is_other_beside(p) {
+            var wanted: List<(i32, i32)> = []
+            for dz in -1..2 { for dx in -1..2 { wanted.push((p.1 + dx, p.2 + dz)) } }
+            var none_held: List<Shared<Chunk>?> = []
+            for _ in 0..9 { none_held.push(none) }
+            let theirs = self.reader.chunks(self.realms[r].game, wanted, none_held)
+            let ours = self.reader.chunks(self.realms[r].folder, wanted, none_held)
+            _ = self.reader.take_notes()
+            let (now, was) = (theirs.chunks.map(|c| c.value.copy()), ours.chunks.map(|c| c.value.copy()))
+            var old: List<Chunk> = []
+            for k in 0usize..9 { old.push(if k != 4 and was[k].there { was[k].copy() } else { now[k].copy() }) }
+            var back: List<(u32, u16)> = []
+            for (cell, state) in cells { back.push((cell, state)) }
+            back.sort()
+            old[4] = laid_over(now[4], back)
+            if now[4].place != version.0 or now[4].saved != version.1 { return none }
+            if self.shade == none { self.shade = some(Shade.new(self.states.value)) }
+            if let shade = self.shade { light = relit(now, old, self.states.value, shade) }
+        }
+        if cells.is_empty() and light.is_empty() { return some(Packed { slot: slot_of(p.1, p.2), stamp: stamp, bytes: raw, own_file: own_file }) }
+        let flat = unpacked(raw, own_file) else return none
+        let made = put_back(flat, cells, light, self.states.value) else return none
+        return pack(slot_of(p.1, p.2), stamp, made)
+    }
+
+    // Whether the blocks of a chunk around one are other than what's public of it, as far as light goes.
+    fn is_other_beside(mut self, p: Place) -> bool {
+        for dz in -1..2 {
+            for dx in -1..2 {
+                if dx == 0 and dz == 0 { continue }
+                let q: Place = (p.0, p.1 + dx, p.2 + dz)
+                if let u = self.undo.find(q) { if not u.is_empty() { return true } }
+                let s = read_sheet(self.realms[p.0].folder, q.1 >> 5, q.2 >> 5) else continue
+                let m = s.at(q.1, q.2)
+                if m.stamp == 0 or m.copied != m.stamp { continue }
+                let got = self.reader.chunks(self.realms[p.0].game, [(q.1, q.2)], [none])
+                let had = self.reader.chunks(self.realms[p.0].folder, [(q.1, q.2)], [none])
+                _ = self.reader.take_notes()
+                var changes: List<u8> = []
+                if got.chunks[0].value.there and had.chunks[0].value.there { put_changes(mut changes, q, had.chunks[0].value, got.chunks[0].value) }
+                if not changes.is_empty() { return true }
+            }
+        }
+        return false
+    }
+
+    // Writes down how often a copy came too late, and what became of it, for whoever looks after the map.
+    fn count_late(mut self) {
+        if self.late == self.late_told { return }
+        self.late_told = self.late
+        let (a, b, c) = self.late
+        if let err(_) = write_text(path.join(self.land, LATE), "{a} from the file, {b} from what changed, {c} missing\n") {}
+    }
+
+    // Copies the public version of some chunks while the game still has it.
+    fn copy_all(mut self, all: List<Place>, now: i64) { for ((r, rx, rz), mine) in by_regions(all) { self.copy_in(r, rx, rz, mine, now) } }
+
+    fn copy_in(mut self, r: usize, rx: i32, rz: i32, all: List<Place>, now: i64) {
+        let (game, folder) = (self.realms[r].game.copy(), self.realms[r].folder.copy())
+        var s = read_sheet(folder, rx, rz) else return
+        let name = "{game}/r.{rx}.{rz}.mca"
+        let ok(file) = open_read(name) else return
+        let first = if let ok(h) = file.read_part(0, HEADER) { h } else { [] }
+        var got: List<(Place, Packed)> = []
+        var missed: List<Place> = []
+        for p in all {
+            let m = s.at(p.1, p.2)
+            if m.stamp == 0 or m.copied == m.stamp { continue }
+            if (m.place, m.saved) != entry(first, p.1, p.2) or m.place == 0 {
+                missed.push(p)
+                continue
+            }
+            let b = cut(file, m.place) else {
+                missed.push(p)
+                continue
+            }
+            let own_file = if b[4] & 128 != 0 { "{game}/c.{p.1}.{p.2}.mcc" } else { String() }
+            got.push((p, Packed { slot: slot_of(p.1, p.2), stamp: m.stamp, bytes: b, own_file: own_file }))
+        }
+        // Only what the header still says the same of was whole.
+        let then = if let ok(h) = file.read_part(0, HEADER) { h } else { [] }
+        if let err(_) = file.close() {}
+        var copies: List<Packed> = []
+        for (p, one) in got {
+            let m = s.at(p.1, p.2)
+            if entry(then, p.1, p.2) != (m.place, m.saved) {
+                missed.push(p)
+                continue
+            }
+            copies.push(one.copy())
+            s.put(p.1, p.2, Mark { place: m.place, saved: m.saved, stamp: m.stamp, copied: m.stamp, sum: if m.sum != 0 { m.sum } else { sum_of(one.bytes) } })
+        }
+        if not copies.is_empty() {
+            if let err(e) = add_copies(folder, rx, rz, copies) {
+                self.cant_copy(folder, e)
+                return
+            }
+            // One in a file of its own may have been written meanwhile.
+            for c in copies {
+                if c.own_file.is_empty() { continue }
+                let (x, z) = (rx * 32 + i32.wrap(c.slot % 32), rz * 32 + i32.wrap(c.slot / 32))
+                let m = s.at(x, z)
+                if let ok(h) = read_part(name, 0, HEADER) { if entry(h, x, z) == (m.place, m.saved) { continue } }
+                s.put(x, z, Mark { place: m.place, saved: m.saved, stamp: m.stamp, copied: 0, sum: m.sum })
+                missed.push((r, x, z))
+            }
+            if let err(e) = write_sheet(folder, rx, rz, s) {
+                self.cant_copy(folder, e)
+                return
+            }
+            for (p, _) in got { if self.left.get(p) == none and Ward.has_copy(s, p) { _ = self.undo.remove(p) } }
+        }
+        if not missed.is_empty() { self.rescue(r, rx, rz, missed, true, true, now) }
+    }
+
+    fn has_copy(s: Sheet, p: Place) -> bool {
+        let m = s.at(p.1, p.2)
+        return m.stamp != 0 and m.copied == m.stamp
+    }
+
+    fn cant_copy(mut self, folder: String, e: FsError) {
+        self.fall_short()
+        self.words.push(Word.Trouble("{folder} can't be written, so some land will be missing on the map until somebody goes there: {e}"))
+    }
+
+    // Has the public version of chunks back that the game has saved anew before there was a copy: from where it was in the file, or
+    // from the new version and all that has changed, if `by_changes` says that that's known. It's the same version as before, so
+    // nothing is told of it. Unless `is_last`, one that isn't to be had now is left for later.
+    fn rescue(mut self, r: usize, rx: i32, rz: i32, all: List<Place>, by_changes: bool, is_last: bool, now: i64) {
+        let (game, folder) = (self.realms[r].game.copy(), self.realms[r].folder.copy())
+        var s = read_sheet(folder, rx, rz) else return
+        let name = "{game}/r.{rx}.{rz}.mca"
+        var copies: List<Packed> = []
+        var lost: List<usize> = []
+        // First of all what still lies in the file, all of it at once: the game may write over it at any moment.
+        let ok(file) = open_read(name) else return
+        let header = if let ok(h) = file.read_part(0, HEADER) { h } else { [] }
+        var tries: List<(Place, List<u8>?)> = []
+        for p in all {
+            let m = s.at(p.1, p.2)
+            if m.stamp == 0 or m.copied == m.stamp or entry(header, p.1, p.2) == (m.place, m.saved) { continue }
+            tries.push((p, still_there(file, m)))
+        }
+        if let err(_) = file.close() {}
+        if header.is_empty() { return }
+        for (p, old) in tries {
+            let m = s.at(p.1, p.2)
+            let version = entry(header, p.1, p.2)
+            var found: Packed? = none
+            if let b = old { found = some(Packed { slot: slot_of(p.1, p.2), stamp: m.stamp, bytes: b.copy(), own_file: String() }) } else if not is_last { continue }
+            if found == none {
+                // Only if everything's known that changed since the public version was saved, up to when the new one was.
+                let ripe = i64(version.1) * 1000 + SAVED
+                if by_changes and self.is_known and self.is_whole_at(r) {
+                    if now < ripe or self.realms[r].heard_at < ripe {
+                        self.later.insert(p, again_at(now, ripe))
+                        continue
+                    }
+                    // The game writes chunks for other reasons, too. If no block has changed there, what's saved now is the same.
+                    var cells = Map<u32, u16>()
+                    var is_known = not self.changed.contains(p)
+                    if let u = self.undo.find(p) {
+                        cells = u.copy()
+                        is_known = true
+                    }
+                    // But nobody tells of land that's made. If this wasn't finished before, or nobody knows, it may only have come now,
+                    // for somebody who's there.
+                    if is_known and (m.sum & FINISHED != 0 or not self.is_land(r, p, version)) { found = self.rebuilt(r, p, version, cells, m.stamp) }
+                    if found != none { self.late.1 += 1 }
+                }
+            } else { self.late.0 += 1 }
+            if let f = found {
+                copies.push(f)
+                s.put(p.1, p.2, Mark { place: m.place, saved: m.saved, stamp: m.stamp, copied: m.stamp, sum: m.sum })
+            } else {
+                s.put(p.1, p.2, Mark { place: 0, saved: 0, stamp: 0, copied: 0, sum: 0 })
+                _ = self.undo.remove(p)
+                lost.push(slot_of(p.1, p.2))
+                // One that wasn't finished was never on the map.
+                if m.sum & FINISHED != 0 or (m.sum & KNOWN == 0 and self.is_land(r, p, version)) { self.late.2 += 1 }
+            }
+        }
+        if copies.is_empty() and lost.is_empty() { return }
+        self.count_late()
+        // What's lost still waits: it isn't to be taken for something new that came while the game ran without the plugin.
+        self.note_new(folder, rx, rz, lost)
+        if let err(e) = add_copies(folder, rx, rz, copies) {
+            self.cant_copy(folder, e)
+            return
+        }
+        if let err(e) = write_sheet(folder, rx, rz, s) {
+            self.cant_copy(folder, e)
+            return
+        }
+        for p in all { if Ward.has_copy(s, p) and self.left.get(p) == none { _ = self.undo.remove(p) } }
+    }
+
+    // Whether a chunk that the game has saved is finished. If it can't be read it may be.
+    fn is_land(self, r: usize, p: Place, version: (u32, u32)) -> bool {
+        let (raw, own_file) = packed_at(self.realms[r].game, p.1, p.2, version) else return true
+        return if let flat = unpacked(raw, own_file) { is_finished(flat) } else { true }
+    }
+
+    /// Goes on with the sums of what's public, and whether it's finished land, a region at a time or a part of one. It says whether
+    /// there was any to look at.
+    pub fn learn(mut self, now: i64) -> bool {
+        let (r, rx, rz) = self.unread.pop() else return false
+        self.read_at = now
+        let (game, folder) = (self.realms[r].game.copy(), self.realms[r].folder.copy())
+        let time = if let ok(about) = metadata("{game}/r.{rx}.{rz}.mca") { about.modified.unix_ms } else { i64.MAX }
+        var s = read_sheet(folder, rx, rz) else return true
+        let ok(file) = open_read("{game}/r.{rx}.{rz}.mca") else return true
+        let before = if let ok(h) = file.read_part(0, HEADER) { h } else { [] }
+        if time < now - SETTLED and before.len() == HEADER and bare_in(s, before).is_empty() { self.clean.insert((r, rx, rz), time) }
+        var sums: List<(i32, u64)> = []
+        let begun = unsafe { Instant.now() }
+        var is_cut = false
+        for i in 0i32..1024 {
+            let m = s.at(i % 32, i / 32)
+            if m.stamp == 0 or m.sum & KNOWN != 0 or m.place == 0 or entry(before, i % 32, i / 32) != (m.place, m.saved) { continue }
+            let b = cut(file, m.place) else continue
+            let sum = sum_of(b)
+            if sum == 0 { continue }
+            let is_done = if let flat = unpacked(b, String()) { is_finished(flat) } else { false }
+            sums.push((i, sum | KNOWN | (if is_done { FINISHED } else { 0 })))
+            if unsafe { Instant.now() }.nanos_since(begun) > LEARNS_FOR {
+                is_cut = true
+                break
+            }
+        }
+        let after = if let ok(h) = file.read_part(0, HEADER) { h } else { [] }
+        if let err(_) = file.close() {}
+        var is_new = false
+        for (i, sum) in sums {
+            var m = s.at(i % 32, i / 32)
+            if sum == 0 or entry(after, i % 32, i / 32) != (m.place, m.saved) { continue }
+            m.sum = sum
+            s.put(i % 32, i / 32, m)
+            is_new = true
+        }
+        // Without them it's only that an old version can't be told from another later on.
+        if is_new { if let err(_) = write_sheet(folder, rx, rz, s) { return true } }
+        // The rest of it comes next time.
+        if is_new and is_cut { self.unread.push((r, rx, rz)) }
+        return true
+    }
+
+    // Whether the game has fallen silent though somebody was on, as in a hot restart: it saves everything then, and nobody says where
+    // anybody has just gone.
+    fn is_silent(self, now: i64) -> bool {
+        return self.had_people and now - self.word_at > SILENT_FROM and now - self.word_at < SILENT_TO
+    }
+
+    /// Looks for chunks without a copy that the game has just saved, and takes the old versions from where they still lie. That has to
+    /// be quick, so it isn't left to the watcher.
+    pub fn look_quickly(mut self, now: i64) {
+        self.quick_at = now
+        for r in 0..self.realms.len() {
+            let (game, folder) = (self.realms[r].game.copy(), self.realms[r].folder.copy())
+            if folder.is_empty() { continue }
+            for (rx, rz) in regions_in(folder) {
+                let name = "{game}/r.{rx}.{rz}.mca"
+                let ok(about) = metadata(name) else continue
+                let (g, time) = ((r, rx, rz), about.modified.unix_ms)
+                let last = self.looked.get(g)
+                if self.clean.get(g) == some(time) or (if let l = last { l.1 == time } else { false }) {
+                    // Nobody has written to it, so it's as it was then.
+                    self.looked.insert(g, (now, time))
+                    continue
+                }
+                let s = read_sheet(folder, rx, rz) else continue
+                let ok(header) = read_part(name, 0, HEADER) else continue
+                let off = bare_in(s, header).map(|at| (r, rx * 32 + at.0, rz * 32 + at.1))
+                let bare = off.filter(|p| not self.tried.contains(p))
+                let is_settled = now - time > SETTLED
+                self.looked.insert(g, (now, if is_settled { time } else { -1 }))
+                if is_settled and off.is_empty() { self.clean.insert(g, time) }
+                if bare.is_empty() { continue }
+                for p in bare { self.tried.insert(p, if let l = last { l.0 } else { 0 }) }
+                self.rescue(r, rx, rz, bare, false, false, now)
+            }
+        }
+    }
+
+    // Lets go of copies of what the game's file has just the same, where nobody is. Where something has changed since it was saved,
+    // the file will have something else in a moment.
+    fn tidy(mut self, now: i64) {
+        var over: List<Place> = []
+        for (p, _) in self.changed { if not self.near.contains(p) { over.push(p) } }
+        over.sort()
+        var last: (usize, i32, i32)? = none
+        var (its, saved_as) = (Sheet.new(), List<u8>())
+        for p in over {
+            let at = (p.0, p.1 >> 5, p.2 >> 5)
+            if last != some(at) {
+                last = some(at)
+                its = read_sheet(self.realms[p.0].folder, at.1, at.2) ?? Sheet.new()
+                saved_as = if let ok(h) = read_part("{self.realms[p.0].game}/r.{at.1}.{at.2}.mca", 0, HEADER) { h } else { [] }
+            }
+            let m = its.at(p.1, p.2)
+            if m.stamp == 0 or entry(saved_as, p.1, p.2) != (m.place, m.saved) { _ = self.changed.remove(p) }
+        }
+        var old_spread: List<Place> = []
+        for (p, when) in self.spread { if now - when >= SPREAD_FOR { old_spread.push(p) } }
+        for p in old_spread { _ = self.spread.remove(p) }
+        // The game may still save a chunk that nobody has been near for a moment, so it takes two looks until its copy goes.
+        var outside = Set<Place>()
+        for r in 0..self.realms.len() {
+            let (game, folder) = (self.realms[r].game.copy(), self.realms[r].folder.copy())
+            for (rx, rz) in regions_in(folder) {
+                if not is_file("{folder}/r.{rx}.{rz}.mca") { continue }
+                var s = read_sheet(folder, rx, rz) else continue
+                let ok(header) = read_part("{game}/r.{rx}.{rz}.mca", 0, HEADER) else continue
+                var gone: List<usize> = []
+                for i in 0i32..1024 {
+                    let (x, z) = (rx * 32 + i % 32, rz * 32 + i / 32)
+                    let m = s.at(x, z)
+                    if m.copied == 0 or m.place == 0 or self.round.contains((r, x, z)) or self.near.contains((r, x, z)) or self.changed.contains((r, x, z)) { continue }
+                    if entry(header, x, z) != (m.place, m.saved) { continue }
+                    if not self.outside.contains((r, x, z)) {
+                        outside.insert((r, x, z))
+                        continue
+                    }
+                    s.put(x, z, Mark { place: m.place, saved: m.saved, stamp: m.stamp, copied: 0, sum: m.sum })
+                    gone.push(usize.wrap(i))
+                }
+                if gone.is_empty() { continue }
+                if let err(_) = write_sheet(folder, rx, rz, s) { continue }
+                if let err(_) = drop_copies(folder, rx, rz, gone) {}
+                self.unread.push((r, rx, rz))
+            }
+        }
+        self.outside = outside
+    }
+
+    // A region whose file is gone, as when an owner has it made anew. It's gone from the map too: there's nothing to go by any more.
+    fn drop_region(mut self, r: usize, rx: i32, rz: i32) {
+        let folder = self.realms[r].folder.copy()
+        if read_sheet(folder, rx, rz) == none { return }
+        if let err(_) = write_sheet(folder, rx, rz, Sheet.new()) { return }
+        var all: List<usize> = []
+        for i in 0usize..1024 { all.push(i) }
+        if let err(_) = drop_copies(folder, rx, rz, all) {}
+        if let n = self.realms[r].number { self.words.push(Word.Told(News.Saved { dimension: n, x: rx, z: rz, chunks: all.map(|i| u16.wrap(i)), fresh: false, gone: true })) }
+    }
+}
+
+// Which chunks of a region have no copy, and are in the game's file otherwise than they're public.
+fn bare_in(s: Sheet, header: List<u8>) -> List<(i32, i32)> {
+    var out: List<(i32, i32)> = []
+    for i in 0i32..1024 {
+        let m = s.at(i % 32, i / 32)
+        if m.stamp != 0 and m.copied != m.stamp and entry(header, i % 32, i / 32) != (m.place, m.saved) { out.push((i % 32, i / 32)) }
+    }
+    return out
+}
+
+// Some chunks by their regions, as each of those is read and written as a whole.
+fn by_regions(all: List<Place>) -> List<(Place, List<Place>)> {
+    var parts = Map<Place, List<Place>>()
+    for p in all {
+        let at: Place = (p.0, p.1 >> 5, p.2 >> 5)
+        if let mine = mut parts.find(at) {
+            mine.push(p)
+            continue
+        }
+        parts.insert(at, [p])
+    }
+    var out: List<(Place, List<Place>)> = []
+    for (at, mine) in parts { out.push((at, mine.copy())) }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    return out
+}
+
+// Whether a square of blocks, by its lowest corner, is no further from a place than that. Without a place all are.
+fn is_within(area: [i32; 3]?, x: i32, z: i32, size: i32) -> bool {
+    let a = area else return true
+    let dx = (i64(x) - i64(a[0])).max(i64(a[0]) - i64(x) - i64(size) + 1).max(0)
+    let dz = (i64(z) - i64(a[1])).max(i64(a[1]) - i64(z) - i64(size) + 1).max(0)
+    return dx * dx + dz * dz <= i64(a[2]) * i64(a[2])
+}
+
+// When to look again at a chunk that waits until it's known what has changed. With nobody on, that may take a while.
+fn again_at(now: i64, ripe: i64) -> i64 {
+    return now.max(ripe) + (if now > ripe + 5000 { 5000 } else { 200 })
+}
+
+/// Which chunks of a dimension can be renewed, for the past: all that can, or those that stand still from then on, or no longer do.
+/// It's a body like those of `/link/changes`, of kind 4 or 3. The time is in milliseconds.
+pub fn still_body(dimension: String, at: i64, chunks: List<(i32, i32)>, still: bool?) -> List<u8> {
+    let name = dimension.to_bytes()
+    var b: List<u8> = [if still == none { 4 } else { 3 }, u8.wrap(name.len())]
+    b.extend(name)
+    put_i64_le(mut b, at)
+    put_u32_le(mut b, u32.wrap(chunks.len()))
+    for (x, z) in chunks {
+        put_i32_le(mut b, x)
+        put_i32_le(mut b, z)
+        if let is_still = still { b.push(if is_still { 1 } else { 0 }) }
+    }
+    return b
+}
+
+/// The chunks whose edge is no further from a place than that, sideways.
+pub fn chunks_near(at: [f64; 3], far: f64) -> List<(i32, i32)> {
+    var out: List<(i32, i32)> = []
+    let (x0, x1) = (i32.saturate((at[0] - far).floor()) >> 4, i32.saturate((at[0] + far).floor()) >> 4)
+    let (z0, z1) = (i32.saturate((at[2] - far).floor()) >> 4, i32.saturate((at[2] + far).floor()) >> 4)
+    for z in z0..z1 + 1 {
+        for x in x0..x1 + 1 {
+            let dx = (f64(x) * 16.0 - at[0]).max(at[0] - f64(x) * 16.0 - 16.0).max(0.0)
+            let dz = (f64(z) * 16.0 - at[2]).max(at[2] - f64(z) * 16.0 - 16.0).max(0.0)
+            if dx * dx + dz * dz <= far * far { out.push((x, z)) }
+        }
+    }
+    return out
+}
+
+// A chunk packed as it is in the game's file, if that has this version before it's read and after, and the file of its own it has.
+fn packed_at(game: String, x: i32, z: i32, version: (u32, u32)) -> (List<u8>, String)? {
+    let ok(file) = open_read("{game}/r.{x >> 5}.{z >> 5}.mca") else return none
+    var out: List<u8>? = none
+    if let ok(before) = file.read_part(0, HEADER) {
+        if entry(before, x, z) == version {
+            let got = cut(file, version.0)
+            if let ok(after) = file.read_part(0, HEADER) { if entry(after, x, z) == version { out = got } }
+        }
+    }
+    if let err(_) = file.close() {}
+    let b = out else return none
+    let own_file = if b[4] & 128 != 0 { "{game}/c.{x}.{z}.mcc" } else { String() }
+    return some((b, own_file))
+}
+
+// A packed chunk's NBT.
+fn unpacked(b: List<u8>, own_file: String) -> List<u8>? {
+    let format = match b[4] & 127 {
+        1 => Format.Gzip,
+        2 => Format.Zlib,
+        3 => return some(b[5..].copy()),
+        _ => return none,
+    }
+    let ok(flat) = decompress(if own_file.is_empty() { b[5..].copy() } else { if let ok(all) = read(own_file) { all } else { return none } }, format, MOST) else return none
+    return some(flat)
+}
+
+// Packs a chunk as the game does, or gives nothing if it's too long for a region file. That takes more than a megabyte.
+fn pack(slot: usize, stamp: u32, flat: List<u8>) -> Packed? {
+    var b: List<u8> = []
+    let body = compress(flat, Format.Zlib, 6)
+    put_u32_be(mut b, u32.wrap(body.len() + 1))
+    b.push(2)
+    b.extend(body)
+    if b.len() > 255 * 4096 { return none }
+    return some(Packed { slot: slot, stamp: stamp, bytes: b, own_file: String() })
+}
+
+// Which chunk a packed one is, and when it was saved by the game's time.
+fn whose(b: List<u8>, own_file: String) -> (i32, i32, i64)? {
+    let flat = unpacked(b, own_file) else return none
+    var at: usize = 0
+    let ok((_, t)) = decode_named(flat, mut at) else return none
+    let x = (t.get("xPos") ?? Tag.End).as_int() else return none
+    let z = (t.get("zPos") ?? Tag.End).as_int() else return none
+    let when = (t.get("LastUpdate") ?? Tag.End).as_int() else return none
+    return some((i32.wrap(x), i32.wrap(z), when))
+}
+
+/// A chunk's NBT with some of its blocks as they were: each by its place, as `y + 2048 << 8 | z << 4 | x`, and its state. It's
+/// nothing if one of them can't be written, as the map doesn't know it. `light` is what goes into some sections instead of theirs.
+pub fn put_back(flat: List<u8>, cells: Map<u32, u16>, light: List<Lit>, states: States) -> List<u8>? {
+    var at: usize = 0
+    let ok((name, root)) = decode_named(flat, mut at) else return none
+    let Tag.Compound(top) = root else return none
+    let Tag.List(sections) = root.get("sections") ?? Tag.End else return none
+    var out: List<Tag> = []
+    for t in sections {
+        let Tag.Compound(parts) = t else return none
+        let y = i32.wrap((t.get("Y") ?? Tag.End).as_int() ?? 0)
+        var mine: List<(usize, u16)> = []
+        for (cell, state) in cells { if (i32.wrap(cell >> 8) - 2048) >> 4 == y { mine.push((usize((cell >> 8) & 15) * 256 + usize(cell & 255), state)) } }
+        let lit = light.position(|l| l.y == y)
+        if mine.is_empty() and lit == none {
+            out.push(t.copy())
+            continue
+        }
+        var new = parts.copy()
+        if not mine.is_empty() {
+            let made = section_with(t.get("block_states") ?? Tag.End, mine, states) else return none
+            new.insert("block_states", made)
+        }
+        if let k = lit { for (key, halves) in [("SkyLight", light[k].sky.copy()), ("BlockLight", light[k].glow.copy())] { if not halves.is_empty() { new.insert(String(key), Tag.ByteArray(halves.map(|b| i8.wrap(b)))) } } }
+        out.push(Tag.Compound(new))
+    }
+    var whole = top.copy()
+    whole.insert("sections", Tag.List(out))
+    // How high the ground is goes by the blocks. Without that it's looked for.
+    if not cells.is_empty() { _ = whole.remove("Heightmaps") }
+    var bytes: List<u8> = []
+    encode_named(name, Tag.Compound(whole), mut bytes)
+    return some(bytes)
+}
+
+fn section_with(had: Tag, cells: List<(usize, u16)>, states: States) -> Tag? {
+    var palette: List<Tag> = []
+    if let Tag.List(all) = had.get("palette") ?? Tag.End { palette = all.copy() }
+    if palette.is_empty() { return none }
+    var indexes: List<usize> = [0; 4096]
+    if let Tag.LongArray(data) = had.get("data") ?? Tag.End {
+        let bits = bits_for(palette.len(), 4)
+        let each = 64 / usize(bits)
+        if data.len() < longs_for(4096, bits) { return none }
+        for i in 0usize..4096 { indexes[i] = usize.wrap(u64.wrap(data[i / each]) >> (u32.wrap(i % each) * bits)) & ((1usize << bits) - 1) }
+    }
+    for (i, state) in cells {
+        let one = tag_of(state, states) else return none
+        var k = palette.len()
+        for (n, p) in palette.enumerate() {
+            if p == one {
+                k = n
+                break
+            }
+        }
+        if k == palette.len() { palette.push(one) }
+        indexes[i] = k
+    }
+    var out = LinkedMap<String, Tag>()
+    out.insert("palette", Tag.List(palette.copy()))
+    if palette.len() > 1 {
+        let bits = bits_for(palette.len(), 4)
+        let each = 64 / usize(bits)
+        var longs: List<u64> = [0; longs_for(4096, bits)]
+        for (i, k) in indexes.enumerate() { longs[i / each] |= u64(k) << (u32.wrap(i % each) * bits) }
+        out.insert("data", Tag.LongArray(longs.map(|l| i64.wrap(l))))
+    }
+    return some(Tag.Compound(out))
+}
+
+// A block state as a palette has it.
+fn tag_of(state: u16, states: States) -> Tag? {
+    if state == UNKNOWN { return none }
+    for (name, b) in states.by_name {
+        if u32(state) < b.first or u32(state) >= b.first + b.count { continue }
+        var out = LinkedMap<String, Tag>()
+        out.insert("Name", Tag.String(name.copy()))
+        if not b.properties.is_empty() {
+            var all = LinkedMap<String, Tag>()
+            for p in b.properties {
+                let k = usize((u32(state) - b.first) / p.stride) % p.values.len()
+                all.insert(p.name.copy(), Tag.String(p.values[k].copy()))
+            }
+            out.insert("Properties", Tag.Compound(all))
+        }
+        return some(Tag.Compound(out))
+    }
+    return none
+}
+
+fn state_at(c: Chunk, s: Section?, x: usize, y: usize, z: usize) -> u16 {
+    return if let one = s { c.block(one, x, y, z) } else { 0 }
+}
+
+// Adds what's different between two versions of a chunk, as it's in the body of a `/link/changes`.
+fn put_changes(out: mut List<u8>, p: Place, old: Chunk, new: Chunk) {
+    var heights = Set<i32>()
+    for s in old.sections { heights.insert(s.y) }
+    for s in new.sections { heights.insert(s.y) }
+    var all: List<i32> = []
+    for y in heights { all.push(y) }
+    all.sort()
+    for sy in all {
+        let a = old.sections.position(|s| s.y == sy)
+        let b = new.sections.position(|s| s.y == sy)
+        let (before, after) = (if let k = a { some(old.sections[k]) } else { none }, if let k = b { some(new.sections[k]) } else { none })
+        for i in 0usize..4096 {
+            let (x, y, z) = (i % 16, i / 256, i / 16 % 16)
+            let (was, is) = (state_at(old, before, x, y, z), state_at(new, after, x, y, z))
+            if was == is { continue }
+            put_i32_le(mut out, p.1 * 16 + i32.wrap(x))
+            put_i32_le(mut out, sy * 16 + i32.wrap(y))
+            put_i32_le(mut out, p.2 * 16 + i32.wrap(z))
+            put_u32_le(mut out, u32(was))
+            put_u32_le(mut out, u32(is))
+        }
+    }
+}
+
+// The bodies for the past with these changes, all at one time.
+fn bodies_of(dimension: String, at: i64, changes: List<u8>) -> List<List<u8>> {
+    var out: List<List<u8>> = []
+    var from: usize = 0
+    while from < changes.len() {
+        let to = (from + MOST_IN_ONE * CHANGE).min(changes.len())
+        let name = dimension.to_bytes()
+        var b: List<u8> = [1, u8.wrap(name.len())]
+        b.extend(name)
+        put_i64_le(mut b, at)
+        put_u32_le(mut b, u32.wrap((to - from) / CHANGE))
+        b.extend(changes[from..to])
+        out.push(b)
+        from = to
+    }
+    return out
+}
