@@ -36,10 +36,15 @@ fn chrome() -> String {
     }
 }
 
+/// How many times as long as usual a page may take. PATIENCE says so for a machine that draws without a graphics card.
+pub fn patience() -> u64 {
+    return u64.parse(variable("PATIENCE") ?? String()) ?? 1
+}
+
 impl Browser {
     pub fn start(folder: String, port: String) -> Browser ! Error {
         let begun = unsafe { Instant.now() }
-        let options: List<String> = ["--headless=new", "--remote-debugging-port={port}", "--user-data-dir={folder}", "--no-first-run", "--mute-audio", "--use-angle={if os() == "macos" { "metal" } else { "default" }}", "about:blank"]
+        let options: List<String> = ["--headless=new", "--remote-debugging-port={port}", "--user-data-dir={folder}", "--no-first-run", "--mute-audio", "--use-angle={variable("CHROME_ANGLE") ?? String(if os() == "macos" { "metal" } else { "default" })}", "--enable-unsafe-swiftshader", "about:blank"]
         let child = try Command.new(chrome()).args(options).stdin(Stdio.Null).stdout(Stdio.Null).stderr(Stdio.Null).own_group().ends_with_this().spawn()
         for _ in 0..300 {
             unsafe { thread.sleep(100000000) }
@@ -61,7 +66,7 @@ impl Browser {
         for part in ["Page", "Runtime", "Log"] { _ = try tab.call("{part}.enable", "\{\}") }
         // The map rests while its window isn't in front, and only one of them can be.
         _ = try tab.call("Emulation.setFocusEmulationEnabled", "\{\"enabled\":true\}")
-        _ = try tab.call("Emulation.setDeviceMetricsOverride", "\{\"width\":900,\"height\":600,\"deviceScaleFactor\":1,\"mobile\":false\}")
+        _ = try tab.call("Emulation.setDeviceMetricsOverride", "\{{variable("PAGE_SIZE") ?? String("\"width\":900,\"height\":600")},\"deviceScaleFactor\":1,\"mobile\":false\}")
         _ = try tab.call("Page.navigate", "\{\"url\":{Json.Str(address.copy())}\}")
         return tab
     }
@@ -122,7 +127,7 @@ impl Tab {
         let begun = unsafe { Instant.now() }
         loop {
             if self.run(script) == "true" { return true }
-            if unsafe { Instant.now() }.nanos_since(begun) / 1000000 > ms { return false }
+            if unsafe { Instant.now() }.nanos_since(begun) / 1000000 > ms * patience() { return false }
             unsafe { thread.sleep(150000000) }
         }
     }

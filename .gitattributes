@@ -1,0 +1,2 @@
+# The same bytes on every system. Git for Windows would turn line ends round otherwise.
+* text=auto eol=lf

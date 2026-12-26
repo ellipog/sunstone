@@ -1,0 +1,105 @@
+# Builds the plugin and runs the unit tests on Linux and Windows. None of it needs a file of Mojang's.
+name: Linux and Windows
+
+on:
+  push:
+    branches: [linux-windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CXX: clang++
+  CALX_RELEASE: v0.1.0-nightly.202612221955
+  # Calcite with web pages for plugins, which no release has yet.
+  CALCITE: 6749b9296d8f34399d83291f2fd5d5637dbf548e
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: ${{ matrix.group.name }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        group:
+          - { name: server, files: tests/server.calx }
+          - { name: link, files: tests/link.calx tests/journal.calx }
+          - { name: net, files: tests/net.calx tests/mojang.calx, release: --release }
+          - { name: preview, files: tests/preview.calx, release: --release }
+          - { name: history, files: tests/history/had.calx tests/history/held.calx tests/history/ledger.calx tests/history/line.calx tests/history/past.calx tests/history/prints.calx tests/history/record.calx tests/history/told.calx }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ellipog/calcite
+          ref: ${{ env.CALCITE }}
+          path: calcite
+          sparse-checkout: |
+            .github/actions
+            plugins/sdk
+      - uses: ./calcite/.github/actions/setup-calx
+        with:
+          release: ${{ env.CALX_RELEASE }}
+          toolchain: "true"
+          calcite_dir: calcite
+      - name: Test
+        env:
+          CALX_LTO: "0"
+          FILES: ${{ matrix.group.files }}
+          RELEASE: ${{ matrix.group.release }}
+        run: |
+          set -u
+          bad=""
+          for f in $FILES; do
+            echo "== $f"
+            calx test "$f" $RELEASE || bad="$bad $f"
+          done
+          if [ -n "$bad" ]; then echo "::error::Failed:$bad"; exit 1; fi
+
+  plugin:
+    name: plugin and page (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ellipog/calcite
+          ref: ${{ env.CALCITE }}
+          path: calcite
+          sparse-checkout: |
+            .github/actions
+            plugins/sdk
+      - uses: ./calcite/.github/actions/setup-calx
+        with:
+          release: ${{ env.CALX_RELEASE }}
+          toolchain: "true"
+          calcite_dir: calcite
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - name: Test the page
+        working-directory: web
+        run: bun install --frozen-lockfile && bun run check && bun test
+      - name: Build the plugin
+        run: calx run --release tools/pack.calx -- calcite/plugins/sdk out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunstone-${{ runner.os }}
+          path: out/sunstone.calcite
+          retention-days: 7
