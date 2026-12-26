@@ -1314,7 +1314,7 @@ fn map(a: List<String>) ! Error {
 
 fn restarts(a: List<String>) ! Error {
     var c = Check { good: 0, bad: 0 }
-    var g = try Game.start(a)
+    let g = try Game.start(a)
     c.is("the map comes up", g.up())
     try g.bot("join Ann")
     c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
@@ -1380,7 +1380,7 @@ fn restarts(a: List<String>) ! Error {
     c.is("and may see as much", may_see(g, cookie))
 
     // A hot restart, with Ann on.
-    c.is("the game restarts", try restart(mut g, a, ["Ann"]))
+    c.is("the game restarts", try restart(g, ["Ann"]))
     wait(1000)
     c.is("the map is there after it", g.up(15000))
     c.is("with the same server as before", g.run_json().0 == third, "{g.run_json().0} and {third}")
@@ -1400,26 +1400,29 @@ fn restarts(a: List<String>) ! Error {
 }
 
 // Restarts the game with `names` on, and says whether it came back. Calcite hands everything to a new process while the players
-// stay. It can't do that on Windows, where it sends them away and stops, and an owner's own script starts it again.
-fn restart(g: mut Game, a: List<String>, names: List<str>) -> bool ! Error {
+// stay. It can't do that on Windows, where it sends them away and stops, and the process it was started as starts it again.
+fn restart(g: Game, names: List<str>) -> bool ! Error {
     let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
     try g.console("restart")
-    if os() != "windows" { return g.until("run.log", "Done (", 60000, starts) }
-    return try start_again(mut g, a, names, starts)
+    if not g.until("run.log", "Done (", 60000, starts) { return false }
+    return os() != "windows" or (try join_again(g, names))
 }
 
-// Starts the game once more, as an owner's script does when it has ended.
-fn start_again(g: mut Game, a: List<String>, names: List<str>, starts: usize) -> bool ! Error {
-    _ = g.server.wait()
-    wait(500)
-    g.server = try Game.run(a, g.folder)
-    if not g.until("run.log", "Done (", 60000, starts) { return false }
+fn join_again(g: Game, names: List<str>) -> bool ! Error {
     for name in names {
         let ins = log_of(path.join(g.folder, "bots.log")).split("{name} is in").len()
         try g.bot("join {name}")
         if not g.until("bots.log", "{name} is in", 20000, ins) { return false }
     }
     return true
+}
+
+// Starts the game once more, as an owner's script does when it has ended.
+fn start_again(g: mut Game, a: List<String>, starts: usize) -> bool ! Error {
+    _ = g.server.wait()
+    wait(500)
+    g.server = try Game.run(a, g.folder)
+    return g.until("run.log", "Done (", 60000, starts)
 }
 
 // Puts a file in the place of a program that may be running: it's moved out of the way, as it can't be written over.
@@ -1431,14 +1434,14 @@ fn put(from: String, to: String) ! Error {
 // Kills the game itself, and says whether it came back. A supervisor of Calcite's starts it again, but for Windows.
 fn crash(g: mut Game, a: List<String>) -> bool ! Error {
     let starts = log_of(path.join(g.folder, "run.log")).split("Done (").len()
-    if os() == "windows" {
-        g.server.kill()
-        return try start_again(mut g, a, [], starts)
-    }
-    let o = try Command.new("pgrep").args(["-P", "{g.server.id()}"]).output()
+    let o = if os() == "windows" {
+        try Command.new("powershell").args(["-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"ParentProcessId={g.server.id()} and Name='calcite.exe'\").ProcessId"]).output()
+    } else { try Command.new("pgrep").args(["-P", "{g.server.id()}"]).output() }
     let printed = String.from_utf8(o.stdout.copy()) ?? String()
     let id = u32.parse(printed.trim().split("\n")[0].trim()) else fail "the supervisor has no game: {printed}"
     try attach(id)!.kill()
+    // What the supervisor on Windows starts again is a restart, and never a crash.
+    if os() == "windows" { return try start_again(mut g, a, starts) }
     return g.until("run.log", "Done (", 60000, starts)
 }
 
@@ -1655,7 +1658,7 @@ fn says(g: Game) -> String {
 // What `hello` says of the game: when it loaded the world, which stays the same as long as it's the same run of it.
 fn hello(a: List<String>) ! Error {
     var c = Check { good: 0, bad: 0 }
-    var g = try Game.start(a)
+    let g = try Game.start(a)
     c.is("the map comes up", g.up())
     try record(g, a)
     let first = said(g)
@@ -1668,7 +1671,7 @@ fn hello(a: List<String>) ! Error {
     let before = hellos(g)
     try g.bot("join Ann")
     c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
-    c.is("the game restarts", try restart(mut g, a, ["Ann"]))
+    c.is("the game restarts", try restart(g, ["Ann"]))
     c.is("and says hello", waits_for(|| hellos(g) > before, 15000))
     let last = said(g)
     c.is("with another time and another process", last.0 > first.0 and last.1 != first.1, "{first.0} and {last.0}, {first.1} and {last.1}")
@@ -2522,7 +2525,7 @@ fn secret_runs(a: List<String>) ! Error {
                 c.is("it's loaded again", g.until("run.log", "eloaded", 10000))
             },
             "the game restarts hot" => {
-                c.is("the game goes on in another process", try restart(mut g, a, ["Eve", "Ann"]))
+                c.is("the game goes on in another process", try restart(g, ["Eve", "Ann"]))
                 if os() == "windows" { try g.console("vanish Eve") }
             },
             "the map starts for a new setting" => {
@@ -2680,7 +2683,7 @@ const MAY: str = "fetch('/signin', \{ cache: 'no-store' \}).then(r => r.status =
 // Two people with the page open in browsers of their own: Ann, who's an operator and signs in with `/map`, and a visitor.
 fn pages(a: List<String>) ! Error {
     var c = Check { good: 0, bad: 0 }
-    var g = try Game.start(a)
+    let g = try Game.start(a)
     c.is("the map comes up", g.up())
     try g.bot("join Ann")
     c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
@@ -2724,7 +2727,7 @@ fn pages(a: List<String>) ! Error {
     c.is("Ann followed her all the while", staff.run("({FOLLOWS}) === 'Eve'") == "true")
 
     // A hot restart, with both pages open.
-    c.is("the game restarts", try restart(mut g, a, ["Ann", "Eve"]))
+    c.is("the game restarts", try restart(g, ["Ann", "Eve"]))
     c.is("both pages are told of the players again", visitor.until("{LISTED}.includes('Eve') && {LISTED}.includes('Ann')", 30000) and staff.until("{LISTED}.includes('Eve') && {LISTED}.includes('Ann')", 30000))
     // Long enough for a permission that's looked at too early to do harm.
     wait(14000)
@@ -2945,7 +2948,7 @@ fn under(a: List<String>) ! Error {
         }
         if k > 0 and not is_at_once { wait(1000) }
         if kind == 0 { try g.console("plugin reload sunstone") } else if kind == 1 {
-            c.is("the server is there again once it's {how}", (try restart(mut g, a, ["Ann", "Bea"])) and g.up(60000))
+            c.is("the server is there again once it's {how}", (try restart(g, ["Ann", "Bea"])) and g.up(60000))
             if os() == "windows" { try stand(g, x, top, z) }
         } else {
             if kind == 2 { try g.console("stop") } else {
@@ -3002,7 +3005,7 @@ fn stand(g: Game, x: i32, top: i32, z: i32) ! Error {
 // taken away, and a red one beside it that comes. No land has such colours.
 fn history(a: List<String>) ! Error {
     var c = Check { good: 0, bad: 0 }
-    var g = try Game.start(a)
+    let g = try Game.start(a)
     c.is("the map comes up", g.up())
     try g.bot("join Ann")
     c.is("Ann joins", g.until("bots.log", "Ann is in", 10000))
@@ -3098,7 +3101,7 @@ fn history(a: List<String>) ! Error {
         for k in 0..80 {
             try g.console("setblock {x} {y + 3} {z + k % 3} minecraft:{if k % 2 == 0 { "blue_concrete" } else { "air" }}")
             try g.console("setblock {x + k % 8} {y + 5 + k / 8} {z} minecraft:{if what == "restart" { "stone" } else { "dirt" }}")
-            if k == 40 { if what == "restart" and os() == "windows" { _ = try restart(mut g, a, ["Ann"]) } else { try g.console(what) } }
+            if k == 40 { if what == "restart" and os() == "windows" { _ = try restart(g, ["Ann"]) } else { try g.console(what) } }
             wait(40)
         }
         c.is("{what}: it's done", g.until("run.log", done, 60000, times))
@@ -3206,7 +3209,7 @@ fn roofs(a: List<String>) ! Error {
                 c.is("Ann is back, where she was", g.until("bots.log", "Ann is in", 20000, ins))
             },
             "there through a hot restart" => {
-                c.is("the game goes on in another process", try restart(mut g, a, ["Ann"]))
+                c.is("the game goes on in another process", try restart(g, ["Ann"]))
                 try g.console("save-off")
             },
             _ => {

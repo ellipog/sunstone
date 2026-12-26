@@ -49,7 +49,7 @@ grant = ["action_audit"]
 
 **Going back in time:** the plugin writes down every block that changes, from the first time it runs, in `plugins/sunstone/history`. That's as private as the world itself. Some 50 KB a day is usual with ten players on, and `history = false` turns it off. Visitors can't see any of it yet. Looking back still gives too much away: where a hidden way in is if a lantern, a chest or a sign hangs on it, where people dig a lot, and to about 64 blocks where others are looking. `show-history = true` turns it on all the same, for trying it out where nobody has anything to hide. What's been written down by then is there from the start.
 
-**On Windows** Calcite can't restart without sending the players away, and it doesn't start by itself again after a restart or a crash. So the map is gone too until your own script has started the server again. On Linux and macOS it stays up through both.
+**On Windows** Calcite can't restart without sending the players away, so the map is away too for the seconds that takes. After a crash Calcite doesn't start by itself again there, and the map is back once you or your own script have started the server. On Linux and macOS Calcite starts again after both, and players and the map stay through a restart.
 
 **To build `sunstone.calcite`** you need Calx, Bun and a checkout of Calcite. It's for the kind of machine it's built on:
 
