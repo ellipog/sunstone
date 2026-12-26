@@ -57,7 +57,7 @@ grant = ["action_audit"]
 calx run --release tools/pack.calx -- ../calcite/plugins/sdk
 ```
 
-One file for Linux, Windows and macOS is made of a build from each by `tools/join.calx`, as `.github/workflows/plugin.yml` does.
+**One file for Linux, Windows and macOS** is built on GitHub with each change to `main`, by `.github/workflows/plugin.yml`: it builds on each system, joins the builds with `tools/join.calx` and has Calcite pack them, as the plugin store asks for. It's the artifact `sunstone` of the run. A tag such as `v0.1.0` puts it on a draft release too.
 
 ## On a world folder
 

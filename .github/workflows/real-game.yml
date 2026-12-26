@@ -4,7 +4,8 @@ name: Real game
 
 on:
   push:
-    branches: [linux-windows, next]
+    branches: [next]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:

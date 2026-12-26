@@ -3,7 +3,8 @@ name: Linux and Windows
 
 on:
   push:
-    branches: [linux-windows, next]
+    branches: [main, next]
+  pull_request:
   workflow_dispatch:
 
 permissions:

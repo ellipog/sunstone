@@ -1,12 +1,18 @@
-# Builds the plugin for every system Calcite runs on and joins the builds into one `sunstone.calcite`, which is what goes to
-# owners and to the plugin store. It publishes nothing: the file is an artifact of the run.
+# Builds the plugin for every system Calcite runs on, joins the builds into one and has Calcite pack that, as the plugin store
+# only takes what Calcite packed. The file is an artifact of each run, `sunstone`. For a tag such as v0.1.0 it's put on that
+# tag's release too, which is a draft until somebody publishes it.
 name: Plugin for all systems
 
 on:
   push:
     tags: ["v*"]
-    branches: [linux-windows, next]
+    branches: [main, next]
+  pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: plugin-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -164,7 +170,6 @@ jobs:
           ref: ${{ env.CALCITE }}
           path: calcite
           persist-credentials: false
-          sparse-checkout: .github/actions
       - uses: ./calcite/.github/actions/setup-calx
         with:
           release: v${{ env.CALX }}
@@ -176,14 +181,72 @@ jobs:
           merge-multiple: true
       - name: Join
         run: calx run --release tools/join.calx -- joined linux-x64.calcite linux-arm64.calcite windows-x64.calcite windows-arm64.calcite macos-arm64.calcite
+      - name: Keep Calcite's program between runs
+        id: kept
+        uses: actions/cache/restore@v4
+        with:
+          path: kept
+          key: packer-${{ runner.os }}-${{ env.CALCITE }}-${{ env.CALX }}
+      - name: Build Calcite, which packs it
+        if: steps.kept.outputs.cache-hit != 'true'
+        env:
+          CXX: clang++
+          CALX_LTO: "0"
+        run: |
+          set -euo pipefail
+          mkdir -p kept
+          cd calcite
+          calx build --release src/calcite.calx -o ../kept/calcite
+      - uses: actions/cache/save@v4
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: kept
+          key: ${{ steps.kept.outputs.cache-primary-key }}
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mv joined/package sunstone
+          kept/calcite --pack-plugin sunstone
+          sha256sum sunstone.calcite
       - uses: actions/upload-artifact@v4
         with:
           name: sunstone
-          path: joined/sunstone.calcite
-          retention-days: 14
-      # Laid out in folders, for `calcite --pack-plugin`. The store takes only what that packed.
-      - uses: actions/upload-artifact@v4
+          path: sunstone.calcite
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: put it on the release
+    if: github.ref_type == 'tag'
+    needs: join
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: package
-          path: joined/package
-          retention-days: 14
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunstone
+      - name: Hold the tag against the plugin's version
+        run: |
+          set -euo pipefail
+          grep -qxF "version = \"${TAG#v}\"" plugin/plugin.toml || { echo "::error::plugin/plugin.toml has another version than $TAG"; exit 1; }
+      # A file that's on a release already is the one that was tried, so it stays.
+      - name: Attach
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "Sunstone ${TAG#v}" --generate-notes sunstone.calcite
+          elif gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qxF sunstone.calcite; then
+            echo "$TAG has a sunstone.calcite already"
+          else
+            gh release upload "$TAG" sunstone.calcite
+          fi
