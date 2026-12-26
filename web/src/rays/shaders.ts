@@ -611,6 +611,12 @@ void main() {
       vec3 seen = mirrored(p + n * 0.03, r);
       c = does == ${METAL} ? c * 0.45 + seen * min(much, vec3(1.0)) * 0.62 : mix(c, seen, min(much, vec3(0.9)));
     }
+    // The mist past the end of the land is lit as if it all lay flat, or its foot would be a wall in shade.
+    float edge = explored(p);
+    if (edge < 2.6) {
+      vec3 flat_ = isBare(p) ? skyLight(vec3(0.0, 1.0, 0.0)) * 0.9 + sunLight() * max(uSun.y, 0.0) * under : vec3((uHasSun > 0.5 ? mix(1.62, 1.1, uNight) : 1.0) * mix(1.0, under, 0.6));
+      c = mix(color * flat_, c, clearOf(p, edge));
+    }
     if (uHasSun > 0.5) c = mix(c, undone(horizon(look)) * vec3(0.58, 0.76, 1.0), (1.0 - exp(-max(off - max(uLens.x * 1.2, 60.0), 0.0) / 2600.0)) * 0.85);
   }
   if (uHasSun > 0.5) {

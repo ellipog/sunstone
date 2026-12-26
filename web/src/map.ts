@@ -1773,9 +1773,10 @@ export class SunMap {
       const { node: n } = d;
       if (!n.held!.curtains) continue;
       if (!d.whole) {
-        d.edges = 31;
+        d.edges = 63;
         continue;
       }
+      d.edges = 32;
       const [x0, z0] = [n.x * n.cell, n.z * n.cell];
       for (let i = 0; i < n.cell; i++) {
         if (this.bestAt(x0 + i, z0 - 1) !== n.level) d.edges |= 1;
@@ -2096,11 +2097,17 @@ export class SunMap {
 
   // Makes a tile's curtains: under the top of each block along its borders whose side is covered, and
   // along those of the squares of 64 blocks in it, which finer tiles may take the place of one by one.
+  // The last are along chunks in it that nobody has been to yet, and are always drawn.
   private hang(n: Node, held: Held) {
     const t = n.tile!;
     const deep = n.level ? n.cell * 3 : 4;
-    const sides: number[][] = [[], [], [], [], []];
+    const sides: number[][] = [[], [], [], [], [], []];
     const wide = TILE / n.cell;
+    // Which chunks have anything in them.
+    const chunk = 16 / n.cell;
+    const across = TILE / chunk;
+    const there = new Uint8Array(across * across);
+    for (const spot of t.spots) there[Math.floor((spot >> 6) / chunk) * across + Math.floor((spot & (TILE - 1)) / chunk)] = 1;
     const { flags } = this.blocks!;
     const last = TILE - 1;
     for (let y = 0; y < t.high; y++) {
@@ -2109,8 +2116,13 @@ export class SunMap {
         const x = spot & last;
         const z = spot >> 6;
         const ends = [z % wide === 0, z % wide === wide - 1, x % wide === 0, x % wide === wide - 1];
-        if (!(ends[0] || ends[1] || ends[2] || ends[3])) continue;
         const outer = [z === 0, z === last, x === 0, x === last];
+        const at = Math.floor(z / chunk) * across + Math.floor(x / chunk);
+        const rim = [
+          !outer[0] && z % chunk === 0 && !there[at - across], !outer[1] && z % chunk === chunk - 1 && !there[at + across],
+          !outer[2] && x % chunk === 0 && !there[at - 1], !outer[3] && x % chunk === chunk - 1 && !there[at + 1],
+        ];
+        if (!ends.some(Boolean) && !rim.some(Boolean)) continue;
         const mask = t.masks[b];
         const kind = flags[t.palette[t.kinds[b]]];
         const water = kind & FLUID && !(kind & SOLID);
@@ -2119,21 +2131,21 @@ export class SunMap {
           // Water lies level across the border, so this only closes the pinpricks along it.
         }
         for (let s = 0; s < 4; s++) {
-          if (!ends[s] || (!water && mask & (4 << s))) continue;
+          if (!(ends[s] || rim[s]) || (!water && mask & (4 << s))) continue;
           // Its corners along the side, from the left as seen from outside, then up.
           const [ax, az, bx, bz] = s === 0 ? [x + 1, z, x, z] : s === 1 ? [x, z + 1, x + 1, z + 1] : s === 2 ? [x, z, x, z + 1] : [x + 1, z + 1, x + 1, z];
           const [top, down, d] = water ? [y, 2, s + 18] : [y + 1, outer[s] ? deep : Math.min(deep, 12), s + 2];
-          sides[outer[s] ? s : 4].push(ax, top, az, down, d, bx, top, bz, down, d, bx, top, bz, 0, d, ax, top, az, 0, d);
+          sides[outer[s] ? s : rim[s] ? 5 : 4].push(ax, top, az, down, d, bx, top, bz, down, d, bx, top, bz, 0, d, ax, top, az, 0, d);
         }
       }
     }
     const from = [0];
     for (const s of sides) from.push(from[from.length - 1] + s.length / 20);
-    if (!from[5]) return;
+    if (!from[6]) return;
     const { gl } = this;
     const data = Int16Array.from(sides.flat());
     const c = { array: gl.createVertexArray()!, corners: gl.createBuffer()!, from };
-    this.index(from[5]);
+    this.index(from[6]);
     gl.bindVertexArray(c.array);
     gl.bindBuffer(gl.ARRAY_BUFFER, c.corners);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
@@ -2188,7 +2200,7 @@ export class SunMap {
       gl.uniform1f(p.at.uCell, n.cell);
       this.tellShare(p, n, whole);
       gl.uniform1f(p.at.uNearEdge, this.mistOver(n) ? 1 : 0);
-      for (let s = 0; s < 5; s++) {
+      for (let s = 0; s < 6; s++) {
         const count = c.from[s + 1] - c.from[s];
         if (edges & (1 << s) && count) gl.drawElements(gl.TRIANGLES, count * 6, gl.UNSIGNED_INT, c.from[s] * 24);
       }

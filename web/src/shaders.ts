@@ -150,13 +150,15 @@ vec3 mist(vec3 at) {
   vec3 pale = mix(uHorizon, vec3(dot(uHorizon, vec3(0.34))) * 1.12, 0.1 + 0.35 * uHasSun);
   return pale * (0.84 + 0.2 * high - side) + uSunColor * 0.05;
 }
+// How much of what's at a place shows through the mist, for what explored() gives there.
+float clearOf(vec3 at, float edge) {
+  vec2 w = at.xz + uPlace.xy;
+  float n = texture(uNoise, w / 71.0).b * 0.6 + texture(uNoise, w / 19.0).b * 0.4;
+  return smoothstep(0.8, 1.75, edge - n * 0.75);
+}
 // The mist and the haze over a lit colour. edge is what explored() gives there.
 vec3 finish(vec3 color, vec3 at, float edge) {
-  if (edge < 2.6) {
-    vec2 w = at.xz + uPlace.xy;
-    float n = texture(uNoise, w / 71.0).b * 0.6 + texture(uNoise, w / 19.0).b * 0.4;
-    color = mix(mist(at), color, smoothstep(0.8, 1.75, edge - n * 0.75));
-  }
+  if (edge < 2.6) color = mix(mist(at), color, clearOf(at, edge));
   if (isBare(at)) return color;
   float far = length(at.xz - uFog.zw);
   if (isCut()) {
@@ -350,6 +352,7 @@ const UNTOLD = "vec3(0.028, 0.03, 0.036)";
 /**
  * The curtains along a tile's borders. A tile leaves out the sides its own level has covered, so
  * where the next tile is at another level, a little lower or higher, these stand behind the gap.
+ * Where nobody has been past the border, nothing else is there, so they go all the way down into the mist.
  */
 export const CURTAIN_VERTEX = `${HEAD}
 layout(location = 0) in vec4 aAt;    // in cells, and how far down from its top, in blocks
@@ -369,6 +372,14 @@ void main() {
   bool water = side >= 16;
   vAt = place((aAt.xyz + (water ? vec3(0.0, 0.875, 0.0) : vec3(0.0))) * 64.0, side & 16);
   vAt.y -= aAt.w;
+  if (aAt.w > 0.0 && uNearEdge > 0.5 && !isVoid() && !isCut()) {
+    // The chunk beyond, by a place past the middle of this side: a corner may be another chunk's too.
+    vec2 past = vFace < 4 ? vec2(0.0, vFace == 2 ? -1.0 : 1.0) : vec2(vFace == 4 ? -1.0 : 1.0, 0.0);
+    int corner = gl_VertexID & 3;
+    vec2 along = vec2(-past.y, past.x) * (corner == 0 || corner == 3 ? -0.5 : 0.5) * uCell;
+    vec2 beyond = vAt.xz + uPlace.xy + past + along;
+    if (texelFetch(uMist, ivec2(floor(beyond / 16.0)) & 1023, 0).r == 0.0) vAt.y = min(vAt.y, uMistLevel - uEyeHeight - 2.0);
+  }
 
   vEdge = uNearEdge > 0.5 ? explored(vAt) : 4.0;
   gl_Position = uToScreen * vec4(vAt, 1.0);
@@ -895,7 +906,7 @@ void main() {
     vec3 at = look * (uMistLevel - uEyeHeight) / look.y;
     vec2 off = abs(at.xz - uFog.zw);
     if (max(off.x, off.y) < 7600.0 && explored(at) > 0.8) {
-      oColor = vec4(finish(isCut() ? ROCK * 0.6 : ${UNTOLD}, at, 4.0), 1.0);
+      oColor = vec4(finish(isCut() ? ROCK * 0.6 : ${UNTOLD}, at, uDark > 0.5 || isCut() ? 4.0 : explored(at)), 1.0);
       return;
     }
   }
