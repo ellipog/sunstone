@@ -64,6 +64,7 @@
 //               folder with settings and an accepted EULA here, and no world
 //     seam      whether answers of the past take as long and are the same while somebody watches animals that move. It wants a
 //               machine that isn't busy
+//     settings-slip  the owner has nobody shown, and then makes a slip in another line of the same file
 //     show      starts everything with one bot who walks about, and stays up until NEW_FOLDER/stop is there
 //
 // CALCITE is the server's program. BOTS is tests/calcite/bots.calx, built in a Calcite checkout: copy it to
@@ -330,6 +331,7 @@ fn main() ! Error {
         "secret-without" => try secret_without(a),
         "secret-backup" => try secret_backup(a),
         "empty" => try empty(a),
+        "settings-slip" => try settings_slip(a),
         other => fail "there's no part called {other}",
     }
 }
@@ -3613,5 +3615,30 @@ fn seam(a: List<String>) ! Error {
     }
     c.is("the past is the same all along", all.len() == 1, all.join(" "))
     c.is("and takes as long", medians.max()! - medians.min()! <= 5, "{medians.map(|m| "{m}").join(" ")} ms")
+    g.end(c)
+}
+
+// An owner has nobody shown, and then makes a slip somewhere else in the same file.
+fn settings_slip(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let (g, _, _) = try with_ann(a, mut c)
+    let file = path.join(g.folder, "plugins/sunstone/sunstone.toml")
+    let usual = log_of(file)
+    let nobody = usual.replace("show-players = true", "show-players = false")
+    c.is("the file says whether players are shown", nobody != usual)
+    var visitor = Watch.on(try g.listen())
+    c.is("Ann is shown", visitor.until("Ann", true, 10000) != none)
+    try write_text(file, nobody)
+    c.is("she isn't any more once the owner has nobody shown", visitor.until("Ann", false, 40000) != none)
+    wait(3000)
+    for (what, text_of) in [("a slip in another line", nobody.replace("live-mobs = true", "live-mobs = = true")), ("a quote that's missing", nobody.replace("jar = \"\"", "jar = \"")), ("half of the file, as when it's just being saved", nobody[..nobody.len() / 4].copy()), ("an empty file, as when it's just being saved", String())] {
+        try write_text(file, text_of)
+        let after = visitor.until("Ann", true, 15000)
+        c.is("{what}: still nobody is shown", after == none, "Ann is on the map {after ?? 0} ms later: {visitor.now[..visitor.now.len().min(160)]}")
+        try write_text(file, nobody)
+        c.is("  and nobody is once it's mended", visitor.until("Ann", false, 40000) != none)
+        wait(3000)
+    }
+    println("        the console: {log_of(path.join(g.folder, "run.log")).lines().filter(|l| l.contains("[sunstone]")).join("\n                     ")}")
     g.end(c)
 }

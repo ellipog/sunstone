@@ -585,8 +585,15 @@ fn the_first_settings_are_the_usual_ones() {
 fn a_mistake_costs_one_setting() {
     let (s, wrong) = Settings.read("threads = 900\nmemory = 64\nhide-sneaking = \"no\"\nshow-players = \"of course not\"\ncolour = 1\npacks = [\"a.zip\", 5]")
     assert(s.threads == 2 and s.memory == 64 and s.hide_sneaking and not s.show_players and s.packs.is_empty() and wrong.len() == 5, "{wrong}")
-    let (usual, why) = Settings.read("threads = = 3")
-    assert(usual == Settings.new() and why.len() == 1)
+    // Of a file that can't be read at all nobody knows what was turned off in it.
+    for text in ["threads = = 3", "", " \n\n", "show-players = false\njar = \"\n", "threads = 2\nthreads = 3"] {
+        let (none_of_it, why) = Settings.read(String(text))
+        assert(not none_of_it.show_players and not none_of_it.live_mobs and not none_of_it.previews and not none_of_it.show_history and none_of_it.hide_secret_building and why.len() == 1, "{text}: {why}")
+    }
+    // A name that's misspelled may be the one that hides everybody.
+    let (slip, two) = Settings.read("show-player = false\n")
+    assert(not slip.show_players and two.len() == 2)
+    assert(Settings.read("colour = 1\nshow-players = true").0.show_players and Settings.read("# nothing\n").0.show_players)
 }
 
 // What's hidden of the past goes by two times. Whatever's in doubt, more is hidden and not less.

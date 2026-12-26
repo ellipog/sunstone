@@ -89,16 +89,20 @@ impl Settings {
 
     /// The settings in `text`, and what's wrong with them in words for the owner. What can't be read is as it
     /// would be without it, but a reason to hide someone counts as on if there's any doubt.
+    ///
+    /// Of a file that can't be read at all nobody knows what the owner had turned off, so then nobody is shown, nothing moves and
+    /// there are no pictures. While the map runs it goes on by what held before: see `trouble_in`.
     pub fn read(text: String) -> (Settings, List<String>) {
         var s = Settings.new()
         var wrong: List<String> = []
-        let doc = match parse(text) {
-            ok(d) => d,
-            err(e) => {
-                wrong.push("sunstone.toml can't be read, so the map goes by its usual settings: {e}.")
-                return (s, wrong)
-            },
+        if let why = trouble_in(text) {
+            s.show_players = false
+            s.live_mobs = false
+            s.previews = false
+            wrong.push("sunstone.toml {why}. Until that's mended the map shows no players.")
+            return (s, wrong)
         }
+        let doc = parse(text)!
         for key in doc.keys() {
             let v = doc.get(key) ?? Toml.Bool(false)
             match key {
@@ -134,7 +138,14 @@ impl Settings {
                     }
                     if fine { s.packs = all } else { wrong.push("packs in sunstone.toml must be a list of paths, as [\"packs/one.zip\"].") }
                 },
-                _ => wrong.push("sunstone.toml has {key}, which isn't a setting."),
+                _ => {
+                    wrong.push("sunstone.toml has {key}, which isn't a setting.")
+                    // It may be this one, misspelled.
+                    if doc.get("show-players") == none {
+                        s.show_players = false
+                        wrong.push("As there's no show-players in it, the map shows no players until one of the two is mended.")
+                    }
+                },
             }
         }
         return (s, wrong)
@@ -150,6 +161,20 @@ impl Settings {
         same.hide_invisible = self.hide_invisible
         same.hide_spectators = self.hide_spectators
         return same != self
+    }
+}
+
+/// Whether `text` says itself if players are shown. A file that's only half there may lack just that.
+pub fn names_players(text: String) -> bool {
+    return if let ok(d) = parse(text) { d.get("show-players") != none } else { false }
+}
+
+/// Why nothing in `text` can be gone by, if that's so. An editor may empty a file before it writes it.
+pub fn trouble_in(text: String) -> String? {
+    if text.trim().is_empty() { return some(String("is empty, or can't be opened")) }
+    return match parse(text) {
+        ok(_) => none,
+        err(e) => some("can't be read: {e}"),
     }
 }
 
@@ -182,8 +207,7 @@ pub fn settings_text(folder: String) -> String {
         if let err(_) = write_text(file, FIRST) {}
         return String(FIRST)
     }
-    return match read_text(file) {
-        ok(t) => t ?? String(),
-        err(_) => String(FIRST),
-    }
+    // One that's there and can't be opened may have anything in it, so that's no reason to go by the usual ones.
+    if let ok(some(t)) = read_text(file) { return t }
+    return String()
 }

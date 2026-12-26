@@ -34,7 +34,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         group:
           - { name: server, files: tests/server.calx }
-          - { name: link, files: tests/link.calx tests/journal.calx }
+          - { name: link, files: tests/link.calx tests/settings_slip.calx tests/journal.calx }
           - { name: waiting land, files: tests/warden.calx }
           - { name: live mobs, files: tests/alive.calx tests/alive_leaks.calx tests/shepherd.calx tests/shepherd_leaks.calx }
           - { name: the past, files: tests/history/ages.calx tests/history/beside.calx tests/history/sieves.calx tests/history/stacks.calx tests/history/stills.calx tests/history/turns.calx }

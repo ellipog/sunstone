@@ -1,0 +1,25 @@
+/// What a slip in `sunstone.toml` does to what the owner had chosen before. From the project's folder:
+///
+///     calx test tests/settings_slip.calx
+module tests.settings_slip
+
+import server.settings.{Settings}
+
+// All that an owner can choose to give away less than usual.
+const CAREFUL: str = "show-players = false\nlive-mobs = false\nhistory = false\npreviews = false\n"
+
+@test
+fn a_slip_in_one_line_shows_nobody_the_owner_had_hidden() {
+    assert(not Settings.read(String(CAREFUL)).0.show_players)
+    for slip in ["threads = = 3\n", "jar = \"\n", "packs = [\"a.zip\"\n", "threads = 2\nthreads = 3\n"] {
+        let (s, wrong) = Settings.read("{CAREFUL}{slip}")
+        assert(not wrong.is_empty(), "the owner isn't told of {slip}")
+        assert(not s.show_players, "with \"{slip.trim()}\" further down, everybody who's on is shown, though show-players is false")
+    }
+}
+
+@test
+fn a_file_that_is_just_being_saved_shows_nobody_the_owner_had_hidden() {
+    // An editor may empty the file before it writes it, and the plugin reads it once a second.
+    assert(not Settings.read(String()).0.show_players, "with an empty file everybody who's on is shown")
+}

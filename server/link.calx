@@ -21,7 +21,7 @@ import server.journal.{Begun, Journal, clear}
 import server.people.{People, Person, Rules, is_picture, read_people}
 import server.places.{Ask, Glimpse, Heard, Numbers, Places, Scout, Start, Word, read_body}
 import server.sessions.{May, Player, Session, Sessions, write_private}
-import server.settings.{Settings, settings_text}
+import server.settings.{Settings, names_players, settings_text, trouble_in}
 import server.skins.{Skins}
 import server.states.{States}
 import server.textures.{version_of}
@@ -92,6 +92,8 @@ pub struct Link {
     key: List<u8>
     pub settings: Settings
     text: String
+    // The last text that could be gone by.
+    good: String
     sessions: Sessions
     people: People
     places: Places?
@@ -231,7 +233,7 @@ impl Link {
         let sorted = Receiver<Around>()
         _ = unsafe { Thread.spawn(Sorter { asked: bodies, out: sorted.sender(), waker: waker }) }
         var link = Link {
-            folder: folder.copy(), key: sha256(key.to_bytes()), settings: settings, text: text, sessions: Sessions.open(path.join(folder, "sessions.json"), now_ms()),
+            folder: folder.copy(), key: sha256(key.to_bytes()), settings: settings, good: text.copy(), text: text, sessions: Sessions.open(path.join(folder, "sessions.json"), now_ms()),
             people: People.new(), places: none, herds: Herds.new(), shown: [], gear: Map(), to_sorter: to_sorter, sorted: sorted, stock: [], turns: 0, were: Map(), last: Map(), firm: Map(), crowd: none, hands: [], shows: [], arrivals: [], run: none, whole: none, gaps: [], hides: none, early: none, views: [], words: Receiver(), numbers: Map(), grounds: Map(), grounds_of: [], skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
             heard_at: unsafe { Instant.now() }, game: none, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), world: String(), lines: [], said: Set(), closing: [], heard: Heard.new(), laid: Heard.new(), sent: Map(), is_greeted: false, follows: none, begins: 0, journal: none, changes: [], has_news: false, has_moved: false, has_here: false, is_over: false,
         }
@@ -519,8 +521,21 @@ impl Link {
         }
         let text = (root.get("settings") ?? Json.Null).as_str() else return
         if text == self.text { return }
-        let (settings, wrong) = Settings.read(text)
-        self.text = text
+        if let why = trouble_in(text) {
+            // What the owner had chosen still holds, or a slip further down would show everybody they had turned off.
+            if trouble_in(self.good) == none {
+                self.tell("sunstone.toml {why}. The map goes on by what was in it before, until that's mended.")
+                self.text = text
+                return
+            }
+        }
+        var (settings, wrong) = Settings.read(text)
+        if settings.show_players and not self.settings.show_players and not names_players(text) {
+            settings.show_players = false
+            wrong.push("sunstone.toml has no show-players any more, so the map goes on showing no players. Write show-players = true to have them shown.")
+        }
+        self.text = text.copy()
+        self.good = text
         for w in wrong { self.tell(w) }
         if self.settings.needs_start(settings) {
             self.tell("The settings have changed, so the map starts again.")
