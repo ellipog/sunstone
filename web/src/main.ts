@@ -1,6 +1,6 @@
 // The page around the map. Each part is in ui/, and this puts them together: load, arrive, and then
 // keep every part up to date with the map.
-import { waitFor } from "./again";
+import { eachByItself, waitFor } from "./again";
 import { Keep } from "./keep";
 import { SunMap } from "./map";
 import { MobLayer } from "./mobs";
@@ -211,19 +211,7 @@ async function begin() {
   server = new Server(map, () => mobs.looking());
   // The server closes the stream when a session ends or changes, so each time it opens is a time to ask.
   // Neither waits for the other: it may take minutes until there's a past to ask for, and a session may end meanwhile.
-  const oneByOne = (ask: () => Promise<void>) => {
-    let asking = false;
-    return () => {
-      if (asking) return;
-      asking = true;
-      void Promise.allSettled([ask()]).then(() => (asking = false));
-    };
-  };
-  const [askAgain, learnAgain] = [oneByOne(() => askWho().then(signedIn)), oneByOne(() => past.back())];
-  server.onopen = () => {
-    askAgain();
-    learnAgain();
-  };
+  server.onopen = eachByItself(() => askWho().then(signedIn), () => past.back());
   if (then) await goBack(then);
 }
 

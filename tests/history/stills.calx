@@ -1,0 +1,411 @@
+/// For how long chunks stood still: what's written of it, through restarts and crashes. Whatever isn't known has to count as standing
+/// still, as the past may show less for that, but never more. From the project's folder:
+///
+///     calx test tests/history/stills.calx --release
+module tests.history.stills
+
+import std.bytes.{put_i32_le, put_i64_le, put_u32_le}
+import std.fs.{copy_dir_all, exists, list, make_dir_all, read, remove_dir_all, remove_file, temp_dir, write}
+import std.http.server.{Server}
+import std.random.{Random}
+import std.thread.{sleep}
+import std.time.{Instant, Timestamp}
+import server.ledger.{Change, FIRST_MARK, Pages, is_loss, mark_for, mark_in, place_in, still_in, still_marks, tidy, tile_key}
+import server.past.{LIMITS}
+import server.record.{Record, bind_one, record_in}
+import server.slider.{Slider}
+import server.states.{States, UNKNOWN, load_states}
+
+const OVER: str = "minecraft:overworld"
+const MINUTE: i64 = 60000
+const T: i64 = 1800000000000
+
+fn table() -> Shared<States> { return Shared(load_states("data/blocks.json")!) }
+
+fn head(kind: u8, time: i64, count: usize) -> List<u8> {
+    var b: List<u8> = [kind, u8.wrap(OVER.len())]
+    b.extend(OVER.to_bytes())
+    put_i64_le(mut b, time)
+    put_u32_le(mut b, u32.wrap(count))
+    return b
+}
+
+// Those that can be renewed, all of them.
+fn open_only(time: i64, chunks: List<(i32, i32)>) -> List<u8> {
+    var b = head(4, time, chunks.len())
+    for (x, z) in chunks {
+        put_i32_le(mut b, x)
+        put_i32_le(mut b, z)
+    }
+    return b
+}
+
+fn stand(time: i64, chunks: List<(i32, i32)>, still: bool) -> List<u8> {
+    var b = head(3, time, chunks.len())
+    for (x, z) in chunks {
+        put_i32_le(mut b, x)
+        put_i32_le(mut b, z)
+        b.push(if still { 1 } else { 0 })
+    }
+    return b
+}
+
+fn change(time: i64, x: i32, y: i32, z: i32, before: u32, after: u32) -> List<u8> {
+    var b = head(1, time, 1)
+    for n in [x, y, z] { put_i32_le(mut b, n) }
+    put_u32_le(mut b, before)
+    put_u32_le(mut b, after)
+    return b
+}
+
+fn open(folder: String, states: Shared<States>, now: i64) -> Record { return Record.open(folder, states, 3650, 2048, now)! }
+
+fn all_of(r: Record) -> List<Change> {
+    var out: List<Change> = []
+    for b in r.books {
+        var p = Pages.open(b.value)!
+        out.extend(p.changes(b.value, tile_key(0, 0, 0))!)
+        p.close()
+    }
+    out.extend(r.recent(tile_key(0, 0, 0)))
+    return out
+}
+
+// For how many minutes a chunk stood still, by the minute that's written at, from the first there is.
+fn stood(r: Record, cx: usize, cz: usize) -> List<(u32, u32)> {
+    var out: List<(u32, u32)> = []
+    var all = all_of(r)
+    all.sort_by_key(|c| c.minute)
+    for c in all {
+        let (x, z, n) = still_in(c.place) else continue
+        if (x, z) != (cx, cz) { continue }
+        if not out.is_empty() and out[out.len() - 1].0 == c.minute { out[out.len() - 1].1 += n } else { out.push((c.minute, n)) }
+    }
+    return out
+}
+
+fn minute(t: i64) -> u32 { return u32.wrap(t / MINUTE) }
+
+@test
+fn a_number_of_minutes_is_as_many_marks_as_it_has_digits() {
+    var r = Random.new(3)
+    var numbers: List<u32> = [1, 63, 64, 65, 4095, 4096, 10080, 262143, 262144, 16777215]
+    for _ in 0..2000 {
+        let bits = r.below(24)
+        numbers.push(1 + u32.wrap(r.below(1u64 << bits)))
+    }
+    for minutes in numbers {
+        for (x, z) in [(0, 0), (3, 1), (-1, -2), (17, 30)] {
+            var sum: u32 = 0
+            let marks = still_marks(x, z, minutes)
+            for m in marks {
+                let (cx, cz, n) = still_in(m)!
+                assert((cx, cz) == (usize.wrap(x & 3), usize.wrap(z & 3)) and m >= FIRST_MARK and not is_loss(m))
+                sum += n
+            }
+            assert(sum == minutes and marks.len() <= 4, "{minutes} is {sum}")
+        }
+    }
+    assert(still_marks(1, 1, 0).is_empty())
+    // Longer than there's room for is as long as there is.
+    assert(still_marks(0, 0, u32.MAX) == still_marks(0, 0, 16777215))
+    // Those that say that changes are missing are none of these.
+    let sections: List<i32?> = [none, some(-4), some(0), some(19)]
+    for s in sections {
+        for (x, z) in [(0, 0), (3, 1), (-1, -2)] {
+            let m = mark_for(x, z, s)
+            assert(is_loss(m) and still_in(m) == none and mark_in(m).2 == s)
+        }
+    }
+    assert(not is_loss(place_in(5, 2045, 5)) and still_in(place_in(5, 2045, 5)) == none)
+}
+
+@test
+fn a_day_never_sums_them_up() {
+    var all: List<Change> = []
+    for k in 0u32..40 { all.push(Change { place: still_marks(1, 2, 5)[0], minute: 14400 + k * 9, before: UNKNOWN, after: 0 }) }
+    let before = all.copy()
+    tidy(mut all)
+    assert(all == before)
+}
+
+@test
+fn only_the_time_it_could_not_be_renewed_counts() {
+    let dir = temp_dir()!
+    let states = table()
+    var r = open("{dir}/a", states, T)
+    _ = r.take(open_only(T, [(1, 1), (2, 1)]), 0)
+    _ = r.take(change(T, 20, 70, 20, 0, 1), 0)
+    // As long as somebody's there nothing's written, however long that is.
+    _ = r.take(change(T + 300 * MINUTE, 20, 70, 20, 1, 0), 0)
+    assert(stood(r, 1, 1).is_empty())
+    // For two minutes somebody's near, then nobody for ten days, and for three minutes somebody is again.
+    _ = r.take(stand(T + 302 * MINUTE, [(1, 1)], true), 0)
+    let back = T + 302 * MINUTE + 14400 * MINUTE
+    _ = r.take(stand(back, [(1, 1)], false), 0)
+    _ = r.take(change(back + 3 * MINUTE, 20, 70, 20, 0, 1), 0)
+    let at = minute(back + 3 * MINUTE)
+    assert(stood(r, 1, 1) == [(at, 14400u32)], "{stood(r, 1, 1)}")
+    // The one beside it could be renewed all the while.
+    _ = r.take(change(back + 4 * MINUTE, 40, 70, 20, 0, 1), 0)
+    _ = r.take(change(back + 9 * MINUTE, 40, 70, 20, 1, 0), 0)
+    assert(stood(r, 2, 1).filter(|s| s.0 > minute(back + 4 * MINUTE)).is_empty())
+    // The change that a visit brings comes right after the word that it can be renewed, or by its seconds even a little before.
+    _ = r.take(stand(back + 10 * MINUTE, [(1, 1)], true), 0)
+    let again = back + 500 * MINUTE
+    _ = r.take(stand(again + 700, [(1, 1)], false), 0)
+    _ = r.take(change(again, 20, 70, 20, 1, 0), 0)
+    let last = stood(r, 1, 1)
+    assert(last.len() == 2 and last[1].1 >= 490 and last[1].1 <= 491, "{last}")
+    r.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn without_a_word_every_minute_counts() {
+    let dir = temp_dir()!
+    var r = open("{dir}/a", table(), T)
+    for k in 0i64..5 { _ = r.take(change(T + k * 5000 * MINUTE, 20, 70, 20, u32.wrap(k % 2), u32.wrap(1 - k % 2)), 0) }
+    assert(all_of(r).len() == 5 and stood(r, 1, 1).is_empty())
+    r.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn what_is_not_known_counts_as_standing_still() {
+    let dir = temp_dir()!
+    let states = table()
+    var r = open("{dir}/a", states, T)
+    _ = r.take(open_only(T, [(1, 1)]), 0)
+    _ = r.take(change(T, 20, 70, 20, 0, 1), 0)
+    r.flush()
+    // Seen for an hour, which is written down after half of that, and then the program's killed.
+    r.keep(T + 30 * MINUTE)
+    r.flush()
+    copy_dir_all("{dir}/a", "{dir}/crash")!
+    r.keep(T + 60 * MINUTE)
+    r.close()
+    for (name, seen, is_lost) in [("a", 60i64, false), ("crash", 30, false), ("crash", 0, true)] {
+        let folder = "{dir}/{name}{is_lost}"
+        copy_dir_all("{dir}/{name}", folder)!
+        if is_lost { remove_file("{folder}/stills")! }
+        r = open(folder, states, T + 100 * MINUTE)
+        // After a start all of them stand still until there's word. Without the file nobody even knows that there ever was any.
+        _ = r.take(open_only(T + 200 * MINUTE, [(1, 1)]), 0)
+        _ = r.take(change(T + 210 * MINUTE, 20, 70, 20, 1, 0), 0)
+        let got = stood(r, 1, 1)
+        let least = u32.wrap(200 - seen)
+        assert(got.len() == 1 and got[0].1 >= least and got[0].1 <= 210, "{name}, {is_lost}: {got}, and it's {least} at the least")
+        r.close()
+    }
+    // A file that's broken is as good as none.
+    write("{dir}/a/stills", [1u8, 2, 3])!
+    r = open("{dir}/a", states, T + 100 * MINUTE)
+    r.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn it_is_kept_through_books_and_new_starts() {
+    let dir = temp_dir()!
+    let states = table()
+    var r = open("{dir}/a", states, T)
+    var want: List<(u32, u32)> = []
+    var now = T
+    _ = r.take(open_only(now, [(1, 1)]), 0)
+    _ = r.take(change(now, 20, 70, 20, 0, 1), 0)
+    var random = Random.new(11)
+    for k in 0..40 {
+        let (seen, still) = (i64.wrap(1 + random.below(50)), i64.wrap(1 + random.below(20000)))
+        now += seen * MINUTE
+        _ = r.take(stand(now, [(1, 1)], true), 0)
+        now += still * MINUTE
+        _ = r.take(stand(now, [(1, 1)], false), 0)
+        _ = r.take(change(now, 20, 70, 20, u32.wrap(1 - k % 2), u32.wrap(k % 2)), 0)
+        want.push((minute(now), u32.wrap(still)))
+        if k % 7 == 3 { if let b = r.bind_now() { _ = r.bound(bind_one(b, states.value)) } }
+        if k % 5 == 2 {
+            r.keep(now)
+            r.close()
+            r = open("{dir}/a", states, now)
+            _ = r.take(open_only(now, [(1, 1)]), 0)
+        }
+    }
+    assert(stood(r, 1, 1) == want, "{stood(r, 1, 1)}, and not {want}")
+    r.close()
+    remove_dir_all(dir)!
+}
+
+// What's written down from before only what's public was shown says what hidden players built, to the minute.
+@test
+fn a_record_from_before_the_land_is_never_opened() {
+    let dir = temp_dir()!
+    let states = table()
+    // There's none yet, or one with nothing in it.
+    assert(record_in("{dir}/none", true) == "{dir}/none")
+    make_dir_all("{dir}/b")!
+    assert(record_in("{dir}/b", true) == "{dir}/b")
+    write("{dir}/b/about.json", "\{\"format\":1,\"from\":{minute(T)},\"cut\":false,\"missing\":0,\"limits\":[]\}".to_bytes())!
+    assert(record_in("{dir}/b", true) == "{dir}/b")
+    // One that's only ever told of what's public goes on, whatever comes.
+    var r = by_visits("{dir}/b", states, T)
+    assert(r.from == minute(T))
+    for k in 0i64..3 {
+        _ = r.take(change(T + k * 90 * MINUTE, 20, 70, 20, u32.wrap(k % 2), u32.wrap(1 - k % 2)), 0)
+        if k == 1 { if let b = r.bind_now() { _ = r.bound(bind_one(b, states.value)) } }
+        r.close()
+        // It says so through whatever is written of it later, also by a map without a game.
+        assert(record_in("{dir}/b", true) == "{dir}/b" and record_in("{dir}/b", false) == "{dir}/b")
+        r = if k == 2 { open("{dir}/b", states, T + k * 90 * MINUTE) } else { by_visits("{dir}/b", states, T + k * 90 * MINUTE) }
+    }
+    r.close()
+    assert(record_in("{dir}/b", true) == "{dir}/b" and not exists("{dir}/b/public"))
+
+    // One that was told of everything. A map without a game shows it. With one, a new one begins with nothing, and the older one stays.
+    r = open("{dir}/a", states, T)
+    _ = r.take(change(T + 5 * MINUTE, 20, 70, 20, 0, 1), 0)
+    r.close()
+    assert(record_in("{dir}/a", false) == "{dir}/a")
+    let before = files_in("{dir}/a")
+    let later = record_in("{dir}/a", true)
+    assert(later == "{dir}/a/public" and not exists(later))
+    let begun = T + 400 * MINUTE
+    r = by_visits(later, states, begun)
+    assert(r.from == minute(begun) and not r.cut and all_of(r).is_empty() and r.touched.is_empty())
+    _ = r.take(change(begun + 9 * MINUTE, 20, 70, 20, 1, 0), 0)
+    r.close()
+    assert(files_in("{dir}/a").filter(|f| f.0 != "public") == before)
+    // From then on it's that one, also where there's no game, as when the folder is shown by itself.
+    assert(record_in("{dir}/a", true) == later and record_in("{dir}/a", false) == later)
+    r = open(later, states, begun + 20 * MINUTE)
+    assert(all_of(r).len() == 1)
+    r.close()
+    // One that doesn't say what it is, or whose books are left without that, is taken for older.
+    for about in ["no", "\{\"public\":1\}", "\{\"public\":false\}", ""] {
+        remove_dir_all(later)!
+        write("{dir}/a/about.json", about.to_bytes())!
+        assert(record_in("{dir}/a", true) == later, about)
+        make_dir_all(later)!
+    }
+    remove_dir_all(dir)!
+}
+
+fn files_in(folder: String) -> List<(String, List<u8>)> {
+    var out: List<(String, List<u8>)> = []
+    for name in list(folder)! {
+        var bytes: List<u8> = []
+        // A folder has none.
+        if let ok(b) = read("{folder}/{name}") { bytes = b }
+        out.push((name.copy(), bytes))
+    }
+    out.sort()
+    return out
+}
+
+fn by_visits(folder: String, states: Shared<States>, now: i64) -> Record { return Record.open(folder, states, 3650, 2048, now, by_visits: true)! }
+
+// With a game it's known that somebody says which chunks can be renewed, so whatever comes before the first word of that stood still, and
+// so it did if the file with it is lost.
+@test
+fn with_a_game_nothing_counts_without_a_word() {
+    let dir = temp_dir()!
+    let states = table()
+    var r = by_visits("{dir}/a", states, T)
+    _ = r.take(change(T, 20, 70, 20, 0, 1), 0)
+    _ = r.take(change(T + 300 * MINUTE, 20, 70, 20, 1, 0), 0)
+    assert(stood(r, 1, 1) == [(minute(T + 300 * MINUTE), 300u32)], "{stood(r, 1, 1)}")
+    r.close()
+    r = by_visits("{dir}/a", states, T + 400 * MINUTE)
+    // No word yet in this run, and no file, as this record was never asked to write one.
+    assert(not exists("{dir}/a/stills"))
+    _ = r.take(change(T + 500 * MINUTE, 20, 70, 20, 0, 1), 0)
+    let got = stood(r, 1, 1)
+    assert(got.len() == 2 and got[1] == (minute(T + 500 * MINUTE), 200u32), "{got}")
+    r.close()
+    remove_dir_all(dir)!
+}
+
+// The file with it is written now and then, and what was told since the journal was last written isn't in that yet.
+@test
+fn the_file_never_knows_of_a_change_that_the_journals_do_not() {
+    let dir = temp_dir()!
+    let states = table()
+    var r = by_visits("{dir}/a", states, T)
+    _ = r.take(open_only(T, [(1, 1)]), 0)
+    _ = r.take(change(T, 20, 70, 20, 0, 1), 0)
+    _ = r.take(stand(T + MINUTE, [(1, 1)], true), 0)
+    _ = r.take(stand(T + 5000 * MINUTE, [(1, 1)], false), 0)
+    _ = r.take(change(T + 5000 * MINUTE, 20, 70, 20, 1, 0), 0)
+    // It's written, and in the same moment the program's killed.
+    r.keep(T + 5000 * MINUTE)
+    copy_dir_all("{dir}/a", "{dir}/crash")!
+    r.close()
+    r = by_visits("{dir}/crash", states, T + 5001 * MINUTE)
+    _ = r.take(open_only(T + 5001 * MINUTE, [(1, 1)]), 0)
+    _ = r.take(change(T + 5010 * MINUTE, 20, 70, 20, 0, 1), 0)
+    let got = stood(r, 1, 1)
+    var sum: u32 = 0
+    for g in got { sum += g.1 }
+    assert(sum >= 4999, "{got}")
+    r.close()
+    remove_dir_all(dir)!
+}
+
+// If too much came before the record could be opened, some of what was told is lost, perhaps that somebody has left.
+@test
+fn what_was_lost_on_the_way_counts_as_standing_still() {
+    let dir = temp_dir()!
+    var r = by_visits("{dir}/a", table(), T)
+    _ = r.take(open_only(T, [(1, 1)]), 0)
+    _ = r.take(change(T, 20, 70, 20, 0, 1), 0)
+    r.stands_still()
+    _ = r.take(change(T + 900 * MINUTE, 20, 70, 20, 1, 0), 0)
+    assert(stood(r, 1, 1) == [(minute(T + 900 * MINUTE), 900u32)], "{stood(r, 1, 1)}")
+    r.close()
+    remove_dir_all(dir)!
+}
+
+@test
+fn a_clock_that_is_set_back_makes_nothing_count_as_seen() {
+    let dir = temp_dir()!
+    var r = by_visits("{dir}/a", table(), T)
+    // Ten hours ahead, and then put right, which is believed after half an hour.
+    let ahead = T + 600 * MINUTE
+    _ = r.take(open_only(T, [(1, 1)]), 0)
+    _ = r.take(change(T, 20, 70, 20, 0, 1), 0)
+    _ = r.take(change(ahead, 20, 70, 20, 1, 0), 0)
+    _ = r.take(stand(ahead + MINUTE, [(1, 1)], true), 0)
+    _ = r.take(change(T + 10 * MINUTE, 90, 70, 90, 0, 1), 0)
+    _ = r.take(change(T + 45 * MINUTE, 90, 70, 90, 1, 0), 40 * MINUTE)
+    // Nobody has been near since, and by the right clock it's 200 minutes later.
+    _ = r.take(stand(T + 245 * MINUTE, [(1, 1)], false), 240 * MINUTE)
+    _ = r.take(change(T + 245 * MINUTE, 20, 70, 20, 0, 1), 240 * MINUTE)
+    let got = stood(r, 1, 1)
+    assert(not got.is_empty() and got[got.len() - 1] == (minute(T + 245 * MINUTE), 200u32), "{got}")
+    r.close()
+    remove_dir_all(dir)!
+}
+
+// All the way in: what's told has to get past the thread that owns the record, before that's open as well.
+@test
+fn the_thread_that_keeps_the_record_hands_it_on() {
+    let dir = temp_dir()!
+    let states = table()
+    make_dir_all("{dir}/world")!
+    let server = Server.listen(0)!
+    let now = unsafe { Timestamp.now() }.unix_ms
+    var s = Slider.begin("{dir}/a", false, "{dir}/world", 365, 100, LIMITS, true, 1, 64, states, [], server.waker()!, unsafe { Instant.now() })
+    s.changed(open_only(now, [(1, 1)]))
+    s.changed(change(now, 20, 70, 20, 0, 1))
+    s.changed(stand(now + 2 * MINUTE, [(1, 1)], true))
+    s.changed(stand(now + 3000 * MINUTE, [(1, 1)], false))
+    s.changed(change(now + 3005 * MINUTE, 20, 70, 20, 1, 0))
+    // It's gone about every five seconds, and at the end the file with it is written.
+    unsafe { sleep(6000000000) }
+    s.close()
+    assert(exists("{dir}/a/stills"))
+    var r = by_visits("{dir}/a", states, now + 3006 * MINUTE)
+    assert(stood(r, 1, 1) == [(minute(now + 3005 * MINUTE), 2998u32)], "{stood(r, 1, 1)}")
+    r.close()
+    remove_dir_all(dir)!
+}

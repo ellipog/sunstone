@@ -5,9 +5,9 @@
 module tests.history.turns
 
 import std.random.{Random}
-import server.ledger.{Change, place_in, tidy}
-import server.past.{Kin, LIMITS, Limits, Turner}
-import server.states.{States}
+import server.ledger.{Change, FIRST_MARK, place_in, still_marks, tidy}
+import server.past.{Kin, LIMITS, Limits, Turner, clocks_of}
+import server.states.{States, UNKNOWN}
 import tests.ground.{entry, table}
 
 // When the first thing changes.
@@ -316,4 +316,58 @@ fn busy_days_never_show_more() {
         }
     }
     assert(hidden * 4 > tried and hidden < tried, "{hidden} of {tried} are hidden, so this checks too little")
+}
+
+// What was there one after another, for how many minutes each, and for how many of those the chunk stood still. Gives what's shown,
+// by how many minutes after the first change it became that.
+fn on_land(all: List<(str, u32, u32)>, r: Rule) -> String {
+    var known = Map<str, u16>()
+    for a in all { if known.get(a.0) == none { known.insert(a.0, r.states.of(entry(a.0))) } }
+    var changes: List<Change> = []
+    var minute = FROM
+    for k in 1..all.len() {
+        changes.push(Change { place: place_in(5, 70, 5), minute: minute, before: known.get(all[k - 1].0) ?? 0, after: known.get(all[k].0) ?? 0 })
+        if all[k - 1].2 > 0 { for place in still_marks(0, 0, all[k - 1].2) { changes.push(Change { place: place, minute: minute, before: UNKNOWN, after: 0 }) } }
+        minute += all[k].1
+    }
+    tidy(mut changes)
+    let clocks = clocks_of(changes)
+    let count = changes.position(|c| c.place >= FIRST_MARK) ?? changes.len()
+    var when: List<(u32, u32)> = []
+    return r.turner.lasting(changes, 0, count, known.get(all[all.len() - 1].0) ?? 0, r.states, mut when, clocks[0]).map(|c| "{c.minute - FROM} {name_of(known, c.after)}").join(", ")
+}
+
+// A chunk is only renewed while somebody who's shown is near. What's seen of a way in for the two minutes in which they walk by stays
+// on the map until somebody comes that way again.
+@test
+fn what_nobody_could_see_changing_was_not_there_for_long() {
+    let s = rule()
+    for days in [1u32, 10, 200] {
+        let long = days * DAY
+        let lid = on_land([("chest", 0, 0), ("air", 2 + long, long), ("chest", 0, 0)], s)
+        assert(lid == "", "a chest that's off its lid for two minutes, and then nobody came for {days} days: it shows {lid}")
+        let wall = on_land([("air", 0, 0), ("stone_bricks", 2 + long, long), ("air", 0, 0)], s)
+        assert(wall == "", "a wall that's out for two minutes, and then nobody came for {days} days: it shows {wall}")
+        // Again and again, whenever somebody comes by.
+        let again = on_land([("chest", 0, 0), ("air", 2 + long, long), ("chest", 5 + long, long), ("air", 3 + long, long), ("chest", 90 + long, long), ("air", 1 + long, long), ("chest", 0, 0)], s)
+        assert(again == "", "the same three times: it shows {again}")
+        // What was there for long enough while it could be seen is in the past, at the minutes it changed on the map.
+        let tower = on_land([("air", 0, 0), ("stone_bricks", 3000 + long, long), ("air", 0, 0)], s)
+        assert(tower == "0 stone_bricks, {3000 + long} air", "a tower that stood for two days: it shows {tower}")
+    }
+}
+
+@test
+fn the_limits_hold_to_the_minute_on_land_that_stands_still() {
+    for limits in [LIMITS, Limits { gone: 60, there: 10 }, Limits { gone: 1440, there: 2880 }] {
+        let s = rule(limits)
+        let (gone, there) = (limits.gone, limits.there)
+        for still in [1u32, 63, 64, 5000, 300000] {
+            for (what, long, wants) in [("chest", gone, false), ("chest", gone + 1, true), ("air", there, false), ("air", there + 1, true)] {
+                let other = if what == "air" { "chest" } else { "air" }
+                let got = on_land([(what, 0, 0), (other, long + still, still), (what, 0, 0)], s)
+                assert(got == (if wants { "0 {other}, {long + still} {what}" } else { "" }), "{limits.gone} and {limits.there}, {other} where there's {what} for {long} minutes that could be seen and {still} that couldn't: it shows {got}")
+            }
+        }
+    }
 }

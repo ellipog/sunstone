@@ -1,0 +1,206 @@
+/// For how long each chunk stood still on the map. A chunk is only renewed while somebody who's shown is near, so what the record
+/// says was there for ten days may have been seen for two minutes. The limits of what lasted count what could be seen, and so all
+/// they need is how long a chunk stood still between two of its own changes. docs/history.md has more.
+///
+/// Whatever isn't known counts as standing still. Then more is left out of the past, and never less.
+module server.stills
+
+import std.bytes.{i32_le, i64_le, put_i32_le, put_i64_le, put_u32_le, put_u64_le, u32_le, u64_le}
+import std.fs.{FsError, read, rename_synced, write}
+import std.zstd.{compress, decompress, xxh64}
+
+/// The first bytes of the file: its kind and its version.
+const MAGIC: u64 = 0x31304C4C49545353
+/// The most it may unpack to.
+const MOST: u64 = 268435456
+const A_MINUTE: i64 = 60000
+
+type Chunk = (usize, i32, i32)
+
+// Of a chunk that has changed: in which minute it did last, for how long it has stood still since, and from when on it's been
+// standing still now, or none if it can be renewed. Those are in milliseconds.
+struct Since {
+    minute: u32
+    still: i64
+    from: i64?
+}
+
+pub struct Stills {
+    /// Whether anybody ever said which chunks can be renewed. Before that every chunk is taken to be, as with a plugin that shows all
+    /// that's saved.
+    pub is_told: bool
+    open: Set<Chunk>
+    changed: Map<Chunk, Since>
+    // Whether there's something the file doesn't have.
+    is_new: bool
+}
+
+impl Stills {
+    /// With `is_told` it's known from the beginning that somebody will say so, and up to then none can be.
+    pub fn new(is_told: bool = false) -> Stills { return Stills { is_told: is_told, open: Set(), changed: Map(), is_new: false } }
+
+    /// These chunks of a dimension can be renewed from now on, and no others.
+    pub fn open_only(mut self, d: usize, chunks: List<(i32, i32)>, now: i64) {
+        self.is_told = true
+        self.is_new = true
+        var here = Set<(i32, i32)>()
+        for c in chunks { here.insert(c) }
+        var gone: List<(i32, i32)> = []
+        for (at, x, z) in self.open { if at == d and not here.contains((x, z)) { gone.push((x, z)) } }
+        self.shut(d, gone, now)
+        self.renew(d, chunks, now)
+        // For the others it begins now, if nobody had said anything of them.
+        var others: List<Chunk> = []
+        for (at, s) in self.changed { if at.0 == d and s.from == none and not self.open.contains(at) { others.push(at) } }
+        for at in others { if let s = mut self.changed.find(at) { s.from = some(now) } }
+    }
+
+    /// All of them stand still from then on, as nobody knows any better.
+    pub fn shut_all(mut self, now: i64) {
+        self.is_new = true
+        self.open.clear()
+        for s in mut self.changed.values() { if s.from == none { s.from = some(now) } }
+    }
+
+    /// The clock was set back, and all that's later than a minute counts as of that minute.
+    pub fn set_back(mut self, minute: u32) {
+        self.is_new = true
+        for s in mut self.changed.values() {
+            s.minute = s.minute.min(minute)
+            if let from = s.from { s.from = some(from.min(i64(minute) * A_MINUTE)) }
+        }
+    }
+
+    /// These stand still from now on.
+    pub fn shut(mut self, d: usize, chunks: List<(i32, i32)>, now: i64) {
+        self.is_new = true
+        for (x, z) in chunks {
+            self.open.remove((d, x, z))
+            if let s = mut self.changed.find((d, x, z)) { if s.from == none { s.from = some(now) } }
+        }
+    }
+
+    /// These can be renewed from now on.
+    pub fn renew(mut self, d: usize, chunks: List<(i32, i32)>, now: i64) {
+        self.is_new = true
+        for (x, z) in chunks {
+            self.open.insert((d, x, z))
+            if let s = mut self.changed.find((d, x, z)) {
+                if let from = s.from {
+                    s.still += (now - from).max(0)
+                    s.from = none
+                }
+            }
+        }
+    }
+
+    /// Something of a chunk changed in a minute. Gives for how many minutes it stood still since the last time something did, or none
+    /// if nobody knows of a last time.
+    pub fn change(mut self, d: usize, x: i32, z: i32, minute: u32, now: i64) -> u32? {
+        let at = (d, x, z)
+        let is_open = self.open.contains(at) or not self.is_told
+        let after = Since { minute: minute, still: 0, from: if is_open { none } else { some(now) } }
+        self.is_new = true
+        let s = self.changed.find(at) else {
+            self.changed.insert(at, after)
+            return none
+        }
+        if s.minute >= minute { return some(0) }
+        let still = s.still + (if let from = s.from { (now - from).max(0) } else { 0 })
+        let long = minute - s.minute
+        self.changed.insert(at, after)
+        // Any part of a minute counts as all of it.
+        return some(u32.wrap(((still + A_MINUTE - 1) / A_MINUTE).min(i64(long))))
+    }
+
+    /// What a journal says of a change that the file may not know of yet, as after a crash.
+    pub fn change_again(mut self, d: usize, x: i32, z: i32, minute: u32) {
+        if let s = self.changed.find((d, x, z)) { if s.minute >= minute { return } }
+        self.changed.insert((d, x, z), Since { minute: minute, still: 0, from: some(i64(minute) * A_MINUTE) })
+    }
+
+    /// Reads what there is in a file. `names` are the dimensions by their numbers, and get those they don't have. A file that isn't
+    /// whole is as good as none.
+    pub fn load(mut self, file: String, names: mut List<String>) {
+        let ok(bytes) = read(file) else return
+        if bytes.len() < 16 or u64_le(bytes, 0) != MAGIC or xxh64(bytes[16..].copy()) != u64_le(bytes, 8) { return }
+        let ok(b) = decompress(bytes[16..].copy(), MOST) else return
+        if b.len() < 9 { return }
+        // Nobody knows what came after it was written, so from then on all of them stood still.
+        let written = i64_le(b, 0)
+        self.is_told = self.is_told or b[8] == 1
+        var i: usize = 9
+        while i < b.len() {
+            let n = usize(b[i])
+            let name = String.from_utf8(b[i + 1..i + 1 + n].copy()) ?? String()
+            let d = names.position(|o| o == name) ?? names.len()
+            if d == names.len() { names.push(name) }
+            let count = usize(u32_le(b, i + 1 + n))
+            i += 5 + n
+            for _ in 0..count {
+                let from = i64_le(b, i + 20)
+                self.changed.insert((d, i32_le(b, i), i32_le(b, i + 4)), Since { minute: u32_le(b, i + 8), still: i64_le(b, i + 12), from: some(if from == 0 { written } else { from }) })
+                i += 28
+            }
+        }
+    }
+
+    /// Writes it down, if there's anything new.
+    pub fn save(mut self, file: String, names: List<String>, now: i64) ! FsError {
+        if not self.is_new { return }
+        var all: List<List<(i32, i32, Since)>> = []
+        for _ in names { all.push([]) }
+        for (at, s) in self.changed { all[at.0].push((at.1, at.2, s)) }
+        var b: List<u8> = []
+        put_i64_le(mut b, now)
+        b.push(if self.is_told { 1 } else { 0 })
+        for (d, mine) in all.enumerate() {
+            let name = names[d].to_bytes()
+            b.push(u8.wrap(name.len()))
+            b.extend(name)
+            put_u32_le(mut b, u32.wrap(mine.len()))
+            for (x, z, s) in mine {
+                put_i32_le(mut b, x)
+                put_i32_le(mut b, z)
+                put_u32_le(mut b, s.minute)
+                put_i64_le(mut b, s.still)
+                put_i64_le(mut b, s.from ?? 0)
+            }
+        }
+        let packed = compress(b, 3)
+        var out: List<u8> = []
+        put_u64_le(mut out, MAGIC)
+        put_u64_le(mut out, xxh64(packed))
+        out.extend(packed)
+        try write("{file}.part", out)
+        try rename_synced("{file}.part", file)
+        self.is_new = false
+    }
+}
+
+/// What a body says of chunks that can be renewed or not: of which dimension, when in milliseconds, which chunks, and for each whether
+/// it stands still from then on. For the whole list of those that can be renewed there's none of those.
+pub struct Word {
+    pub dimension: String
+    pub time: i64
+    pub chunks: List<(i32, i32)>
+    pub still: List<bool>
+    pub is_all: bool
+}
+
+/// Reads a body of kind 3 or 4, or gives nothing if it isn't one.
+pub fn read_word(b: List<u8>) -> Word? {
+    if b.len() < 2 or (b[0] != 3 and b[0] != 4) { return none }
+    let at = 2 + usize(b[1])
+    if b.len() < at + 12 { return none }
+    let name = String.from_utf8(b[2..at].copy()) else return none
+    let (count, each) = (usize(u32_le(b, at + 8)), if b[0] == 3 { 9usize } else { 8 })
+    if b.len() != at + 12 + count * each { return none }
+    var out = Word { dimension: name, time: i64_le(b, at), chunks: [], still: [], is_all: b[0] == 4 }
+    for k in 0..count {
+        let i = at + 12 + k * each
+        out.chunks.push((i32_le(b, i), i32_le(b, i + 4)))
+        if b[0] == 3 { out.still.push(b[i + 8] != 0) }
+    }
+    return some(out)
+}

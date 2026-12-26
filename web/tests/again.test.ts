@@ -1,6 +1,6 @@
 // Asking again for what didn't come, with a made-up server that fails in every way there is.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { bytes, insist, json, pauseBefore, Refused, waiting } from "../src/again";
+import { bytes, eachByItself, insist, json, pauseBefore, Refused, waiting } from "../src/again";
 
 const real = { fetch: globalThis.fetch, setTimeout: globalThis.setTimeout, add: globalThis.addEventListener, remove: globalThis.removeEventListener };
 let pauses: number[] = [];
@@ -83,4 +83,56 @@ test("a hundred pages don't come back at the same moment", () => {
     for (const from of back) expect(back.filter((t) => t >= from && t < from + wide).length).toBeLessThan(34);
     expect(back[99] / back[0]).toBeGreaterThan(1.8);
   }
+});
+
+test("a session that ends while there's no past yet is noticed all the same", async () => {
+  let who = "Ann";
+  const seen: string[] = [];
+  let asked = 0;
+  let ready = () => {};
+  const opened = eachByItself(
+    async () => void seen.push(who),
+    // As long as the map goes through its history this has no answer.
+    () => new Promise<void>((done) => {
+      asked++;
+      ready = done;
+    }),
+  );
+  const soon = () => new Promise((r) => real.setTimeout(r, 2));
+  opened();
+  await soon();
+  who = "nobody";
+  opened();
+  await soon();
+  expect(seen).toEqual(["Ann", "nobody"]);
+  expect(asked).toBe(1);
+  // The past is asked for once more when it's here, as it was called for meanwhile, and then no more.
+  ready();
+  await soon();
+  expect(asked).toBe(2);
+  ready();
+  await soon();
+  expect(asked).toBe(2);
+});
+
+test("one that ends while the question is on its way is asked about again, also if that failed", async () => {
+  const answers: { done: (who: string) => void; fail: () => void }[] = [];
+  const seen: string[] = [];
+  const opened = eachByItself(() => new Promise<string>((done, stop) => answers.push({ done, fail: () => stop(new Error("away")) })).then((w) => void seen.push(w)));
+  const soon = () => new Promise((r) => real.setTimeout(r, 2));
+  opened();
+  opened();
+  opened();
+  expect(answers.length).toBe(1);
+  answers[0].done("Ann");
+  await soon();
+  expect(answers.length).toBe(2);
+  opened();
+  answers[1].fail();
+  await soon();
+  expect(answers.length).toBe(3);
+  answers[2].done("nobody");
+  await soon();
+  expect(seen).toEqual(["Ann", "nobody"]);
+  expect(answers.length).toBe(3);
 });

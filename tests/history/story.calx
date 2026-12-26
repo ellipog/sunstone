@@ -5,7 +5,7 @@
 module tests.history.story
 
 import server.chunk.{Chunk}
-import server.ledger.{Change, mark_for, place_in, tidy}
+import server.ledger.{Change, mark_for, place_in, still_marks, tidy}
 import server.levels.{summaries}
 import server.overview.{patch_then}
 import server.past.{Kin, Limits, Moment, Near, Turned, Turner}
@@ -26,11 +26,21 @@ pub struct Story {
     pub moment: Moment
     /// Whether what isn't as the changes say is found out.
     pub finds: bool
+    // For how many minutes all of it stood still up to now, up to each chunk's last change, and when something changed after that.
+    stood: u32
+    before: Map<(i32, i32), u32>
+    stills: List<(i32, i32, u32, u32)>
 }
 
 impl Story {
     pub fn new() -> Story {
-        return Story { blocks: Map(), first: Map(), changes: [], minute: START, moment: Moment { minute: 0, from: START, cut: false, started: 0, losses: [] }, finds: true }
+        return Story { blocks: Map(), first: Map(), changes: [], minute: START, moment: Moment { minute: 0, from: START, cut: false, started: 0, losses: [] }, finds: true, stood: 0, before: Map(), stills: [] }
+    }
+
+    /// Time goes by with nobody near whom others are shown, so that nothing is renewed on the map.
+    pub fn stand_still(mut self, minutes: u32) {
+        self.minute += minutes
+        self.stood += minutes
     }
 
     pub fn at(self, x: i32, y: i32, z: i32) -> String {
@@ -81,6 +91,10 @@ impl Story {
         if was == block { return }
         self.changes.push(((x, y, z), self.minute, was, block.copy()))
         self.blocks.insert((x, y, z), block.copy())
+        let chunk = (x >> 4, z >> 4)
+        let still = self.stood - (self.before.get(chunk) ?? 0)
+        if still > 0 { self.stills.push((chunk.0, chunk.1, self.minute, still)) }
+        self.before.insert(chunk, self.stood)
     }
 
     pub fn fill(mut self, x: (i32, i32), y: (i32, i32), z: (i32, i32), block: String) {
@@ -138,6 +152,10 @@ impl Story {
                 }
                 // Of a place that changes all day only a part is written down.
                 tidy(mut mine)
+                for (cx, cz, minute, long) in self.stills {
+                    if cx >> 2 != tx + dx or cz >> 2 != tz + dz or not self.changes.any(|c| c.1 == minute and c.0.0 >> 4 == cx and c.0.2 >> 4 == cz) { continue }
+                    for place in still_marks(cx, cz, long) { mine.push(Change { place: place, minute: minute, before: UNKNOWN, after: 0 }) }
+                }
                 for (i, s) in marks.enumerate() {
                     if (i > 0 and marks[i - 1] == s) or s.0 >> 2 != tx + dx or s.1 >> 2 != tz + dz { continue }
                     mine.push(Change { place: mark_for(s.0, s.1, some(s.2)), minute: self.minute, before: UNKNOWN, after: 0 })

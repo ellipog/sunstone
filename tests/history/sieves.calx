@@ -159,7 +159,7 @@ fn errand(s: Story, world: String, want: own Want, sifted: Shared<Sieve>?, from:
 // world as it's now. That has to be what's made of all of them.
 // It may show a place as it was when that was done for the few seconds until it's done again. Then only what must never show is
 // looked for: `hidden`.
-fn sifted_early(s: Story, count: usize, what: str, hidden: str = "") {
+fn sifted_early(s: Story, count: usize, what: String, hidden: str = "") {
     let states = Shared(table())
     let at = |minute: u32| Moment { minute: minute, from: START, cut: false, started: 0, losses: [] }
     let (old, new) = (s.world_at(s.changes[count].1).world(), s.world_at(u32.MAX).world())
@@ -262,4 +262,64 @@ fn a_bale_that_hid_something_and_what_came_since() {
         s.wait(10)
         sifted_early(s, count, if is_fence { "a fence that was a bale" } else { "a bale that was a fence" }, "diamond_block")
     }
+}
+
+// A block of a wall that's out for two minutes just as somebody walks by, and then nobody comes that way for three weeks. When it's back
+// the tile was last looked at while it was out, and up to the next look the past mustn't have it that way either.
+@test
+fn a_way_in_that_was_shut_since_while_nobody_was_near() {
+    for (first, second) in [("stone_bricks", "gold_block"), ("air", "gold_block")] {
+        for is_dug in [false, true] {
+            var s = Story.new()
+            s.had(24, 64, 24, first)
+            s.wait(30)
+            s.put(24, 64, 24, second)
+            s.wait(2)
+            s.stand_still(30240)
+            let count = s.changes.len()
+            // Something under ground that comes with the same visit, or even before it.
+            if is_dug { s.put(24, 30, 24, "air") }
+            s.put(24, 64, 24, first)
+            s.wait(30)
+            s.put(40, 64, 40, "bricks")
+            s.wait(30)
+            sifted_early(s, count, "a block that was {second} where there's {first}, three weeks ago", second)
+        }
+    }
+}
+
+// How often a chunk was seen to change goes by what nobody may see as well. None of that may be left of a tile once it's been looked
+// at, or it would be made anew for something that was dug under it, and whoever asks next would wait for that.
+@test
+fn nothing_is_left_of_when_a_chunk_stood_still() {
+    let states = Shared(table())
+    let (plain, dug) = (left_of_visits(false, states), left_of_visits(true, states))
+    assert(plain == dug, "{plain} without anything dug, and {dug} with it")
+}
+
+// What's left of a tile that was built at in a few visits, with digging far under it or without: a mark of it, how much that is, since
+// when it looks as it does now, and how long it's reckoned to take.
+fn left_of_visits(digs: bool, states: Shared<States>) -> (u64, List<(usize, usize)>, u32, u32) {
+    var s = Story.new()
+    s.had(24, 64, 24, "chest")
+    s.wait(30)
+    for k in 0..4 {
+        s.put(20 + k, 64, 20, "bricks")
+        s.wait(3000)
+        s.stand_still(9000)
+        if digs { s.put(24, 20 + k, 24, "air") }
+        s.wait(40)
+        s.stand_still(700)
+    }
+    s.put(30, 64, 30, "oak_planks")
+    s.wait(60)
+    s.stand_still(8000)
+    if digs { s.put(25, 20, 24, "air") }
+    s.wait(60)
+    let world = s.world_at(u32.MAX).world()
+    var maker = Rewinder.new(states, Shared(Kin.new(states.value)))
+    let made: Fetched = maker.make(errand(s, world, Want.Age(Moment { minute: u32.MAX - 1, from: START, cut: false, started: 0, losses: [] }), none, 0, states.value))
+    remove_dir_all(world)!
+    let left = made.sifted!
+    return (left.value.what(), left.value.tiles.map(|t| (t.count, t.packed.len())), made.since, made.work)
 }

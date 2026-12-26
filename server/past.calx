@@ -24,7 +24,7 @@
 module server.past
 
 import server.chunk.{Chunk}
-import server.ledger.{Change, FIRST_MARK, doubles_of, is_same_day, mark_in}
+import server.ledger.{Change, FIRST_MARK, doubles_of, is_same_day, mark_in, still_in}
 import server.room.{refill}
 import server.states.{AIR, CLOSER, FLUID, HIDDEN, LEAVES, SIZE, SOLID, States, UNKNOWN}
 import server.tile.{ACROSS, AS_LIT, AS_SAVED, LAYER, MARGIN, REACH, TILE, Volume, WIDE}
@@ -371,11 +371,15 @@ impl Turner {
             var kept: List<Change> = []
             var covers: List<u8> = []
             let all = n.all.value.len()
+            let clocks = clocks_of(n.all.value)
             var i: usize = 0
             while i < all {
                 let start = i
                 i = end_of(n.all.value, start)
                 let (first, last) = (n.all.value[start], n.all.value[i - 1])
+                // For how long a chunk stood still counts here and nowhere else. How often that's written down goes by all that ever
+                // changed in it, so none of it may be left.
+                if still_in(first.place) != none { continue }
                 let found = if first.place < FIRST_MARK { place_of(v, n, first.place) } else { none }
                 let at = found ?? GONE
                 // A mark, or somewhere else.
@@ -395,7 +399,8 @@ impl Turner {
                 for k in start..i { has_hid = has_hid or n.all.value[k].before == n.all.value[k].after }
                 var changes: List<Change> = []
                 var when: List<(u32, u32)> = []
-                if self.follows(n.all.value, start, i) { changes = self.lasting(n.all.value, start, i, now, states, mut when) } else {
+                let chunk = usize(first.place >> 6 & 63) / 16 * 4 + usize(first.place & 63) / 16
+                if self.follows(n.all.value, start, i) { changes = self.lasting(n.all.value, start, i, now, states, mut when, clocks[chunk]) } else {
                     changes = n.all.value[start..i].copy()
                     changes.retain(|c| c.before != c.after)
                     // Something's missing between two of them. In the open that shows by these alone.
@@ -453,7 +458,9 @@ impl Turner {
     /// from whichever end it's read.
     ///
     /// `when` gets the minutes from and to which something hid more than is shown instead: what's behind it wasn't seen then.
-    pub fn lasting(self, all: List<Change>, start: usize, end: usize, now: u16, states: States, when: mut List<(u32, u32)>) -> List<Change> {
+    ///
+    /// How long anything was goes by the chunk's own `clock`, which stands still whenever the chunk did.
+    pub fn lasting(self, all: List<Change>, start: usize, end: usize, now: u16, states: States, when: mut List<(u32, u32)>, clock: List<(u32, u32)> = []) -> List<Change> {
         let kin = self.kin.copy()
         var s = Stays { now: now, there: kin.value.block_of(now), was: [], block: [], from: [], in_all: [], is_unsure: [], is_empty: [], next: [], back: [], last: [], span: [], is_any_rough: false }
         for k in start..end {
@@ -464,7 +471,7 @@ impl Turner {
         }
         let count = s.was.len()
         if count == 0 { return if kin.value.block_of(all[start].after) == s.there { [] } else { [all[start]] } }
-        s.measure()
+        s.measure(clock)
         for k in 0..count { while not s.is_gone(k) and s.next[k] < count and s.is_same(k, s.next[k]) { s.swallow(k) } }
         // On a day when it went to and fro all the time, server/ledger.calx has found what was there.
         for k in 1..count {
@@ -726,6 +733,7 @@ impl Turner {
             while k > 0 and n.all.value[k - 1].place >= FIRST_MARK {
                 k -= 1
                 let c = n.all.value[k]
+                if still_in(c.place) != none { continue }
                 let (cx, cz, section) = mark_in(c.place)
                 let (x, z) = (n.dx * 4 + i32.wrap(cx) + 1, n.dz * 4 + i32.wrap(cz) + 1)
                 if x < 0 or z < 0 or x >= i32.wrap(ACROSS) or z >= i32.wrap(ACROSS) { continue }
@@ -1365,7 +1373,8 @@ struct Stays {
     next: List<usize>
     back: List<usize>
     last: List<usize>
-    // How long each surely was there, and whether any of them has a day in it that's summed up.
+    // How long each surely was there, and whether for any of them that's another time than from its minute to the next one's, as a day
+    // in it was summed up or its chunk stood still.
     span: List<Span>
     is_any_rough: bool
 }
@@ -1394,6 +1403,46 @@ impl Span {
     // Whether it's longer than a limit. On a day that's summed up nothing shorter than that day can be told apart, so with one in it
     // it has to be longer than a day, whatever an owner chose.
     fn lasts(self, limit: u32) -> bool { return self.most > (if self.is_rough { limit.max(A_DAY) } else { limit }) }
+}
+
+/// For how many minutes a chunk could be renewed from one minute to a later one, by its clock. Both have to be minutes at which
+/// something in it changed: what's written is how long it stood still from one of those to the next.
+///
+/// While it stood still nobody could see that anything in it had changed, so none of that time counts for how long something was
+/// there or gone. Without that, a wall that's out for two minutes just as somebody walks by would be out for as long as nobody comes
+/// that way again.
+fn seen_between(clock: List<(u32, u32)>, a: u32, b: u32) -> u32 {
+    return (b - a).saturating_sub(still_up_to(clock, b) - still_up_to(clock, a))
+}
+
+fn still_up_to(clock: List<(u32, u32)>, minute: u32) -> u32 {
+    var (low, high) = (0usize, clock.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if clock[middle].0 <= minute { low = middle + 1 } else { high = middle }
+    }
+    return if low == 0 { 0 } else { clock[low - 1].1 }
+}
+
+/// The clocks of a tile's sixteen chunks, the lines from west to east after each other, by the marks among its changes: at which
+/// minutes that's written, and for how many minutes each had stood still up to then in all.
+pub fn clocks_of(all: List<Change>) -> List<List<(u32, u32)>> {
+    var out: List<List<(u32, u32)>> = []
+    for _ in 0..16 { out.push([]) }
+    var k = all.len()
+    while k > 0 and all[k - 1].place >= FIRST_MARK {
+        k -= 1
+        if let (x, z, minutes) = still_in(all[k].place) { out[z * 4 + x].push((all[k].minute, minutes)) }
+    }
+    for clock in mut out {
+        clock.sort()
+        var sum: u32 = 0
+        for m in mut clock {
+            sum = sum.saturating_add(m.1)
+            m.1 = sum
+        }
+    }
+    return out
 }
 
 /// The limits of what lasted: how many minutes something may be gone and still have been there all along, and how many it may be
@@ -1466,10 +1515,12 @@ impl Stays {
 
     // Finds how long each surely was there. The last one is still there. A block that the table of states doesn't have is unknown too,
     // but if it was there for more than that day it's none of those times.
-    fn measure(mut self) {
+    fn measure(mut self, clock: List<(u32, u32)>) {
         let count = self.was.len()
+        self.is_any_rough = self.is_any_rough or not clock.is_empty()
         for k in 0..count {
-            let long = if k + 1 < count { self.from[k + 1] - self.from[k] } else { 1 << 30 }
+            // The first may have been there for ever.
+            let long = if k == 0 and count > 1 { self.from[1] } else if k + 1 < count { seen_between(clock, self.from[k], self.from[k + 1]) } else { 1 << 30 }
             let is_split = k > 0 and k + 1 < count and self.was[k] == UNKNOWN and is_same_day(self.from[k], self.from[k + 1])
             self.is_any_rough = self.is_any_rough or is_split
             self.span.push(if is_split { SPLIT } else { Span { first: long, end: long, most: long, is_split: false, is_rough: false } })

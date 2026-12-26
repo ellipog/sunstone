@@ -11,7 +11,7 @@ import std.thread.{Task}
 import std.time.{Instant}
 import std.zlib.{Format, compress, decompress}
 import server.chunk.{Chunk}
-import server.ledger.{Change, FIRST_MARK, Pages, mark_for, pack, pack_bytes, tidy, unpack, unpack_bytes}
+import server.ledger.{Change, FIRST_MARK, Pages, is_loss, mark_for, pack, pack_bytes, still_in, still_marks, tidy, unpack, unpack_bytes}
 import server.levels.{join, summaries}
 import server.line.{work_for}
 import server.orders.{Errand, Fetched, Message, Sieve, Sifted, Trail}
@@ -335,6 +335,9 @@ fn with_marks(near: List<Near>, marks: List<List<Change>>) -> List<Near> {
 // The changes of the nine tiles that were sifted before, and those that came since. If a chunk was saved since, `is_same` is
 // `false`. Then what covers something may be another, so that's looked for anew, and of what's new all counts that's at a
 // place that's sent. If none was, nothing of it is on the map yet, unless it was told late, and only what's missing counts.
+//
+// For how long the chunks stood still before that isn't in what was sifted, as it would say how often something changed that nobody
+// may see. So until the tile is looked at again, nothing up to what's new counts as seen: more is hidden for as long, and not less.
 fn with_news(v: Volume, states: States, known: Sieve, trails: List<Trail>, is_same: bool, is_late: bool) -> List<Near> {
     var out: List<Near> = []
     var is_new = not is_same
@@ -342,8 +345,18 @@ fn with_news(v: Volume, states: States, known: Sieve, trails: List<Trail>, is_sa
     for (i, t) in trails.enumerate() {
         let (x0, z0) = window(i)
         var mine: List<Change> = []
-        for c in t.recent { if c.place >= FIRST_MARK or ((not is_same or is_late) and is_wanted(v, c.place, x0, z0, states)) { mine.push(c) } }
+        for c in t.recent { if is_loss(c.place) or (c.place < FIRST_MARK and (not is_same or is_late) and is_wanted(v, c.place, x0, z0, states)) { mine.push(c) } }
         is_new = is_new or not mine.is_empty()
+        if t.recent.any(|c| still_in(c.place) != none) {
+            // The first new change of each chunk that's at a place that's sent. What isn't mustn't make any difference.
+            var firsts = Map<(u32, u32), u32>()
+            for c in mine {
+                let chunk = ((c.place & 63) >> 4, (c.place >> 6 & 63) >> 4)
+                if c.place < FIRST_MARK { firsts.insert(chunk, (firsts.get(chunk) ?? u32.MAX).min(c.minute)) }
+            }
+            for (chunk, minute) in firsts { for place in still_marks(i32.wrap(chunk.0), i32.wrap(chunk.1), u32.MAX) { mine.push(Change { place: place, minute: minute, before: UNKNOWN, after: 0 }) } }
+            if not firsts.is_empty() { for c in t.recent { if still_in(c.place) != none { mine.push(c) } } }
+        }
         news.push(mine)
     }
     for (i, s) in known.tiles.enumerate() {

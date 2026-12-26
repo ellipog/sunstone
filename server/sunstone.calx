@@ -37,6 +37,7 @@ import server.mobs.{Pretenders}
 import server.past.{LIMITS, Limits, limit_in, limit_of}
 import server.settings.{Settings}
 import server.shapes.{Outfits, Tailor}
+import server.record.{record_in}
 import server.slider.{Asked, Slider, time_in}
 import server.start.{PAUSES, find_jar, wait_until_ready, will_fetch}
 import server.states.{States, load_states}
@@ -528,7 +529,9 @@ fn main() ! Error {
     if let folder = args.history.copy() {
         let ((there, wrong), (gone, too)) = (limit_of(args.history_hide_placed, LIMITS.there), limit_of(args.history_hide_removed, LIMITS.gone))
         for (option, why) in [("--history-hide-placed", wrong), ("--history-hide-removed", too)] { if not why.is_empty() { println("{option} {why}.") } }
-        site.slider = some(Slider.begin(folder, not args.record_only, args.world, args.history_days, args.history_megabytes, Limits { gone: gone, there: there }, threads, args.memory ?? MEMORY, states, dimensions, try site.server.waker(), site.desk.opened))
+        // With a game nothing's ever shown from before only what's public was, and only the time in which somebody could see it counts.
+        let by_visits = site.warden != none
+        site.slider = some(Slider.begin(record_in(folder, by_visits), not args.record_only, args.world, args.history_days, args.history_megabytes, Limits { gone: gone, there: there }, by_visits, threads, args.memory ?? MEMORY, states, dimensions, try site.server.waker(), site.desk.opened))
     }
     site.retell()
     println("Sunstone: {site.server.url()}  ({args.world})")

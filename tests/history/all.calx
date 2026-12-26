@@ -11,7 +11,8 @@
 //     unit     the files, the record and the rule, on small worlds built by hand
 //     random   stories on real land, with changes lost and without, against a plain model of the rule
 //     whole    a day of ten players through real servers: against a copy from then, with cellars and without, and a backup
-//     feed     changes told to a running server, before and after they are saved, and through a crash
+//     feed     changes told to a running server, before and after they are saved, and through a crash, and a server that has a record
+//              from before only what's public was shown
 //     day      how many bytes a day takes, what a tile costs, how long dragging the slider takes, and an owner who chooses other
 //              limits for what lasted
 //     clock    whether digging shows in how long anything takes, or in when the past ends. This and `day` want a machine that
@@ -23,7 +24,7 @@ import std.env.{args, variable}
 import std.fs.{absolute, copy_dir_all, exists, list, make_dir_all, read_text, remove_dir_all, write, write_text}
 import std.process.{Command, Output, exit}
 
-const PROGRAMS: [str; 18] = ["first", "choose", "random", "sheds", "whole", "feed", "make", "live", "clock", "cost", "disk", "pulse", "strain", "crowd", "year", "looked", "cold", "count"]
+const PROGRAMS: [str; 19] = ["older", "first", "choose", "random", "sheds", "whole", "feed", "make", "live", "clock", "cost", "disk", "pulse", "strain", "crowd", "year", "looked", "cold", "count"]
 const PARTS: [str; 9] = ["build", "unit", "random", "whole", "feed", "day", "clock", "year", "disk"]
 /// The file that says a folder is this program's own.
 const MARK: str = "made by tests.history.all"
@@ -56,10 +57,11 @@ fn main() ! Error {
             "build" => {
                 try t.stage()
                 try t.make("server/sunstone.calx", server)
+                try t.straight()
                 for p in PROGRAMS { try t.make("tests/history/{p}.calx", "{out}/bin/{p}") }
             },
             "unit" => {
-                for p in ["ledger", "past", "record", "had", "held", "told", "line", "prints", "ages", "beside", "stacks", "turns", "sieves"] {
+                for p in ["ledger", "past", "record", "had", "held", "told", "line", "prints", "ages", "beside", "stacks", "turns", "sieves", "stills"] {
                     let o = try Command.new(t.calx).args(["test", "tests/history/{p}.calx", "--release"]).dir(t.build).output()
                     try t.note(p, o)
                 }
@@ -77,7 +79,9 @@ fn main() ! Error {
             },
             "feed" => {
                 try t.clear("feed")
-                try t.run("feed", [server.copy(), jar.copy(), world.copy(), "{out}/feed"], "feed")
+                try t.run("feed", ["{out}/bin/straight", jar.copy(), world.copy(), "{out}/feed"], "feed")
+                try t.clear("older")
+                try t.run("older", [server.copy(), jar.copy(), world.copy(), "{out}/older", port.copy()], "an older record")
             },
             "day" => {
                 try t.clear("day")
@@ -124,6 +128,26 @@ impl Tally {
             let text = (try read_text("tests/hidden/{file}.calx")) ?? String()
             try write_text("{self.build}/tests/hidden/{file}.calx", "module tests.hidden.{file}\n\n{text}")
         }
+    }
+
+    // A server that hands on to the past all it's told of at once, and shows all that's saved, as if everybody were shown and everywhere.
+    // What a real one is told of only becomes public when somebody shown comes by, at the minute it is then, and `feed` tells of days.
+    fn straight(self) ! Error {
+        let file = "{self.build}/server/sunstone.calx"
+        let was = (try read_text(file)) ?? String()
+        var text = was.copy()
+        for (from, to) in [
+            ("    let to_warden: Sender<Wish>? = if args.linked == none \{", "    let to_warden: Sender<Wish>? = if nobody() == none \{"),
+            ("    if let folder = args.linked \{ _ = unsafe \{ Thread.spawn(Warden \{", "    if let folder = nobody() \{ _ = unsafe \{ Thread.spawn(Warden \{"),
+            ("    if let folder = args.linked \{\n        dimensions.clear()", "    if let folder = nobody() \{\n        dimensions.clear()"),
+            ("    fn tell_warden(mut self) \{\n", "    fn tell_warden(mut self) \{\n        if self.warden == none \{\n            if let l = mut self.link \{\n                if let s = mut self.slider \{ for (b, known) in l.changes \{ s.changed(b.copy(), known) \} \}\n                l.changes.clear()\n            \}\n            return\n        \}\n"),
+        ] {
+            if text.split(from).len() != 2 { fail "server/sunstone.calx has changed, so tests/history/all.calx has to as well: \"{from}\" isn't there once" }
+            text = text.replace(from, to)
+        }
+        try write_text(file, "{text}\nfn nobody() -> String? \{ return none \}\n")
+        try self.make("server/sunstone.calx", "{self.out}/bin/straight")
+        try write_text(file, was)
     }
 
     // Lets go of what a part made the last time.

@@ -3,7 +3,8 @@
 ///
 ///     calx run --release tests/history/feed.calx -- SERVER CLIENT.jar WORLD NEW_FOLDER
 ///
-/// WORLD is only read. The times it tells are ahead of the clock, which the record believes, so that minutes go by at once.
+/// SERVER hands on all it's told of at once, as `straight` in all.calx makes it: with a real one nothing's told to the past before
+/// somebody shown has come by. WORLD is only read. The times it tells are ahead of the clock, which the record believes, so that minutes go by at once.
 /// What the past makes of a change is on the map some ten seconds after the game has saved it.
 module tests.history.feed
 
@@ -382,7 +383,7 @@ impl Run {
         try self.expect(post.0 >> 6, post.2 >> 6, some((base + 150 * 60000)), (post.0, post.1 + 2, post.2), "diamond_block", "a block that nobody told of")
         // Its owner is told of what couldn't be worked out, and of nothing else.
         let said = self.missing()
-        if more and (said.len() != before + 1 or not said[said.len() - 1].contains("changed in 1 chunk ")) { self.found("of what can't be worked out it says: {said}") }
+        if more and (said.len() != before + 1 or not said[said.len() - 1].contains("Something changed that")) { self.found("of what can't be worked out it says: {said}") }
         if not more and said.len() != before { self.found("of what was worked out it says: {said}") }
     }
 
@@ -451,7 +452,7 @@ impl Run {
             unsafe { sleep(500000000) }
         }
         let said = self.missing()
-        if said.len() != before.len() + 1 or not said[said.len() - 1].contains("changed in 1 chunk ") { self.found("after a pause that ended with a stop it says: {said}") }
+        if said.len() != before.len() + 1 or not said[said.len() - 1].contains("Something changed that") { self.found("after a pause that ended with a stop it says: {said}") }
         unsafe { sleep(6000000000) }
         for n in [299i64, 320, 335] {
             try self.expect(tx + 1, tz, some((base + n * 60000)), (x + 64, y, z), "oak_planks", "minute {n}, where a sheet was put that nobody told of")

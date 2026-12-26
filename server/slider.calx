@@ -185,8 +185,8 @@ pub struct Slider {
 
 impl Slider {
     /// Begins to keep the past in `folder`, and to show it if it `shows`. `memory` is how many megabytes the map may use, `world` the world's folder, and
-    /// `opened` what its clock counts from.
-    pub fn begin(folder: String, shows: bool, world: String, days: usize, megabytes: usize, limits: Limits, threads: usize, memory: usize, states: Shared<States>, dimensions: List<Shared<Dimension>>, waker: Waker, opened: Instant) -> Slider {
+    /// `opened` what its clock counts from. With `by_visits` only the time counts in which it was said that a chunk can be renewed.
+    pub fn begin(folder: String, shows: bool, world: String, days: usize, megabytes: usize, limits: Limits, by_visits: bool, threads: usize, memory: usize, states: Shared<States>, dimensions: List<Shared<Dimension>>, waker: Waker, opened: Instant) -> Slider {
         let orders = Receiver<Message>()
         let words = Receiver<Word>()
         // The game writes this file as it loads the world, and never again.
@@ -195,7 +195,7 @@ impl Slider {
             err(_) => 0,
         }
         let keeper = Keeper {
-            orders: orders.share(), back: orders.sender(), out: words.sender(), waker: waker, folder: folder.copy(), states: states.copy(), dimensions: dimensions.copy(), days: days, megabytes: megabytes, limits: limits, threads: threads, room: memory * SHARE / 3 * 2, started: started, shows: shows,
+            orders: orders.share(), back: orders.sender(), out: words.sender(), waker: waker, folder: folder.copy(), states: states.copy(), dimensions: dimensions.copy(), days: days, megabytes: megabytes, limits: limits, by_visits: by_visits, threads: threads, room: memory * SHARE / 3 * 2, started: started, shows: shows,
         }
         let out = orders.sender()
         _ = unsafe { Thread.spawn(keeper) }
@@ -208,7 +208,7 @@ impl Slider {
 
     // What there is to know. None of these takes longer the more there is.
 
-    /// Takes in the body of a `/link/changes`, and whether some of it may be in the record already, as when the last server
+    /// Takes in the body of a `/link/changes`, or one of the same kind that says which chunks stand still, and whether some of it may be in the record already, as when the last server
     /// ended before it had answered. This is all there is to call for one.
     pub fn changed(mut self, body: own List<u8>, may_be_known: bool = false) {
         self.out.send(Message.Changed(body, may_be_known))

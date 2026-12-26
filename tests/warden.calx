@@ -6,7 +6,7 @@
 /// goes through the same reader as every tile.
 module tests.warden
 
-import std.bytes.{i32_le, put_i32_le, put_i64_le, put_u32_le, u32_le}
+import std.bytes.{i32_le, i64_le, put_i32_le, put_i64_le, put_u32_le, u32_le}
 import std.env.{os, variable}
 import std.fs.{copy, exists, list, make_dir_all, metadata, open, read_part, remove_dir_all, remove_file, set_mode, temp_dir, write}
 import std.nbt.{Tag}
@@ -16,7 +16,12 @@ import std.time.{Timestamp}
 import server.chunk.{Chunk}
 import server.dimensions.{Dimension, regions_in}
 import server.land.{ANYWHERE, HEADER, Mark, Where, header_of, read_sheet, where_is}
+import server.ledger.{tile_key}
+import server.orders.{Errand, Trail, Want}
+import server.past.{Kin, Moment}
 import server.places.{CHANGE, read_body}
+import server.record.{Record, minute_of}
+import server.rewind.{Rewinder}
 import server.states.{States}
 import server.warden.{Early, Ward, Wish, began_at, chunks_near, open_all}
 import server.watch.{News}
@@ -1543,4 +1548,82 @@ fn finished_is_what_is_public_of_it() {
     for (x, z) in [(2i32, 2i32), (11, 11), (12, 2)] { all.push(bits[usize.wrap(z * 32 + x) / 64] >> u32.wrap((z * 32 + x) % 64) & 1 == 1) }
     assert(all == [true, true, false])
     p.end()
+}
+
+// What the record of the past makes of all that has been told since it began: at how many of its minutes from `since` on the tile round
+// 0 0 looked otherwise than today. Without `stills` it isn't told which chunks stand still, and counts every minute.
+fn unlike_today(p: Play, from: i64, since: i64, stills: bool) -> usize {
+    let dir = "{p.dir}/history{if stills { "" } else { "-untold" }}"
+    var r = Record.open(dir, p.states, 365, 100, from, by_visits: stills)!
+    var minutes: List<u32> = []
+    for w in p.ward.words {
+        if let Past(b) = w {
+            if not stills and b[0] != 1 { continue }
+            _ = r.take(b, 0)
+            let m = minute_of(i64_le(b, 2 + usize(b[1])))
+            for k in [m, m + 1] { if b[0] == 1 and k >= minute_of(since) and not minutes.contains(k) { minutes.push(k) } }
+        }
+    }
+    var trails: List<Trail> = []
+    for i in 0..9 {
+        let key = tile_key(0, i % 3 - 1, i / 3 - 1)
+        trails.push(Trail { key: key, recent: r.recent(key) })
+    }
+    var chunks: List<Shared<Chunk>?> = []
+    for _ in 0..36 { chunks.push(none) }
+    var maker = Rewinder.new(p.states, Shared(Kin.new(p.states.value)))
+    var n: usize = 0
+    for m in minutes {
+        let moment = Moment { minute: m, from: r.from, cut: false, started: 0, losses: [] }
+        let made = maker.make(Errand { id: 1, want: Want.Tile(moment), dimension: p.dimension.copy(), x: 0, z: 0, chunks: chunks.copy(), sifted: none, trails: trails.copy(), books: [], parts: [] })
+        if not made.same { n += 1 }
+    }
+    r.close()
+    return n
+}
+
+// A lid that's opened while somebody shown walks by, and that a piston shuts once they've left. On the public land it stands open until
+// somebody shown comes again, with the setting on as well as off, as only what a player changes with their own hands shows by itself
+// then. None of those days may count, or the past would show the way in for good.
+@test
+fn a_lid_that_a_piston_shuts_once_everybody_has_left() {
+    let (ann, eve): (List<(f64, f64)>, List<(f64, f64)>) = ([(40.0, 40.0)], [(40.0, 40.0)])
+    for (hides, is_alone) in [(true, false), (false, false), (false, true)] {
+        var p = Play.new()
+        let begun = p.now()
+        p.ward.take(Wish.Rule(hides), p.now())
+        // It isn't level with the ground, as what is so is always shown as it is today.
+        p.word(ann, eve)
+        p.put(40, 80, 40, "air", "bricks")
+        p.word(ann, eve)
+        p.second += 11
+        p.save([(2, 2)])
+        p.wait(1300, ann, eve)
+        let opened = p.now()
+        if is_alone { p.wait(70, [], eve) }
+        p.put(40, 80, 40, "bricks", "air")
+        // With nobody shown there it only shows if it's done by hand, and at once.
+        p.word(if is_alone { [] } else { ann.copy() }, eve, if is_alone { [(2, 2)] } else { [] })
+        p.second += 11
+        p.save([(2, 2)])
+        p.wait(8, if is_alone { [] } else { ann.copy() }, eve)
+        assert(p.seen(40, 80, 40) == some(0), "{hides}, {is_alone}: the lid isn't seen open")
+        p.wait(90, [], eve)
+        p.put(40, 80, 40, "air", "bricks")
+        p.word([], eve)
+        p.second += 11
+        p.save([(2, 2)])
+        p.wait(20, [], eve)
+        assert(p.seen(40, 80, 40) == some(0), "{hides}, {is_alone}: that it's shut shows with nobody near")
+        p.second += 10 * 86400
+        p.wait(3, [], eve)
+        p.wait(8, ann, eve)
+        assert(p.seen(40, 80, 40) == some(p.state("bricks")), "{hides}, {is_alone}: it isn't shut once somebody has come")
+        p.second += 7200
+        p.wait(2, ann, eve)
+        let (told, untold) = (unlike_today(p, begun, opened, true), unlike_today(p, begun, opened, false))
+        assert(told == 0, "{hides}, {is_alone}: the past shows the lid open at {told} minutes")
+        assert(untold > 0, "{hides}, {is_alone}: it makes no difference whether it's told, so this checks nothing")
+        p.end()
+    }
 }

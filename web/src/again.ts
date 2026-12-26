@@ -79,5 +79,24 @@ export async function insist<T>(path: string, read: (res: Response) => Promise<T
   }
 }
 
+/**
+ * Gives a function that asks for several things, each by itself: one that takes long holds up none of the others. What's still on its
+ * way is asked for once more when it's here, as the answer may be from before whatever it was called for.
+ */
+export function eachByItself(...asks: (() => Promise<unknown>)[]): () => void {
+  const under = asks.map(() => false);
+  const more = asks.map(() => false);
+  const ask = (i: number) => {
+    more[i] = under[i];
+    if (under[i]) return;
+    under[i] = true;
+    void Promise.allSettled([asks[i]()]).then(() => {
+      under[i] = false;
+      if (more[i]) ask(i);
+    });
+  };
+  return () => asks.forEach((_, i) => ask(i));
+}
+
 export const bytes = (res: Response) => res.arrayBuffer();
 export const json = <T>(res: Response) => res.json() as Promise<T>;

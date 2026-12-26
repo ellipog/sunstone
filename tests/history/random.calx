@@ -43,7 +43,7 @@ import std.process.{exit}
 import std.random.{Random}
 import std.zstd.{xxh64}
 import server.chunk.{Chunk, LIGHT, Section, Span, bits_for, longs_for}
-import server.ledger.{Change, mark_for, place_in, tidy}
+import server.ledger.{Change, mark_for, place_in, still_marks, tidy}
 import server.levels.{summaries}
 import server.overview.{patch_then}
 import server.past.{BRIEF, JUST_THEN, Kin, LIMITS, Limits, Moment, Near, Turner, limit_in, limit_of}
@@ -75,6 +75,8 @@ struct Story {
     marks: List<(usize, i32, u32)>
     // From when to when nothing was written down.
     gaps: List<(u32, u32)>
+    // For how long a chunk stood still when something in it changed, by where it is, that minute and how many it was.
+    stills: List<(i32, i32, u32, u32)> = []
 }
 
 // What was in a place from a minute on.
@@ -150,12 +152,16 @@ fn main() ! Error {
             sum.short += u.short
             sum.counted += u.counted
             sum.enough += u.enough
+            sum.stood += u.stood
+            sum.shows += u.shows
             for t in u.notes { println("  story {first + u64(k)}: this took too long and doesn't show: {t}") }
         }
         println("{count} stories: the past with {sum.held} hidden uses of things anywhere is held against the one without; {sum.seen} of {sum.long} that took too long for {limit_in(limits.gone)} and {limit_in(limits.there)} show, and with longer times the {sum.longer} of them that were tried are hidden")
         println("  {sum.hid} more hid something that changed just then, and a hut with one opening was closed {sum.shut} times: {sum.behind} places behind them, and the sides of {sum.sides} blocks, are as they are now at every minute for that, or as they were where they can be seen another way ({sum.other_way} times), or made-up ground that's there without that too ({sum.made_up} times)")
         println("  {sum.close} more were close to a real change of the same place, and the past differs in {sum.told} of the {sum.tried} rounds with any of those")
         println("  {sum.short} things were there for less than an eighth of the time before they stayed and don't count for that, and {sum.counted} of {sum.enough} that were there for longer do")
+        println("  {sum.stood} rounds of uses on land that stood still for days in between look the same as without that; {sum.shows} of them wouldn't if nobody said so")
+        if sum.shows == 0 { sum.text.push("it makes no difference whether land stands still, so that checks nothing") }
         println("  {sum.text.len()} problems")
         if not sum.text.is_empty() or sum.seen * 10 < sum.long * 9 { exit(1) }
         return
@@ -751,11 +757,56 @@ struct Used {
     short: u64
     counted: u64
     enough: u64
+    // How many stories were played again on land that stood still for days now and then, and in how many of those that shows if nobody
+    // says so.
+    stood: u64
+    shows: u64
     // What should have shown and doesn't.
     notes: List<String>
 }
 
-fn none_used() -> Used { return Used { text: [], held: 0, seen: 0, long: 0, longer: 0, hid: 0, behind: 0, other_way: 0, made_up: 0, sides: 0, shut: 0, close: 0, told: 0, tried: 0, short: 0, counted: 0, enough: 0, notes: [] } }
+fn none_used() -> Used { return Used { text: [], held: 0, seen: 0, long: 0, longer: 0, hid: 0, behind: 0, other_way: 0, made_up: 0, sides: 0, shut: 0, close: 0, told: 0, tried: 0, short: 0, counted: 0, enough: 0, stood: 0, shows: 0, notes: [] } }
+
+// The same story on land that stood still for days, a few times and also in the middle of a use: all that came after that is as much
+// later. Gives the story, and the minutes after which it stood still with how long that was. Nothing in it is in the first ten
+// minutes of the record, as what's put up then counts for something else.
+fn on_still_land(s: Story, uses: List<Step>, r: mut Random) -> (Story, List<(u32, u32)>) {
+    var stops: List<(u32, u32)> = []
+    // At least once, and for long, right after one of the uses has begun.
+    if not uses.is_empty() {
+        let at = uses[r.index((uses.len() + 1) / 2) * 2].minute
+        if at > FROM + 10 { stops.push((at, 20000 + u32.wrap(r.below(60000)))) }
+    }
+    for _ in 0..2 + r.below(5) {
+        let at = if s.steps.is_empty() or r.chance(0.3) { FROM + 11 + u32.wrap(r.below(u64(s.minute - FROM - 11))) } else { s.steps[r.index(s.steps.len())].minute }
+        let most: u64 = if r.chance(0.5) { 200 } else { 60000 }
+        let long = 1 + u32.wrap(r.below(most))
+        if at > FROM + 10 and not stops.any(|o| o.0 == at) { stops.push((at, long)) }
+    }
+    stops.sort()
+    var out = Story { area: s.area.copy(), steps: [], minute: later(s.minute, stops), marks: [], gaps: [] }
+    var in_order = s.steps.copy()
+    in_order.sort_by_key(|k| k.minute)
+    var last = Map<(i32, i32), u32>()
+    for k in in_order {
+        let chunk = ((i32.wrap(k.i % SIDE) - 16) >> 4, (i32.wrap(k.i / SIDE % SIDE) - 16) >> 4)
+        let minute = later(k.minute, stops)
+        out.steps.push(Step { i: k.i, minute: minute, before: k.before, after: k.after })
+        let since = last.get(chunk) ?? FROM
+        if since == k.minute { continue }
+        let still = (minute - later(since, stops)) - (k.minute - since)
+        if still > 0 { out.stills.push((chunk.0, chunk.1, minute, still)) }
+        last.insert(chunk, k.minute)
+    }
+    return (out, stops)
+}
+
+// When something is on land that stood still.
+fn later(minute: u32, stops: List<(u32, u32)>) -> u32 {
+    var out = minute
+    for (at, long) in stops { if at < minute { out += long } }
+    return out
+}
 
 // Some uses that go into a story together: what they change, where, and minutes to look at.
 struct Extra {
@@ -1017,6 +1068,7 @@ fn close_hut(out: mut Used, s: Story, one: mut Teller, pages: mut Pages, hut: Hu
 fn use_often(land: Area, seed: u64, table: Table, states: States, limits: Limits) -> Used {
     var out = none_used()
     var r = Random.new(seed)
+    var still_r = Random.new(seed * 13 + 1)
     var s = Story { area: land.copy(), steps: [], minute: FROM + 5, marks: [], gaps: [] }
     s.play(mut r, table)
     // All that's used is long back where it was by now.
@@ -1169,6 +1221,22 @@ fn use_often(land: Area, seed: u64, table: Table, states: States, limits: Limits
         if with_uses != age { out.text.push("since when the tile looks as it does now, or how long it takes, tells of uses: {with_uses.0} and {with_uses.1} µs, and {age.0} and {age.1} without") }
         for _ in 0..3 { minutes.push(FROM + u32.wrap(r.below(u64(s.minute - FROM)))) }
         while minutes.len() > 14 { _ = minutes.swap_remove(r.index(minutes.len())) }
+        // With every change known, as a day begins at another minute there.
+        let (land_too, stops) = on_still_land(t, groups[0].steps, mut still_r)
+        // The same without a word of that.
+        let silent = land_too.copy_with(|k| k.minute)
+        var (plain_too, still_too, silent_too) = (Teller.new(t, table, states, limits), Teller.new(land_too, table, states, limits), Teller.new(silent, table, states, limits))
+        out.stood += 1
+        var is_told = false
+        for m in minutes {
+            let at = later(m, stops)
+            let (a, b) = (plain_too.at(m, states), still_too.at(at, states))
+            if a.0 != b.0 { out.text.push("at {m} the tile is another on land that stood still, {stops}{difference(a.0, b.0, table)}{apart(a.0, b.0, t.steps, touched, s.area, table)}") } else if a.1 != b.1 { out.text.push("at {m} a summary or the overview's patch is another on land that stood still") }
+            // What's left of it once is gone through again without a word of that, as when a chunk has been saved since.
+            if still_too.thinned(at, states) != b.0 { out.text.push("at {m} the tile is another once what's left of it is gone through again, on land that stood still, {stops}") }
+            is_told = is_told or silent_too.at(at, states).0 != a.0
+        }
+        if is_told { out.shows += 1 }
         for m in minutes {
             let (a, b) = (one.at(m, states), two.at(m, states))
             if a.0 != b.0 { out.text.push("at {m} the tile tells of a use{difference(a.0, b.0, table)}{apart(a.0, b.0, t.steps, touched, s.area, table)}") } else if a.1 != b.1 { out.text.push("at {m} a summary or the overview's patch tells of a use") }
@@ -1463,6 +1531,9 @@ impl Teller {
                 for (c, section, minute) in s.marks {
                     let (cx, cz) = (i32.wrap(c % 6) - 1, i32.wrap(c / 6) - 1)
                     if cx >> 2 == dx and cz >> 2 == dz { all.push(Change { place: mark_for(cx, cz, some(section)), minute: minute, before: NOBODY_KNOWS, after: 0 }) }
+                }
+                for (cx, cz, minute, long) in s.stills {
+                    if cx >> 2 == dx and cz >> 2 == dz { for place in still_marks(cx, cz, long) { all.push(Change { place: place, minute: minute, before: NOBODY_KNOWS, after: 0 }) } }
                 }
                 all.sort_by_key(|c| c.place)
                 if is_summed_up { tidy(mut all) }

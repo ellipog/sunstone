@@ -18,7 +18,7 @@ import server.states.{States}
 /// The first bytes of a region's file: its kind and its version.
 const MAGIC: u64 = 0x3130564549534E53
 /// Goes up when server/past.calx leaves out something else than it did, as what was left out by another rule is of no use.
-const RULE: u64 = 3
+const RULE: u64 = 4
 /// How long the file's own head is, and that of each thing in it.
 const FRONT: usize = 16
 const HEAD: usize = 64

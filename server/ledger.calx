@@ -56,6 +56,30 @@ pub fn mark_for(cx: i32, cz: i32, section: i32?) -> u32 {
     return 4095 << 12 | (z | n >> 4) << 6 | x | (n & 15)
 }
 
+/// The marks that say for how many minutes a chunk stood still since its last change, at the minute of the next one: nothing of it
+/// was renewed on the map then, whatever the game saved. They're at the height of a mark for a whole chunk, and what tells them apart
+/// is that the last four bits of x and of z aren't all 0. Those are a digit of the number: six bits of it, and two for which one it
+/// is, from the lowest on. A digit that's 0 is left out, and so there's none for a chunk that never stood still.
+pub fn still_marks(cx: i32, cz: i32, minutes: u32) -> List<u32> {
+    let left = minutes.min((1 << 24) - 1)
+    var out: List<u32> = []
+    for k in 0u32..4 {
+        let digit = left >> (6 * k) & 63
+        if digit != 0 { out.push(mark_for(cx, cz, none) | ((k << 2 | digit >> 4) << 6) | (digit & 15)) }
+    }
+    return out
+}
+
+/// Which of a tile's chunks stood still, and for how many minutes by this mark alone, if it's one of those.
+pub fn still_in(place: u32) -> (usize, usize, u32)? {
+    if place >> 12 != FIRST_MARK >> 12 or place & 0x3CF == 0 { return none }
+    let digit = ((place >> 6 & 3) << 4) | (place & 15)
+    return some((usize(place & 63) >> 4, usize(place >> 6 & 63) >> 4, digit << (6 * (place >> 8 & 3))))
+}
+
+/// Whether it's a mark that changes are missing.
+pub fn is_loss(place: u32) -> bool { return place >= FIRST_MARK and still_in(place) == none }
+
 /// Which of a tile's chunks a mark is for, from 0 to 3 both ways, and which section, or none for all of it.
 pub fn mark_in(place: u32) -> (usize, usize, i32?) {
     let (x, z) = (place & 63, place >> 6 & 63)
@@ -288,7 +312,8 @@ fn settle(changes: mut List<Change>, unknown: u16, until: u32) {
             }
             if c.before != c.after { out.push(c) }
         }
-        if out.len() <= start + BUSY or day >= until { continue }
+        // Marks aren't something that goes to and fro: each of them counts.
+        if out.len() <= start + BUSY or day >= until or place >= FIRST_MARK { continue }
         let short = sum_up(out[start..], unknown)
         while out.len() > start { _ = out.pop() }
         out.extend(short)

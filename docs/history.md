@@ -8,6 +8,7 @@ The map can be shown as it was at any moment since the plugin first ran. This fi
 | --- | --- |
 | `server/ledger.calx` | The files: books, journals and the names of states |
 | `server/record.calx` | Takes in changes, writes them down, and lets the oldest go |
+| `server/stills.calx` | For how long each chunk stood still on the map |
 | `server/past.calx` | The rule: turns a tile back without telling what's hidden |
 | `server/rewind.calx` | The threads that make the past |
 | `server/sieves.calx` | The files with what's left of a tile's changes once those that nobody may see are taken out |
@@ -18,7 +19,7 @@ The map can be shown as it was at any moment since the plugin first ran. This fi
 | `server/prints.calx`, `prover.calx` | Hold what the game saves against what the map was told, and find what's missing |
 | `server/had.calx` | What browsers have had, so that each can have it again at once |
 
-The main thread does no work that grows with what was changed. `server/link.calx` takes the plugin's words and leaves out what came twice, and `slide` in `server/sunstone.calx` hands the bytes of each `/link/changes` on as soon as they come.
+The main thread does no work that grows with what was changed. `server/link.calx` takes the plugin's words and leaves out what came twice, `server/warden.calx` says what of it has become public, and `hear_word` in `server/sunstone.calx` hands that on as soon as it comes.
 
 As the program ends, or is asked to, the last of what it was told is written first. The thread that owns the record does that, so it also happens when the main one is stuck.
 
@@ -30,9 +31,9 @@ The past is what's there now with the changes since taken back. For each place:
 - If there's none, it's what the last change before that time left.
 - Only a place with no change at all comes from the region file.
 
-So it doesn't matter when the game saved a chunk. A change that isn't saved yet is in the record, and one that's saved is in both. The past takes a change back once it's saved, as it isn't on the map before that either. That takes some ten seconds from the save.
+**A change counts from when it shows on the map.** On a Calcite server a chunk is only renewed there while somebody who's shown is near: [calcite.md](calcite.md#land-that-waits) has the rule. The record is told right before that, with that time and never the real one, and what it's told is the difference between the old public version of the chunk and the new one. So wherever this file says that the game has saved a chunk, it means that it was renewed on the map, and what's read is the public land and never the game's own files.
 
-**What comes twice is written once.** If the map's server ends before the plugin has its answer, the next one gets the same changes again, and the record may have them or not. So it's told that they may be there, and at each place it leaves out those up to the one that left what the record says is there. Without that, a change wouldn't follow from itself, and its place would have no past.
+The past takes a change back once the new version is there, which takes some ten seconds.
 
 **What doesn't fit is shown as it is now.** A place's changes must follow from each other, and the last must have left what's in the file, once the game has saved the chunk since or loaded it anew. If not, something is missing: changes were lost, the game crashed, the world was edited, or a backup was put back. Then that one block is as it is now at every time, and nothing that's only seen past it is shown as it was.
 
@@ -71,6 +72,13 @@ Two things are done before that, and both go by **an eighth**:
 
 - What was only there or gone for a moment goes first: that's less than an eighth of how long it was before that and after it. So what's made of a place that's been moved is what would be made of it if it hadn't.
 - A block that lasted only after some gaps, or only before them, counts for the times next to that as well, as long as each was at least an eighth as long as the gap beside it. So a roof that's opened again right after it was built is there from the first time on. Otherwise that one block would show as built later than the rest, at the minute somebody last closed it.
+
+**Only the time in which it could be seen counts.** The map renews a chunk only while somebody who's shown is near. A wall that's out for two minutes just as they walk by stays out on the map until somebody comes that way again, which may be weeks. If all of that counted, the past would show the way in for good. So a chunk has a clock of its own, which stands still whenever the chunk does, and both limits and the eighth go by that. The minutes at which things changed are the real ones.
+
+- Whether a chunk stands still goes by where shown players are, and never by whether anything in it waits.
+- What isn't known counts as standing still, as after a crash. Then more is left out, and not less.
+- So what was put up and taken away again may be missing from the past if nobody shown was near for long enough in between. That's also so with `hide-secret-building = false`, where what somebody changes by hand shows at the next save, wherever they are. What still stands today isn't affected.
+- None of it is in what's kept of a tile. How often it's written down goes by all that ever changed in a chunk, so it's gone once the rule has been through. If something new shows before the tile is looked at again, nothing up to then counts as seen until it is, a few seconds later.
 
 **What once hid more than what's shown instead** still counts. If something behind it changed in the very minutes when it stood there, nobody could see that then, and the past mustn't say when it was. So what's only seen past that place is as it is now, at every time. The same goes for a day on which a place was worked so often that not all of it is written down.
 
@@ -124,7 +132,7 @@ Nothing else goes by how long something lasted, but for the eighth above, which 
 
 ### Finding what's missing
 
-The game keeps every change for the plugin, but some never come: those of the last quarter of a second before it stops, those it had no room for, and all of them while the plugin is away or the history is off. Sooner or later there'd be a roof that went with nobody to tell, and the past would show what was under it.
+Nearly all that changes on the map is told of. Some never is: what changed while the game ran without the plugin or the history was off, and a chunk whose old version was lost. Sooner or later there'd be a roof that went with nobody to tell, and the past would show what was under it.
 
 So each section of a chunk, 16 × 16 × 16 blocks, has a sum: a number for each of its blocks, by the name of its state and its place, all added up. A change takes one number away and adds another. Whenever the game saves a chunk, the sums of what it saved have to be what they were at a moment that save can be from: not before what had surely happened by then, or a roof that was put up and went with nobody to tell would look like the moment before it. Often there are several such moments, as where water flows. Then it stays open which it was until a later save says. That needs no copy of the world, and finds whatever changed, for whatever reason. Plants, snow and what nothing on the map shows don't count.
 
@@ -134,22 +142,20 @@ From the moment a save is read whose sums aren't right, those sections count as 
 
 It's given up on once the plugin has been heard five seconds after the save or later, and ten more have gone by. If the chunk has changed since, it waits for its next save, for ten minutes at the most: a map that was started again while the game ran doesn't know every moment there was. Where grass spreads or water flows, a chunk is saved every ten seconds, and a new save is no reason to wait again. What was missing in one is missing in the next, whatever else has changed, so once the last saves are off by the same it's sure, and only the first of those has to be so old. And if they never agree, as changes go on being lost, it's settled with what there is a minute after the first of them. Otherwise the past there would be as it is now for as long as anything goes on, digging under ground too, and that would tell of it.
 
-Until it's settled, that chunk and what's around it are as they are now, like one whose past begins anew. To say instead that it isn't known yet would point at the very chunks where something was changing as the server stopped, under ground too. Somebody who comes by learns nothing from today's land. **A server with nobody on pauses** after a minute and calls no plugins, though its console still works. What's changed and saved then is told of when it goes on, and counts as changed at that time. So as long as the plugin says nothing, there's nothing to give up on. If the server is stopped before anybody comes, its next start settles it: of what was saved before that, nothing more is ever told, and the sections it was in have lost their past.
+Until it's settled, that chunk and what's around it are as they are now, like one whose past begins anew. To say instead that it isn't known yet would point at the very chunks where something was changing as the server stopped, under ground too. Somebody who comes by learns nothing from today's land. **A server with nobody on pauses** after a minute and calls no plugins, though its console still works. What's changed and saved then waits like everything else that changes with nobody near, also over a stop or a kill, and no past is lost for it.
 
 Then:
 
 1. **Places the record knows** are held against the chunk. Where one is something else, that explains a part of the difference. If it changed right around the save and has something it really had then, the save is just from a moment before, and nothing's missing there.
 2. **One or two others** are found by trying what each place may have been.
 3. If that explains all of it, those places are written down as having become what they are by now. What they were since their last change isn't known.
-4. If not, the section is marked. The console says how many chunks that was.
+4. If not, the section is marked. The console says that there was something, and never how much: whoever reads it may be somebody who isn't to know what was built where nobody was near.
 
-All the game saved while the map was off is looked at as it starts, before there's any past to see, for 3.5 seconds at the most. If it takes longer, all of the past is as it is now until it's done. The same goes for ten minutes after the game says that it had no room for some changes: by then it has saved every chunk they were in.
-
-What the owner is told of is the number of chunks that something is missing in, once it's sure.
+All the game saved while the map was off is looked at as it starts, before there's any past to see, for 3.5 seconds at the most. If it takes longer, all of the past is as it is now until it's done.
 
 **When the record begins** in a game that's been running, that game may have changes it hasn't saved yet, which nobody told of. So what's missing in a save from the first ten minutes costs nothing. It had all happened by any time that can be asked for.
 
-So **a normal restart, a hot restart and an update of the plugin cost next to nothing**. The plugin has Calcite keep what changes from the first tick on, whether the map is up yet or not, and Calcite keeps it through a reload. What's missing is the last quarter of a second before a stop and the first tick after it, and that's nearly always so little that it's worked out. What costs the past of a chunk is something bigger with nobody to tell: a house built while the plugin was off, or an edit with more blocks than the game keeps, 262,144. A backup that's put back is worked out too, as all that was changed since is in the record.
+So **a normal restart, a hot restart and an update of the plugin cost next to nothing**, as the public land goes on from where it was. What costs the past of a chunk is something bigger with nobody to tell, such as a house built while the plugin was off.
 
 The sums of each region are in `prints/`, some 100 KB for one that's full. The first time, every chunk of the world is read once, a region at a time, by a thread of its own that rests half of the time. Nothing else waits for it.
 
@@ -168,13 +174,17 @@ Everything is in one folder, which only its owner may open.
 | File | What it is |
 | --- | --- |
 | `lock` | Held by the program that has the history, so that two never write it |
-| `about.json` | `from`, the minute it begins, `cut`, whether something older was let go of, `missing`, the minute before which nothing is known for sure because a book is gone, and `limits`, for clocks that were set back |
+| `about.json` | `from`, the minute it begins, `cut`, whether something older was let go of, `missing`, the minute before which nothing is known for sure because a book is gone, `public`, whether it was only ever told of what's public, and `limits`, for clocks that were set back |
 | `sieves/…/r.0.-1` | Since when each tile of that region has looked as it does now, and the changes at places that are sent today |
 | `ages` | Which tiles still had to be looked at when the map stopped. It's only there while the map doesn't run, and only if it ended as it should. Without it, all of them are looked at again |
 | `prints/…/r.0.-1` | What each section of that region's chunks should add up to |
 | `speed` | How much slower than usual this computer is taken to be, in hundredths |
+| `stills` | Of each chunk that ever changed, when it did last and for how long it has stood still since. It's written every ten minutes and at the end |
+| `public/` | The record, if there's an older one beside it. See below |
 | `journal-000012` | What's new, in the order it came |
 | `book-000001-000011.past` | What was in those journals, sorted and packed |
+
+**Nothing's ever shown from before the map had its own copy of the land**, which is when it began to show only what somebody shown had been near. A record from before that has what hidden players built, to the minute, and doesn't say `public`. So a new one is begun in `public/`, and the older one beside it is never opened. It isn't deleted either, and `history-days` doesn't count for it, so an owner may take it away.
 
 A time is a whole minute, counted from 1970. A change of a minute is what a place was as it began and as it ended, so changes of one block within it are one, or none if it ended as it began. **`at` means the start of a minute**, with every change of the minutes before it.
 
@@ -197,6 +207,8 @@ It's written every 1.5 seconds, and put on the disk every 5. After a crash, fram
 A place that's written twice for one minute was written again as the minute went on, and the last counts.
 
 A change whose state before is `?` is one that nobody told of. At the heights 2046 and 2047, where no block can be, it's a mark: changes to a whole chunk, or to one section of it, are missing from before that minute. `mark_for` in `server/ledger.calx` has which.
+
+There's another kind of mark at 2046, also from `?` to air: for how many minutes a chunk had stood still when something in it changed, since the last time something had. The last four bits of x and of z are a digit of that number, and never all 0, as they are in a mark for what's missing: six bits of it, and two for which one it is, from the lowest on. Digits of 0 are left out, and there's no mark for a chunk that never stood still. `still_marks` in `server/ledger.calx` makes them.
 
 ### Books
 
@@ -253,6 +265,7 @@ They take up room besides the books, which `history-megabytes` doesn't count: so
 | All of a book is broken | It's left out, kept as `.broken`, and everything before the next one is as it is now |
 | A journal is broken | What's after the break is left out. The chunks that isn't right for are found by their sums |
 | A sieve is broken, or can't be written | The tiles in it are as they are now until they have been looked at again |
+| `stills` is broken or gone, or older than the last change, as after a crash | All the time since nobody knows better counts as standing still, so more is left out |
 | The clock jumps ahead | It's believed |
 | The clock is set back a little | Up to 2 minutes count as the last minute there was |
 | The clock is set back further | The same, for half an hour. If it's still so then, it's believed, and whatever is later counts as of that minute |
@@ -309,7 +322,8 @@ The times have room for a tile of which nothing is in memory, and for a game tha
 
 - **When something that shows today was built above ground**, and what stood there before. That's what the slider is for. It's also when a hill or a tower was built over something, if it isn't made of earth.
 - **That a place above ground covers something**, sometimes: a wall whose block was taken out and replaced turns into today's block early. It looks the same as any wall that was changed.
-- **That a hidden way in stood open for long**, by whatever is moved or worked to open it, near or far: something that was gone for more than a week, or something that was put there and stayed for more than a day, such as a wall that a piston holds out over a weekend. It shows as any other change does, with the minutes it began and ended. Nothing says that there's a way in, but whoever knows that can tell when it was open. Something that's used for less than that never shows, however often.
+- **That a hidden way in stood open for long**, by whatever is moved or worked to open it, near or far: something that was gone for more than a week, or something that was put there and stayed for more than a day, such as a wall that a piston holds out over a weekend. Only the time in which somebody shown was near counts for that. It shows as any other change does, with the minutes it began and ended. Nothing says that there's a way in, but whoever knows that can tell when it was open. Something that's used for less than that never shows, however often.
+- **That a way in stood open when a chunk first came on the map**: as somebody shown came there for the first time, or as the plugin was first started. Nobody knows that it had ever been shut, so it looks like a wall that was built later, at the visit after it was shut. Today's map has it open for just as long. It's the same with one that stood open when changes went missing, or as the oldest book went, if it's seen shut more than a day after that.
 - **When something that stood on a way in was moved for good**: the last time it went, and not that it had come and gone before.
 - **That something once stood before a place for a while**, by whoever looked at that place then or keeps an answer from before. If something behind it changed just while it stood there, the past now has that place as it is today whenever it could only be seen past there, and not as they saw it. That gives no time: it's the same whenever something stood before it, and whenever the change was in that time. To anybody else it looks like a place that never changed.
 - **That something was undone**, by whoever keeps an answer and asks for the same moment again. What had begun by the first time and was undone by the second is in the first answer alone: gravel that's off its lid just now is gone in the past from the minute it went, and an hour later it never was. Today's map showed that it was gone at the same time, but not since when. So somebody who asks all day long learns no more ways in than somebody who watches today's map all day, but the minute each was opened.
@@ -317,10 +331,9 @@ The times have room for a tile of which nothing is in memory, and for a game tha
 - **What lay around a dig**, if it was in the open and still is, such as a heap of blocks or a ladder left beside a pit. And that a tree or a shed stood there and went, as with anything that's gone. Plants and snow don't tell that.
 - **That something changed while nobody told of it**, if it was in the same 16 × 16 × 16 blocks as anything that shows: everything within 15 columns of that chunk is then as it is now, at every time before. It doesn't say what it was.
 - **What was in a building that's gone**, if its roof went with nobody to tell before that chunk had ever been held against its sums. That's only so right after the history is turned on for the first time, until every chunk of the world has been read once.
-- **That something was changed a moment ago**, underground too, if it's in the same 16 × 16 × 16 blocks as anything that shows and the server is so busy that the map reads the save before it's told of the change. Until it's told, mostly within a second, the past there is as it is now, for a tile that nobody had asked for lately.
+- **That somebody who's shown was near for a while**: what's in the past stood there while they were, for longer than the limits in all. Everybody could see them then.
 - **That somebody has looked at a region lately**, of 512 × 512 blocks: its overview and its coarsest tile come sooner then. It's the same for today's map. Nobody can tell where in it, or who.
 - **How busy the computer is**: by how slow it is at its piece of work, in steps of about a third, and by an answer of one's own that comes a step late now and then. It has to be so busy that it can't do what's reckoned in the time that's reckoned for it. What's under ground adds nothing to the work for an answer, but looking through what was changed there after a save takes a thread of its own for a while, and on a computer with one core that's shared.
-- **That a very large change was made in a dimension**, of more blocks than the game keeps: 262,144 between two of its messages. Nobody knows then which chunks it was in until they're saved, so all of that dimension's past is as it is now for ten minutes.
 - **About how much is recorded in all**: once `history-megabytes` is reached, `from` moves on as new changes come, by whole days. And by whether there's a history one second after the start, or two, four, eight and so on. That goes by how much changed since the tiles were last looked at, which is little but for the first time and after a crash.
 
 ## Tests

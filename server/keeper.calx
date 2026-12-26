@@ -90,6 +90,8 @@ pub struct Keeper {
     pub megabytes: usize
     /// What lasted, as the owner has it. It never changes while this runs, so nothing's ever made by two different ones.
     pub limits: Limits
+    /// Whether the land is only renewed where somebody shown is, and it's told where that is.
+    pub by_visits: bool
     /// How many threads make the past, and how many bytes may be kept for it.
     pub threads: usize
     pub room: usize
@@ -201,6 +203,7 @@ struct Mind {
     states: Shared<States>
     days: usize
     megabytes: usize
+    by_visits: bool
     dimensions: List<Shared<Dimension>>
     started: i64
     knows: bool
@@ -316,7 +319,7 @@ impl Task for Keeper {
         var out = self.out
         var mind = Mind {
             kin: kin.copy(),
-            shows: self.shows, record: none, folder: self.folder.copy(), states: self.states.copy(), days: self.days, megabytes: self.megabytes, dimensions: self.dimensions.copy(), started: self.started, knows: true, early: [], early_bytes: 0, prints: Prints.new(path.join(self.folder, "prints"), self.dimensions.map(|d| d.value.id.copy()), stamps), proofs: [], looking: 0, to_scan: [], first_look: none, is_scanning: false, is_scanned: false, heard: none, odd_chunks: Map(), odd_count: 0, traced: Map(), whole: Map(), doubts: Map(),
+            shows: self.shows, record: none, folder: self.folder.copy(), states: self.states.copy(), days: self.days, megabytes: self.megabytes, by_visits: self.by_visits, dimensions: self.dimensions.copy(), started: self.started, knows: true, early: [], early_bytes: 0, prints: Prints.new(path.join(self.folder, "prints"), self.dimensions.map(|d| d.value.id.copy()), stamps), proofs: [], looking: 0, to_scan: [], first_look: none, is_scanning: false, is_scanned: false, heard: none, odd_chunks: Map(), odd_count: 0, traced: Map(), whole: Map(), doubts: Map(),
             is_starting: true, lost_chunks: Set(), reverted: 0, failed: Set(),
             chunks: Store.new(self.room / 8), sifted: Store.new(self.room / 8 * 5), sieves: Sieves.new(path.join(self.folder, SIEVES), self.dimensions.map(|d| d.value.id.copy()), self.states.value, self.limits), news: Map(), marked: Set(), unsure: Set(), late: Set(), room: self.room, spans: Map(), weight: 0, clock: 0, needs: Map(), index: Map(), next_need: 0, queues: Map(), turns: Deque(), ages: Map(), fresh: Map(), cold: Set(),
             stale: PriorityQueue(), due: Set(), aging: Map(), rests_until: 0, is_warm: false, unready: 0, torn: 0, has_told_ages: false, published: 0, asked_at: -QUIET, speeds: [], slowness: 0, out: Map(), busy: Set(), next_errand: 0, checks: [], is_checked: false, checking: 0, fits: 0, odd: 0, odd_since: u32.MAX,
@@ -397,6 +400,7 @@ impl Task for Keeper {
                 if running - synced >= SYNC_EVERY {
                     synced = running
                     r.sync()
+                    r.keep(now)
                 }
                 if running - tidied >= TIDY_EVERY {
                     tidied = running
@@ -426,7 +430,7 @@ impl Task for Keeper {
 
 impl Mind {
     fn open(mut self, now: i64, running: i64) {
-        match Record.open(self.folder, self.states, self.days, self.megabytes, now, tells: true) {
+        match Record.open(self.folder, self.states, self.days, self.megabytes, now, tells: true, by_visits: self.by_visits) {
             ok(r) => {
                 self.record = some(r)
                 self.read_speed()
@@ -438,7 +442,10 @@ impl Mind {
                 self.early = []
                 for (b, may_be_known) in early { self.changed(b.copy(), may_be_known, running) }
                 // Some of it wasn't even kept.
-                if self.early_bytes > MOST_WAIT { for d in 0..self.dimensions.len() { self.doubts.insert(d, running + SAVED_BY) } }
+                if self.early_bytes > MOST_WAIT {
+                    for d in 0..self.dimensions.len() { self.doubts.insert(d, running + SAVED_BY) }
+                    if let had = mut self.record { had.stands_still() }
+                }
             },
             err(e) => self.say("The history can't be opened yet, and it's tried again: {e}."),
         }
@@ -550,6 +557,11 @@ impl Mind {
         if self.record == none {
             self.early_bytes += b.len()
             if self.early_bytes <= MOST_WAIT { self.early.push((b, may_be_known)) } else { self.say("The history couldn't be opened for so long that some of what changed is lost.") }
+            return
+        }
+        // Which chunks stand still says nothing of what changed, and has no numbers of blocks in it.
+        if not b.is_empty() and (b[0] == 3 or b[0] == 4) {
+            if let r = mut self.record { _ = r.take(b, running) }
             return
         }
         let body = read_body(b) else return
@@ -893,13 +905,13 @@ impl Mind {
             self.is_scanned = false
         }
         if not is_busy and not self.lost_chunks.is_empty() {
-            let n = self.lost_chunks.len()
-            self.words.push(Word.Say("Something changed in {n} chunk{if n == 1 { "" } else { "s" }} that the map wasn't told of, so there the past begins now."))
+            // Not how much that was: whoever reads the console may be somebody who isn't to know what was built where nobody was near.
+            self.words.push(Word.Say("Something changed that the map wasn't told of, so there the past begins now."))
             self.lost_chunks.clear()
         }
         if not is_busy {
             let n = self.reverted
-            if n >= MANY_ODD { self.say("{n} blocks are what they were before the last change the history has of them. The world may have been restored from a backup, or changed while the game was off. What it was like until then is still in the past.") }
+            if n >= MANY_ODD { self.say("Some of the land is as it was before the last change the history has of it. The world may have been restored from a backup, or changed while the game was off. What it was like until then is still in the past.") }
             self.reverted = 0
         }
         if self.is_starting and not is_busy {
