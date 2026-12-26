@@ -52,10 +52,15 @@ fn main() ! Error {
     let states = Shared(try load_states(a[3]))
     let real = Dimension { id: OVER, name: "Overworld", folder: game.copy(), shape: Shape { sky: true, low: -64, roof: 320 } }
     let all = match open_all(land, none, [real], false) { ok(l) => l, err(e) => fail "{e}" }
-    let folder = all[0].folder.copy()
+    let folder = all.unread[0].folder.copy()
     var ward = Ward.new(land, states)
-    ward.add(Shared(all[0].copy()))
+    ward.about = all.about.copy()
+    ward.wait_for(Shared(all.unread[0].copy()))
     ward.take(Wish.Run(now_ms(), []), now_ms())
+    ward.take(Wish.Open, now_ms())
+    ward.take(Wish.Here(now_ms(), [], [], []), now_ms())
+    ward.words.clear()
+    ward.starts_anew()
     // What's public now, and then the game goes on.
     var reader = Reader.new(states)
     var chunks: List<(i32, i32)> = []

@@ -93,9 +93,11 @@ export class Loading {
         continue;
       }
       wrong = 0;
-      const fetches = said.starting === "textures";
-      this.say(fetches ? words.loading.textures : words.loading.starting);
-      this.base = Math.max(this.base, fetches ? STARTING * Math.min(1, Math.max(0, said.share ?? 0)) : this.base);
+      const share = Math.min(1, Math.max(0, said.share ?? 0));
+      const doing = { textures: words.loading.textures, reading: words.loading.reading(Math.round(share * 100)) };
+      this.say(doing[said.starting as keyof typeof doing] ?? words.loading.starting);
+      // Each of the two is all there is to wait for as long as it goes on.
+      this.base = Math.max(this.base, said.starting in doing ? STARTING * share : this.base);
       this.stone.progress(this.base);
       await sleep(spread(AGAIN));
     }

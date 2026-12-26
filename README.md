@@ -16,7 +16,7 @@ It needs a Calcite whose plugins can have web pages, which is plugin API 1.28: a
 2. Start the server.
 3. Open the address players join by in a browser, with its port: `http://play.example.com:25565`.
 
-The first start fetches Minecraft's textures from Mojang, about 40 MB. The page says how far it's come, and the console says so if something's in the way.
+The first start fetches Minecraft's textures from Mojang, about 40 MB. The page says how far it's come, and the console says so if something's in the way. Then the map reads the whole world once before it shows any of it: some seconds for each gigabyte. What's built until that's done is on the map, also what hidden players build.
 
 | | |
 | --- | --- |

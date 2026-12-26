@@ -11,6 +11,7 @@ export const words = {
     share: (percent: number) => `${percent}%`,
     textures: "Fetching Minecraft's textures. The server only does this the first time.",
     starting: "The map is starting",
+    reading: (percent: number) => `The map is reading the world for the first time: ${percent}%. It opens once that's done.`,
     again: "Part of the map didn't come. Trying again in a moment.",
   },
   failed: {

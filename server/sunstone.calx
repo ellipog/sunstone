@@ -39,9 +39,10 @@ import server.settings.{Settings}
 import server.shapes.{Outfits, Tailor}
 import server.record.{record_in}
 import server.slider.{Asked, Slider, time_in}
-import server.start.{PAUSES, find_jar, wait_until_ready, will_fetch}
+import server.start.{PAUSES, find_jar, give_page, wait_until_ready, will_fetch}
 import server.states.{States, load_states}
 import server.store.{mark_of}
+import server.survey.{Progress, Survey}
 import server.warden.{Early, Warden, Wish, Word, open_all}
 import server.watch.{News, Watcher, finished_regions}
 import server.work.{Done, Job, Worker}
@@ -213,6 +214,11 @@ struct Listener {
     worn: Map<i64, String>
 }
 
+// What an owner is told of a world with nothing on the map yet, and of the one time all of it has to be read first.
+const NOTHING: str = "There's nothing in this world to show yet. Each part of it comes once the game has made it."
+const READS: str = "The map reads the whole world once before it shows it. What's built until that's done will be on the map."
+const HAS_READ: str = "The map has read the world, and shows it now."
+
 struct Site {
     server: Server
     desk: Desk
@@ -256,12 +262,17 @@ struct Site {
     link: Link?
     // What keeps the past, if it's kept.
     slider: Slider?
-    // Whether there are lists of mobs yet, and who keeps them, if that isn't the game itself.
-    has_herds: bool
+    // For how many dimensions there are no lists of mobs yet, and who keeps them, if that isn't the game itself.
+    herds_due: usize
     shepherd: Sender<Say>?
     // Who says what of the land is public, if a game is there, and what that says.
     warden: Sender<Wish>?
     words: Receiver<Word>
+    // How far the land has been read that isn't on the map before that's done, which dimensions that is, and whether the world says
+    // where its spawn is.
+    progress: Receiver<Progress>
+    unread: List<Shared<Dimension>>
+    knows_spawn: bool
     // Where the mobs are kept that visitors may see, and what their numbers are made with.
     herds: String
     key: List<u8>
@@ -277,8 +288,11 @@ struct Prepared {
     front: Front
     // What the person running it should know.
     notes: List<String>
-    // With a game, which chunks were still the public ones as this program started.
+    // With a game, which chunks were still the public ones as this program started. The dimensions that have to be read before anything
+    // of them is on the map, and what's written down once they are.
     early: Early?
+    unread: List<Shared<Dimension>>
+    about: List<String>
 }
 
 fn prepare(args: Args, seen: Early?) -> Prepared ! Error {
@@ -294,7 +308,7 @@ fn prepare(args: Args, seen: Early?) -> Prepared ! Error {
     var notes: List<String> = []
     var dimensions: List<Shared<Dimension>> = []
     var found: List<Dimension> = []
-    var early = seen.copy()
+    var (unread, about) = (List<Shared<Dimension>>(), List<String>())
     let front = {
         // The jar is only held for as long as it takes to start.
         let packs = try open_packs(jars, args.world)
@@ -316,11 +330,13 @@ fn prepare(args: Args, seen: Early?) -> Prepared ! Error {
     // With a game there, what's shown isn't what it has saved, but what has become public of that.
     if let folder = args.linked {
         dimensions.clear()
-        for d in match open_all(path.join(folder, "land"), mark_of_world(args.world), found, args.show_nether) {
+        let lands = match open_all(path.join(folder, "land"), mark_of_world(args.world), found, args.show_nether) {
             ok(all) => all,
             err(e) => fail "{e}",
-        } { dimensions.push(Shared(d.copy())) }
-        if let e = mut early { e.add(Early.look(path.join(folder, "land"))) }
+        }
+        for d in lands.open { dimensions.push(Shared(d.copy())) }
+        for d in lands.unread { unread.push(Shared(d.copy())) }
+        about = lands.about.copy()
     }
     // A dimension with nothing finished in it isn't told of until it has.
     var finished: List<List<(i32, i32)>> = []
@@ -338,8 +354,9 @@ fn prepare(args: Args, seen: Early?) -> Prepared ! Error {
             _ = finished.remove(last)
         }
     }
-    if is_old { notes.push(String(OLD)) } else if dimensions.is_empty() { notes.push("There's nothing in this world to show yet. Each part of it comes once the game has made it.") }
-    return Prepared { states: states, jars: jars, table: table, dimensions: dimensions, finished: finished, front: front, notes: notes, early: early }
+    // What's still to be read has something to say of itself once that's done.
+    if is_old { notes.push(String(OLD)) } else if dimensions.is_empty() and unread.is_empty() { notes.push(String(NOTHING)) }
+    return Prepared { states: states, jars: jars, table: table, dimensions: dimensions, finished: finished, front: front, notes: notes, early: seen.copy(), unread: unread, about: about }
 }
 
 fn listen_on(port: u16) -> Server ! Error {
@@ -383,6 +400,8 @@ fn begin(args: mut Args, folder: String) -> (Server, Link, Prepared) ! Error {
     _ = unsafe { Thread.spawn(Starter { args: args.copy(), settings: s, folder: folder.copy(), out: steps.sender(), shares: shares.sender(), waker: try server.waker(), early: early }) }
     let p = wait_until_ready(mut server, mut link, mut steps, mut shares, args.web.copy() ?? String())
     link.follow(p.states, p.table, p.dimensions, args.world)
+    // As long as the rest of the map is there it stays so.
+    if p.dimensions.is_empty() and not p.unread.is_empty() { link.reach(Stage.Reading(0.0)) }
     return (server, link, p)
 }
 
@@ -468,13 +487,19 @@ fn main() ! Error {
     let herds = if let folder = args.linked { path.join(folder, "mobs") } else { String() }
     let key = if herds.is_empty() { List<u8>() } else { key_of("{herds}.key") }
     let dimensions = ready.dimensions.map(|d| with_herds(d, herds, key))
+    let unread = ready.unread
     let says = Receiver<Say>()
     var kept = Receiver<Kept>()
     let to_shepherd: Sender<Say>? = if herds.is_empty() { none } else { some(says.sender()) }
     let wishes = Receiver<Wish>()
     let words = Receiver<Word>()
     let to_warden: Sender<Wish>? = if args.linked == none { none } else { some(wishes.sender()) }
-    if let folder = args.linked { _ = unsafe { Thread.spawn(Warden { land: path.join(folder, "land"), dimensions: dimensions.copy(), states: states.copy(), asked: wishes, out: words.sender(), waker: try server.waker(), early: ready.early! }) } }
+    if let folder = args.linked { _ = unsafe { Thread.spawn(Warden { land: path.join(folder, "land"), dimensions: dimensions.copy(), unread: unread.copy(), about: ready.about, states: states.copy(), asked: wishes, out: words.sender(), waker: try server.waker(), early: ready.early! }) } }
+    let progress = Receiver<Progress>()
+    if not unread.is_empty() {
+        tell_owner(mut link, String(READS))
+        _ = unsafe { Thread.spawn(Survey { lands: unread.map(|d| (d.value.folder.copy(), d.value.real())), threads: args.threads.max(1).min(64), out: progress.sender(), waker: try server.waker() }) }
+    }
     let jobs = Receiver<Job>()
     var to_readers = jobs.sender()
     var results = Receiver<Done>()
@@ -488,7 +513,13 @@ fn main() ! Error {
     _ = unsafe { Thread.spawn(Sweeper { asked: sweeps }) }
     var outfits = Receiver<Outfits>()
     _ = unsafe { Thread.spawn(Tailor { jars: jars.copy(), out: outfits.sender(), waker: try server.waker() }) }
-    _ = unsafe { Thread.spawn(Watcher { world: args.world.copy(), jars: jars, roofed: args.show_nether, dimensions: dimensions.copy(), finished: finished.copy(), out: news.sender(), waker: try server.waker() }) }
+    // What it sees of those that aren't open yet has their numbers after the others', as the keeper of the land has them.
+    var (watched, their_finished) = (dimensions.copy(), finished.copy())
+    for d in unread {
+        watched.push(d.copy())
+        their_finished.push([])
+    }
+    _ = unsafe { Thread.spawn(Watcher { world: args.world.copy(), jars: jars, roofed: args.show_nether, dimensions: watched, finished: their_finished, out: news.sender(), waker: try server.waker() }) }
 
     let (name, known_spawn) = describe(args.world)
     // Without a word of where the spawn is, the map starts at the land nearest to the middle.
@@ -520,7 +551,7 @@ fn main() ! Error {
         server: server, desk: Desk.new(dimensions, finished, room), web: web, name: name, spawn: spawn,
         about: fixed("application/json", []), front: front, previews: previews,
         behind_proxy: args.behind_proxy, timings: args.timings, pretends: pretends, web_at: web_at, waiting: Map(), held: Map(), going: PriorityQueue(), held_bytes: 0, alarm: times.sender(), rings_at: 0, batches: Map(), batch_count: 0, waits: Map(), sent: Map(), next_id: 0, names: Random.system(), listeners: [], events: Deque(), event_count: 0,
-        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link, slider: none, has_herds: to_shepherd == none, shepherd: to_shepherd, warden: to_warden, words: words, herds: herds.copy(), key: key,
+        run: "{unsafe { Timestamp.now() }.unix_ms}", heard_at: now, left_at: now, link: link, slider: none, herds_due: if to_shepherd == none { 0 } else { 1 }, shepherd: to_shepherd, warden: to_warden, words: words, progress: progress, unread: unread, knows_spawn: known_spawn != none, herds: herds.copy(), key: key,
     }
     if site.shepherd != none { _ = unsafe { Thread.spawn(Shepherd { folder: herds.copy(), world: args.world.copy(), dimensions: dimensions.copy(), asked: says, out: kept.sender(), waker: try site.server.waker() }) } }
     site.desk.readers = threads
@@ -579,12 +610,13 @@ fn main() ! Error {
         while let w = site.words.next() { site.hear_word(w) }
         while let k = kept.next() {
             match k {
-                Kept.Ready => site.has_herds = true,
+                Kept.Ready => site.herds_due -= 1,
                 Kept.Changed(d, x, z, chunks) => site.desk.hear(News.Moved { dimension: d, x: x, z: z, chunks: chunks }),
                 Kept.Near(stock) => if let l = mut site.link { l.keep(stock) },
                 Kept.Trouble(line) => tell_owner(mut site.link, line),
             }
         }
+        while let how = site.progress.next() { site.hear_progress(how) }
         site.tell_warden()
         site.tell_shepherd()
         site.slide()
@@ -603,12 +635,12 @@ fn main() ! Error {
         }
         site.tell_players()
         // Each of the two takes a lot of room, so the far view waits until the mobs' looks are made, or can't be.
-        if not args.on_demand and not site.desk.makes_ahead and (is_dressed or at.secs_since(now) > DRESSED_BY) {
+        if not args.on_demand and not site.desk.makes_ahead and not site.is_reading() and (is_dressed or at.secs_since(now) > DRESSED_BY) {
             site.desk.makes_ahead = true
             for d in 0..site.desk.dimensions() {
                 // Eight blocks to one in the Nether, and nobody's anywhere yet in the others. The page opens in the first.
                 let share = if site.desk.dimension(d).value.shape.sky { 6u32 } else { 9 }
-                site.desk.plan_spawn(d, i32.wrap(spawn.0) >> share, i32.wrap(spawn.2) >> share, d == 0)
+                site.desk.plan_spawn(d, i32.wrap(site.spawn.0) >> share, i32.wrap(site.spawn.2) >> share, d == 0)
             }
         }
         for note in site.desk.notes {
@@ -683,6 +715,11 @@ impl Site {
             if let first = left.take() { left = l.take(mut self.server, first, viewers) }
         }
         let req = left else return
+        if self.is_reading() {
+            // Nothing of the land is there yet, for nobody.
+            give_page(mut self.server, mut self.front, self.web, self.web_at, req)
+            return
+        }
         if req.path == "/tiles" {
             self.take_list(req)
             return
@@ -771,7 +808,7 @@ impl Site {
         }
         let z = numbers.pop() ?? 0
         let x = numbers.pop() ?? 0
-        if mobs and not self.has_herds {
+        if mobs and self.herds_due > 0 {
             // They're being taken, which is once and for all.
             self.server.respond(req, busy())
             return
@@ -859,6 +896,36 @@ impl Site {
         return res.with_header(String("Set-Cookie"), "{VISIT}{self.names.next_u64():016x}{self.names.next_u64():016x}; Path=/; HttpOnly; SameSite=Strict")
     }
 
+    fn is_reading(self) -> bool { return if let l = self.link { l.is_reading() } else { false } }
+
+    // Takes in how far the land has been read.
+    fn hear_progress(mut self, how: Progress) {
+        match how {
+            Share(share) => if self.is_reading() { if let l = mut self.link { l.reach(Stage.Reading(share)) } },
+            Trouble(line) => tell_owner(mut self.link, line),
+            Read => if let w = mut self.warden { w.send(Wish.Open) },
+        }
+    }
+
+    // The land that had to be read is on the map now.
+    fn opened(mut self) {
+        let is_first = self.is_reading()
+        if let l = mut self.link { l.reach(Stage.Ready) }
+        tell_owner(mut self.link, String(HAS_READ))
+        let is_old = self.unread.any(|d| regions_in(d.value.folder).is_empty() and regions_in(d.value.real()).any(|at| has_old(d.value.real(), at.0, at.1)))
+        self.unread = []
+        if is_old { tell_owner(mut self.link, String(OLD)) } else if self.desk.dimensions() == 0 { tell_owner(mut self.link, String(NOTHING)) }
+        if is_first and not self.knows_spawn {
+            var (dimensions, regions) = (List<Shared<Dimension>>(), List<List<(i32, i32)>>())
+            for d in 0..self.desk.dimensions() {
+                dimensions.push(self.desk.dimension(d))
+                regions.push(regions_in(self.desk.dimension(d).value.folder))
+            }
+            self.spawn = nearest_land(dimensions, regions)
+        }
+        self.retell()
+    }
+
     fn has_past(self) -> bool {
         if let s = self.slider { return s.has_past() }
         return false
@@ -884,10 +951,13 @@ impl Site {
             News.Found(d) => News.Found(with_herds(d, self.herds, self.key)),
             _ => seen.copy(),
         }
-        if let s = mut self.slider { s.hear(n) }
+        // A region that comes along with its dimension has nothing more to say to the past.
+        let is_bare = if let News.Saved { chunks, .. } = n { chunks.is_empty() } else { false }
+        if not is_bare { if let s = mut self.slider { s.hear(n) } }
         if let k = mut self.shepherd {
             let of_mobs = match n {
                 News.Found(d) => {
+                    self.herds_due += 1
                     k.send(Say.Found(d.copy()))
                     false
                 },
@@ -911,6 +981,8 @@ impl Site {
             Told(n) => self.hear(n),
             Past(b) => if let s = mut self.slider { s.changed(b.copy(), false) },
             Ground(d) => if let l = mut self.link { l.ground(d) },
+            Old(d, x, z, chunks) => if let k = mut self.shepherd { k.send(Say.Old(d, x, z, chunks.copy())) },
+            Opened => self.opened(),
             Trouble(line) => tell_owner(mut self.link, line),
             Ended => {},
         }
@@ -922,6 +994,7 @@ impl Site {
         if let w = mut self.warden {
             if let l = mut self.link {
                 if let hides = l.take_rule() { w.send(Wish.Rule(hides)) }
+                if let knows = l.take_knows() { w.send(Wish.Knows(knows)) }
                 if let names = l.take_whole() { w.send(Wish.Whole(names)) }
                 if let (since, gaps) = l.take_run() { w.send(Wish.Run(since, gaps)) }
                 for (name, x, z) in l.take_arrivals() { w.send(Wish.Arrival(name.copy(), x, z)) }
@@ -929,7 +1002,7 @@ impl Site {
                 l.changes.clear()
                 if let c = l.take_crowd() { w.send(Wish.Here(c.at, c.shown, c.all, c.unsure)) }
                 for (name, chunks) in l.take_hands() { w.send(Wish.Hands(name.copy(), chunks.copy())) }
-                for (name, area) in l.take_shows() { w.send(Wish.Show(name.copy(), area)) }
+                for (name, area, at) in l.take_shows() { w.send(Wish.Show(name.copy(), area, at)) }
             }
         }
     }

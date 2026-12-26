@@ -10,9 +10,10 @@ import std.env.{args}
 import std.fs.{copy_dir_all, exists, list, metadata, is_dir}
 import std.path
 import std.time.{Instant, Timestamp}
-import server.dimensions.{Dimension}
+import server.dimensions.{Dimension, regions_in}
 import server.states.{load_states}
 import server.tile.{Shape}
+import server.survey.{read_region}
 import server.warden.{Ward, Wish, open_all}
 import server.watch.{finished_regions}
 
@@ -53,8 +54,29 @@ fn main() ! Error {
     let states = Shared(try load_states(a[2]))
     let real = Dimension { id: OVER, name: "Overworld", folder: game.copy(), shape: Shape { sky: true, low: -64, roof: 320 } }
     var begun = unsafe { Instant.now() }
-    let all = match open_all(land, none, [real], false) { ok(l) => l, err(e) => fail "{e}" }
+    let lands = match open_all(land, none, [real], false) { ok(l) => l, err(e) => fail "{e}" }
     say("the first start", ms(begun), land)
+    let all = lands.unread.copy()
+    // All of it is read once before any of it is on the map, here on one thread. A second round finds nothing new.
+    for round in ["all the land is read", "  a round with nothing new"] {
+        begun = unsafe { Instant.now() }
+        var slowest = 0.0
+        let regions = regions_in(game)
+        for (x, z) in regions {
+            let from = unsafe { Instant.now() }
+            _ = try read_region(all[0].folder, game, x, z, none)
+            slowest = slowest.max(ms(from))
+        }
+        println("{round}: {ms(begun):.0} ms for {regions.len()} regions and {size_of(game).0 / 1048576} MB, {slowest:.1} ms for the slowest")
+    }
+    var first = Ward.new(land, states)
+    first.about = lands.about.copy()
+    first.wait_for(Shared(all[0].copy()))
+    first.take(Wish.Run(now_ms(), []), now_ms())
+    first.take(Wish.Open, now_ms())
+    begun = unsafe { Instant.now() }
+    first.take(Wish.Here(now_ms(), [], [], []), now_ms())
+    say("the last round, and it's open", ms(begun), land)
     begun = unsafe { Instant.now() }
     let there = finished_regions(all[0].folder).len()
     println("  {there} regions looked through in {ms(begun):.1} ms, and {size_of(game).0 / 1048576} MB of land")
@@ -63,16 +85,7 @@ fn main() ! Error {
     ward.add(Shared(all[0].copy()))
     ward.take(Wish.Run(now_ms(), []), now_ms())
     say("a new run", ms(begun), land)
-    // Beside everything else it finds out what each chunk is known by, and whether it's finished land, a part at a time.
-    var (slowest, all_parts, parts) = (0.0, 0.0, 0)
-    loop {
-        begun = unsafe { Instant.now() }
-        if not ward.learn(now_ms()) { break }
-        slowest = slowest.max(ms(begun))
-        all_parts += ms(begun)
-        parts += 1
-    }
-    println("  the sums of all that land: {all_parts:.0} ms in {parts} parts, one every tenth of a second, and {slowest:.1} ms for the slowest")
+
     let at = |x: f64, z: f64| (String(OVER), [x, 70.0, z])
     let one = at(4096.0, 4096.0)
     begun = unsafe { Instant.now() }

@@ -285,6 +285,23 @@ fn new_land_brings_its_mobs_once_and_old_land_none() {
     f.end()
 }
 
+/// Land that an owner has shown, as after a large world was made in advance, brings the mobs it has. But it isn't new, so whatever comes
+/// to be there after that says that somebody is near it.
+@test
+fn land_that_an_owner_shows_brings_its_mobs_once_and_none_that_come_later() {
+    var f = Farm.new([(1, 10.5, 10.5)])
+    f.land(6, 1)
+    let there: u16 = 32 + 6
+    _ = f.save([(1, 10.5, 10.5), (2, 100.5, 20.5)])
+    assert(f.pen.show(0, 0, 0, [there]).len() == 1 and f.kept() == [(1, 10.5, 10.5), (2, 100.5, 20.5)])
+    let before = f.bytes()
+    // The word of the save comes after it.
+    assert(f.pen.see(News.Saved { dimension: 0, x: 0, z: 0, chunks: [there], fresh: false, gone: false }, f.now).is_empty())
+    let chunks = f.save([(1, 10.5, 10.5), (2, 100.5, 20.5), (3, 101.5, 20.5)])
+    assert(f.pen.see(News.Moved { dimension: 0, x: 0, z: 0, chunks: chunks }, f.now + 2000).is_empty() and f.bytes() == before)
+    f.end()
+}
+
 @test
 fn another_world_begins_anew() {
     var f = Farm.new([(1, 10.5, 10.5)])

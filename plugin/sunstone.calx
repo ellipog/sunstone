@@ -8,7 +8,7 @@ import calcite.{AbiError, AsyncOp, CALL_KIND_ASYNC, CAP_ACTION_AUDIT, CAP_NET_HT
 import calcite.attrs.{Access, Owner, Priority, every, export_fn, export_service, io, message, nbt, on, permission, plugin, save, service_fn, session}
 import calcite.kit.{CommandInput, Delivery, Event, IoResult, Part, PartTargets, Text, TickCtx, To, arg_spec, arg_text, arg_value, command_spec, from_bytes, is_command, log, need, reply, result, suggest, tell, to_bytes, u64_le}
 import near.{Spot, around, papers}
-import care.{PAUSES, STEADY, Stopwatch, end, has_world, is_alive, key, last_words, let_go, note_start, note_stop, now_ms, own_pid, running, settings, start, starting, without_us, world_folder}
+import care.{PAUSES, STEADY, Stopwatch, end, has_world, is_alive, is_reading, key, last_words, let_go, note_start, note_stop, now_ms, own_pid, running, settings, start, starting, without_us, world_folder}
 import std.bytes.{base64_url, from_base64, i32_le, i64_le, put_u16_be, put_u32_be, put_u32_le, put_u64_le}
 import std.crypto.{random_bytes}
 import std.fs.{is_dir, list}
@@ -1286,7 +1286,12 @@ fn show(ctx: GlobalCtx, cmd: CommandInput, is_all: bool) -> Text ! Text {
     if name == "minecraft:the_nether" and not s.settings.lines().any(|l| l.replace(" ", "").starts_with("show-nether=true")) { fail Text.plain("The Nether isn't on the map. That's show-nether in sunstone.toml.") }
     if not is_sure { return Text.plain("This shows visitors all land in {name}{place} as the game has saved it, also what hidden players have built, and with that where they've been. To do it: {again} {name} confirm") }
     if not s.greeted or s.port == 0 { fail Text.plain("The map isn't up yet. Try again in a moment.") }
-    if s.shows.len() < 100 { s.shows.push("\{\"dimension\":{quoted(name)}{area}\}") }
+    if is_reading() { fail Text.plain("The map is still reading the world. Once it's done it shows all land as it's saved by then.") }
+    // It goes out at once: on an empty server that has paused there's no beat that could send it. If that fails, or nobody hears that it
+    // arrived, the beat sends it again. With the time in it that does no harm: what's saved later isn't meant.
+    let wish = "\{\"dimension\":{quoted(name)}{area},\"at\":{now_ms()}\}"
+    if let ok(op) = post_json(ctx, s.port, "show", wish, DELIVERED) { if s.showing == 0 and s.shows.is_empty() { s.showing = i64.wrap(op.raw) } }
+    if s.shows.len() < 100 { s.shows.push(wish) }
     try s.put(ctx)
     return Text.plain("The map has begun to show the land in {name}{place} as it is now. What changes from here on waits again.")
 }
@@ -1316,6 +1321,8 @@ impl Part for MapCommand {
 fn map(ctx: RegionCtx, p: Player, signs_out: bool) ! Text {
     let s = try State.of(ctx)
     if not s.greeted or s.port == 0 { fail Text.plain("The map isn't up yet. Try again in a moment.") }
+    // Signing out always works.
+    if is_reading() and not signs_out { fail Text.plain("The map is still reading the world. Its page says how far it has come. Try again once it's done.") }
     let uuid = dashed(try ctx.player_uuid(p))
     try (Asked { at: now_ms() }).put(ctx, p)
     if signs_out {

@@ -108,6 +108,9 @@ pub fn note_stop(tick: i64) {
     _ = write_runs(gaps_in(j), "[{tick},{now_ms()}]")
 }
 
+/// Whether the map's server is still reading the world, so that there's nothing on the map yet.
+pub fn is_reading() -> bool { return is_file(path.join(FOLDER, "reading")) }
+
 /// When the game ran without the plugin, as JSON: from which of its ticks to which, and from which time to which.
 pub fn without_us() -> String {
     return shown(if let j = runs() { gaps_in(j) } else { [] })

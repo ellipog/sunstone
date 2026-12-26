@@ -1,0 +1,304 @@
+/// Reads all the land there is once, before any of it is on the map.
+///
+/// **What's public has a sum, or a copy.** The game saves a chunk anew as soon as anybody comes near it. Then the public version has to
+/// be known again where it still lies, or be made again, and for that its sum has to be known, and that it was finished land. Without
+/// them it could only be left out, and the hole would say where somebody is. So at first nothing is public until all of it has been
+/// read. It's the same for a dimension that's only shown later.
+///
+/// **It goes in rounds.** The first reads everything, and each one after that whatever has been saved meanwhile, until that's next to
+/// nothing. What's found goes into the land's folder, where it doesn't count before the land is opened. So after a stop in the middle
+/// it goes on from there. The last round is the keeper's own, as it opens the land: see `open_up` in `server/warden.calx`.
+///
+/// **What isn't public after that:** a chunk the game hasn't finished, which has nothing to show, and one that can't be read, which
+/// had nothing on the map either. Both come as new land once the game has made them.
+module server.survey
+
+import std.fs.{FsError, metadata, open_read, read, read_part}
+import std.net.{Waker}
+import std.panic.{isolate_owned}
+import std.thread
+import std.thread.{Task}
+import std.time.{Timestamp}
+import server.chunk.{is_finished}
+import server.dimensions.{regions_in}
+import server.land.{FINISHED, HEADER, KNOWN, Mark, Packed, Sheet, add_copies, cut, read_new, read_sheet, slot_of, sum_of, write_sheet}
+import server.rewind.{step_back}
+import server.store.{mark_of}
+import server.world.{entry, is_place, unpack}
+
+/// How long after a save it's waited before that counts, in milliseconds: until its second is over, as the game may save a chunk twice
+/// in that.
+pub const SAVED: i64 = 1100
+/// How many regions may be new in a round for the keeper to do the rest, and how many rounds there are at most. Where the game saves
+/// all the time it never gets less.
+const FEW: usize = 8
+const MOST_ROUNDS: usize = 6
+/// How long to wait after nothing could be written, in nanoseconds.
+const AGAIN: u64 = 10000000000
+/// How many times a chunk is read again in the last round that's saved anew each time. None is saved that often.
+const PASSES: i32 = 50
+
+/// How it's going.
+pub enum Progress {
+    /// How much of the land has been read.
+    Share(f64)
+    /// Something an owner has to know.
+    Trouble(String)
+    /// Next to nothing is left, which the keeper sees to.
+    Read
+}
+
+/// What a look at a region found.
+pub struct Found {
+    /// A sum of its header if all of it is known by now, or 0. As long as the header has that, nothing is new.
+    pub mark: u64
+    /// Whether anything in it was read.
+    pub is_new: bool
+    /// Why it can't be read, or nothing.
+    pub why: String
+}
+
+/// What the last round goes by.
+pub struct Last {
+    /// Until when all has been heard of that changed, in milliseconds. A chunk that was saved after that may have more in it.
+    pub heard: i64
+    /// The chunks in which something has changed that was heard of, by their places in the region, and when that was.
+    pub pending: Map<i32, i64>
+}
+
+/// Reads whatever is new in a region since it was last read, and writes down what each chunk is known by. What was held back in it
+/// before stays so. Whether the land may be read from there is another matter: see `begin` in `server/land.calx`.
+///
+/// The `last` time some are kept in a copy just as they're read then: those with a change that isn't saved yet, or that may have one
+/// in them that nobody has heard of, and those in files of their own, which have no sum. All others can be known again by theirs.
+pub fn read_region(folder: String, game: String, rx: i32, rz: i32, last: Last?) -> Found ! FsError {
+    var out = Found { mark: 0, is_new: false, why: String() }
+    let file = match open_read("{game}/r.{rx}.{rz}.mca") {
+        ok(f) => f,
+        err(e) => {
+            out.why = "{e}"
+            return out
+        },
+    }
+    var s = read_sheet(folder, rx, rz) ?? Sheet.new()
+    let held = read_new(folder, rx, rz)
+    var todo: List<i32> = []
+    for i in 0i32..1024 { todo.push(i) }
+    var copies = Map<i32, Packed>()
+    var flat: List<u8> = []
+    var is_known = true
+    var is_changed = false
+    var passes = 0
+    loop {
+        passes += 1
+        let before = if let ok(h) = file.read_part(0, HEADER) { h } else { [] }
+        let now = unsafe { Timestamp.now() }.unix_ms
+        var had: List<(i32, Mark)> = []
+        for i in todo {
+            let (x, z) = (rx * 32 + i % 32, rz * 32 + i / 32)
+            let (place, saved) = entry(before, x, z)
+            let m = s.at(x, z)
+            if (m.stamp != 0 and m.copied == m.stamp) or held[usize.wrap(i) / 64] >> u32.wrap(i % 64) & 1 != 0 { continue }
+            if not is_place(place) {
+                if m.place != 0 or m.stamp != 0 {
+                    s.put(x, z, nothing_of(0, 0, false))
+                    is_changed = true
+                }
+                continue
+            }
+            let over = i64(saved) * 1000 + SAVED
+            var is_pinned = false
+            if let l = last {
+                is_pinned = over > l.heard.min(now) or (m.stamp != 0 and m.sum & ~(KNOWN | FINISHED) == 0)
+                if let when = l.pending.get(i) { is_pinned = is_pinned or when > i64(saved) * 1000 }
+            }
+            if (place, saved) == (m.place, m.saved) and m.sum & KNOWN != 0 and (not is_pinned or m.stamp == 0) { continue }
+            out.is_new = true
+            is_changed = true
+            had.push((i, m))
+            let is_ripe = over <= now
+            is_known = is_known and is_ripe
+            let stamp = if m.stamp == 0 { saved.max(1) } else if (place, saved) == (m.place, m.saved) { m.stamp } else { saved.max(m.stamp + 1) }
+            var new = nothing_of(place, saved, is_ripe)
+            if let b = cut(file, place) {
+                let is_large = b[4] & 128 != 0
+                flat.clear()
+                let is_read = if is_large {
+                    if let ok(all) = read("{game}/c.{x}.{z}.mcc") { is_unpacked(b[4] & 127, all, 0, mut flat) } else { false }
+                } else { is_unpacked(b[4], b, 5, mut flat) }
+                if is_read and is_finished(flat) {
+                    // Until its second is over there may be another with the very same place and time, so it's read once more.
+                    new = Mark { place: place, saved: saved, stamp: stamp, copied: 0, sum: sum_of(b) | FINISHED | (if is_ripe { KNOWN } else { 0 }) }
+                    if last != none and (is_pinned or is_large) {
+                        copies.insert(i, Packed { slot: slot_of(x, z), stamp: stamp, bytes: b, own_file: if is_large { "{game}/c.{x}.{z}.mcc" } else { String() } })
+                        new.copied = stamp
+                        if not is_ripe { new = Mark { place: 0, saved: 0, stamp: stamp, copied: stamp, sum: 0 } }
+                    }
+                }
+            }
+            s.put(x, z, new)
+        }
+        // Only what the header still says the same of was whole.
+        let after = if let ok(h) = file.read_part(0, HEADER) { h } else { [] }
+        todo.clear()
+        for (i, m) in had {
+            // One that never holds still has what was read last. Left out it would say that somebody's there.
+            if entry(before, i % 32, i / 32) == entry(after, i % 32, i / 32) or passes >= PASSES { continue }
+            s.put(i % 32, i / 32, m)
+            _ = copies.remove(i)
+            todo.push(i)
+        }
+        if todo.is_empty() or last == none {
+            if todo.is_empty() and is_known and after == before { out.mark = mark_of(after).max(1) }
+            break
+        }
+    }
+    if let err(_) = file.close() {}
+    if not is_changed { return out }
+    var all: List<Packed> = []
+    for (_, c) in copies { all.push(c.copy()) }
+    all.sort_by(|a, b| a.slot.cmp(b.slot))
+    _ = try add_copies(folder, rx, rz, all)
+    // One in a file of its own may have been another by the time that was copied. The game puts that file in place after the header.
+    var again = false
+    for c in all {
+        if c.own_file.is_empty() { continue }
+        let (x, z) = (rx * 32 + i32.wrap(c.slot % 32), rz * 32 + i32.wrap(c.slot / 32))
+        let m = s.at(x, z)
+        if m.place == 0 { continue }
+        if let ok(h) = read_part("{game}/r.{rx}.{rz}.mca", 0, HEADER) { if entry(h, x, z) == (m.place, m.saved) { continue } }
+        s.put(x, z, nothing_of(0, 0, false))
+        again = true
+    }
+    try write_sheet(folder, rx, rz, s)
+    return if again { try read_region(folder, game, rx, rz, last) } else { out }
+}
+
+// What's written down of a chunk there's nothing to show of.
+fn nothing_of(place: u32, saved: u32, is_sure: bool) -> Mark {
+    return Mark { place: place, saved: saved, stamp: 0, copied: 0, sum: if is_sure { KNOWN } else { 0 } }
+}
+
+fn is_unpacked(how: u8, b: List<u8>, from: usize, out: mut List<u8>) -> bool {
+    return match unpack(how, b, from, b.len(), mut out) {
+        ok => true,
+        err(_) => false,
+    }
+}
+
+/// All the rounds but the last, on as many threads as the map has for its work. They only get what time nothing else wants.
+pub struct Survey {
+    /// The folder for what's public of each dimension, and the game's own.
+    pub lands: List<(String, String)>
+    pub threads: usize
+    pub out: Sender<Progress>
+    pub waker: Waker
+}
+
+type Region = (usize, i32, i32)
+
+// A region to be read, with the sum of its header from when all of it was known.
+struct Errand {
+    at: Region
+    mark: u64
+}
+
+// What came of it.
+struct Read {
+    at: Region
+    mark: u64
+    is_new: bool
+    // Why nothing could be written down.
+    trouble: String
+}
+
+struct Hand {
+    lands: List<(String, String)>
+    errands: Receiver<Errand>
+    out: Sender<Read>
+}
+
+impl Task for Hand {
+    fn run(own self) {
+        var out = self.out
+        step_back()
+        while let e = self.errands.wait() {
+            let (folder, game) = (self.lands[e.at.0].0.copy(), self.lands[e.at.0].1.copy())
+            let at = e.at
+            out.send(match isolate_owned((folder, game, e), look_again) {
+                ok(r) => r,
+                err(p) => {
+                    eprintln("A mistake in the server stopped the reading of a region, at {p.location}: {p.message}.")
+                    Read { at: at, mark: 0, is_new: false, trouble: String() }
+                },
+            })
+        }
+    }
+}
+
+fn look_again(given: own (String, String, Errand)) -> Read {
+    let (folder, game, e) = given
+    let (_, x, z) = e.at
+    if e.mark != 0 {
+        if let ok(file) = open_read("{game}/r.{x}.{z}.mca") {
+            let header = if let ok(h) = file.read_part(0, HEADER) { h } else { [] }
+            if let err(_) = file.close() {}
+            if mark_of(header).max(1) == e.mark { return Read { at: e.at, mark: e.mark, is_new: false, trouble: String() } }
+        }
+    }
+    return match read_region(folder, game, x, z, none) {
+        ok(f) => Read { at: e.at, mark: f.mark, is_new: f.is_new, trouble: String() },
+        err(err_) => Read { at: e.at, mark: 0, is_new: false, trouble: "{folder} can't be written: {err_}" },
+    }
+}
+
+impl Task for Survey {
+    fn run(own self) {
+        var out = self.out
+        let errands = Receiver<Errand>()
+        var to_hands = errands.sender()
+        var back = Receiver<Read>()
+        for _ in 0..self.threads.max(1) { _ = unsafe { Thread.spawn(Hand { lands: self.lands.copy(), errands: errands.share(), out: back.sender() }) } }
+        var marks = Map<Region, u64>()
+        var round: usize = 0
+        var last: usize = 1 << 31
+        loop {
+            var all: List<Region> = []
+            for (d, land) in self.lands.enumerate() { for (x, z) in regions_in(land.1) { all.push((d, x, z)) } }
+            // By how large they are, for how far it's come. Only the first round takes long.
+            var (sizes, whole) = (Map<Region, u64>(), 1u64)
+            if round == 0 {
+                for at in all {
+                    let size = if let ok(m) = metadata("{self.lands[at.0].1}/r.{at.1}.{at.2}.mca") { m.size } else { 0 }
+                    sizes.insert(at, size)
+                    whole += size
+                }
+            }
+            for at in all { to_hands.send(Errand { at: at, mark: marks.get(at) ?? 0 }) }
+            var (new, done, told, trouble) = (0usize, 0u64, 0u64, String())
+            for _ in 0..all.len() {
+                let r = back.wait() else return
+                marks.insert(r.at, r.mark)
+                if r.is_new { new += 1 }
+                if not r.trouble.is_empty() { trouble = r.trouble.copy() }
+                done += sizes.get(r.at) ?? 0
+                if round == 0 and done * 100 / whole > told {
+                    told = done * 100 / whole
+                    out.send(Progress.Share(f64(u32.wrap(told)) / 100.0))
+                    self.waker.wake()
+                }
+            }
+            if not trouble.is_empty() {
+                out.send(Progress.Trouble("{trouble}. So the map waits."))
+                self.waker.wake()
+                unsafe { thread.sleep(AGAIN) }
+                continue
+            }
+            round += 1
+            if new <= FEW or new >= last or round >= MOST_ROUNDS { break }
+            last = new
+        }
+        out.send(Progress.Read)
+        self.waker.wake()
+    }
+}

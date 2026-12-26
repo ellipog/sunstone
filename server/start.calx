@@ -72,7 +72,8 @@ pub fn wait_until_ready<T: Send>(server: mut Server, link: mut Link, steps: mut 
     }
 }
 
-fn give_page(server: mut Server, front: mut Front, web: String, web_at: String, req: own Request) {
+/// Gives the page as long as there's nothing else to give, and says of the rest that it's on its way.
+pub fn give_page(server: mut Server, front: mut Front, web: String, web_at: String, req: own Request) {
     if req.method != "GET" and req.method != "HEAD" {
         server.respond(req, Response.error(405).with_header(String("Allow"), String("GET, HEAD")))
         return

@@ -6,7 +6,7 @@ module server.link
 
 import std.c.{CLibrary}
 import std.env.{os}
-import std.fs.{is_dir, make_dir_all, read_text, real_path, remove_file}
+import std.fs.{is_dir, make_dir_all, read_text, real_path, remove_file, write_text}
 import std.hash.{sha256}
 import std.http.server.{Request, Response, Server}
 import std.io.{flush}
@@ -44,6 +44,8 @@ const LINES: usize = 50
 const WAITING: usize = 500
 /// How many players' things are kept in mind.
 const MOST_GEAR: usize = 5000
+/// A file that's there as long as the world is being read, before anything of it is on the map.
+const READING: str = "reading"
 /// The folder in the plugin's where changes are kept that the game may not have saved yet.
 const UNSAVED: str = "unsaved"
 
@@ -54,6 +56,8 @@ pub enum Stage {
     /// The client jar can't be had for now.
     Stuck
     World
+    /// The land is read before any of it is on the map, and this much of it has been.
+    Reading(f64)
     Ready
 }
 
@@ -119,7 +123,7 @@ pub struct Link {
     // whether another run of the game goes on, and what the last word of the owner's rule was.
     crowd: Crowd?
     hands: List<(String, List<(i32, i32)>)>
-    shows: List<(String, [i32; 3]?)>
+    shows: List<(String, [i32; 3]?, i64)>
     arrivals: List<(String, f64, f64)>
     run: (i64, List<[i64; 4]>)?
     // The dimensions of which all is known that has changed since the game began to run, if the plugin has said so since that was last
@@ -128,6 +132,8 @@ pub struct Link {
     // Between which of its ticks the game ran without the plugin, as the last hello has it.
     gaps: List<[i64; 4]>
     hides: bool?
+    // Whether the game's numbers for blocks are known, as the keeper of the land was last told.
+    told_knows: bool?
     // A list of players that came before the changes it goes by.
     early: Json?
     /// Where each visitor who's here looks.
@@ -218,6 +224,9 @@ pub fn beside() -> String {
     return path.parent_dir(current_exe()) ?? String(".")
 }
 
+// An answer without what's to be said in the console, for a word whose answer the plugin doesn't read.
+fn nod(viewers: usize, more: String) -> Response { return Response.json("\{\"viewers\":{viewers}{more}\}") }
+
 impl Link {
     /// Takes over the folder the plugin named: its key, the owner's settings and the sessions.
     pub fn open(folder: String, waker: Waker) -> Link ! Error {
@@ -234,10 +243,12 @@ impl Link {
         _ = unsafe { Thread.spawn(Sorter { asked: bodies, out: sorted.sender(), waker: waker }) }
         var link = Link {
             folder: folder.copy(), key: sha256(key.to_bytes()), settings: settings, good: text.copy(), text: text, sessions: Sessions.open(path.join(folder, "sessions.json"), now_ms()),
-            people: People.new(), places: none, herds: Herds.new(), shown: [], gear: Map(), to_sorter: to_sorter, sorted: sorted, stock: [], turns: 0, were: Map(), last: Map(), firm: Map(), crowd: none, hands: [], shows: [], arrivals: [], run: none, whole: none, gaps: [], hides: none, early: none, views: [], words: Receiver(), numbers: Map(), grounds: Map(), grounds_of: [], skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
+            people: People.new(), places: none, herds: Herds.new(), shown: [], gear: Map(), to_sorter: to_sorter, sorted: sorted, stock: [], turns: 0, were: Map(), last: Map(), firm: Map(), crowd: none, hands: [], shows: [], arrivals: [], run: none, whole: none, gaps: [], hides: none, told_knows: none, early: none, views: [], words: Receiver(), numbers: Map(), grounds: Map(), grounds_of: [], skins: Skins.new(skins), waiting: [], waker: waker, stage: Stage.World,
             heard_at: unsafe { Instant.now() }, game: none, listed_at: unsafe { Instant.now() }, listed_for: 0, version: String(), started: 0, table_version: String(), world_version: String(), world: String(), lines: [], said: Set(), closing: [], heard: Heard.new(), laid: Heard.new(), sent: Map(), is_greeted: false, follows: none, begins: 0, journal: none, changes: [], has_news: false, has_moved: false, has_here: false, is_over: false,
         }
         for w in wrong { link.tell(w) }
+        // One that was killed as it read may have left it.
+        if let err(_) = remove_file(path.join(folder, READING)) {}
         return link
     }
 
@@ -259,7 +270,12 @@ impl Link {
     }
 
     pub fn reach(mut self, stage: Stage) {
+        let was = self.is_reading()
         self.stage = stage
+        if was == self.is_reading() { return }
+        // For the plugin, which asks nobody else before it answers a player.
+        let file = path.join(self.folder, READING)
+        if was { if let err(_) = remove_file(file) {} } else if let err(_) = write_text(file, "") {}
     }
 
     /// Starts looking at where players are, once the world's known.
@@ -383,7 +399,16 @@ impl Link {
             Textures(share) => some("\{\"starting\":\"textures\",\"share\":{share.max(0.0).min(1.0):.2}\}"),
             Stuck => some(String("\{\"stuck\":\"textures\"\}")),
             World => some(String("\{\"starting\":\"world\"\}")),
+            Reading(share) => some("\{\"starting\":\"reading\",\"share\":{share.max(0.0).min(1.0):.2}\}"),
             Ready => none,
+        }
+    }
+
+    /// Whether the land is still being read, so that nothing of it can be shown yet.
+    pub fn is_reading(self) -> bool {
+        return match self.stage {
+            Reading(_) => true,
+            _ => false,
         }
     }
 
@@ -430,7 +455,7 @@ impl Link {
             var known: Glimpse? = none
             if let p = self.places { known = some(p.glimpse(round, self.numbers, self.grounds_of, now)) }
             if let g = known { self.to_sorter.send(Heap { body: req.body.copy(), known: g, stock: self.stock.copy() }) }
-            return self.answer(viewers, String())
+            return nod(viewers, String())
         }
         let ok(root) = parse(req.text() ?? String()) else return Response.error(400)
         match req.path {
@@ -449,6 +474,7 @@ impl Link {
             "/link/arrival" => {
                 let at = root.get("at") ?? Json.Null
                 self.arrivals.push((word(root, "dimension"), (at.at(0) ?? Json.Null).as_f64() ?? 0.0, (at.at(1) ?? Json.Null).as_f64() ?? 0.0))
+                return nod(viewers, String())
             },
             "/link/show" => {
                 // Whether anything of that waited is said to nobody, not even here.
@@ -459,7 +485,8 @@ impl Link {
                     for k in 0usize..3 { all[k] = i32.wrap(((area.at(k) ?? Json.Null).as_i64() ?? 0).max(-30000000).min(30000000)) }
                     three = some(all)
                 }
-                self.shows.push((word(root, "dimension"), three))
+                self.shows.push((word(root, "dimension"), three, (root.get("at") ?? Json.Null).as_i64() ?? now))
+                return nod(viewers, String())
             },
             "/link/signin" => {
                 let player = Player { uuid: word(root, "uuid"), name: word(root, "name") }
@@ -470,14 +497,14 @@ impl Link {
                 for mark in gone { self.closing.push(mark.copy()) }
                 if not gone.is_empty() { self.save(now) }
                 // The plugin remembers nothing from one call to the next, so it's told whose link it was, and for what.
-                return self.answer(viewers, ",\"uuid\":{quoted(player.uuid)},\"token\":{quoted(token)},\"may\":{may.told()}")
+                return nod(viewers, ",\"uuid\":{quoted(player.uuid)},\"token\":{quoted(token)},\"may\":{may.told()}")
             },
             "/link/signout" => {
                 let uuid = word(root, "uuid")
                 for mark in self.sessions.end_all(uuid) { self.closing.push(mark.copy()) }
                 // Kept at once: a crash right after mustn't bring back what was taken away.
                 self.save(now)
-                return self.answer(viewers, ",\"uuid\":{quoted(uuid)}")
+                return nod(viewers, ",\"uuid\":{quoted(uuid)}")
             },
             _ => return nothing_there(),
         }
@@ -747,8 +774,8 @@ impl Link {
         return out
     }
 
-    /// What an owner has asked to have shown since this was last asked: a dimension, and a place with how far round it, or all.
-    pub fn take_shows(mut self) -> List<(String, [i32; 3]?)> {
+    /// What an owner has asked to have shown since this was last asked: a dimension, a place with how far round it, or all, and when.
+    pub fn take_shows(mut self) -> List<(String, [i32; 3]?, i64)> {
         let out = self.shows.copy()
         self.shows.clear()
         return out
@@ -774,6 +801,13 @@ impl Link {
         if self.hides == some(self.settings.hide_secret_building) { return none }
         self.hides = some(self.settings.hide_secret_building)
         return self.hides
+    }
+
+    /// Whether the game's numbers for blocks are the ones the map knows, if that has changed since this was last asked.
+    pub fn take_knows(mut self) -> bool? {
+        if not self.is_greeted or self.told_knows == some(self.knows_states()) { return none }
+        self.told_knows = some(self.knows_states())
+        return self.told_knows
     }
 
     /// Whether the mobs have moved since this was last asked. Then each visitor is to be told, once.

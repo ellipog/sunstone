@@ -34,6 +34,10 @@
 //     secret-time  whether how long a tile takes says that its land is being kept back
 //     secret-gap   somebody hidden arrives and builds in the seconds after a hot restart in which the plugin can't say anything yet,
 //               where there's no copy: it never shows, nothing goes missing, and the map hears of all of it afterwards
+//     first-hours  somebody hidden goes to twelve places right after the very first start, where the game writes the land anew each
+//               time: nothing changes and nothing goes missing
+//     reading   the first start with a large world: nothing of it is there before all of it has been read, the map's server is killed
+//               in the middle of that and goes on, and /map show says how it is. BASE wants a world of half a gigabyte or more
 //     secret-backup  a world that's put back as it was some days before, with what somebody hidden had built by then, while its time
 //               stood still for a while too
 //     secret-without  the game runs without the plugin for a while: after a proper stop what changed then shows, but for what was held,
@@ -331,6 +335,8 @@ fn main() ! Error {
         "secret-show" => try secret_show(a),
         "secret-without" => try secret_without(a),
         "secret-backup" => try secret_backup(a),
+        "first-hours" => try first_hours(a),
+        "reading" => try reading(a),
         "empty" => try empty(a),
         "abroad" => try abroad(a),
         "broken" => try broken(a),
@@ -1804,7 +1810,8 @@ fn with_eve(a: List<String>, c: mut Check) -> Game ! Error {
         c.is("{name} joins", g.until("bots.log", "{name} is in", 10000))
     }
     try g.console("vanish Eve")
-    for line in ["gamemode creative Eve", "gamerule spawn_mobs false", "gamerule max_block_modifications 1000000", "op Eve", "kill @e[type=!player]"] { try g.console(String(line)) }
+    // Ann may have come down in water, and nobody's shown once they've drowned.
+    for line in ["gamemode creative Ann", "gamemode creative Eve", "gamerule spawn_mobs false", "gamerule max_block_modifications 1000000", "op Eve", "kill @e[type=!player]"] { try g.console(String(line)) }
     var visitor = Watch.on(try g.listen())
     c.is("visitors see Ann", visitor.until("Ann", true, 10000) != none)
     c.is("  and not Eve", visitor.until("Eve", false, 5000) != none)
@@ -3811,4 +3818,63 @@ fn broken(a: List<String>) ! Error {
     let more = log_of(log)[before..].copy()
     c.is("nothing of it is written down", more.trim().is_empty(), more[..more.len().min(1500)].copy())
     g.end(c)
+}
+
+// By the last audit.
+fn first_hours(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try with_eve(a, mut c)
+    let (x, z) = (THERE, THERE)
+    _ = try all_of(g, x, z)
+    wait(1500)
+    let first = try all_of(g, x, z)
+    c.is("there's land there to begin with", first.any(|l| l.starts_with("tile/0/0/64/64: 200")))
+    println("        before she goes: {log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()}")
+    try g.console("execute in minecraft:overworld run tp Eve {x}.5 200 {z}.5")
+    // To twelve places and back, as somebody hidden does who looks after a few of them. Each time the game writes the land there anew.
+    for k in 0i32..12 {
+        try g.console("execute in minecraft:overworld run tp Eve {x - 180 + k % 4 * 120}.5 200 {z - 180 + k / 4 * 160}.5")
+        wait(1500)
+    }
+    println("        after twelve places: {log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()}")
+    wait(6000)
+    let now = try all_of(g, x, z)
+    c.is("Eve has only come there: nothing changes", now == first, differences(first, now))
+    println("        with her there: {log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()}")
+    // And the game restarts hot while she's there.
+    c.is("the game goes on in another process", try restart(g, ["Eve", "Ann"]))
+    wait(9000)
+    _ = try all_of(g, x, z)
+    wait(1500)
+    let then = try all_of(g, x, z)
+    c.is("a hot restart with her there: nothing changes", then == first, differences(first, then))
+    println("        after the hot restart: {log_of(path.join(g.folder, "plugins/sunstone/land/late")).trim()}")
+    g.end(c)
+}
+
+// How much of the world the map says it has read, or -1 if it says nothing of that.
+fn read_so_far(g: Game) -> f64 { return if let (_, share) = says(g).split_once("\"reading\",\"share\":") { f64.parse(share.split("\}")[0]) ?? 0.0 } else { -1.0 } }
+
+fn reading(a: List<String>) ! Error {
+    var c = Check { good: 0, bad: 0 }
+    let g = try Game.start(a, begun: true)
+    c.is("the map says that it's reading the world", waits_for(|| read_so_far(g) > 0.05, 60000), says(g))
+    for what in ["tile/0/0/0/0", "overview/0/0/0", "entities/0/0/0", "events", "preview/0/90/0/0/0/40/12.jpg"] {
+        c.is("  {what} isn't there yet", (try ask("GET", "{g.url()}/{what}", [])).status == 503)
+    }
+    c.is("  but the page is", (try ask("GET", "{g.url()}/", [])).status == 200)
+    c.is("  /map show says so", waits_for(|| if let ok((said_, _)) = answer_to(g, "map show all confirm") { said_.contains("still reading the world") } else { false }, 10000))
+    let (pid, _) = g.run_json()
+    let share = read_so_far(g)
+    try attach(u32.wrap(pid))!.kill()
+    c.is("the map's server is started again", waits_for(|| g.run_json().0 != pid and g.run_json().0 != 0, 70000))
+    c.is("the map comes up", g.up(300000))
+    println("        it was killed at {share:.2}")
+    // The console hears of that with the plugin's next word. Once an empty server has paused there's none until somebody comes.
+    try g.bot("join Ann")
+    c.is("the console says when it's done", g.until("run.log", "has read the world", 30000) and log_of(path.join(g.folder, "run.log")).contains("reads the whole world once"))
+    c.is("  and has it as it is", waits_for(|| has_land(g), 60000))
+    let (now, _) = try answer_to(g, "map show all confirm")
+    c.is("  and /map show does something now", now.contains("has begun to show"), now)
+    g.end(c, has_crashed: true)
 }

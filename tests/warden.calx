@@ -16,7 +16,8 @@ import std.process.{Command}
 import std.time.{Timestamp}
 import server.chunk.{Chunk}
 import server.dimensions.{Dimension, regions_in}
-import server.land.{ANYWHERE, HEADER, Mark, Where, header_of, read_sheet, where_is}
+import server.land.{ANYWHERE, FINISHED, HEADER, KNOWN, Mark, Where, game_of, header_of, read_sheet, where_is}
+import server.survey.{read_region}
 import server.ledger.{tile_key}
 import server.orders.{Errand, Trail, Want}
 import server.past.{Kin, Moment}
@@ -102,19 +103,47 @@ impl Play {
         self.ward.take(Wish.Run(self.run, self.gaps.copy()), self.now())
     }
 
-    /// Starts the map, or starts it again while the game runs on.
+    /// Starts the map, or starts it again while the game runs on. The first time all the land is read, and then it's opened.
     fn start(mut self) {
+        self.start_only()
+        self.open_now()
+    }
+
+    /// Starts it, and leaves the reading to whoever wants something to happen meanwhile.
+    fn start_only(mut self) {
         let real = Dimension { id: OVER, name: "Overworld", folder: "{self.dir}/world/region", shape: SKY }
-        var early = Early.look(self.land)
+        let early = Early.look(self.land)
         let all = open_all(self.land, some(self.world.copy()), [real], false)!
-        early.add(Early.look(self.land))
-        self.dimension = Shared(all[0].copy())
         self.ward = Ward.new(self.land, self.states)
         self.ward.early = some(early)
+        self.ward.about = all.about.copy()
         self.ward.take(Wish.Whole([String(OVER)]), self.now())
-        self.ward.add(self.dimension)
+        for d in all.open {
+            self.dimension = Shared(d.copy())
+            self.ward.add(self.dimension)
+        }
+        for d in all.unread {
+            self.dimension = Shared(d.copy())
+            self.ward.wait_for(self.dimension)
+        }
         self.ward.take(Wish.Run(self.run, self.gaps.copy()), self.now())
-        while self.ward.learn(self.now()) {}
+    }
+
+    /// A round of the reading, as the survey does it. It gives how many regions had something new.
+    fn read_round(self) -> usize {
+        var n: usize = 0
+        for (x, z) in regions_in(self.dimension.value.real()) { if read_region(self.dimension.value.folder, self.dimension.value.real(), x, z, none)!.is_new { n += 1 } }
+        return n
+    }
+
+    /// Reads all that's left and opens the land, with nobody on.
+    fn open_now(mut self) {
+        if game_of(self.dimension.value.folder) != none { return }
+        _ = self.read_round()
+        self.ward.take(Wish.Open, self.now())
+        self.ward.take(Wish.Here(self.now(), [], [], []), self.now())
+        self.ward.words.clear()
+        self.ward.starts_anew()
     }
 
     fn now(self) -> i64 { return self.second * 1000 }
@@ -227,7 +256,7 @@ impl Play {
             match w {
                 Told(n) => news.push(n.copy()),
                 Past(b) => if b[0] == 1 { past.push(b.copy()) },
-                Ground(_) | Ended => {},
+                Ground(_) | Ended | Opened | Old(_, _, _, _) => {},
                 Trouble(why) => panic(why),
             }
         }
@@ -1215,8 +1244,8 @@ fn an_owner_can_have_all_of_it_shown_once() {
         p.put(41, 80, 40, "air", "bricks")
         p.word([], eve)
         assert(p.stills().is_empty())
-        p.ward.take(Wish.Show(String(OVER), area), p.now())
-        for _ in 0..10 { p.ward.go_on(p.now()) }
+        p.ward.take(Wish.Show(String(OVER), area, p.now()), p.now())
+        for k in 0i64..10 { p.ward.go_on(p.now() + k * 50) }
         assert(p.seen(40, 80, 40) == some(p.state("bricks")) and p.seen(41, 80, 40) == some(0))
         assert(p.seen(100, 80, 100) == some(if is_all { p.state("bricks") } else { 0 }) and (p.chunk(12, 2) != none) == is_all and (p.chunk(50, 2) != none) == is_all, "{is_all}")
         // The past hears of it as of now, and that those chunks were renewed.
@@ -1251,7 +1280,7 @@ fn an_owner_gets_what_is_there_when_they_ask() {
     p.second += 1
     // Its second isn't over yet, so it's shown a moment later. But not if it's saved once more by then.
     p.save([(2, 2), (3, 2)])
-    p.ward.take(Wish.Show(String(OVER), none), p.now())
+    p.ward.take(Wish.Show(String(OVER), none, p.now()), p.now())
     p.ward.go_on(p.now())
     assert(p.seen(40, 80, 40) == some(0))
     p.put(56, 80, 40, "air", "bricks")
@@ -1266,7 +1295,7 @@ fn an_owner_gets_what_is_there_when_they_ask() {
     p.wait(6, [], eve)
     assert(p.seen(56, 80, 40) == some(0))
     // A dimension there isn't: nothing, and nothing later.
-    p.ward.take(Wish.Show("minecraft:nowhere", none), p.now())
+    p.ward.take(Wish.Show("minecraft:nowhere", none, p.now()), p.now())
     p.wait(2, [], eve)
     assert(p.seen(56, 80, 40) == some(0))
     p.end()
@@ -1291,7 +1320,7 @@ fn a_dimension_shows_from_when_somebody_shown_is_there() {
     p.ward.words.clear()
     // After a start it isn't there either, and it isn't taken for one that was there from the beginning.
     let all = open_all("{p.dir}/land", some(p.world.copy()), [Dimension { id: "minecraft:the_end", name: "The End", folder: end.copy(), shape: SKY }], false)!
-    assert(regions_in(all[0].folder).is_empty())
+    assert(all.unread.is_empty() and regions_in(all.open[0].folder).is_empty())
     p.ward.take(Wish.Here(p.now(), [there(40.0)], [], []), p.now())
     var said: List<String> = []
     for w in p.ward.words { match w { Told(News.Found(d)) => said.push("found {d.value.id}"), Told(News.Saved { dimension, chunks, .. }) => said.push("saved {dimension} {chunks.len() > 10}"), Past(b) => said.push("past {b[0]}"), _ => said.push("?") } }
@@ -1310,10 +1339,349 @@ fn a_dimension_with_a_roof_shows_as_it_is_once_it_is_to_be_shown() {
     var shape = SKY
     shape.sky = false
     let nether = Dimension { id: "minecraft:the_nether", name: "The Nether", folder: game.copy(), shape: shape }
-    assert(open_all("{dir}/land", some(String("one")), [nether.copy()], false)!.is_empty())
-    let all = open_all("{dir}/land", some(String("one")), [nether], true)!
-    assert(regions_in(all[0].folder) == [(0, 0)])
+    let without = open_all("{dir}/land", some(String("one")), [nether.copy()], false)!
+    assert(without.open.is_empty() and without.unread.is_empty())
+    // Once it's to be shown it's read first, and then all of it is there at once. The others stay on the map meanwhile.
+    for _ in 0..2 {
+        let all = open_all("{dir}/land", some(String("one")), [nether.copy()], true)!
+        assert(all.open.is_empty() and all.unread.len() == 1 and regions_in(all.unread[0].folder).is_empty())
+    }
+    let all = open_all("{dir}/land", some(String("one")), [nether.copy()], true)!
+    var ward = Ward.new("{dir}/land", Shared(table()))
+    ward.about = all.about.copy()
+    ward.wait_for(Shared(all.unread[0].copy()))
+    let now = unsafe { Timestamp.now() }.unix_ms + 5000
+    ward.take(Wish.Run(now - 60000, []), now)
+    ward.take(Wish.Open, now)
+    ward.take(Wish.Here(now, [], [], []), now)
+    assert(regions_in(all.unread[0].folder) == [(0, 0)] and has_finished(all.unread[0].folder, 0, 0))
+    var said: List<String> = []
+    for w in ward.words { match w { Told(News.Found(d)) => said.push("found {d.value.id}"), Told(News.Saved { chunks, fresh, .. }) => said.push("a region {chunks.len()} {fresh}"), Opened => said.push("opened"), _ => {} } }
+    assert(said == ["found minecraft:the_nether", "a region 0 true", "opened"], said.join(", "))
+    // From then on it's open at every start.
+    let later = open_all("{dir}/land", some(String("one")), [nether], true)!
+    assert(later.open.len() == 1 and later.unread.is_empty())
     remove_dir_all(dir)!
+}
+
+/// The marks of all that's public, each of which has to be known by a sum or to have a copy.
+fn unknown_in(p: Play) -> List<String> {
+    var out: List<String> = []
+    for (rx, rz) in regions_in(p.dimension.value.folder) {
+        let s = read_sheet(p.dimension.value.folder, rx, rz)!
+        for i in 0i32..1024 {
+            let m = s.at(i % 32, i / 32)
+            let has_sum = m.sum & KNOWN != 0 and m.sum & FINISHED != 0 and m.sum > 3
+            if m.stamp != 0 and m.copied != m.stamp and not has_sum { out.push("{rx * 32 + i % 32} {rz * 32 + i / 32}") }
+        }
+    }
+    return out
+}
+
+/// At first nothing is public until all of it has been read: a chunk without a sum could go missing just where somebody hidden comes.
+@test
+fn nothing_is_public_before_all_of_it_has_been_read() {
+    var p = Play.new()
+    remove_dir_all(p.land)!
+    p.unmade = [(9, 9)]
+    p.second += 20
+    p.write([(9, 9)])
+    p.start_only()
+    let eve: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word([], eve)
+    assert(p.read_round() == 1 and p.read_round() == 0)
+    p.wait(5, [(100.0, 100.0)], eve)
+    assert(p.chunk(2, 2) == none and p.chunk(6, 6) == none and p.told().0.is_empty() and game_of(p.dimension.value.folder) == none)
+    // It's open with the next word after the reading, all of it at once, and all of it is known by its sum or has a copy.
+    p.ward.take(Wish.Open, p.now())
+    assert(p.chunk(2, 2) == none)
+    p.word([], eve)
+    assert(p.chunk(2, 2) != none and p.chunk(11, 11) != none and p.chunk(9, 9) == none and unknown_in(p).is_empty(), unknown_in(p).join(", "))
+    let s = read_sheet(p.dimension.value.folder, 0, 0)!
+    assert(s.at(2, 2).copied == s.at(2, 2).stamp and s.at(9, 9).stamp == 0)
+    p.end()
+}
+
+/// Somebody hidden arrives where nothing has a copy yet, and the game saves the land there anew, as it does each time.
+@test
+fn before_and_after_the_reading_nothing_goes_missing_where_somebody_hidden_arrives() {
+    for when in ["long before", "between the rounds", "since the last word", "right after"] {
+        var p = Play.new()
+        remove_dir_all(p.land)!
+        p.start_only()
+        p.word([], [(5000.0, 5000.0)])
+        let eve: List<(f64, f64)> = [(40.0, 40.0)]
+        let there: List<(i32, i32)> = [(2, 2), (3, 2), (4, 2), (5, 2), (6, 2)]
+        if when == "long before" {
+            p.word([], eve)
+            for _ in 0..3 {
+                p.second += 11
+                p.write(there)
+            }
+        }
+        _ = p.read_round()
+        if when == "between the rounds" {
+            p.word([], eve)
+            p.second += 1
+            for _ in 0..3 { p.write(there) }
+            assert(p.read_round() == 1)
+        }
+        if when == "since the last word" {
+            // The map only hears of her once it's all open.
+            p.ward.take(Wish.Open, p.now())
+            p.second += 1
+            for _ in 0..3 { p.write(there) }
+            p.ward.take(Wish.Here(p.now() - 1000, [], [(String(OVER), [5000.0, 64.0, 5000.0])], []), p.now())
+        } else {
+            p.ward.take(Wish.Open, p.now())
+            p.word([], if when == "right after" { [(5000.0, 5000.0)] } else { eve.copy() })
+        }
+        let before = looks(p.chunk(2, 2)!)
+        p.ward.words.clear()
+        for _ in 0..4 {
+            p.second += 11
+            p.write(there)
+        }
+        p.lose(4, 2)
+        p.watch(there)
+        p.wait(8, [], eve)
+        let gone = there.filter(|c| p.chunk(c.0, c.1) == none)
+        assert(gone.is_empty() and p.ward.late.2 == 0, "{when}: {gone.len()} of 5 are missing")
+        assert(looks(p.chunk(2, 2)!) == before and p.told().0.is_empty(), when)
+        p.end()
+    }
+}
+
+/// What she built before the opening is on the map then, as it is at any first start. What she builds from then on isn't, whether the
+/// game had saved it, or had told of it, by that moment or not.
+@test
+fn what_changes_as_the_land_is_opened_waits_unless_it_was_saved_by_then() {
+    for (is_told, is_saved, is_late) in [(true, true, true), (true, false, true), (false, true, true), (false, false, true), (true, false, false), (false, true, false)] {
+        var p = Play.new()
+        remove_dir_all(p.land)!
+        p.start_only()
+        let far: List<(f64, f64)> = [(5000.0, 5000.0)]
+        p.word([], far)
+        _ = p.read_round()
+        p.second += 1
+        p.put(40, 80, 40, "air", "bricks")
+        if is_told { p.word([], far) }
+        if is_saved { p.write([(2, 2)]) }
+        // The word this goes with is from before the save, as it may be.
+        let late = p.changes.copy()
+        p.changes.clear()
+        p.ward.take(Wish.Open, p.now())
+        p.word([], far)
+        p.changes = late
+        let what = "{is_told} {is_saved} {is_late}"
+        let there = if is_saved { p.state("bricks") } else { 0 }
+        assert(p.seen(40, 80, 40) == some(there), "{what}: {p.seen(40, 80, 40)}")
+        p.ward.words.clear()
+        // It's saved, and once more with something else, so that nothing's left of what was there. The word of it comes before or after.
+        for y in 81..83 {
+            p.put(40, y, 40, "air", "stone")
+            if not is_late { p.word([], far) }
+            p.second += 11
+            p.write([(2, 2), (3, 2), (4, 2)])
+            p.lose(2, 2)
+            p.word([], far)
+            p.watch([(2, 2), (3, 2), (4, 2)])
+            p.wait(5, [], far)
+        }
+        assert(p.seen(40, 80, 40) == some(there) and p.seen(40, 81, 40) == some(0) and p.ward.late.2 == 0, "{what}: {p.seen(40, 80, 40)} {p.seen(40, 81, 40)} {p.ward.late.2}")
+        assert(p.told() == (List<News>(), List<List<u8>>()), what)
+        p.end()
+    }
+}
+
+/// What somebody shown built while the land was being read is long saved as it's opened. Once they've gone, a save there is somebody
+/// else's, and says nothing.
+@test
+fn a_save_after_the_opening_is_not_taken_for_what_was_built_before() {
+    var p = Play.new()
+    remove_dir_all(p.land)!
+    p.start_only()
+    let ann: List<(f64, f64)> = [(40.0, 40.0)]
+    p.word(ann, [])
+    p.put(40, 80, 40, "air", "bricks")
+    p.word(ann, [])
+    p.second += 1
+    p.write([(2, 2)])
+    _ = p.read_round()
+    p.wait(5, ann, [])
+    p.ward.take(Wish.Open, p.now())
+    p.wait(3, ann, [])
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")))
+    p.wait(3, [], ann)
+    _ = p.told()
+    let before = p.chunk(2, 2)!
+    p.put(41, 80, 40, "air", "stone")
+    p.word([], ann)
+    p.second += 1
+    p.save([(2, 2)])
+    p.wait(10, [], ann)
+    assert(p.told() == (List<News>(), List<List<u8>>()) and p.chunk(2, 2)! == before)
+    p.end()
+}
+
+/// With half of the world read there's as little on the map with somebody hidden in it as without. And once it's open it's the same to
+/// the byte but for what she has built by then.
+@test
+fn half_read_it_is_the_same_with_and_without_somebody_hidden() {
+    var said: List<(List<String>, usize)> = []
+    for eve in [List<(f64, f64)>(), [(40.0, 40.0)]] {
+        var p = Play.new("", [(40, 2), (41, 2)])
+        remove_dir_all(p.land)!
+        p.start_only()
+        var words: List<String> = []
+        p.word([], eve)
+        // One of two regions, and then the map starts again.
+        assert(read_region(p.dimension.value.folder, p.dimension.value.real(), 0, 0, none)!.is_new)
+        p.wait(3, [], eve)
+        for w in p.ward.words { match w { Told(_) | Past(_) | Opened | Old(_, _, _, _) => words.push("something"), _ => {} } }
+        assert(regions_in(p.dimension.value.real()).len() == 2 and p.chunk(2, 2) == none)
+        p.start_only()
+        p.second += 1
+        p.word([], eve)
+        // What was read is there still, so only the other one is new.
+        assert(p.read_round() == 1)
+        p.second += 100
+        p.ward.take(Wish.Open, p.now())
+        p.word([], eve)
+        for w in p.ward.words {
+            match w {
+                Told(News.Found(d)) => words.push("found {d.value.id}"),
+                Told(News.Saved { x, z, chunks, .. }) => words.push("saved {x} {z} {chunks.len()}"),
+                Past(b) => words.push("past {b[0]} {b.len()}"),
+                Opened => words.push("opened"),
+                Trouble(why) => panic(why),
+                _ => {},
+            }
+        }
+        said.push((words, looks(p.chunk(2, 2)!).len() + usize(p.chunk(2, 2)!.saved - u32.wrap(p.second - 1000000))))
+        p.end()
+    }
+    assert(said[0].0 == said[1].0 and said[0].1 == said[1].1, "{said[0].0.join(", ")} | {said[1].0.join(", ")}")
+}
+
+/// What the last server of this run was told isn't told again. So the opening waits until the game has saved it.
+@test
+fn after_a_stop_in_the_middle_it_waits_for_what_was_told_before() {
+    var p = Play.new()
+    remove_dir_all(p.land)!
+    p.second += 20
+    p.run = p.now()
+    p.start_only()
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], [(40.0, 40.0)])
+    p.start_only()
+    _ = p.read_round()
+    p.ward.take(Wish.Open, p.now())
+    p.wait(8, [], [(40.0, 40.0)])
+    assert(p.chunk(2, 2) == none)
+    // Nor does it wake up all the time until then if nobody's on.
+    p.word([], [])
+    assert(p.ward.pause(p.now()) > 40000, "{p.ward.pause(p.now())}")
+    p.write([(2, 2)])
+    p.wait(60, [], [(40.0, 40.0)])
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")) and unknown_in(p).is_empty(), "{p.seen(40, 80, 40)} {unknown_in(p).join(", ")} {game_of(p.dimension.value.folder) == none}")
+    p.end()
+}
+
+/// A chunk in a file of its own has no sum. It has a copy as soon as it's public, so it never goes missing either.
+@test
+fn a_chunk_in_a_file_of_its_own_has_a_copy_from_the_first() {
+    var p = Play.new()
+    remove_dir_all(p.land)!
+    p.big = true
+    p.second += 20
+    p.write([(2, 2), (3, 2)])
+    p.big = false
+    p.start()
+    assert(unknown_in(p).is_empty() and exists("{p.dimension.value.folder}/c.2.2.mcc"), unknown_in(p).join(", "))
+    let before = looks(p.chunk(2, 2)!)
+    p.word([], [(5000.0, 5000.0)])
+    p.wait(200, [], [(5000.0, 5000.0)])
+    for _ in 0..3 {
+        p.put(40, 80, 40, "air", "bricks")
+        p.word([], [(40.0, 40.0)])
+        p.second += 11
+        p.save([(2, 2)])
+    }
+    p.wait(6, [], [(40.0, 40.0)])
+    assert(looks(p.chunk(2, 2)!) == before and p.ward.late.2 == 0)
+    p.end()
+}
+
+/// With another version's numbers for blocks, what was there before would be another block, just where somebody has dug.
+@test
+fn with_other_numbers_for_blocks_nothing_is_made_from_the_list() {
+    for knows in [true, false] {
+        var p = Play.new()
+        p.ward.take(Wish.Knows(knows), p.now())
+        p.word([], [])
+        p.put(40, GROUND, 40, "grass_block", "air")
+        for _ in 0..4 {
+            p.second += 11
+            p.write([(2, 2), (3, 2), (4, 2), (5, 2)])
+        }
+        p.lose(2, 2)
+        p.word([], [])
+        p.watch([(2, 2)])
+        p.wait(6, [], [])
+        assert(p.seen(40, GROUND, 40) == if knows { some(p.state("grass_block")) } else { none }, "{knows}: {p.seen(40, GROUND, 40)}")
+        p.end()
+    }
+}
+
+/// What an owner wants shown is gone on with after a stop, and what was built after they said so isn't in it.
+@test
+fn what_an_owner_wants_shown_is_gone_on_with_after_a_stop() {
+    var p = Play.new()
+    p.word([], [])
+    p.put(40, 80, 40, "air", "bricks")
+    p.word([], [])
+    p.second += 11
+    p.save([(2, 2)])
+    p.wait(3, [], [])
+    p.ward.take(Wish.Show(String(OVER), none, p.now()), p.now())
+    assert(exists("{p.land}/asked"))
+    let asked = p.now()
+    p.second += 11
+    p.put(100, 80, 100, "air", "bricks")
+    p.save([(6, 6)])
+    p.changes.clear()
+    p.new_run()
+    for k in 0i64..10 { p.ward.go_on(p.now() + k * 50) }
+    assert(p.seen(40, 80, 40) == some(p.state("bricks")) and p.seen(100, 80, 100) != some(p.state("bricks")) and not exists("{p.land}/asked"), "{asked} {p.seen(40, 80, 40)} {p.seen(100, 80, 100)}")
+    assert(unknown_in(p).is_empty())
+    p.end()
+}
+
+/// A change near somebody shown is in the past as it is, whatever the game has written meanwhile where the old version was: that may
+/// have been what somebody hidden built elsewhere.
+@test
+fn the_past_has_a_change_though_the_old_version_is_gone() {
+    var said: List<List<String>> = []
+    for is_gone in [false, true] {
+        var p = Play.new()
+        p.put(40, 80, 40, "air", "bricks")
+        p.write([(2, 2)])
+        if is_gone {
+            for _ in 0..3 { p.write([(9, 9), (10, 9), (11, 9)]) }
+            p.lose(2, 2)
+        }
+        p.second += 1
+        var words: List<String> = []
+        for k in 0..6 {
+            p.word([(40.0, 40.0)], [])
+            for b in p.told().1 { for c in changes_in(b) { words.push("{k}: {c.0.0} {c.0.1} {c.0.2} {c.1} {c.2}") } }
+            p.second += 1
+        }
+        said.push(words)
+        p.end()
+    }
+    assert(said[0].len() == 1 and said[0] == said[1], "{said[0].join(", ")} | {said[1].join(", ")}")
 }
 
 @test

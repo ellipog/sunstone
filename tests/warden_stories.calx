@@ -1,7 +1,10 @@
 /// Random stories of a server, each played twice: once with somebody hidden who builds, and once without. Whatever is public and
 /// whatever is told has to be the same in both, but for chunks somebody shown came near after they were built in.
 ///
-///     calx run --release tests/warden_stories.calx -- FIRST_SEED STORIES [SECONDS]
+///     calx run --release tests/warden_stories.calx -- FIRST_SEED STORIES [SECONDS] [late]
+///
+/// With `late` they begin while the land is still being read, and it's opened some seconds later. What was built by then is public, so
+/// only what's built in other chunks counts.
 ///
 /// A chunk that's missing is counted by itself: the docs say that an old version can be lost.
 module tests.warden_stories
@@ -16,9 +19,10 @@ import std.process.{exit}
 import std.random.{Random}
 import std.time.{Timestamp}
 import server.chunk.{Chunk}
-import server.dimensions.{Dimension}
-import server.land.{HEADER, read_sheet}
+import server.dimensions.{Dimension, regions_in}
+import server.land.{HEADER, game_of, read_sheet}
 import server.states.{States}
+import server.survey.{read_region}
 import server.warden.{Early, Ward, Wish, chunks_near, open_all}
 import server.watch.{News}
 import server.world.{Reader, entry}
@@ -75,16 +79,35 @@ impl Play {
 
     fn start(mut self) {
         let real = Dimension { id: OVER, name: "Overworld", folder: "{self.dir}/world/region", shape: SKY }
-        var early = Early.look(self.land)
+        let early = Early.look(self.land)
         let all = open_all(self.land, some(String("one")), [real], false)!
-        early.add(Early.look(self.land))
-        self.dimension = Shared(all[0].copy())
         self.ward = Ward.new(self.land, self.states)
         self.ward.early = some(early)
+        self.ward.about = all.about.copy()
         self.ward.take(Wish.Whole([String(OVER)]), self.now())
-        self.ward.add(self.dimension)
+        for d in all.open {
+            self.dimension = Shared(d.copy())
+            self.ward.add(self.dimension)
+        }
+        for d in all.unread {
+            self.dimension = Shared(d.copy())
+            self.ward.wait_for(self.dimension)
+        }
         self.ward.take(Wish.Run(self.run, []), self.now())
-        while self.ward.learn(self.now()) {}
+    }
+
+    fn is_open(self) -> bool { return game_of(self.dimension.value.folder) != none }
+
+    // Reads the land there is, as the survey does.
+    fn read(self) { for (x, z) in regions_in(self.dimension.value.real()) { _ = read_region(self.dimension.value.folder, self.dimension.value.real(), x, z, none)! } }
+
+    // Opens the land with nobody on.
+    fn open_now(mut self) {
+        self.read()
+        self.ward.take(Wish.Open, self.now())
+        self.ward.take(Wish.Here(self.now(), [], [], []), self.now())
+        self.ward.words.clear()
+        self.ward.starts_anew()
     }
 
     fn now(self) -> i64 { return self.second * 1000 }
@@ -200,6 +223,8 @@ impl Play {
                 },
                 Trouble(why) => out.push("trouble {why}"),
                 Ground(_) | Ended => {},
+                Opened => out.push("opened"),
+                Old(_, x, z, chunks) => out.push("old {x} {z} {chunks.len()}"),
             }
         }
         self.ward.words.clear()
@@ -224,11 +249,18 @@ fn blocks_of(c: Chunk) -> String {
     return out.join(" ")
 }
 
-fn story(seed: u64, seconds: i64, states: Shared<States>, t: mut Tally) {
+fn story(seed: u64, seconds: i64, is_late: bool, states: Shared<States>, t: mut Tally) {
     var r = Random.new(seed)
+    // When the land is opened has nothing to do with the rest, so that's by a story of its own.
+    var opening = Random.new(seed + 1000000)
+    let opens_at = if is_late { i64.wrap(opening.below(12)) } else { -1 }
     let second = unsafe { Timestamp.now() }.unix_ms / 1000 - 1000000
     var with_eve = Play.new(second, states)
     var alone = Play.new(second, states)
+    if not is_late {
+        with_eve.open_now()
+        alone.open_now()
+    }
     // Ann is shown, or hides for a while. Eve never shows.
     var ann = (r.uniform(20.0, 80.0), r.uniform(20.0, 200.0))
     var eve = (r.uniform(120.0, 210.0), r.uniform(20.0, 200.0))
@@ -283,12 +315,25 @@ fn story(seed: u64, seconds: i64, states: Shared<States>, t: mut Tally) {
         let is_quiet = r.chance(0.05)
         with_eve.save(false, loses, true)
         alone.save(false, loses, true)
+        let was_open = with_eve.is_open()
+        if not was_open {
+            if opening.coin() {
+                with_eve.read()
+                alone.read()
+            }
+            if k >= opens_at {
+                with_eve.ward.take(Wish.Open, with_eve.now())
+                alone.ward.take(Wish.Open, alone.now())
+            }
+        }
         if not is_quiet {
             with_eve.word(shown, hidden)
             alone.word(shown, without_eve)
             near_then.clear()
             if is_shown { for c in chunks_near([ann.0, 64.0, ann.1], 32.0) { near_then.insert(c) } }
         }
+        // What was built before the opening is on the map from then on.
+        if not was_open and with_eve.is_open() { for c in built { known.insert(c) } }
         let turn = r.below(200)
         if turn == 0 {
             what_happened.push("{k}: the map starts again")
@@ -378,7 +423,8 @@ fn main() {
     let seconds = if a.len() > 2 { i64.parse(a[2]) ?? 200 } else { 200 }
     let states = Shared(table())
     var t = Tally { checks: 0, leaks: 0, missing: 0, told_otherwise: 0, hidden_builds: 0, revealed: 0, just_left: 0 }
-    for seed in first..first + n { story(seed, seconds, states, mut t) }
+    let is_late = a.len() > 3 and a[3] == "late"
+    for seed in first..first + n { story(seed, seconds, is_late, states, mut t) }
     println("{n} stories, {t.hidden_builds} blocks built while hidden, {t.revealed} chunks somebody shown came by later, {t.just_left} built in right as they left, {t.checks} looks at the others: {t.leaks} stories in which one was otherwise, {t.missing} looks at which one was missing, {t.told_otherwise} times something else was told")
     if t.leaks > 0 or t.told_otherwise > 0 { exit(1) }
 }

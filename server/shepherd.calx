@@ -53,11 +53,13 @@ pub enum Say {
     Seen(News)
     /// There's a new dimension, which goes last.
     Found(Shared<Dimension>)
+    /// Chunks of a region that are on the map only now, though they aren't new: their dimension, the region, and their places in it.
+    Old(usize, i32, i32, List<u16>)
 }
 
 /// What it says.
 pub enum Kept {
-    /// All that was there has been taken, so there are lists now.
+    /// All that was there has been taken, so there are lists now. It's said once at the start, and again for each dimension that's found.
     Ready
     /// The mobs of these chunks have changed: the dimension, the region, and their places in that.
     Changed(usize, i32, i32, List<u16>)
@@ -112,8 +114,12 @@ impl Task for Shepherd {
                         pen.here_at = at
                         if let near = pen.round_them() { changes.push(Kept.Near(near)) }
                     },
-                    Found(d) => pen.add(d),
+                    Found(d) => {
+                        pen.add(d)
+                        changes.push(Kept.Ready)
+                    },
                     Seen(news) => changes = pen.see(news, now_ms()),
+                    Old(d, x, z, chunks) => changes = pen.show(d, x, z, chunks),
                 }
             } else if pen.has_unread() { changes = pen.read_land() } else { return }
             for n in pen.notes { changes.push(Kept.Trouble(n.copy())) }
@@ -373,6 +379,30 @@ impl Pen {
         return if changed.is_empty() { [] } else { [Kept.Changed(d, x, z, changed)] }
     }
 
+    // Which of some chunks are land that wasn't there before. From then on it was.
+    fn new_land(mut self, at: Place, chunks: List<u16>) -> List<u16> {
+        // It isn't known yet which of it was there before, so it's taken for old.
+        if self.unread.contains(at) { return [] }
+        if not self.lands.contains(at) { self.lands.insert(at, [0; 16]) }
+        var new: List<u16> = []
+        let folder = self.dimensions[at.0].value.folder.copy()
+        for i in chunks {
+            if let bits = self.lands.find(at) { if has(bits, i) { continue } }
+            if has_finished(folder, at.1, at.2, [i]) { new.push(i) }
+        }
+        if new.is_empty() { return [] }
+        if let bits = mut self.lands.find(at) { for i in new { bits[usize(i) / 64] |= 1u64 << u32(i % 64) } }
+        return if self.write_land(at) { new } else { [] }
+    }
+
+    /// Takes in land that an owner has shown. The mobs saved there come along, but none that come later: the land has been there for
+    /// long, so they'd say that somebody is near it now.
+    pub fn show(mut self, d: usize, x: i32, z: i32, chunks: List<u16>) -> List<Kept> {
+        if d >= self.dimensions.len() { return [] }
+        let new = self.new_land((d, x, z), chunks)
+        return self.take_new((d, x, z), new)
+    }
+
     /// Takes in what the watcher saw of the game's saves, and says which lists that changes.
     pub fn see(mut self, news: News, now: i64) -> List<Kept> {
         match news {
@@ -381,18 +411,7 @@ impl Pen {
                 let at = (dimension, x, z)
                 if dimension >= self.dimensions.len() { return [] }
                 if gone { return self.drop_region(at) }
-                // It isn't known yet which of it was there before, so it's taken for old.
-                if self.unread.contains(at) { return [] }
-                if not self.lands.contains(at) { self.lands.insert(at, [0; 16]) }
-                var new: List<u16> = []
-                let folder = self.dimensions[dimension].value.folder.copy()
-                for i in chunks {
-                    if let bits = self.lands.find(at) { if has(bits, i) { continue } }
-                    if has_finished(folder, x, z, [i]) { new.push(i) }
-                }
-                if new.is_empty() { return [] }
-                if let bits = mut self.lands.find(at) { for i in new { bits[usize(i) / 64] |= 1u64 << u32(i % 64) } }
-                if not self.write_land(at) { return [] }
+                let new = self.new_land(at, chunks)
                 for i in new { self.fresh.insert((dimension, x * 32 + i32(i) % 32, z * 32 + i32(i) / 32), now + TOGETHER) }
                 return self.take_new(at, new)
             },

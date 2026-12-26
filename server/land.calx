@@ -8,7 +8,8 @@
 ///
 /// - `game`, with the path of the game's own region files. A folder without it is one of those itself, as beside a plain world.
 /// - `r.X.Z.pub` for each region with anything public in it: for each of its chunks where the public version is in the game's
-///   file, when it was saved and its sum, when it became public, and whether there's a copy of it.
+///   file, when it was saved and its sum, when it became public, and whether there's a copy of it. Without `game` in the folder that
+///   counts for nothing: the land is only being read, see `server/survey.calx`.
 /// - `r.X.Z.mca` with the copies, and `c.X.Z.mcc` for one that's too long for that, as the game has them.
 /// - `r.X.Z.new` for a region with new chunks that nobody shown has been near yet, a bit for each.
 ///
@@ -42,8 +43,9 @@ pub struct Mark {
     pub stamp: u32
     /// The stamp of the version there's a copy of, or 0.
     pub copied: u32
-    /// A sum of the public version as it's packed in the game's file, or 0 if nobody has read it yet. By that it's known again if it
-    /// still lies where it was once the game has written another.
+    /// A sum of the public version as it's packed in the game's file, with `KNOWN` and `FINISHED`. By that it's known again if it still
+    /// lies where it was once the game has written another. It's 0 if there's only a copy, and has no more than those two if the chunk
+    /// is in a file of its own.
     pub sum: u64
 }
 
@@ -317,12 +319,12 @@ fn put_at(b: mut List<u8>, at: usize, v: u32) {
 /// only once the new one is written, so for a while it still lies there. It's known by its sum: something else may lie there by now,
 /// also a later version of the same chunk.
 pub fn still_there(file: File, m: Mark) -> List<u8>? {
-    if m.place == 0 or m.sum == 0 { return none }
+    if m.place == 0 or m.sum & ~(KNOWN | FINISHED) == 0 { return none }
     let b = cut(file, m.place) else return none
     return if sum_of(b) == m.sum & ~(KNOWN | FINISHED) { some(b) } else { none }
 }
 
-/// Two bits that a sum leaves free: whether it's known if the chunk is finished land, and whether it is.
+/// Two bits that a sum leaves free: whether the chunk has been read, and whether it's finished land. All that's public is both.
 pub const KNOWN: u64 = 2
 pub const FINISHED: u64 = 1
 

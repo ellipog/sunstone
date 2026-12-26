@@ -74,9 +74,9 @@ impl Task for Historian {
     }
 }
 
-// Has the system give this thread only what time nothing else wants, which Calx has no call for yet. If that can't be had, it
-// still rests in between.
-fn step_back() {
+/// Has the system give this thread only what time nothing else wants, which Calx has no call for yet. If that can't be had, it
+/// goes on all the same.
+pub fn step_back() {
     let (library, symbol) = match os() {
         "windows" => ("kernel32.dll", "SetThreadPriority"),
         "macos" => ("libSystem.dylib", "pthread_set_qos_class_self_np"),
